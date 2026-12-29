@@ -416,7 +416,7 @@ type HTTPGenerateReply struct {
 // vllm.Inference gRPC.
 type VLLMGRPCRequest struct {
 	// Req holds the scanned vllm.Inference GenerateRequest with client
-	// kv_transfer_params and ec_transfer_params stripped.
+	// kv_transfer_params, ec_transfer_params, and kv_hints stripped.
 	Req vllmwire.Request
 	// HTTP is non-nil when Req was translated from an inbound HTTP POST
 	// /inference/v1/generate request rather than a native gRPC RPC.

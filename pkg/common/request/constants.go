@@ -104,6 +104,9 @@ const (
 	HeaderEnvoyUpstreamServiceTime = "x-envoy-upstream-service-time"
 
 	FieldKVTransferParams = "kv_transfer_params"
+	// FieldKVHints is the top-level envelope of KV cache actions that a vLLM
+	// engine runs for the request.
+	FieldKVHints = "kv_hints"
 	// FieldPromptTokenIDs is the kv_transfer_params field carrying
 	// pre-tokenized prompt token IDs.
 	FieldPromptTokenIDs       = "prompt_token_ids"

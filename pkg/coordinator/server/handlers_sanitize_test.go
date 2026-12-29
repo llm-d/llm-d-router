@@ -65,6 +65,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 				`,"render_fingerprint":"secret-fp-2"` +
 				`,"kv_transfer_params":{"prompt_token_ids":[4,5],"do_remote_prefill":true}` +
 				`,"ec_transfer_params":{"image":[]}` +
+				`,"kv_hints":{"protocol_version":"0.1","message_id":"m","actions":[]}` +
 				`,"input_ids":[6,7]` +
 				`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7` +
 				`,"routed_dp_rank":9,"data_parallel_rank":8,"disagg_prefill_dp_rank":3}`
@@ -133,7 +134,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 			srv, err := New(config.ServerConfig{BodyFieldsSanitizationPolicy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller}, pipeline.New([]pipeline.Step{step}), gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
 			require.NoError(t, err)
 
-			raw := `{"model":"m",` + tc.baseField + `,"prompt_token_ids":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true}}`
+			raw := `{"model":"m",` + tc.baseField + `,"prompt_token_ids":[1,2,3],"kv_transfer_params":{"do_remote_prefill":true},"kv_hints":{"actions":[]}}`
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(raw))
 			req.Header.Set(routing.DataParallelRankHeader, "3")
 			rec := httptest.NewRecorder()
@@ -144,6 +145,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 			require.Equal(t, "3", step.captured.OriginalHeaders.Get(routing.DataParallelRankHeader))
 			require.Contains(t, step.captured.Body, reqcommon.FieldPromptTokenIDs)
 			require.Contains(t, step.captured.Body, reqcommon.FieldKVTransferParams)
+			require.Contains(t, step.captured.Body, reqcommon.FieldKVHints)
 			require.Zero(t, seriesCount(t, reg, bodyFieldsSanitizedMetric))
 		})
 	}
@@ -295,6 +297,12 @@ func TestHandleInference_DropsNestedTransferParams(t *testing.T) {
 			name:     "vllm_generate_top_level_ec_transfer_params",
 			path:     reqcommon.PathVLLMGenerate,
 			body:     `{"model":"m","token_ids":[1,2,3],"ec_transfer_params":{"image":[]}}`,
+			wantBody: `{"model":"m","token_ids":[1,2,3]}`,
+		},
+		{
+			name:     "vllm_generate_top_level_kv_hints",
+			path:     reqcommon.PathVLLMGenerate,
+			body:     `{"model":"m","token_ids":[1,2,3],"kv_hints":{"actions":[]}}`,
 			wantBody: `{"model":"m","token_ids":[1,2,3]}`,
 		},
 		{

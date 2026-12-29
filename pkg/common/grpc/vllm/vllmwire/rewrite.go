@@ -23,6 +23,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // RewritePriority returns a new frame with GenerateRequest.priority set to
@@ -157,7 +158,7 @@ func droppedTransferParamNames(seen uint, hints bool) []string {
 		}
 	}
 	if hints {
-		dropped = append(dropped, kvHintsName)
+		dropped = append(dropped, reqcommon.FieldKVHints)
 	}
 	return dropped
 }
