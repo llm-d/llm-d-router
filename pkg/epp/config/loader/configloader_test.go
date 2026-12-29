@@ -64,6 +64,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
@@ -271,6 +272,10 @@ func TestLoadRawConfiguration(t *testing.T) {
 				FeatureGates: configapiv1.FeatureGates{}, // Empty means datalayer enabled (default behavior)
 				Plugins: []configapiv1.PluginSpec{
 					{
+						Name: endpointhealth.EndpointHealthFilterType,
+						Type: endpointhealth.EndpointHealthFilterType,
+					},
+					{
 						Name:       defaultQueueScorerName,
 						Type:       endpointattribute.EndpointAttributeScorerType,
 						Parameters: json.RawMessage(defaultQueueScorerParameters),
@@ -297,6 +302,9 @@ func TestLoadRawConfiguration(t *testing.T) {
 					{
 						Name: "default",
 						Plugins: []configapiv1.SchedulingPlugin{
+							{
+								PluginRef: endpointhealth.EndpointHealthFilterType,
+							},
 							{
 								PluginRef: defaultQueueScorerName,
 								Weight:    &queueScorerWeight,
@@ -1193,6 +1201,7 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	// plugins the default profile depends on so the test exercises the same
 	// implementations the EPP runs, then restore the registry for the other tests.
 	useRealFactories(t, map[string]fwkplugin.FactoryFunc{
+		endpointhealth.EndpointHealthFilterType:       endpointhealth.Factory,
 		utilization.UtilizationDetectorType:           utilization.UtilizationDetectorFactory,
 		endpointattribute.EndpointAttributeScorerType: endpointattribute.EndpointAttributeScorerFactory,
 	})
@@ -1204,7 +1213,7 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	rawConfig, _, err := LoadRawConfig(nil, logger)
 	require.NoError(t, err, "the built-in default configuration must load")
 
-	handle := testutils.NewTestHandle(context.Background())
+	handle := testutils.NewTestHandle(t.Context())
 	cfg, err := InstantiateAndConfigure(rawConfig, handle, logger)
 	require.NoError(t, err, "the built-in default configuration must instantiate")
 
@@ -1220,13 +1229,14 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	require.Equal(t, utilization.UtilizationDetectorType,
 		rawConfig.FlowControl.SaturationDetector.PluginRef, "the utilization detector should be the configured saturation detector")
 
-	// The effective default profile: three weighted scorers, the max-score
-	// picker, and the utilization filter that the saturation detector injection
-	// appends.
+	// The effective default profile: the endpoint health filter, three weighted
+	// scorers, the max-score picker, and the utilization filter that the
+	// saturation detector injection appends.
 	require.Len(t, rawConfig.SchedulingProfiles, 1, "default configuration should have a single profile")
 	profile := rawConfig.SchedulingProfiles[0]
 	require.Equal(t, "default", profile.Name)
 	wantProfilePlugins := []configapiv1.SchedulingPlugin{
+		{PluginRef: endpointhealth.EndpointHealthFilterType},
 		{PluginRef: defaultQueueScorerName, Weight: ptr.To(2.0)},
 		{PluginRef: defaultKVCacheScorerName, Weight: ptr.To(2.0)},
 		{PluginRef: prefix.PrefixCacheScorerPluginType, Weight: ptr.To(3.0)},
@@ -1243,6 +1253,7 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	// classified into their roles.
 	schedulerConfig := cfg.SchedulerConfig.String()
 	for _, want := range []string{
+		endpointhealth.EndpointHealthFilterType,
 		defaultQueueScorerName,
 		defaultKVCacheScorerName,
 		prefix.PrefixCacheScorerPluginType,

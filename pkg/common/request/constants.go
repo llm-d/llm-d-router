@@ -302,6 +302,22 @@ const (
 	MessageEventDelta = "message_delta"
 )
 
+// Responses API stream event types, the values a data line's FieldType takes,
+// for the terminal events. Each carries the final response object, with its
+// usage, nested under FieldResponse.
+const (
+	ResponsesEventCompleted  = "response.completed"
+	ResponsesEventIncomplete = "response.incomplete"
+	ResponsesEventFailed     = "response.failed"
+)
+
+// Audio speech stream event types. Every event type starts with
+// SpeechAudioEventPrefix, and only SpeechAudioEventDone carries the final usage.
+const (
+	SpeechAudioEventPrefix = "speech.audio."
+	SpeechAudioEventDone   = "speech.audio.done"
+)
+
 // ThinkingTypeEnabled is the Messages thinking.type that carries a budget_tokens
 // the Anthropic API requires to stay below max_tokens.
 const ThinkingTypeEnabled = "enabled"

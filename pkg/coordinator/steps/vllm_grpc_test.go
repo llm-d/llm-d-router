@@ -319,7 +319,7 @@ func TestVLLMGRPC_PreparedPromptEncodePrefillDecode(t *testing.T) {
 			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 			gwClient, gw := newPreparedPromptGateway(t, tc.kvName, tc.prompt, tc.ecOut, tc.kvOut)
 			params := map[string]any{ParamECConnector: tc.ecName, ParamKVConnector: tc.kvName}
-			encode, err := NewEncodeStep(gwClient, params)
+			encode, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: tc.ecName})
 			require.NoError(t, err)
 			prefill, err := NewPrefillStep(gwClient, params)
 			require.NoError(t, err)

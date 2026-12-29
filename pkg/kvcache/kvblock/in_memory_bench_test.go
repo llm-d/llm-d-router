@@ -634,3 +634,56 @@ func startEvictingWriters(ctx context.Context, idx *kvblock.InMemoryIndex, write
 		wg.Wait()
 	}, batches
 }
+
+// BenchmarkInMemoryIndexAddAtCapacity measures storing 64 new blocks in a full
+// index, so each one evicts a request key. Lookups keep one block in four
+// resident longer than the order of the stores would. With hashes=4, four
+// engines report the same blocks under engine keys of their own, so the index
+// needs four mappings for each request key.
+func BenchmarkInMemoryIndexAddAtCapacity(b *testing.B) {
+	const size, blocks = 1 << 16, 64
+	for _, hashes := range []int{1, 4} {
+		b.Run(fmt.Sprintf("hashes=%d", hashes), func(b *testing.B) {
+			idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: size, PodCacheSize: 10})
+			if err != nil {
+				b.Fatal(err)
+			}
+			engineKeys := make([]kvblock.BlockHash, blocks)
+			requestKeys := make([]kvblock.BlockHash, blocks)
+			fill := func(batch, engine int) {
+				for j := range requestKeys {
+					requestKeys[j] = kvblock.BlockHash(batch*blocks + j + 1)
+					engineKeys[j] = requestKeys[j] + kvblock.BlockHash(engine)<<48
+				}
+			}
+			ctx := context.Background()
+			// Every batch is stored by all engines, one call each.
+			store := func(call int) {
+				fill(call/hashes, call%hashes)
+				entry := kvblock.PodEntry{PodIdentifier: fmt.Sprintf("10.0.0.%d:8000", call%hashes), DeviceTier: "gpu"}
+				if err := idx.Add(ctx, engineKeys, requestKeys, []kvblock.PodEntry{entry}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			const full = size / blocks
+			for call := range full * hashes {
+				store(call)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				call := full*hashes + i
+				if call%(4*hashes) == 0 {
+					b.StopTimer()
+					fill(call/hashes-full/2, 0)
+					if _, err := idx.Lookup(ctx, requestKeys, nil); err != nil {
+						b.Fatal(err)
+					}
+					b.StartTimer()
+				}
+				store(call)
+			}
+			b.ReportMetric(float64(idx.Stats().EngineMappings)/size, "mappings/key")
+		})
+	}
+}

@@ -117,7 +117,7 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 
 		// Neutralize TPOT when it's not meaningful:
 		// - Non-streaming mode: TPOT is never trained (no per-token observations)
-		// - Disaggregated prefill: prefill pods don't generate tokens
+		// - Disaggregated prefill: prefill-only pods (prefill, encode-prefill) don't generate tokens
 		// Setting TPOTValid=true and Headroom=0 prevents untrained TPOT
 		// predictions from polluting scoring, tier classification, or admission.
 		if !pl.config.StreamingMode || hasPrefillRole(pl.config.EndpointRoleLabel, endpoint) {
@@ -236,11 +236,20 @@ func servesDecode(roleLabel string, endpoint fwksched.Endpoint) bool {
 	return false
 }
 
-// hasPrefillRole returns true if the endpoint has the prefill role label set.
+// hasPrefillRole returns true if the endpoint has a prefill-only role label
+// ("prefill" or "encode-prefill"). Combined roles that also serve decode
+// return false so their TPOT predictions stay active.
 func hasPrefillRole(roleLabel string, endpoint fwksched.Endpoint) bool {
 	if roleLabel == "" {
 		return false
 	}
 	labels := endpoint.GetMetadata().Labels
-	return labels != nil && labels[roleLabel] == "prefill"
+	if labels == nil {
+		return false
+	}
+	switch labels[roleLabel] {
+	case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
+		return true
+	}
+	return false
 }
