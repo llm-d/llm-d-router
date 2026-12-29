@@ -199,7 +199,11 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 	if err != nil {
 		return 0, err
 	}
-	r.jsonBuffer = append(r.jsonBuffer, body...)
+	if len(r.jsonBuffer) == 0 {
+		r.jsonBuffer = body
+	} else {
+		r.jsonBuffer = append(r.jsonBuffer, body...)
+	}
 	if err := r.flushJSONBuffer(next); err != nil {
 		return 0, err
 	}
