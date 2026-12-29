@@ -352,6 +352,10 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				stopBodyTimer()
 				loggerTrace.Info("decoding")
 				inboundBody := buf.Bytes()
+				// Parsers may return strings that point into rawBody without
+				// copying, so rawBody must not go back to the pool or be modified
+				// while the request is live: an oversized buffer leaves the pool,
+				// and a pooled buffer is copied.
 				var rawBody []byte
 				if !s.poolKeeps(buf) {
 					rawBody = inboundBody

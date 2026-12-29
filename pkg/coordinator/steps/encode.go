@@ -35,6 +35,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -58,6 +59,10 @@ type EncodeStep struct {
 func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if gwClient == nil {
 		return nil, errors.New("encode: gateway client is required")
+	}
+	if err := rejectUnknownParams(EncodeStepName, params, "max_parallel", ParamECConnector,
+		config.ParamWorkerFormat, config.ParamUseOpenAIFormat); err != nil {
+		return nil, err
 	}
 	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
@@ -85,6 +90,9 @@ func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 }
 
 func (s *EncodeStep) Name() string { return EncodeStepName }
+
+// ECConnectorName returns the resolved EC connector name.
+func (s *EncodeStep) ECConnectorName() string { return s.ec.Name() }
 
 func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
@@ -162,6 +170,8 @@ func (s *EncodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return err
 	}
 
+	// A re-run of this step replaces the outputs of the earlier attempt.
+	reqCtx.ECTransferParams = nil
 	for _, r := range results {
 		s.ec.MergeEncodeResponse(ctx, reqCtx, r)
 	}
@@ -191,13 +201,23 @@ func (s *EncodeStep) executeOne(
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending sub-request", "path", path)
 	encodeCtx := withEncodePreTokenizedPrompt(ctx, s.gwClient, reqCtx, index, body)
+	headers := gatewayHeaders(reqCtx, gateway.PhaseEncode)
+	if format == reqcommon.APITypeVLLMGenerate && body["content_parts"] != nil {
+		entry := &reqCtx.MultimodalEntries[index]
+		setMMPlaceholderSpans(logger, s.gwClient, headers, []reqcommon.MMPlaceholderSpan{{
+			CollapsedOffset: 1, // The sub-request's prompt is BOS plus the entry's token.
+			ExpandedLength:  entry.Placeholder.Length,
+			Modality:        entry.Modality,
+			Hash:            entry.Hash,
+		}})
+	}
 	resp, err := postToGateway(encodeCtx, logger, s.gwClient, gatewayRequest{
 		logMsg:   "sub-request body",
 		step:     fmt.Sprintf("%s[%d]", EncodeStepName, index),
 		upstream: coordmetrics.UpstreamEncode,
 		path:     path,
 		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhaseEncode),
+		headers:  headers,
 	})
 	if err != nil {
 		// A cancelled fan-out is reported once by the handler.

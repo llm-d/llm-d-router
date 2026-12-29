@@ -64,6 +64,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
 	"github.com/llm-d/llm-d-router/pkg/epp/proxy"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	"github.com/llm-d/llm-d-router/version"
 )
@@ -172,11 +173,19 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 		}
 		recorder = decisionhistory.NewRecorder(cfg.decisionsHistory, cfg.decisionsTopEndpoints)
 	}
+	var captureRecorder *capture.Recorder
+	if cfg.schedulingCapture {
+		if mode == engine.RunModeNonK8s {
+			return errors.New("epp.enable_scheduling_capture is not supported with file discovery: the metrics server has no authentication")
+		}
+		captureRecorder = &capture.Recorder{}
+	}
 
 	engineOpts := []engine.Option{
 		engine.WithLogger(ctrl.Log.WithName("engine")),
 		engine.WithRawConfig(loaded),
 		engine.WithDecisionRecorder(recorder),
+		engine.WithCaptureRecorder(captureRecorder),
 		// The EPP spans are children of a Coordinator span: the step span, or
 		// the server span on passthrough.
 		engine.WithSpanKind(trace.SpanKindInternal),
@@ -192,6 +201,8 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	if err != nil {
 		return fmt.Errorf("build EPP engine: %w", err)
 	}
+	defer engine.CloseCrossReplicaSyncers(eng.PluginHandle())
+
 	// Passthrough calls carry no trust token, so the engine drops a client
 	// copy of a protected routing header on them.
 	if len(cfg.coordinator.Pipeline.Steps) > 0 {
@@ -207,7 +218,7 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	coordmetrics.RecordBuildInfo(version.CommitSHA, version.BuildRef)
 	registerEPPMetrics(loaded.RawConfig, eng.Datastore(), gknn.Name)
 
-	podTransport, err := cfg.backend.podTransport()
+	podTransport, certWatcher, err := cfg.backend.podTransport()
 	if err != nil {
 		return err
 	}
@@ -258,12 +269,14 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 
 	onDrain := func() { drainPlugins(eng.PluginHandle()) }
 	// servingCtx ends when runRouter returns, after every component stopped.
-	engineComponent := component{name: "engine", run: eng.Start}
+	components := []component{{name: "engine", run: eng.Start}}
+	if certWatcher != nil {
+		components = append(components, component{name: "backend-cert-watcher", run: certWatcher.Start})
+	}
 	if mode == engine.RunModeNonK8s {
 		if cfg.coordinator.Server.MetricsCertDir != "" {
 			return errors.New("server.metrics_cert_dir is not supported with file discovery: the metrics server serves plain HTTP")
 		}
-		components := []component{engineComponent}
 		if cfg.coordinator.Server.MetricsPort > 0 {
 			addr := net.JoinHostPort(cfg.server.MetricsBindAddress, strconv.Itoa(cfg.coordinator.Server.MetricsPort))
 			mux := fileModeMetricsMux(cfg, eng)
@@ -281,7 +294,7 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	if err != nil {
 		return err
 	}
-	return serve(ctx, srv, cfg.coordinator.Server, lis, nil, onDrain, component{name: "manager", run: mgr.Start}, engineComponent)
+	return serve(ctx, srv, cfg.coordinator.Server, lis, nil, onDrain, append(components, component{name: "manager", run: mgr.Start})...)
 }
 
 // newManager builds the controller manager and registers the engine and the

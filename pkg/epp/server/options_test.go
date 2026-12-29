@@ -646,6 +646,57 @@ func TestValidateRefreshMetricsIntervalFloor(t *testing.T) {
 	}
 }
 
+func TestPprofProfileRateFlags(t *testing.T) {
+	tests := []struct {
+		name              string
+		args              []string
+		wantMutexFraction int
+		wantBlockRate     int
+	}{
+		{name: "defaults"},
+		{name: "explicit_zero", args: []string{"--pprof-mutex-profile-fraction=0", "--pprof-block-profile-rate=0"}},
+		{name: "mutex_only", args: []string{"--pprof-mutex-profile-fraction=100"}, wantMutexFraction: 100},
+		{name: "block_only", args: []string{"--pprof-block-profile-rate=10000"}, wantBlockRate: 10000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parsePprofFlags(t, tt.args)
+			if err := opts.Validate(); err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+			if opts.PprofMutexProfileFraction != tt.wantMutexFraction {
+				t.Errorf("PprofMutexProfileFraction = %d, want %d", opts.PprofMutexProfileFraction, tt.wantMutexFraction)
+			}
+			if opts.PprofBlockProfileRate != tt.wantBlockRate {
+				t.Errorf("PprofBlockProfileRate = %d, want %d", opts.PprofBlockProfileRate, tt.wantBlockRate)
+			}
+		})
+	}
+}
+
+func TestPprofProfileRateFlagsRejectNegative(t *testing.T) {
+	for _, flag := range []string{"pprof-mutex-profile-fraction", "pprof-block-profile-rate"} {
+		t.Run(flag, func(t *testing.T) {
+			err := parsePprofFlags(t, []string{"--" + flag + "=-1"}).Validate()
+			if err == nil || !strings.Contains(err.Error(), flag) {
+				t.Errorf("Validate() = %v, want an error naming %q", err, flag)
+			}
+		})
+	}
+}
+
+func parsePprofFlags(t *testing.T, args []string) *Options {
+	t.Helper()
+	opts := NewOptions()
+	opts.PoolName = testPoolName
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("Parse(%v) = %v", args, err)
+	}
+	return opts
+}
+
 func TestValidateMetricsTimingFlags(t *testing.T) {
 	opts := NewOptions()
 	opts.AddFlags(pflag.NewFlagSet("test", pflag.ContinueOnError))
@@ -809,6 +860,35 @@ func TestValidateMetricsMTLS(t *testing.T) {
 				return
 			}
 			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidateSchedulingCaptureAuth(t *testing.T) {
+	tests := []struct {
+		name         string
+		capture      bool
+		endpointAuth bool
+		mTLS         bool
+		wantErr      error
+	}{
+		{name: "capture_with_endpoint_auth", capture: true, endpointAuth: true},
+		{name: "capture_without_auth", capture: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "capture_with_mtls_only", capture: true, mTLS: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "no_capture_and_no_auth"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tc.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.EnableSchedulingCapture = tc.capture
+			opts.MetricsEndpointAuth = tc.endpointAuth
+			if tc.mTLS {
+				opts.MetricsCertDir = "tls"
+				opts.MetricsClientCAFile = "ca.crt"
+			}
+			require.ErrorIs(t, opts.Validate(), tc.wantErr)
 		})
 	}
 }

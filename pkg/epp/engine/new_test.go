@@ -233,6 +233,18 @@ func TestNew_WithEndpointDiscovery(t *testing.T) {
 		}
 		assert.True(t, hasRuntimeChecker)
 	})
+
+	t.Run("inference_pool_rejects_objectives_file", func(t *testing.T) {
+		cfg := testConfig(func(c *Config) {
+			c.ConfigText = minimalConfigYAML
+			c.PoolName = "pool"
+			c.ObjectivesFile = writeObjectivesFile(t, "objectives: []\n")
+		})
+		disc, err := NewKubernetesDiscovery(&cfg)
+		require.NoError(t, err)
+		_, err = New(t.Context(), cfg, WithEndpointDiscovery(disc))
+		require.ErrorIs(t, err, errUnsupportedObjectivesFile)
+	})
 }
 
 func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
@@ -253,6 +265,8 @@ func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
 		ctx := t.Context()
 		eng, err := New(ctx, testConfig(func(c *Config) {
 			c.ConfigText = minimalConfigYAML
+			c.FeatureGates = []string{"flowControl"}
+			c.ObjectivesFile = writeObjectivesFile(t, "objectives:\n  - name: interactive\n    priority: 80\n")
 			c.PoolNamespace = "prod"
 			c.PodName = "epp-7d9f8b6c5-x2k4p"
 			c.EndpointSelector = labels.SelectorFromSet(labels.Set{"app": "vllm"})
@@ -262,6 +276,12 @@ func TestNew_KubernetesDiscoveryFromConfig(t *testing.T) {
 		assert.Equal(t, RunModeK8s, eng.RunMode())
 		assert.Equal(t, types.NamespacedName{Namespace: "prod", Name: "epp"}, eng.GKNN().NamespacedName)
 		assert.True(t, eng.Datastore().PoolHasSynced())
+		objective := eng.Datastore().ObjectiveGet("interactive")
+		require.NotNil(t, objective)
+		require.Equal(t, int32(80), *objective.Spec.Priority)
+		registry, ok := eng.priorityBandControlPlane.(*fcregistry.FlowRegistry)
+		require.True(t, ok)
+		require.Contains(t, registry.AllOrderedPriorityLevels(), 80)
 	})
 
 	t.Run("k8s_plugin_without_notification_source_rejected", func(t *testing.T) {

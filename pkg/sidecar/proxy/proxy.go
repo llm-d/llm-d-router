@@ -88,8 +88,8 @@ type Config struct {
 	// separately. 0 means no timeout.
 	PrefillTimeout time.Duration
 	// DecodeHeaderTimeout bounds the wait for the decoder's response headers
-	// on a streaming HTTP decode request sent after prefill completed. 0 means
-	// no timeout.
+	// on a streaming HTTP decode request that does not run alongside prefill.
+	// 0 means no timeout.
 	DecodeHeaderTimeout time.Duration
 	// PrefillerPathRewrites rewrite the path of prefill requests, so the
 	// prefill leg can reach a proxy in front of the prefill engine that routes
@@ -533,6 +533,13 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 	return otelhttp.NewTransport(grpcframe.NewH2CAwareTransport(t))
 }
 
+// oneKVTransferPerRequest reports whether the connector's kv_transfer_params
+// name the KV of one prompt. vLLM applies them to every prompt of a
+// /v1/completions list, so all prompts would decode from the KV of one.
+func (s *Server) oneKVTransferPerRequest() bool {
+	return s.config.KVConnector == constants.KVConnectorNIXLV2 || s.config.KVConnector == constants.KVConnectorMooncake
+}
+
 func (s *Server) setKVConnector() {
 
 	switch s.config.KVConnector {
@@ -556,7 +563,7 @@ func (s *Server) setKVConnector() {
 				s.handleMooncakeVLLMGRPC(w, r, host, p2p)
 				return
 			}
-			s.handleMooncake(w, r, host, apiType)
+			s.handleMooncake(w, r, host, p2p, apiType)
 		}
 	case constants.KVConnectorOffloading:
 		s.handlePDConnector = func(w http.ResponseWriter, r *http.Request, host string, p2p p2pRouting, apiType reqcommon.APIType) {

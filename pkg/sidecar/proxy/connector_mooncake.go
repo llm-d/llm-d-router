@@ -41,15 +41,19 @@ const requestFieldRemoteBootstrapAddr = "remote_bootstrap_addr"
 const (
 	mooncakeBootstrapTimeout         = 5 * time.Second // set to same value as the other timeout on vllm
 	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
+
+	// The reply lists one address per prefill worker, about 147 KiB for 1024
+	// single-worker ranks with full-length IPv6 addresses.
+	maxMooncakeBootstrapResponseSize = 1 << 20 // 1 MiB
 )
 
 var mooncakeBootstrapClient = &http.Client{CheckRedirect: reqcommon.RejectRedirect}
 
-func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
+func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, p2p p2pRouting, apiType reqcommon.APIType) {
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running Mooncake protocol", "url", prefillPodHostPort)
 
-	original, requestData, ok := s.readJSONBody(r, w)
+	original, requestData, ok := s.requestBody(r, w, p2p)
 	if !ok {
 		return
 	}
@@ -298,9 +302,12 @@ func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bo
 		return nil, fmt.Errorf("bootstrap endpoint returned status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMooncakeBootstrapResponseSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read bootstrap response: %w", err)
+	}
+	if len(body) > maxMooncakeBootstrapResponseSize {
+		return nil, errors.New("bootstrap response exceeds 1 MiB limit")
 	}
 
 	// response format: {"0": {"engine_id": "...", ...}, "1": {...}}

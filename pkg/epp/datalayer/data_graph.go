@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -129,16 +130,21 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 	configured := handle.GetAllPlugins()
 	defaulted := make(map[string]defaultedKey)
 
+	type missingRequiredKey struct {
+		key          plugin.DataKey
+		consumerName string
+	}
+
 	for {
 		producedKeys := producedKeySet(handle)
 
 		// Build the set of keys that are consumed but not yet produced.
-		missingKeys := make(map[string]string)
+		missingKeys := make(map[string]missingRequiredKey)
 		for _, p := range handle.GetAllPlugins() {
 			if consumer, ok := p.(plugin.ConsumerPlugin); ok {
 				for key := range consumer.Consumes().Required {
 					if !producedKeys[key.String()] {
-						missingKeys[key.String()] = consumer.TypedName().Name
+						missingKeys[key.String()] = missingRequiredKey{key: key, consumerName: consumer.TypedName().Name}
 					}
 				}
 			}
@@ -148,10 +154,13 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 		}
 
 		created := 0
-		for key, consumerName := range missingKeys {
+		for _, key := range slices.Sorted(maps.Keys(missingKeys)) {
+			missing := missingKeys[key]
+			consumerName := missing.consumerName
 			defaultProducerNameOrType, ok := defaultProducerRegistry[key]
 			if !ok {
-				return fmt.Errorf("%w %v, consumed by %v", ErrNoDefaultProducer, key, consumerName)
+				return fmt.Errorf("%w %v, consumed by %v%s", ErrNoDefaultProducer, key, consumerName,
+					sameTypeProducerHint(handle, missing.key))
 			}
 			defaulted[key] = defaultedKey{producer: defaultProducerNameOrType, consumer: consumerName}
 			if handle.Plugin(defaultProducerNameOrType) != nil || attempted[defaultProducerNameOrType] {
@@ -183,9 +192,9 @@ func CreateMissingDataProducers(ctx context.Context, defaultProducerRegistry map
 		// repeat this one.
 		if created == 0 {
 			unresolved := make([]string, 0, len(missingKeys))
-			for key, consumerName := range missingKeys {
+			for key, missing := range missingKeys {
 				unresolved = append(unresolved, fmt.Sprintf("%v (required by %v, default producer %q)",
-					key, consumerName, defaultProducerRegistry[key]))
+					key, missing.consumerName, defaultProducerRegistry[key]))
 			}
 			slices.Sort(unresolved) // map iteration order is random; keep the message stable
 			return fmt.Errorf("%w: %v", ErrUnresolvedDataKeys, strings.Join(unresolved, "; "))
@@ -259,6 +268,16 @@ func consumedByOther(handle plugin.Handle, p plugin.Plugin, key plugin.DataKey) 
 		}
 	}
 	return false
+}
+
+// sameTypeProducerHint formats an error suffix naming registered producers
+// that publish key's data type under their own plugin name.
+func sameTypeProducerHint(handle plugin.Handle, key plugin.DataKey) string {
+	producers := producersOfDataType(handle, key)
+	if len(producers) == 0 {
+		return ""
+	}
+	return "; registered producers of the same data type: " + strings.Join(producers, ", ")
 }
 
 // producersOfDataType returns, sorted, the registered producers that publish key's data

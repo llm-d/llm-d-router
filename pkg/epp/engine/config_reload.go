@@ -58,6 +58,8 @@ type ConfigReloaderConfig struct {
 	PluginHandle        fwkplugin.Handle
 	Scheduler           *scheduling.ReloadableScheduler
 	DecisionRecorder    *decisionhistory.Recorder
+	// OnReload, when set, receives the scheduling profiles of each applied reload.
+	OnReload func(profiles []configapiv1.SchedulingProfile)
 }
 
 // RunConfigWatcher watches cfg.ConfigFile and replaces cfg.Scheduler when
@@ -110,6 +112,9 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 
 		reload.Apply()
 		generation := reloadable.Replace(reload.Scheduler.WithDecisionRecorder(cfg.DecisionRecorder))
+		if cfg.OnReload != nil {
+			cfg.OnReload(reload.SchedulingProfiles)
+		}
 		metrics.RecordConfigReload("success")
 		metrics.RecordConfigReloadSuccess(generation)
 		logger.Info("config reload completed", "result", "success", "generation", generation,
