@@ -246,7 +246,7 @@ func (pc *PodCache) addAll(recs []EntryRef, capacity int, mapping *engineMapping
 // indexOf returns the position of entry, or -1.
 func indexOf(entries []EntryRef, entry EntryRef) int {
 	for i := range entries {
-		if entries[i] == entry {
+		if entries[i].sameEntry(entry) {
 			return i
 		}
 	}
@@ -300,14 +300,14 @@ func (pc *PodCache) removeAll(entries []EntryRef, released *[]*engineMapping) (r
 	defer pc.mu.Unlock()
 	published := pc.load()
 	for i := range published {
-		if slices.Contains(entries, published[i]) {
+		if slices.ContainsFunc(entries, published[i].sameEntry) {
 			removed++
 		}
 	}
 	if removed > 0 {
 		kept := make([]EntryRef, 0, len(published)-removed)
 		for i := range published {
-			if !slices.Contains(entries, published[i]) {
+			if !slices.ContainsFunc(entries, published[i].sameEntry) {
 				kept = append(kept, published[i])
 			} else if published[i].mapping != nil {
 				*released = append(*released, published[i].mapping)

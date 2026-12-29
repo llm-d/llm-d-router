@@ -39,6 +39,14 @@ type EntryRef struct {
 	mapping *engineMapping
 }
 
+// sameEntry reports whether e and other identify the same indexed entry.
+// mapping is storage bookkeeping and is not part of entry identity.
+func (e EntryRef) sameEntry(other EntryRef) bool {
+	return e.PodOrdinal == other.PodOrdinal &&
+		e.TierOrdinal == other.TierOrdinal &&
+		e.EntryAttrs == other.EntryAttrs
+}
+
 // OrdinalResolver maps the pod and device-tier ordinals carried by EntryRef
 // back to the names the index assigned them.
 type OrdinalResolver interface {
