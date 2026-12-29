@@ -75,8 +75,8 @@ type podResidency struct {
 	privateEnd, loadEnd int
 }
 
-// A pod usually has only one or two tiers. Keep group zero and an
-// omitted group together, but never join runs from different groups.
+// Both index paths add runs in prompt order. Treat an omitted group as
+// group zero and keep runs from different groups separate.
 func (p *podResidency) add(start, end int, ref *kvblock.EntryRef) {
 	if !ref.Speculative && start <= p.privateEnd {
 		p.privateEnd = max(p.privateEnd, end)
@@ -134,14 +134,8 @@ func (reader SharedCPUReader) eligible(pod string, candidates sets.Set[string]) 
 }
 
 func (k *Indexer) matchSharedCPU(ctx context.Context, keys []kvblock.BlockHash, servable int,
-	candidates sets.Set[string], readers map[string]SharedCPUReader, hints map[string]int,
+	candidates, filter sets.Set[string], readers map[string]SharedCPUReader, hints map[string]int,
 ) (map[string]PodMatch, error) {
-	filter := candidates.Clone()
-	for pod, reader := range readers {
-		if reader.eligible(pod, candidates) {
-			filter.Insert(reader.Pool)
-		}
-	}
 	// Request-local ordinals cover only the candidates and their pools.
 	// An index ordinal can be arbitrarily large even for a single reader.
 	observed := make([]podResidency, len(filter))
@@ -171,8 +165,9 @@ func (k *Indexer) matchSharedCPU(ctx context.Context, keys []kvblock.BlockHash, 
 	return matchResidency(ctx, servable, observed, acc, prefixes)
 }
 
-// bindReader projects a legal CPU suffix onto the reader. The tier prefix
-// starts at zero and can overlap GPU hits or be empty for a suffix-only load.
+// bindReader returns zero when the private prefix wins. Otherwise it
+// replaces GPU runs after the first miss with a NodeCPUTier suffix, caps
+// confirmed runs at the load end and returns the servable prefix length.
 func (p *podResidency) bindReader(pod string, reader SharedCPUReader, pool *tierRuns, servable int) int {
 	local := p.confirmed(GPUTier)
 	gpu := 0
@@ -184,23 +179,24 @@ func (p *podResidency) bindReader(pod string, reader SharedCPUReader, pool *tier
 	end := reader.loadEnd(gpu, *pool)
 	// Keep private scoring on a tie. Compare the two independently usable
 	// prefixes before allowing a pool hit to displace private GPU runs.
-	if min(end, servable) > p.privateEnd {
-		// A CPU load cannot resume a later GPU run.
-		if local != nil {
-			local.first = blockRun{0, gpu}
-			local.more = nil
-		}
-		p.loadEnd = end
-		shared := p.confirmed(NodeCPUTier)
-		if shared == nil {
-			p.tiers = append(p.tiers, tierRuns{})
-			shared = &p.tiers[len(p.tiers)-1]
-		}
-		*shared = tierRuns{first: blockRun{gpu, end}}
-		shared.ref.PodIdentifier = pod
-		shared.ref.DeviceTier = NodeCPUTier
+	if min(end, servable) <= p.privateEnd {
+		return 0
 	}
-	return min(servable, reader.loadEnd(0, *pool), end-end%reader.BlocksPerChunk)
+	// A CPU load cannot resume a later GPU run.
+	if local != nil {
+		local.first = blockRun{0, gpu}
+		local.more = nil
+	}
+	p.loadEnd = end
+	shared := p.confirmed(NodeCPUTier)
+	if shared == nil {
+		p.tiers = append(p.tiers, tierRuns{})
+		shared = &p.tiers[len(p.tiers)-1]
+	}
+	*shared = tierRuns{first: blockRun{gpu, end}}
+	shared.ref.PodIdentifier = pod
+	shared.ref.DeviceTier = NodeCPUTier
+	return min(end, servable)
 }
 
 func (k *Indexer) readResidency(ctx context.Context, keys []kvblock.BlockHash,
@@ -289,7 +285,8 @@ func sameResidency(a, b []kvblock.EntryRef) bool {
 	return true
 }
 
-// Feed the existing scorer at each change of residency or hint coverage.
+// matchResidency replays runs into prefixAccumulator over the first n keys.
+// It rebuilds the entry set only at run boundaries, load ends and hint ends.
 func matchResidency(ctx context.Context, n int, observed []podResidency,
 	acc *prefixAccumulator, prefixes map[string]int,
 ) (map[string]PodMatch, error) {

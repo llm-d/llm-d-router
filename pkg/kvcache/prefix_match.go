@@ -66,8 +66,9 @@ type PodMatch struct {
 	// pod holds in an engine-reported device tier; the tier may change from
 	// block to block. Speculative entries end the chain.
 	ConfirmedBlocks int
-	// BlocksByTier is the per-tier chain length: a tier counts a block only
-	// while the pod holds every previous block in that same tier.
+	// BlocksByTier counts contiguous prefixes within each tier. For a bound
+	// reader, NodeCPUTier reports the end of a credited shared load, including
+	// the GPU prefix, and is absent when the private path wins.
 	// Speculative entries count under SpeculativeTier. Never nil.
 	BlocksByTier map[string]int
 }
@@ -96,7 +97,16 @@ func (k *Indexer) matchBlockKeys(ctx context.Context, promptKeys []kvblock.Block
 	// so a link to the event processing that filled the index for these pods
 	// cannot be added once matching is under way. An empty filter means every
 	// pod is a candidate, which is how Observe reads an empty set.
-	freshness := k.eventFreshness.Observe(podFilter)
+	owners := podFilter
+	if len(readers) > 0 {
+		owners = podFilter.Clone()
+		for pod, reader := range readers {
+			if reader.eligible(pod, podFilter) {
+				owners.Insert(reader.Pool)
+			}
+		}
+	}
+	freshness := k.eventFreshness.Observe(owners)
 
 	tracer := tracing.Tracer(TracerScope)
 	ctx, span := tracer.Start(ctx, "match_block_keys",
@@ -125,7 +135,7 @@ func (k *Indexer) matchBlockKeys(ctx context.Context, promptKeys []kvblock.Block
 	var err error
 	switch {
 	case len(readers) != 0:
-		matches, err = k.matchSharedCPU(ctx, promptKeys, servable, podFilter, readers, hints)
+		matches, err = k.matchSharedCPU(ctx, promptKeys, servable, podFilter, owners, readers, hints)
 	case k.keyWalker != nil:
 		matches, err = matchWalk(ctx, k.keyWalker, keys, k.tierScoring, podFilter, hints)
 	default:
@@ -821,7 +831,8 @@ func (s *matchSlot) keyWeight(keyStamp uint32, othersScore bool) float64 {
 	return w
 }
 
-// result materializes the accumulated matches.
+// result materializes the accumulated matches. A positive nodePrefixes
+// entry replaces the pod's NodeCPUTier count with its credited load end.
 func (a *prefixAccumulator) result(nodePrefixes map[string]int) map[string]PodMatch {
 	a.flushRun()
 	out := make(map[string]PodMatch, len(a.slots))

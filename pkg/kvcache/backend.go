@@ -25,7 +25,8 @@ const GPUTier = "gpu"
 // CPUTier is the tier name of blocks resident in host CPU memory.
 const CPUTier = "cpu"
 
-// NodeCPUTier counts shared CPU blocks separately from a pod's P2P source prefix.
+// NodeCPUTier identifies a CPU pool shared by endpoints on one node.
+// p2psource serves pulls from an endpoint's private CPUTier prefix.
 const NodeCPUTier = "node_cpu"
 
 type KVCacheBackendConfig struct {

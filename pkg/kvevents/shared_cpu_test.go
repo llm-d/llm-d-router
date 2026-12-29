@@ -31,7 +31,7 @@ import (
 )
 
 // Synthetic vLLM events represent one pool with two attached readers.
-// Evicting the first chunk leaves a suffix only the GPU prefix can reach.
+// Evicting the first 256 tokens leaves a suffix only the GPU prefix can reach.
 func TestSharedCPUReaders(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
