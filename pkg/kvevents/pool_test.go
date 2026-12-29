@@ -4600,6 +4600,6 @@ func TestClearPod_ForgetsFreshness(t *testing.T) {
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
 	require.Equal(t, 1, freshness.Observe(sets.New("pod-a")).Known)
 
-	pool.clearPod(ctx, "pod-a", true)
+	require.NoError(t, pool.clearPod(ctx, "pod-a", true))
 	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }
