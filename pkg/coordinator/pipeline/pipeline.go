@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"time"
 
@@ -231,6 +232,10 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	defer reqCtx.RunDeferred()
 
 	timings := make([]stepTiming, len(p.steps))
+	var headersBeforeStep []map[string]string
+	if p.maxStepReruns > 0 {
+		headersBeforeStep = make([]map[string]string, len(p.steps))
+	}
 	started := map[string]bool{}
 	executed := map[string]bool{}
 	cancelledIn := ""
@@ -274,6 +279,11 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			span.SetStatus(codes.Error, cancelled.Error())
 			return cancelled
 		}
+		if headersBeforeStep != nil {
+			// Clone on every entry so a rewind sees the latest run of earlier steps
+			// and mutations during the step cannot alter the restored snapshot.
+			headersBeforeStep[idx] = maps.Clone(reqCtx.downstreamHeaders)
+		}
 		name := step.Name()
 		started[name] = true
 		logger.V(logutil.TRACE).Info("step starting", "step", name)
@@ -289,6 +299,9 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			if errors.As(err, &rerun) && reqCtx.stepRerunsLeft > 0 && ctx.Err() == nil {
 				reqCtx.stepRerunsLeft--
 				restart := p.rerunStart(idx, rerun.From)
+				if headersBeforeStep != nil {
+					reqCtx.downstreamHeaders = headersBeforeStep[restart]
+				}
 				failedStep := rerun.Step
 				if failedStep == "" {
 					failedStep = name
