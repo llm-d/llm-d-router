@@ -20,12 +20,10 @@ package models
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +37,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	extmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/models"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
+	httpcontract "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http/httptest"
 )
 
 func TestModelDataSourceFactory_TLS(t *testing.T) {
@@ -143,59 +142,5 @@ func TestModelsDataSourceQueriesInferenceAddress(t *testing.T) {
 // sharedScrapeTTL reaches the HTTP source: endpoints that resolve to the same
 // URL share one fetch per TTL, and invalid values are rejected.
 func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
-	var hits atomic.Int32
-	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
-		hits.Add(1)
-		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
-	}))
-	defer srv.Close()
-	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
-	require.NoError(t, err)
-
-	tests := []struct {
-		name   string
-		params string
-		want   int32
-	}{
-		{name: "omitted", params: ``, want: 24},
-		{name: "explicit_auto", params: `"sharedScrapeTTL":"auto"`, want: 3},
-		{name: "empty", params: `"sharedScrapeTTL":""`, want: 24},
-		{name: "zero", params: `"sharedScrapeTTL":"0s"`, want: 24},
-		{name: "duration", params: `"interval":"20s","sharedScrapeTTL":"10s"`, want: 1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			hits.Store(0)
-			params := `{` + tt.params + `}`
-			p, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
-			require.NoError(t, err)
-			src := p.(fwkdl.PollingDispatcher)
-			for slot := range 3 {
-				end := time.Now().Add(time.Minute)
-				for rank := range 8 {
-					meta := &fwkdl.EndpointMetadata{
-						ID:           types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", rank)},
-						Address:      host,
-						Port:         port,
-						MetricsHost:  srv.Listener.Addr().String(),
-						RankIndex:    rank,
-						RankByHeader: true,
-					}
-					ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{Index: int64(slot), End: end, Metadata: meta})
-					require.NoError(t, src.Dispatch(ctx, fwkdl.NewEndpoint(meta, fwkdl.NewMetrics())))
-				}
-			}
-			assert.Equal(t, tt.want, hits.Load())
-		})
-	}
-
-	for _, params := range []string{
-		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
-		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
-		`{"sharedScrapeTTL":"500ms"}`,
-		`{"interval":"1s","sharedScrapeTTL":"AUTO"}`,
-	} {
-		_, err := ModelDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
-		assert.Error(t, err, params)
-	}
+	httpcontract.SharedScrapeTTLContract(t, ModelDataSourceFactory, `{"object":"list","data":[{"id":"m"}]}`, false)
 }
