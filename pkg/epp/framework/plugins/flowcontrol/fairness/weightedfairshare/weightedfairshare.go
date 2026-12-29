@@ -323,19 +323,11 @@ func promptTokensOf(req *fwksched.InferenceRequest) int {
 	return 0
 }
 
-// settleEstimate removes the request's pending estimate and returns its cost, or zero.
-func (p *weightedFairShare) settleEstimate(requestID string) float64 {
-	if requestID == "" {
-		return 0
-	}
-	v, ok := p.pending.LoadAndDelete(requestID)
-	if !ok {
-		return 0
-	}
-	if e, ok := v.(pendingEstimate); ok {
-		return e.cost
-	}
-	return 0
+// takeEstimate removes and returns the request's pending estimate, if it has one.
+func (p *weightedFairShare) takeEstimate(requestID string) (pendingEstimate, bool) {
+	v, _ := p.pending.LoadAndDelete(requestID)
+	e, ok := v.(pendingEstimate)
+	return e, ok
 }
 
 // finished reports whether the response is complete, so that its token counts describe the whole
@@ -405,7 +397,10 @@ func (p *weightedFairShare) ResponseBody(
 		p.cfg.CostPerOutputToken*float64(completionTokens)
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
 	if p.cfg.ChargeEstimateAtDispatch {
-		cost -= p.settleEstimate(request.RequestID)
+		// Settle the flow Pick charged: its band can differ from the request's own priority.
+		if e, ok := p.takeEstimate(request.RequestID); ok {
+			key, cost = e.key, cost-e.cost
+		}
 		if finished(response) && !response.IsErrorResponse() {
 			p.stateFor(key).recordOutput(completionTokens)
 		}

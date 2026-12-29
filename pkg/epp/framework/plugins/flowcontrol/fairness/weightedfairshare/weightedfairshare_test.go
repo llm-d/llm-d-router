@@ -680,6 +680,26 @@ func TestEstimate_InFlightDispatchCountsAgainstTheFlow(t *testing.T) {
 	}
 }
 
+// A request served by another band than its own priority is settled in the band that served it.
+func TestEstimate_SettledInTheServedBand(t *testing.T) {
+	p := newPolicy(t, estimateParams)
+	_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r1", 0, time.Now())))
+
+	req := &fwksched.InferenceRequest{
+		FairnessID: "alpha", RequestID: "r1", Objectives: fwksched.RequestObjectives{Priority: 10},
+	}
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.CompletionTokens = 30
+	p.ResponseBody(context.Background(), req, resp, nil)
+
+	assert.Equal(t, 60.0, virtualService(p, "alpha"))
+	_, charged := p.state.Load(flowcontrol.FlowKey{ID: "alpha", Priority: 10})
+	assert.False(t, charged)
+
+	_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r2", 0, time.Now())))
+	assert.Equal(t, 120.0, virtualService(p, "alpha"), "the estimate follows the output of r1")
+}
+
 // A request picked again before dispatch is charged once.
 func TestEstimate_RepeatedPickChargesOnce(t *testing.T) {
 	p := newPolicy(t, estimateParams)
