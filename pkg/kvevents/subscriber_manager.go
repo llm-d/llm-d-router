@@ -47,8 +47,13 @@ type subscriberEntry struct {
 	done chan struct{}
 }
 
-// evictorKeySuffix sets a pod's evictor subscriber apart from the engine's.
-const evictorKeySuffix = "/evictor"
+const (
+	// evictorKeySuffix sets a pod's evictor subscriber apart from the engine's.
+	evictorKeySuffix = "/evictor"
+	// defaultEvictorDeviceTier is the tier of the files that vLLM's fs tier
+	// writes.
+	defaultEvictorDeviceTier = "storage"
+)
 
 // NewSubscriberManager creates a new subscriber manager.
 func NewSubscriberManager(pool *Pool) *SubscriberManager {

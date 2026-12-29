@@ -4185,6 +4185,23 @@ func TestProcessRawMessage_LogsClockSkewOncePerPod(t *testing.T) {
 	}
 }
 
+// An evictor's batch does not tell how current the engine's stream is.
+func TestIndexConsumer_EvictorBatchRecordsNoFreshness(t *testing.T) {
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	require.NoError(t, consumer.ProcessEvents(
+		logging.NewTestLoggerIntoContext(t.Context()),
+		EventSource{Endpoint: "pod-a", ModelName: "test-model", Evictor: true},
+		EventBatch{
+			Timestamp: float64(time.Now().UnixNano()) / 1e9,
+			Events:    []GenericEvent{&BlockRemovedEvent{BlockHashes: []uint64{10}}},
+		}))
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
+}
+
 // The consumer path reaches the same tracker, so a skewed batch is dropped
 // there on the same terms as on the owned pool.
 func TestIndexConsumer_FutureTimestampRecordsNoFreshness(t *testing.T) {

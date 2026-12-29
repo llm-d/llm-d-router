@@ -207,14 +207,16 @@ func TestEvictorSubscriber_DoesNotHoldBackTheEngineReset(t *testing.T) {
 }
 
 type evictorTestConsumer struct {
-	mu     sync.Mutex
-	events []kvevents.GenericEvent
-	resets int
+	mu      sync.Mutex
+	sources []kvevents.EventSource
+	events  []kvevents.GenericEvent
+	resets  int
 }
 
-func (c *evictorTestConsumer) ProcessEvents(_ context.Context, _ kvevents.EventSource, batch kvevents.EventBatch) error {
+func (c *evictorTestConsumer) ProcessEvents(_ context.Context, source kvevents.EventSource, batch kvevents.EventBatch) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sources = append(c.sources, source)
 	c.events = append(c.events, batch.Events...)
 	return nil
 }
@@ -256,5 +258,8 @@ func TestEvictorSubscriber_SharedSourceGetsEventsNotResets(t *testing.T) {
 		&kvevents.AllBlocksClearedEvent{DeviceTier: "storage"},
 		&kvevents.BlockRemovedEvent{BlockHashes: []uint64{200}, DeviceTier: "storage"},
 	}, consumer.events)
+	for _, source := range consumer.sources {
+		require.True(t, source.Evictor)
+	}
 	require.Zero(t, consumer.resets)
 }

@@ -93,8 +93,12 @@ func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMet
 	}
 	endpointKey := meta.ID.String()
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
-	if err := srckvevents.EnsureEvictorSubscriber(p.subscriberCtx, p.subscribersManager, meta, p.kvEventsConfig); err != nil {
-		return fmt.Errorf("ensure evictor subscriber for %s: %w", endpointKey, err)
+	sourceEndpoint := p.indexPodIdentifier(meta)
+	if evictor := srckvevents.EvictorEndpoint(meta, p.kvEventsConfig); evictor != "" {
+		if err := p.subscribersManager.EnsureEvictorSubscriber(p.subscriberCtx, endpointKey, sourceEndpoint, evictor,
+			p.kvEventsConfig.PodDiscoveryConfig.EvictorDeviceTier, p.kvEventsConfig.TopicFilter); err != nil {
+			return fmt.Errorf("ensure evictor subscriber for %s: %w", endpointKey, err)
+		}
 	}
 	if meta.ZMQPort == 0 && p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort > 0 {
 		srckvevents.ReconcileSubscriberGRPC(p.subscriberCtx, p.subscribersManager, meta, p.kvEventsConfig)
@@ -102,7 +106,6 @@ func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMet
 	}
 
 	zmqEndpoint, snapshotEndpoint := p.subscriberEndpoints(meta)
-	sourceEndpoint := p.indexPodIdentifier(meta)
 
 	// subscriberCtx is plugin-lifetime; caller ctx would tear subscribers
 	// down on request completion.

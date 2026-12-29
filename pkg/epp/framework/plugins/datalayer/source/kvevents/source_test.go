@@ -201,6 +201,30 @@ func TestSourceResyncReachesOnlyTheFailedConsumer(t *testing.T) {
 	require.Equal(t, "reset:engine:8000", good.operations[len(good.operations)-1])
 }
 
+// The evictor numbers its batches on its own, so the sequence that a rebuild
+// covers says nothing about them.
+func TestSourceResyncDeliversEvictorBatches(t *testing.T) {
+	bad := &recordingConsumer{name: "bad", err: errors.New("failed")}
+	s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}}, subscribers: events.NewSubscriberManager(nil)}
+	ctx := t.Context()
+	at := func(seq uint64) events.EventSource {
+		return events.EventSource{Endpoint: "engine:8000", Sequence: seq}
+	}
+	require.NoError(t, s.ProcessEvents(ctx, at(2), events.EventBatch{}))
+	bad.err, bad.sequences = nil, nil
+
+	// The rebuild covers the engine's stream up to sequence 4.
+	rebuild := at(4)
+	rebuild.Resync = true
+	require.NoError(t, s.Reset(ctx, rebuild))
+	evictor := at(1)
+	evictor.Evictor = true
+	for _, source := range []events.EventSource{evictor, at(4), evictor, at(5)} {
+		require.NoError(t, s.ProcessEvents(ctx, source, events.EventBatch{}))
+	}
+	require.Equal(t, []uint64{1, 1, 5}, bad.sequences)
+}
+
 func TestSourceResyncRecovery(t *testing.T) {
 	ctx := t.Context()
 	at := func(seq uint64, resync bool) events.EventSource {

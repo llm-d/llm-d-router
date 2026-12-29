@@ -47,11 +47,8 @@ import (
 
 const (
 	defaultEventSourceDeviceTier = kvcache.GPUTier
-	// defaultEvictorDeviceTier is the tier of the files that vLLM's fs tier
-	// writes.
-	defaultEvictorDeviceTier    = "storage"
-	defaultPodSelector          = ""
-	defaultMaxConcurrentReplays = 8
+	defaultPodSelector           = ""
+	defaultMaxConcurrentReplays  = 8
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -788,7 +785,7 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	if p.consumer != nil {
 		source := EventSource{
 			Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence,
-			Resync: msg.resync, Replayed: msg.replayed,
+			Resync: msg.resync, Replayed: msg.replayed, Evictor: msg.deviceTier != "",
 		}
 		if err := p.consumer.ProcessEvents(ctx, source, batch); err != nil {
 			logger.Error(err, "Failed to consume KV events", "endpoint", podID)
@@ -841,7 +838,7 @@ func (p *Pool) resetTier(ctx context.Context, podID string, msg *RawMessage) {
 		p.processEventBatch(ctx, &batch, podID, modelName)
 		return
 	}
-	source := EventSource{Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence}
+	source := EventSource{Endpoint: podID, ModelName: modelName, Sequence: msg.Sequence, Evictor: true}
 	if err := p.consumer.ProcessEvents(ctx, source, batch); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to clear a tier of the KV event consumer",
 			"endpoint", podID, "deviceTier", msg.deviceTier)

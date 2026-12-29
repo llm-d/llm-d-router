@@ -94,11 +94,14 @@ var (
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
 	srckvevents.SubscriberLookup
-	srckvevents.EvictorSubscriber
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 		remoteSocket bool,
+	) error
+	EnsureEvictorSubscriber(
+		ctx context.Context,
+		podIdentifier, sourceEndpoint, evictorEndpoint, deviceTier, topicFilter string,
 	) error
 	RemoveSubscriber(ctx context.Context, podIdentifier string) bool
 	GetActiveSubscribers() ([]string, []string)
