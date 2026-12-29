@@ -29,6 +29,15 @@ assert_yaml() {
   fi
 }
 
+assert_sync_settings_match() {
+  assert_yaml "${config}" '(.flowControl.crossReplica | sort_keys(..) | to_json) == (.dataLayer.crossReplica | sort_keys(..) | to_json)'
+}
+
+assert_feature_gates_flag() {
+  FLAG="${1:+--feature-gates=$1}" assert_yaml "${deployment}" \
+    '.spec.template.spec.containers[] | select(.name == "epp") | [.args[] | select(test("^--feature-gates(=|$)"))] | join(" ") == strenv(FLAG)'
+}
+
 render() {
   "${HELM}" template sync-test "${chart_path}" "${args[@]}" "$@" > "${output}" || return $?
   "${YQ}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-epp")' "${output}" > "${deployment}"
@@ -103,8 +112,11 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   render "${sync[@]}"
   assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .args | contains(["--ha-enable-leader-election=false", "--allow-experimental-plugins=true"])'
-  assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | (.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "200ms", "syncerPluginRef": "redis-syncer"} | sort_keys(..) | to_json)'
-  assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | (.parameters | sort_keys(..) | to_json) == ({"address": "redis.example:6379", "coordinationTTL": "180s", "db": 0, "stateTTL": "2s"} | sort_keys(..) | to_json)'
+  "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+  assert_yaml "${config}" '(.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "200ms", "syncerPluginRef": "redis-syncer"} | sort_keys(..) | to_json)'
+  assert_sync_settings_match
+  assert_feature_gates_flag ""
+  assert_yaml "${config}" '.plugins[] | select(.type == "redis-syncer") | (.parameters | sort_keys(..) | to_json) == ({"address": "redis.example:6379", "coordinationTTL": "180s", "db": 0, "stateTTL": "2s"} | sort_keys(..) | to_json)'
   "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-leader-election-binding" or .kind == "StatefulSet" or .kind == "Secret")' "${output}" > "${TEMP_DIR}/unexpected.yaml"
   test ! -s "${TEMP_DIR}/unexpected.yaml"
   cp "${output}" "${TEMP_DIR}/redis.yaml"
@@ -184,6 +196,10 @@ EOF
       assert_yaml "${config}" '[.plugins[] | select(.type == "redis-syncer")] | length == 1'
       assert_yaml "${config}" '.plugins[] | select(.type == "redis-syncer") | (.parameters | sort_keys(..) | to_json) == ({"address": "redis.example:6379", "coordinationTTL": "60s", "db": 4, "passwordEnv": "EPP_REDIS_PASSWORD", "stateTTL": "5s"} | sort_keys(..) | to_json)'
       assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | .env[] | select(.name == "EPP_REDIS_PASSWORD") | (.valueFrom.secretKeyRef | sort_keys(..) | to_json) == ({"key": "password", "name": "redis-auth"} | sort_keys(..) | to_json)'
+      # The structured and raw fixtures explicitly disable flow control.
+      if [[ ${source} == builtin ]]; then
+        CONFIG="${config}" "${YQ}" -i '.flowControl.crossReplica = load(strenv(CONFIG)).dataLayer.crossReplica' "${TEMP_DIR}/before.yaml"
+      fi
       # Compare all original fields, allowing the generated dataLayer container.
       "${YQ}" -o=json 'del(.dataLayer.crossReplica) | .plugins |= map(select(.type != "redis-syncer")) | sort_keys(..)' "${config}" > "${TEMP_DIR}/after.yaml"
       "${YQ}" -o=json '.dataLayer = (.dataLayer // {}) | sort_keys(..)' "${TEMP_DIR}/before.yaml" > "${TEMP_DIR}/expected.yaml"
@@ -426,6 +442,8 @@ EOF
   assert_yaml "${deployment}" '.spec.template.spec.containers[] | select(.name == "epp") | [.env[] | select(.name == "EPP_REDIS_PASSWORD")] | length == 0'
   "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
   assert_yaml "${config}" '(.dataLayer.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": "20ms", "syncerPluginRef": "p2p-syncer"} | sort_keys(..) | to_json)'
+  assert_sync_settings_match
+  assert_feature_gates_flag ""
   assert_yaml "${config}" '(.dataLayer.discovery.peers | sort_keys(..) | to_json) == ({"pluginRef": "k8s-peer-discovery"} | sort_keys(..) | to_json)'
   assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters.port | tag) == "!!str"'
   assert_yaml "${config}" '.plugins[] | select(.type == "p2p-syncer") | (.parameters | sort_keys(..) | to_json) == ({"port": "9005", "refreshInterval": "100ms", "stateTTL": "2s"} | sort_keys(..) | to_json)'
@@ -589,8 +607,12 @@ EOF
       '["flowControl=false","flowControl"]||true' \
       '["flowControl=false"]|flowControl|true' \
       '[]|haPopulateNonLeaderDatastore=false,flowControl=true|true' \
-      '[]||false' \
-      '["haPopulateNonLeaderDatastore"]||false' \
+      '[]||true' \
+      '["haPopulateNonLeaderDatastore"]||true' \
+      '[]|flowControl=false|false' \
+      '[]|haPopulateNonLeaderDatastore=false,flowControl=false|false' \
+      '["flowControl=false"]||false' \
+      '["flowControl= FALSE"]||false' \
       '["flowControl=0"]||false' \
       '["flowControl","flowControl=false"]||false' \
       '["flowControl"]|flowControl=false|false'; do
@@ -599,32 +621,47 @@ EOF
       if [[ -n ${flag} ]]; then values+=(--set-json "router.epp.flags.feature-gates=\"${flag}\""); fi
       render "${values[@]}" "${sync_args[@]}"
       "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."structured-plugins.yaml" | from_yaml' "${output}" > "${config}"
+      GATES="${gates}" assert_yaml "${config}" '(.featureGates | to_json(0)) == (env(GATES) | to_json(0))'
+      assert_feature_gates_flag "${flag}"
+      SYNCER="${type}-syncer" assert_yaml "${config}" '.dataLayer.crossReplica.syncerPluginRef == strenv(SYNCER)'
       if ! EXPECTED="${expected}" "${YQ}" -e '((.flowControl // {}) | has("crossReplica")) == env(EXPECTED)' "${config}" > /dev/null; then
         echo "flowControl.crossReplica rendered incorrectly for ${type} case ${spec}" >&2
         exit 1
+      fi
+      if [[ ${expected} == true ]]; then
+        assert_sync_settings_match
       fi
     done
 
     # Existing flowControl settings are preserved and both settings share the syncer and timing.
     render "${structured[@]}" "${sync_args[@]}" \
-      --set-json 'router.epp.pluginsConfig.featureGates=["flowControl"]' \
+      --set-json 'router.epp.pluginsConfig.featureGates=[]' \
       --set router.epp.pluginsConfig.flowControl.maxRequests=100 \
       --set router.epp.crossReplica.syncInterval=100ms \
       --set router.epp.crossReplica.publishTimeout=500ms
     "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."structured-plugins.yaml" | from_yaml' "${output}" > "${config}"
     SYNCER="${type}-syncer" assert_yaml "${config}" '(.flowControl | sort_keys(..) | to_json) == ({"crossReplica": {"publishTimeout": "500ms", "syncInterval": "100ms", "syncerPluginRef": strenv(SYNCER)}, "maxRequests": 100} | sort_keys(..) | to_json)'
-    assert_yaml "${config}" '(.flowControl.crossReplica | sort_keys(..) | to_json) == (.dataLayer.crossReplica | sort_keys(..) | to_json)'
+    assert_sync_settings_match
     SYNCER="${type}-syncer" assert_yaml "${config}" '[.plugins[] | select(.type == strenv(SYNCER))] | length == 1'
 
     # The flag also applies to the built-in config, with the default timing of the selected syncer.
     render "${sync_args[@]}" --set-string router.epp.flags.feature-gates=flowControl=true
+    assert_feature_gates_flag "flowControl=true"
     "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
     interval=200ms
     if [[ ${type} == p2p ]]; then interval=20ms; fi
     SYNCER="${type}-syncer" INTERVAL="${interval}" assert_yaml "${config}" '(.flowControl.crossReplica | sort_keys(..) | to_json) == ({"publishTimeout": "1s", "syncInterval": strenv(INTERVAL), "syncerPluginRef": strenv(SYNCER)} | sort_keys(..) | to_json)'
 
+    render "${sync_args[@]}" --set-string router.epp.flags.feature-gates=flowControl=false
+    "${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml' "${output}" > "${config}"
+    SYNCER="${type}-syncer" assert_yaml "${config}" '.dataLayer.crossReplica.syncerPluginRef == strenv(SYNCER)'
+    assert_yaml "${config}" '((.flowControl // {}) | has("crossReplica")) == false'
+    assert_feature_gates_flag "flowControl=false"
+
     assert_rejected 'already configures flowControl.crossReplica' "${structured[@]}" "${sync_args[@]}" \
       --set-json 'router.epp.pluginsConfig.featureGates=["flowControl"]' --set router.epp.pluginsConfig.flowControl.crossReplica.syncerPluginRef=manual
+    assert_rejected 'already configures flowControl.crossReplica' "${structured[@]}" "${sync_args[@]}" \
+      --set router.epp.pluginsConfig.flowControl.crossReplica.syncerPluginRef=manual
   done
 
   # Without router.epp.crossReplica.enabled, the chart leaves flowControl untouched.
