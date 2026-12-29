@@ -265,6 +265,9 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	}
 
 	frames := make(chan zmq4.Msg)
+	// frameWaiting is set while a received frame waits to be taken from frames.
+	// It stays unset when the cursor is not polled.
+	var frameWaiting atomic.Bool
 	recvErr := make(chan error, 1)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -275,8 +278,14 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				recvErr <- err
 				return
 			}
+			if polls {
+				frameWaiting.Store(true)
+			}
 			select {
 			case frames <- msg:
+				if polls {
+					frameWaiting.Store(false)
+				}
 			case <-stop:
 				return
 			}
@@ -303,7 +312,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			debugLogger.Error(err, "Failed to receive message from zmq subscriber", "endpoint", z.endpoint)
 			return
 		case <-poll:
-			if z.pollCursor(ctx, decoder) {
+			if z.pollCursor(ctx, decoder, &frameWaiting) {
 				// Start reconnects, and the snapshot loads on connect.
 				return
 			}
@@ -683,8 +692,11 @@ func (z *zmqSubscriber) setLiveOnly(liveOnly bool) {
 // went idle, and a new snapshot fills them. If it moved and no live frame has
 // reached it, pollCursor returns true for the subscriber to reconnect. A
 // publisher that cannot serve a snapshot is still polled, and its gaps are
-// counted without one.
-func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotDecoder) bool {
+// counted without one. A poll decides nothing while a received frame waits,
+// since the cursor can be ahead by that frame's batch alone.
+func (z *zmqSubscriber) pollCursor(
+	ctx context.Context, decoder ChunkedSnapshotDecoder, frameWaiting *atomic.Bool,
+) bool {
 	failed := z.snapshotsFailed()
 	// A long queue holds off a snapshot but not the poll, which can show a restart.
 	if time.Since(z.lastFrameAt) < z.replayTimers.CursorPoll || (!failed && z.coolingDown()) {
@@ -705,6 +717,9 @@ func (z *zmqSubscriber) pollCursor(ctx context.Context, decoder ChunkedSnapshotD
 		return false
 	}
 	z.cursorFailing = false
+	if frameWaiting.Load() {
+		return false
+	}
 	topic := state.Topic
 	if restarted {
 		logger.Info("Cursor shows a restarted publisher, rebuilding index",
