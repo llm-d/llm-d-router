@@ -82,10 +82,17 @@ func mustPublish(t testing.TB, table *Table, syncer fwkdl.CrossReplicaSyncer) {
 	}
 }
 
+// lookup returns the live assignment of key, merging this replica's entry with
+// the peers' shard the syncer last received.
+func lookup(table *Table, syncer fwkdl.CrossReplicaSyncer, key uint64) (Entry, bool) {
+	peer, hasPeer := table.peerEntry(syncer, key)
+	return table.current(key, peer, hasPeer, table.now(), table.cfg.IdleTTL)
+}
+
 // wantStored checks the live assignment this replica holds for key.
 func wantStored(t *testing.T, table *Table, key uint64, revision string, generation uint64) {
 	t.Helper()
-	if entry, ok := table.Lookup(nil, key); !ok || entry.Revision != revision || entry.Generation != generation {
+	if entry, ok := lookup(table, nil, key); !ok || entry.Revision != revision || entry.Generation != generation {
 		t.Fatalf("the table holds %+v %v for key %d, want %s at generation %d", entry, ok, key, revision, generation)
 	}
 }
@@ -93,7 +100,7 @@ func wantStored(t *testing.T, table *Table, key uint64, revision string, generat
 // wantNotStored checks that this replica holds no live assignment for key.
 func wantNotStored(t *testing.T, table *Table, key uint64) {
 	t.Helper()
-	if entry, ok := table.Lookup(nil, key); ok {
+	if entry, ok := lookup(table, nil, key); ok {
 		t.Fatalf("the table holds %+v for key %d, want nothing", entry, key)
 	}
 }

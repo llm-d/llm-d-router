@@ -19,6 +19,16 @@ limitations under the License.
 // It merges the replicas' copies of each assignment the same way on every
 // replica, bounds the sessions it holds, and arbitrates first assignments
 // through GetOrSet.
+//
+// Assignments carry the wall-clock time of the replica that wrote them, so the
+// table assumes that the replicas' clocks are synchronized.
+// A decision waits a margin beyond IdleTTL for a peer's use to arrive.
+// A clock that runs ahead uses up that margin, and then the replica can replace
+// an assignment that a peer still used within IdleTTL.
+// A full shard frees the slots of entries idle past IdleTTL without the margin,
+// so there any lead can drop one early.
+// A use stamped ahead of a peer's clock keeps the assignment on that peer for
+// that much longer than IdleTTL.
 package stickytable
 
 import (
@@ -147,6 +157,7 @@ type Table struct {
 	// The shards' capacities sum to MaxSessions.
 	capacity [Shards]int
 	shardIDs []string
+	spec     fwkdl.CrossReplicaSpec
 	coordKey fwkdl.StateKey
 	now      func() time.Time
 
@@ -243,6 +254,12 @@ func New(cfg Config) *Table {
 		t.shards[i] = Shard{}
 		t.shardIDs = append(t.shardIDs, shardID(i))
 	}
+	t.spec = fwkdl.CrossReplicaSpec{
+		StateKey:  t.cfg.StateKey,
+		Read:      t.read,
+		Aggregate: t.aggregate,
+		StateTTL:  3 * t.cfg.RefreshInterval,
+	}
 	return t
 }
 
@@ -251,12 +268,7 @@ func New(cfg Config) *Table {
 // take the value type from any ID.
 // StateTTL asks the syncer to keep a shard through two missed refreshes.
 func (t *Table) Spec() fwkdl.CrossReplicaSpec {
-	return fwkdl.CrossReplicaSpec{
-		StateKey:  t.cfg.StateKey,
-		Read:      t.read,
-		Aggregate: t.aggregate,
-		StateTTL:  3 * t.cfg.RefreshInterval,
-	}
+	return t.spec
 }
 
 func (t *Table) read(id string) fwkdl.Cloneable {
@@ -336,7 +348,7 @@ func (t *Table) peerEntry(syncer fwkdl.CrossReplicaSyncer, key uint64) (Entry, b
 	if !ok {
 		return Entry{}, false
 	}
-	value, _, ok := reader.PeerSnapshot(t.Spec(), ShardID(key))
+	value, _, ok := reader.PeerSnapshot(t.Spec(), t.shardIDs[key%Shards])
 	if !ok {
 		return Entry{}, false
 	}
@@ -352,13 +364,6 @@ func (t *Table) current(key uint64, peer Entry, hasPeer bool, now time.Time, ttl
 	local, ok := t.shards[key%Shards][key]
 	t.mu.Unlock()
 	return t.mergeLive(local, ok, peer, hasPeer, now, ttl)
-}
-
-// Lookup returns the live assignment of key, merging this replica's entry
-// with the peers' shard the syncer last received.
-func (t *Table) Lookup(syncer fwkdl.CrossReplicaSyncer, key uint64) (Entry, bool) {
-	peer, hasPeer := t.peerEntry(syncer, key)
-	return t.current(key, peer, hasPeer, t.now(), t.cfg.IdleTTL)
 }
 
 // Assign returns the revision of key.
