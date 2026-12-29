@@ -55,12 +55,10 @@ var ErrBadRequest = errors.New("bad request")
 var ErrServiceUnavailable = errors.New("service unavailable")
 
 // UpstreamError carries the HTTP status a step received from an upstream
-// service (render, gateway). The server forwards a 4xx status to the client
-// (the request was the root cause) and treats 5xx as a 502 gateway fault, unless
-// the step also wraps ErrServiceUnavailable.
+// service (render, gateway, or media host) for error metrics.
 // Body holds the upstream response and stays out of Error() (which may be
-// logged), since it can carry prompt or user data. For a 4xx the client gets
-// only the message of a JSON error envelope in Body.
+// logged), since it can carry prompt or user data. The server can extract a
+// JSON error message from Body when forwarding a render or worker 4xx.
 type UpstreamError struct {
 	Step       string
 	StatusCode int
