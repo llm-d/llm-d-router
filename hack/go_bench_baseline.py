@@ -59,9 +59,16 @@ def main(argv=None):
 
     suite = timing_suite(args.input.read_text())
     if suite:
-        message = describe_baseline(args.history, suite, os.environ["GITHUB_SHA"])
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"suite={suite}", file=output)
+
+        # The action can seed a new history when it cannot parse the JSON.
+        sha = os.environ["GITHUB_SHA"]
+        try:
+            message = describe_baseline(args.history, suite, sha)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            message = f"Could not read baseline details for {suite} from {args.history}."
+            print(f"::warning::{message}")
     else:
         message = "Skipping ns/op comparison because goos, goarch or cpu is missing or inconsistent."
         print(f"::warning::{message}")

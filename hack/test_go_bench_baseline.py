@@ -51,7 +51,7 @@ class GoBenchBaselineTests(unittest.TestCase):
                 self.assertIsNone(baseline.timing_suite(HEADERS.replace(header, key + ":   ")))
                 self.assertIsNone(baseline.timing_suite(HEADERS + key + ": other\n"))
 
-    def run_step(self, raw, entries=None):
+    def run_step(self, raw, entries=None, *, history_text=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             input_file, history = root / "raw", root / "history.json"
@@ -59,7 +59,9 @@ class GoBenchBaselineTests(unittest.TestCase):
             input_file.write_text(raw)
             output.touch()
             if entries is not None:
-                history.write_text(json.dumps({"entries": entries}))
+                history_text = json.dumps({"entries": entries})
+            if history_text is not None:
+                history.write_text(history_text)
             with mock.patch.dict(
                 os.environ, GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary), GITHUB_SHA="current"
             ):
@@ -87,6 +89,21 @@ class GoBenchBaselineTests(unittest.TestCase):
         self.assertEqual(output, f"suite={suite}\n")
         self.assertIn("1970-01-02", summary)
         self.assertIn("previous", summary)
+
+    def test_invalid_history_keeps_timing_suite(self):
+        suite = baseline.timing_suite(HEADERS)
+        for history in (
+            '{"entries":',
+            '{"entries": null}',
+            json.dumps({"entries": {suite: [{"commit": {"id": "previous"}}]}}),
+            json.dumps({"entries": {suite: [{"commit": {"id": "previous"}, "date": "invalid"}]}}),
+            json.dumps({"entries": {suite: [{"commit": {"id": "previous"}, "date": 10**30}]}}),
+        ):
+            with self.subTest(history=history), redirect_stdout(io.StringIO()) as log:
+                output, summary = self.run_step(HEADERS, history_text=history)
+                self.assertEqual(output, f"suite={suite}\n")
+                self.assertIn("Could not read baseline details", summary)
+                self.assertIn(f"::warning::{summary.strip()}", log.getvalue())
 
     def test_unknown_machine_does_not_create_a_shared_history(self):
         with redirect_stdout(io.StringIO()) as log:
