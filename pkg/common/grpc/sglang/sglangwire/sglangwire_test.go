@@ -47,8 +47,8 @@ func testRequest() *sglangapiv1.GenerateRequest {
 		InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 300000}}}},
 		Stream:   proto.Bool(true),
 		// Client-supplied bootstrap_host, bootstrap_port, bootstrap_room,
-		// routed_dp_rank, and disagg_prefill_dp_rank must never reach a worker:
-		// the router sets them. Other bootstrap_* fields, such as
+		// routed_dp_rank, disagg_prefill_dp_rank, and kv_hints must never reach a
+		// worker: the router sets them. Other bootstrap_* fields, such as
 		// bootstrap_pair_key, pass through.
 		BootstrapHost:       optStr("spoofed"),
 		BootstrapPort:       optInt(1),
@@ -56,6 +56,7 @@ func testRequest() *sglangapiv1.GenerateRequest {
 		BootstrapPairKey:    optStr("pair"),
 		RoutedDpRank:        proto.Int64(7),
 		DisaggPrefillDpRank: proto.Int64(9),
+		KvHints:             &sglangapiv1.KvHintsEnvelopeOrList{Value: &sglangapiv1.KvHintsEnvelopeOrList_One{One: &sglangapiv1.KvHintsEnvelope{}}},
 		Priority:            proto.Int64(5),
 		CustomLabels:        map[string]string{"k": "v"},
 	}
@@ -94,6 +95,7 @@ func TestScanGenerateRequestStripsClientBootstrapFields(t *testing.T) {
 
 	want := testRequest()
 	want.BootstrapHost, want.BootstrapPort, want.BootstrapRoom, want.RoutedDpRank, want.DisaggPrefillDpRank = nil, nil, nil, nil, nil
+	want.KvHints = nil
 	var got sglangapiv1.GenerateRequest
 	require.NoError(t, proto.Unmarshal(req.Payload, &got))
 	if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
@@ -107,6 +109,7 @@ func TestScanGenerateRequestStripsClientBootstrapFields(t *testing.T) {
 	// input and the scan does not allocate.
 	clean := testRequest()
 	clean.BootstrapHost, clean.BootstrapPort, clean.BootstrapRoom, clean.RoutedDpRank, clean.DisaggPrefillDpRank = nil, nil, nil, nil, nil
+	clean.KvHints = nil
 	cleanPayload := mustMarshal(t, clean)
 	req, err = ScanGenerateRequest(cleanPayload)
 	require.NoError(t, err)
@@ -175,6 +178,7 @@ func TestLegEnvelopeMatchesProto(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			want := testRequest()
+			want.KvHints = nil
 			tc.want(want)
 			if diff := cmp.Diff(want, decodeFrame(t, legBody(t, req.Payload, tc.b)), protocmp.Transform()); diff != "" {
 				t.Fatalf("mismatch (-want +got):\n%s", diff)
@@ -491,13 +495,14 @@ func TestDropBootstrap(t *testing.T) {
 		"bootstrap_room",
 		"routed_dp_rank",
 		"disagg_prefill_dp_rank",
+		"kv_hints",
 	}, dropped)
 	body, err := grpcframe.ParsePayload(framed)
 	require.NoError(t, err)
 	require.Len(t, framed, grpcframe.HeaderLen+len(body))
 	want := testRequest()
 	want.BootstrapHost, want.BootstrapPort, want.BootstrapRoom = nil, nil, nil
-	want.RoutedDpRank, want.DisaggPrefillDpRank = nil, nil
+	want.RoutedDpRank, want.DisaggPrefillDpRank, want.KvHints = nil, nil, nil
 	var got sglangapiv1.GenerateRequest
 	require.NoError(t, proto.Unmarshal(body, &got))
 	if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
@@ -506,7 +511,8 @@ func TestDropBootstrap(t *testing.T) {
 	// Two allocations: the rewritten frame and the dropped-names slice.
 	require.Equal(t, 2.0, testing.AllocsPerRun(100, func() { _, _, _ = DropBootstrap(spoofed) }))
 
-	// Targeted checks for DP-rank fields (fields 17 and 18) on their own.
+	// Targeted checks for the DP-rank fields (fields 17 and 18) and kv_hints on
+	// their own.
 	for _, tc := range []struct {
 		name     string
 		mutate   func(*sglangapiv1.GenerateRequest)
@@ -521,6 +527,13 @@ func TestDropBootstrap(t *testing.T) {
 			name:     "disagg_prefill_dp_rank_only",
 			mutate:   func(r *sglangapiv1.GenerateRequest) { r.DisaggPrefillDpRank = proto.Int64(5) },
 			wantDrop: []string{"disagg_prefill_dp_rank"},
+		},
+		{
+			name: "kv_hints_batch_only",
+			mutate: func(r *sglangapiv1.GenerateRequest) {
+				r.KvHints = &sglangapiv1.KvHintsEnvelopeOrList{Value: &sglangapiv1.KvHintsEnvelopeOrList_Many{Many: &sglangapiv1.KvHintsEnvelopeList{}}}
+			},
+			wantDrop: []string{"kv_hints"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -541,7 +554,7 @@ func TestDropBootstrap(t *testing.T) {
 		})
 	}
 
-	// A request without any of the five fields comes back as the same frame.
+	// A request without any of the six fields comes back as the same frame.
 	clean, err := grpcframe.FramePayload(mustMarshal(t, want))
 	require.NoError(t, err)
 	framed, dropped, err = DropBootstrap(clean)

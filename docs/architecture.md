@@ -103,20 +103,23 @@ Before request control starts, the EPP drops client copies of router-owned body 
 
 - On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
   `/v1/responses`) it drops `prompt_token_ids`, `prompt_render_fingerprint`,
-  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `input_ids`,
+  `render_fingerprint`, `kv_transfer_params`, `ec_transfer_params`, `kv_hints`, `input_ids`,
   `bootstrap_host`, `bootstrap_port`, `bootstrap_room`, `data_parallel_rank`, `routed_dp_rank`, and
   `disagg_prefill_dp_rank`. A worker uses client token IDs
   in place of the chat template.
 - On the token routes (token-array `/v1/completions`, `/inference/v1/generate`,
   `/generate`) it keeps the token IDs and drops `kv_transfer_params`,
-  `ec_transfer_params`, `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
-  `data_parallel_rank`, `routed_dp_rank`, and `disagg_prefill_dp_rank`.
+  `ec_transfer_params`, `kv_hints`, `bootstrap_host`, `bootstrap_port`,
+  `bootstrap_room`, `data_parallel_rank`, `routed_dp_rank`, and
+  `disagg_prefill_dp_rank`.
 
 `kv_transfer_params` and `ec_transfer_params` name the pod that a worker pulls KV blocks
 or encoder outputs from, and `kv_cache_report_mode` controls worker KV-event reporting. A
 vLLM worker reads these fields from `vllm_xargs`, `sampling_params.extra_args`, and
 `sampling_params.vllm_xargs`. On each route, the EPP handles those copies as it handles
 the top-level transfer fields.
+`kv_hints` carries the KV cache actions a worker runs for the request, such as dropping
+cached blocks. A worker reads it only at the top level.
 `bootstrap_host`, `bootstrap_port`, and `bootstrap_room` name the prefill pod and room
 that an SGLang decode worker pulls KV blocks from. The sidecar writes its own values on
 P/D requests. On decoder-only HTTP requests it removes client copies, as it removes
@@ -173,12 +176,12 @@ The EPP cannot edit a Vertex AI gRPC request, so a Vertex AI text request that c
 one of the fields gets HTTP 400 under both `strip` and `reject` unless it carries a
 valid `x-llm-d-trusted-caller-auth` signature.
 
-On a native gRPC generate route, the EPP drops client transfer and rank fields under
+On a native gRPC generate route, the EPP drops client transfer, rank, and hint fields under
 `strip` and `reject` unless the request carries a valid `x-llm-d-trusted-caller-auth`
 signature. Those fields are `kv.kv_transfer_params`, `kv.ec_transfer_params`,
 `kv.kv_transfer_params_json`, `kv.ec_transfer_params_json`, and `kv_hints` on
 `vllm.Inference`, and `bootstrap_host`, `bootstrap_port`, `bootstrap_room`,
-`routed_dp_rank`, and `disagg_prefill_dp_rank` on `sglang.api.v1`.
+`routed_dp_rank`, `disagg_prefill_dp_rank`, and `kv_hints` on `sglang.api.v1`.
 
 A model server serves admin RPCs on its generation port: `vllm.Control` on vLLM, and
 `Abort`, weight updates, and `SetInternalState` on `sglang.api.v1.SglangService`. The EPP

@@ -66,6 +66,7 @@ var (
 	reqDisaggPrefillDPRank = protoscan.FieldNum(&sglangapiv1.GenerateRequest{}, "disagg_prefill_dp_rank")
 	reqPriority            = protoscan.FieldNum(&sglangapiv1.GenerateRequest{}, "priority")
 	reqCacheSalt           = protoscan.FieldNum(&sglangapiv1.GenerateRequest{}, "cache_salt")
+	reqKVHints             = protoscan.FieldNum(&sglangapiv1.GenerateRequest{}, "kv_hints")
 
 	optStringOrOne = protoscan.FieldNum(&sglangapiv1.OptionalStringOrList{}, "one")
 	optStringValue = protoscan.FieldNum(&sglangapiv1.OptionalString{}, "value")
@@ -96,14 +97,15 @@ var (
 	metaCachedTokens = protoscan.FieldNum(&sglangapiv1.GenerateMetaInfo{}, "cached_tokens")
 
 	// clientTransferFields lists every GenerateRequest field that names a remote
-	// prefill worker or pins a data-parallel rank. Neither ScanGenerateRequest
-	// nor DropBootstrap allows a client to set them.
+	// prefill worker, pins a data-parallel rank, or carries KV cache actions.
+	// Neither ScanGenerateRequest nor DropBootstrap allows a client to set them.
 	clientTransferFields = []clientField{
 		{num: reqBootstrapHost, name: "bootstrap_host"},
 		{num: reqBootstrapPort, name: "bootstrap_port"},
 		{num: reqBootstrapRoom, name: "bootstrap_room"},
 		{num: reqRoutedDPRank, name: "routed_dp_rank"},
 		{num: reqDisaggPrefillDPRank, name: "disagg_prefill_dp_rank"},
+		{num: reqKVHints, name: "kv_hints"},
 	}
 )
 
@@ -147,16 +149,16 @@ type Request struct {
 	// Stream is the stream field.
 	Stream bool
 	// Payload is the request payload without any bootstrap_host,
-	// bootstrap_port, bootstrap_room, routed_dp_rank, or disagg_prefill_dp_rank
-	// field, which a client may not set. When the client sent none, Payload
+	// bootstrap_port, bootstrap_room, routed_dp_rank, disagg_prefill_dp_rank,
+	// or kv_hints field, which a client may not set. When the client sent none, Payload
 	// aliases the scanned payload with no copy. Both legs of a request share
 	// it. See LegEnvelope.
 	Payload []byte
 }
 
 // ScanGenerateRequest checks that payload is well-formed GenerateRequest wire
-// data at the top level, reads the stream field, and drops client bootstrap
-// and DP-rank fields. Nested messages are left for the SGLang worker to
+// data at the top level, reads the stream field, and drops client bootstrap,
+// DP-rank, and kv_hints fields. Nested messages are left for the SGLang worker to
 // validate.
 func ScanGenerateRequest(payload []byte) (Request, error) {
 	req := Request{Payload: payload}
@@ -531,7 +533,7 @@ func RewriteRoutedDPRank(frame []byte, rank int64) ([]byte, error) {
 }
 
 // DropBootstrap returns a new frame without bootstrap_host, bootstrap_port,
-// bootstrap_room, routed_dp_rank, or disagg_prefill_dp_rank, along with the
+// bootstrap_room, routed_dp_rank, disagg_prefill_dp_rank, or kv_hints, along with the
 // canonical names of the dropped fields in schema order. When the request
 // carries none, it returns frame and a nil slice without allocating. frame is
 // a full gRPC frame, as is the result.
