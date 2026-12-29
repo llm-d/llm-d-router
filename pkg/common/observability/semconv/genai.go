@@ -30,6 +30,9 @@ const (
 	// GenAIRequestIDKey is the unique identifier for the GenAI inference request.
 	GenAIRequestIDKey = attribute.Key("gen_ai.request.id")
 
+	// GenAIConversationIDKey is the unique identifier for a conversation (session, thread).
+	GenAIConversationIDKey = otelsemconv.GenAIConversationIDKey
+
 	// GenAIUsageInputTokensKey is the number of input tokens, including cached ones.
 	GenAIUsageInputTokensKey = otelsemconv.GenAIUsageInputTokensKey
 
@@ -50,6 +53,11 @@ func GenAIRequestModel(model string) attribute.KeyValue {
 // GenAIRequestID returns an attribute for the GenAI request ID.
 func GenAIRequestID(requestID string) attribute.KeyValue {
 	return GenAIRequestIDKey.String(requestID)
+}
+
+// GenAIConversationID returns an attribute for the GenAI conversation ID.
+func GenAIConversationID(conversationID string) attribute.KeyValue {
+	return otelsemconv.GenAIConversationID(conversationID)
 }
 
 // GenAIUsageInputTokens returns an attribute for the number of input tokens.

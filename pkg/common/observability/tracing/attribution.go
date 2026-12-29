@@ -130,6 +130,16 @@ func attributionAttributes(id, source string) []attribute.KeyValue {
 	}
 }
 
+// AttributeConversationID sets gen_ai.conversation.id on the request span when
+// id is non-empty. The value must come from a session resolution that is
+// independent of fairness (see requestcontrol.ResolveConversationID).
+func AttributeConversationID(span trace.Span, id string) {
+	if span == nil || !span.IsRecording() || id == "" {
+		return
+	}
+	span.SetAttributes(semconv.GenAIConversationID(id))
+}
+
 // AttributeRequest refreshes a span that was opened before fairness resolved.
 func AttributeRequest(ctx context.Context, span trace.Span) {
 	state := attributionFromContext(ctx)

@@ -17,6 +17,11 @@ When a response stream ends, the `request` span also attaches
 `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` and
 `gen_ai.usage.cache_read.input_tokens` under the same conditions as the
 matching request metrics, and `llm_d.epp.ttft_ms` for streamed responses.
+The `request` span also attaches `gen_ai.conversation.id` when a session
+identifier resolves from, in order, `derived-root`, `agent-identity`,
+`SessionIDDataKey` (`session-id-producer`), or the `x-session-id` header.
+The fairness ID is not a source: a tenant fairness key and a client session
+can coexist, and the attribute stays unset when no session is available.
 Span attributes are described for recorded spans. Interrupted operations may end
 before their completion attributes are set.
 
