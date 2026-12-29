@@ -133,8 +133,8 @@ func keysAfterTrailingBlockDrop(matchedKeys, blockSize, engineBlockSize int) int
 	if engineBlockSize <= 0 || blockSize <= 0 {
 		return matchedKeys
 	}
-	wholeBlocks := matchedKeys * blockSize / engineBlockSize 
-	keptBlocks := max(0, wholeBlocks - 1)
+	wholeBlocks := matchedKeys * blockSize / engineBlockSize
+	keptBlocks := max(0, wholeBlocks-1)
 	return keptBlocks * engineBlockSize / blockSize
 }
 
