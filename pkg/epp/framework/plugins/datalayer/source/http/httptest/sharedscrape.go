@@ -19,9 +19,7 @@ package httptest
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
-	nethttp "net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
@@ -37,14 +35,8 @@ import (
 
 // SharedScrapeTTLContract checks opt-in slot sharing for sources that poll
 // independently by default. Set portOverride for sources with a fixed port.
-func SharedScrapeTTLContract(t *testing.T, factory fwkplugin.FactoryFunc, body string, portOverride bool) {
+func SharedScrapeTTLContract(t *testing.T, factory fwkplugin.FactoryFunc, srv *httptest.Server, hits *atomic.Int32, portOverride bool) {
 	t.Helper()
-	var hits atomic.Int32
-	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
-		hits.Add(1)
-		_, _ = io.WriteString(w, body)
-	}))
-	defer srv.Close()
 	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
 	require.NoError(t, err)
 

@@ -24,6 +24,7 @@ import (
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,5 +143,11 @@ func TestModelsDataSourceQueriesInferenceAddress(t *testing.T) {
 // sharedScrapeTTL reaches the HTTP source: endpoints that resolve to the same
 // URL share one fetch per TTL, and invalid values are rejected.
 func TestModelDataSourceFactory_SharedScrapeTTL(t *testing.T) {
-	httpcontract.SharedScrapeTTLContract(t, ModelDataSourceFactory, `{"object":"list","data":[{"id":"m"}]}`, false)
+	var hits atomic.Int32
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
+	}))
+	defer srv.Close()
+	httpcontract.SharedScrapeTTLContract(t, ModelDataSourceFactory, srv, &hits, false)
 }

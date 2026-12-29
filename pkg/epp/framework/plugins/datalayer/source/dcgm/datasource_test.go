@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -168,7 +169,13 @@ DCGM_FI_DEV_GPU_TEMP{pod="worker"} 42
 // sharedScrapeTTL reaches the HTTP source: endpoints that resolve to the same
 // URL share one scrape per TTL, and invalid values are rejected.
 func TestDCGMDataSourceFactory_SharedScrapeTTL(t *testing.T) {
-	httpcontract.SharedScrapeTTLContract(t, DCGMDataSourceFactory, "# TYPE DCGM_FI_DEV_GPU_UTIL gauge\nDCGM_FI_DEV_GPU_UTIL 1\n", true)
+	var hits atomic.Int32
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "# TYPE DCGM_FI_DEV_GPU_UTIL gauge\nDCGM_FI_DEV_GPU_UTIL 1\n")
+	}))
+	defer srv.Close()
+	httpcontract.SharedScrapeTTLContract(t, DCGMDataSourceFactory, srv, &hits, true)
 }
 
 func newDCGMTestSource(t *testing.T, body string) (*http.HTTPDataSource[metrics.PrometheusMetricMap], fwkdl.Endpoint) {
