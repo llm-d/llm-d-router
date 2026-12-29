@@ -52,45 +52,80 @@ func (k *Indexer) MatchBlockKeysWithSharedCPU(ctx context.Context, keys []kvbloc
 // blockRun is a half-open interval of consecutive positions in one prompt.
 type blockRun struct{ start, end int }
 
-type residency struct {
-	runs       map[kvblock.PodEntry][]blockRun
-	privateEnd map[string]int
-	loadEnd    map[string]int
+// Most tiers hold a single prefix. Allocate extra runs only after a gap.
+type tierRuns struct {
+	ref   kvblock.EntryRef
+	first blockRun
+	more  []blockRun
 }
 
-func (r residency) add(start, end int, entry kvblock.PodEntry) {
-	// Single-group events may omit group zero. Keep other groups distinct.
-	if entry.GroupIdx == 0 {
-		entry.HasGroup = false
+// seek advances to the first run that can still cover pos or a later key.
+func (t *tierRuns) seek(pos int) bool {
+	for t.first.end <= pos {
+		if len(t.more) == 0 {
+			return false
+		}
+		t.first, t.more = t.more[0], t.more[1:]
 	}
-	// Both index readers visit runs in prompt order. A private prefix can
-	// cross tiers, but a speculative block cannot close a gap.
-	if pod := entry.PodIdentifier; !entry.Speculative && start <= r.privateEnd[pod] {
-		r.privateEnd[pod] = max(r.privateEnd[pod], end)
+	return true
+}
+
+type podResidency struct {
+	tiers               []tierRuns
+	privateEnd, loadEnd int
+}
+
+// A pod usually has only one or two tiers. Keep group zero and an
+// omitted group together, but never join runs from different groups.
+func (p *podResidency) add(start, end int, ref *kvblock.EntryRef) {
+	if !ref.Speculative && start <= p.privateEnd {
+		p.privateEnd = max(p.privateEnd, end)
 	}
-	runs := r.runs[entry]
-	if n := len(runs); n > 0 && runs[n-1].end >= start {
-		runs[n-1].end = end
+	for i := range p.tiers {
+		t := &p.tiers[i]
+		if t.ref.TierOrdinal != ref.TierOrdinal || t.ref.Speculative != ref.Speculative || t.ref.GroupIdx != ref.GroupIdx {
+			continue
+		}
+		last := &t.first
+		if n := len(t.more); n > 0 {
+			last = &t.more[n-1]
+		}
+		if last.end >= start {
+			last.end = end
+		} else {
+			t.more = append(t.more, blockRun{start, end})
+		}
 		return
 	}
-	r.runs[entry] = append(runs, blockRun{start, end})
+	if p.tiers == nil {
+		p.tiers = make([]tierRuns, 0, 2)
+	}
+	p.tiers = append(p.tiers, tierRuns{ref: *ref, first: blockRun{start, end}})
+}
+
+func (p *podResidency) confirmed(tier string) *tierRuns {
+	for i := range p.tiers {
+		t := &p.tiers[i]
+		if t.ref.DeviceTier == tier && !t.ref.Speculative && t.ref.GroupIdx == 0 {
+			return t
+		}
+	}
+	return nil
 }
 
 // A chunk that overlaps the GPU prefix still needs every block, including
 // the ones the GPU holds. A gap before that chunk does not prevent a load.
-func (reader SharedCPUReader) loadEnd(gpu int, runs []blockRun) int {
+// Each reader advances its own copy of the pool cursor.
+func (reader SharedCPUReader) loadEnd(gpu int, pool tierRuns) int {
 	chunk := reader.BlocksPerChunk
-	start := gpu - gpu%chunk
-	for _, run := range runs {
-		if run.start > start {
-			break
-		}
-		end := run.end - run.end%chunk
-		if end-gpu >= reader.MinLoadBlocks {
-			return end
-		}
+	if !pool.seek(gpu) || pool.first.start > gpu-gpu%chunk {
+		return gpu
 	}
-	return gpu
+	end := pool.first.end - pool.first.end%chunk
+	if end-gpu < reader.MinLoadBlocks {
+		return gpu
+	}
+	return end
 }
 
 func (reader SharedCPUReader) eligible(pod string, candidates sets.Set[string]) bool {
@@ -107,71 +142,75 @@ func (k *Indexer) matchSharedCPU(ctx context.Context, keys []kvblock.BlockHash, 
 			filter.Insert(reader.Pool)
 		}
 	}
-	// Delay scoring until the last block of each retrieval unit is known.
-	// Keep one copy of each pool run regardless of its reader count.
-	observed := residency{
-		runs:       make(map[kvblock.PodEntry][]blockRun),
-		privateEnd: make(map[string]int),
-		loadEnd:    make(map[string]int),
-	}
-	if err := k.readResidency(ctx, keys, filter, observed, hints); err != nil {
+	// Request-local ordinals cover only the candidates and their pools.
+	// An index ordinal can be arbitrarily large even for a single reader.
+	observed := make([]podResidency, len(filter))
+	acc := acquireAccumulator(k.tierScoring, candidates, hints)
+	defer func() {
+		clear(acc.refs[:cap(acc.refs)])
+		acc.refs = acc.refs[:0]
+		releaseAccumulator(acc)
+	}()
+	if err := k.readResidency(ctx, keys, filter, observed, acc); err != nil {
 		return nil, err
 	}
-	prefixes := map[string]int{}
+	prefixes := make(map[string]int, min(len(readers), len(candidates)))
 	for pod, reader := range readers {
 		if !reader.eligible(pod, candidates) {
 			continue
 		}
-		if prefix := observed.bindReader(pod, reader, servable); prefix > 0 {
+		pool := observed[acc.podOrdinal(reader.Pool)].confirmed(NodeCPUTier)
+		if pool == nil {
+			continue
+		}
+		p := &observed[acc.podOrdinal(pod)]
+		if prefix := p.bindReader(pod, reader, pool, servable); prefix > 0 {
 			prefixes[pod] = prefix
 		}
 	}
-	return observed.match(ctx, servable, k.tierScoring, candidates, hints, prefixes)
+	return matchResidency(ctx, servable, observed, acc, prefixes)
 }
 
 // bindReader projects a legal CPU suffix onto the reader. The tier prefix
 // starts at zero and can overlap GPU hits or be empty for a suffix-only load.
-func (r residency) bindReader(pod string, reader SharedCPUReader, servable int) int {
-	pool := r.runs[kvblock.PodEntry{PodIdentifier: reader.Pool, DeviceTier: NodeCPUTier}]
-	if len(pool) == 0 {
-		return 0
-	}
-	gpuEntry := kvblock.PodEntry{PodIdentifier: pod, DeviceTier: GPUTier}
-	runs := r.runs[gpuEntry]
+func (p *podResidency) bindReader(pod string, reader SharedCPUReader, pool *tierRuns, servable int) int {
+	local := p.confirmed(GPUTier)
 	gpu := 0
-	if len(runs) > 0 && runs[0].start == 0 {
-		gpu = runs[0].end
+	if local != nil && local.first.start == 0 {
+		gpu = local.first.end
 	}
 
-	// A final block can complete a retrieval unit even when it cannot score.
-	end := reader.loadEnd(gpu, pool)
+	// Verify the complete chunk before applying the servable limit.
+	end := reader.loadEnd(gpu, *pool)
 	// Keep private scoring on a tie. Compare the two independently usable
 	// prefixes before allowing a pool hit to displace private GPU runs.
-	if min(end, servable) > r.privateEnd[pod] {
-		r.loadEnd[pod] = end
-		// A CPU load cannot resume a GPU prefix past its first miss.
-		if gpu > 0 {
-			r.runs[gpuEntry] = runs[:1]
-		} else {
-			delete(r.runs, gpuEntry)
+	if min(end, servable) > p.privateEnd {
+		// A CPU load cannot resume a later GPU run.
+		if local != nil {
+			local.first = blockRun{0, gpu}
+			local.more = nil
 		}
-		r.runs[kvblock.PodEntry{PodIdentifier: pod, DeviceTier: NodeCPUTier}] = []blockRun{{gpu, end}}
+		p.loadEnd = end
+		shared := p.confirmed(NodeCPUTier)
+		if shared == nil {
+			p.tiers = append(p.tiers, tierRuns{})
+			shared = &p.tiers[len(p.tiers)-1]
+		}
+		*shared = tierRuns{first: blockRun{gpu, end}}
+		shared.ref.PodIdentifier = pod
+		shared.ref.DeviceTier = NodeCPUTier
 	}
-	return min(servable, reader.loadEnd(0, pool), end-end%reader.BlocksPerChunk)
+	return min(servable, reader.loadEnd(0, *pool), end-end%reader.BlocksPerChunk)
 }
 
 func (k *Indexer) readResidency(ctx context.Context, keys []kvblock.BlockHash,
-	filter sets.Set[string], observed residency, hints map[string]int,
+	filter sets.Set[string], observed []podResidency, acc *prefixAccumulator,
 ) error {
 	if k.keyWalker != nil {
-		reach := 0
-		for _, n := range hints {
-			reach = max(reach, n)
-		}
-		return observed.walk(ctx, k.keyWalker, keys, filter, reach)
+		return walkResidency(ctx, k.keyWalker, keys, filter, observed, acc)
 	}
 	lookupFilter := filter
-	if len(hints) > 0 {
+	if len(acc.hints) > 0 {
 		lookupFilter = nil
 	}
 	entries, err := k.kvBlockIndex.Lookup(ctx, keys, lookupFilter)
@@ -187,7 +226,8 @@ func (k *Indexer) readResidency(ctx context.Context, keys []kvblock.BlockHash,
 		}
 		for _, entry := range entries[key] {
 			if filter.Has(entry.PodIdentifier) {
-				observed.add(pos, pos+1, entry)
+				ref := kvblock.EntryRef{PodEntry: entry, TierOrdinal: acc.tierOrdinal(entry.DeviceTier)}
+				observed[acc.podOrdinal(entry.PodIdentifier)].add(pos, pos+1, &ref)
 			}
 		}
 	}
@@ -196,35 +236,43 @@ func (k *Indexer) readResidency(ctx context.Context, keys []kvblock.BlockHash,
 
 // Consecutive keys often have identical entries. Copy the borrowed entries
 // once per run so the filter and residency maps are consulted once per run.
-func (r residency) walk(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.BlockHash,
-	filter sets.Set[string], hintReach int,
+func walkResidency(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.BlockHash,
+	filter sets.Set[string], observed []podResidency, acc *prefixAccumulator,
 ) error {
-	var previous []kvblock.EntryRef
+	// Map sparse index ordinals to the request's dense pod ordinals.
+	// The first scored key resets this table before binding match slots.
+	acc.table.reset(len(filter))
 	start, end := 0, 0
 	flush := func() {
-		for _, ref := range previous {
-			if filter.Has(ref.PodIdentifier) {
-				r.add(start, end, ref.PodEntry)
+		for i := range acc.refs {
+			ref := &acc.refs[i]
+			slot, ok := acc.table.lookup(ref.PodOrdinal)
+			if !ok {
+				if !filter.Has(ref.PodIdentifier) {
+					continue
+				}
+				slot = int32(acc.podOrdinal(ref.PodIdentifier)) //#nosec G115 -- only filtered pods occupy slots.
+				acc.table.insert(ref.PodOrdinal, slot)
 			}
+			observed[slot].add(start, end, ref)
 		}
 	}
 	err := walker.WalkKeys(ctx, keys, func(pos int, found bool, entries []kvblock.EntryRef) bool {
-		if !sameResidency(previous, entries) {
+		if !sameResidency(acc.refs, entries) {
 			flush()
 			start = pos
-			previous = append(previous[:0], entries...)
-			if pos >= hintReach && !slices.ContainsFunc(entries, func(e kvblock.EntryRef) bool { return filter.Has(e.PodIdentifier) }) {
+			acc.refs = append(acc.refs[:0], entries...)
+			if pos >= acc.hintReach && !slices.ContainsFunc(entries, func(e kvblock.EntryRef) bool { return filter.Has(e.PodIdentifier) }) {
 				return false
 			}
 		}
 		end = pos + 1
-		return found || pos < hintReach
+		return found || pos < acc.hintReach
 	})
-	if err != nil {
-		return err
+	if err == nil {
+		flush()
 	}
-	flush()
-	return nil
+	return err
 }
 
 func sameResidency(a, b []kvblock.EntryRef) bool {
@@ -232,7 +280,9 @@ func sameResidency(a, b []kvblock.EntryRef) bool {
 		return false
 	}
 	for i := range a {
-		if sigOf(&a[i]) != sigOf(&b[i]) || a[i].GroupIdx != b[i].GroupIdx {
+		x, y := &a[i], &b[i]
+		if x.PodOrdinal != y.PodOrdinal || x.TierOrdinal != y.TierOrdinal ||
+			x.GroupIdx != y.GroupIdx || x.Speculative != y.Speculative {
 			return false
 		}
 	}
@@ -240,12 +290,24 @@ func sameResidency(a, b []kvblock.EntryRef) bool {
 }
 
 // Feed the existing scorer at each change of residency or hint coverage.
-func (r residency) match(ctx context.Context, n int, ts tierScoring,
-	candidates sets.Set[string], hints, prefixes map[string]int,
+func matchResidency(ctx context.Context, n int, observed []podResidency,
+	acc *prefixAccumulator, prefixes map[string]int,
 ) (map[string]PodMatch, error) {
-	acc := acquireAccumulator(ts, candidates, hints)
-	defer releaseAccumulator(acc)
-	var refs []kvblock.EntryRef
+	// Bind ordinals once, including for readers with no private entries.
+	active := make([]*tierRuns, 0, len(acc.filter)*2)
+	for pod := range acc.filter {
+		ordinal, ok := acc.pods[pod]
+		if !ok {
+			continue
+		}
+		p := &observed[ordinal]
+		for i := range p.tiers {
+			t := &p.tiers[i]
+			t.ref.PodOrdinal = ordinal
+			t.ref.TierOrdinal = acc.tierOrdinal(t.ref.DeviceTier)
+			active = append(active, t)
+		}
+	}
 	next := 0
 	for pos := 0; pos < n; pos++ {
 		if pos&matchCancellationMask == 0 && ctx.Err() != nil {
@@ -256,38 +318,25 @@ func (r residency) match(ctx context.Context, n int, ts tierScoring,
 			continue
 		}
 		next = n
-		refs = refs[:0]
-		for entry, runs := range r.runs {
-			if !candidates.Has(entry.PodIdentifier) {
+		acc.refs = acc.refs[:0]
+		for _, t := range active {
+			if !t.seek(pos) {
 				continue
 			}
-			// A shared load cannot make a later private suffix reachable.
-			if limit := r.loadEnd[entry.PodIdentifier]; limit > 0 && !entry.Speculative {
+			if limit := observed[t.ref.PodOrdinal].loadEnd; limit > 0 && !t.ref.Speculative {
 				if pos >= limit {
 					continue
 				}
 				next = min(next, limit)
 			}
-			if runs[0].end <= pos {
-				runs = runs[1:]
-				if len(runs) == 0 {
-					delete(r.runs, entry)
-					continue
-				}
-				r.runs[entry] = runs
-			}
-			if runs[0].start > pos {
-				next = min(next, runs[0].start)
+			if t.first.start > pos {
+				next = min(next, t.first.start)
 				continue
 			}
-			next = min(next, runs[0].end)
-			refs = append(refs, kvblock.EntryRef{
-				PodEntry:    entry,
-				PodOrdinal:  acc.podOrdinal(entry.PodIdentifier),
-				TierOrdinal: acc.tierOrdinal(entry.DeviceTier),
-			})
+			next = min(next, t.first.end)
+			acc.refs = append(acc.refs, t.ref)
 		}
-		if !acc.key(refs) {
+		if !acc.key(acc.refs) {
 			break
 		}
 	}

@@ -439,8 +439,8 @@ type prefixAccumulator struct {
 	// scanned linearly: requests see a handful of tiers.
 	weightCache []tierWeight
 
-	// Materialized-lookup scratch state, allocated lazily when matchMaterialized
-	// runs so walked calls allocate no extra state.
+	// Materialized lookups and shared CPU matching assign request-local
+	// ordinals. The private index walk uses the index ordinals directly.
 	pods         ordinalTable
 	tierOrdinals []tierNameOrdinal
 	refs         []kvblock.EntryRef

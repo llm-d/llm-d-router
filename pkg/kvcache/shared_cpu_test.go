@@ -104,6 +104,33 @@ func TestSharedCPUReaders(t *testing.T) {
 	}
 }
 
+func TestSharedCPUDisjointPoolRuns(t *testing.T) {
+	ctx := t.Context()
+	keys := []kvblock.BlockHash{1, 2, 3, 4, 5, 6, 7, 8}
+	cfg := kvcache.DefaultKVCacheBackendConfig()
+	walk, idx := newMatcher(t, cfg)
+	// Index ordinals can exceed the number of candidates and pools.
+	for i := range 16 {
+		other := kvblock.PodEntry{PodIdentifier: fmt.Sprintf("other-%d", i), DeviceTier: fmt.Sprintf("tier-%d", i)}
+		require.NoError(t, idx.Add(ctx, nil, keys[:1], []kvblock.PodEntry{other}))
+	}
+	gpu := kvblock.PodEntry{PodIdentifier: "warm", DeviceTier: kvcache.GPUTier}
+	pool := kvblock.PodEntry{PodIdentifier: "pool", DeviceTier: kvcache.NodeCPUTier}
+	require.NoError(t, idx.Add(ctx, nil, keys[:4], []kvblock.PodEntry{gpu}))
+	require.NoError(t, idx.Add(ctx, nil, keys[:2], []kvblock.PodEntry{pool}))
+	require.NoError(t, idx.Add(ctx, nil, keys[4:], []kvblock.PodEntry{pool}))
+	reader := kvcache.SharedCPUReader{Pool: "pool", BlocksPerChunk: 2, MinLoadBlocks: 2}
+	readers := map[string]kvcache.SharedCPUReader{"warm": reader, "cold": reader}
+	for _, m := range []*kvcache.Indexer{walk, newMaterializedMatcher(idx, cfg)} {
+		got, err := m.MatchBlockKeysWithSharedCPU(ctx, keys, len(keys), sets.New("warm", "cold"), readers)
+		require.NoError(t, err)
+		assertPodMatches(t, map[string]kvcache.PodMatch{
+			"warm": {MatchedBlocks: 8, ConfirmedBlocks: 8, WeightedScore: 7.2, BlocksByTier: map[string]int{kvcache.GPUTier: 4, kvcache.NodeCPUTier: 2}},
+			"cold": {MatchedBlocks: 2, ConfirmedBlocks: 2, WeightedScore: 1.6, BlocksByTier: map[string]int{kvcache.NodeCPUTier: 2}},
+		}, got)
+	}
+}
+
 func TestSharedCPUServableLimit(t *testing.T) {
 	keys := []kvblock.BlockHash{1, 2, 3, 4}
 	hints := kvcache.NewSpeculativeIndex(time.Minute)
@@ -222,6 +249,56 @@ func BenchmarkMatchBlockKeysWithSharedCPU(b *testing.B) {
 				}
 				requireMatches(b, got, n)
 			}
+		})
+	}
+}
+
+// Each pool holds the whole 128K-token prompt. A change in GPU coverage
+// makes the matcher reconsider which tier each endpoint can use.
+func BenchmarkSharedCPUVariedPrefixes(b *testing.B) {
+	const pods, perNode, nKeys, chunk = 500, 8, 8192, 16
+	ctx := benchContext()
+	keys := make([]kvblock.BlockHash, nKeys)
+	for i := range keys {
+		keys[i] = kvblock.BlockHash(i + 1)
+	}
+	for _, lengths := range []int{8, pods} {
+		b.Run(fmt.Sprintf("lengths=%d", lengths), func(b *testing.B) {
+			idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: 1 << 16, PodCacheSize: 1024})
+			require.NoError(b, err)
+			candidates := sets.New[string]()
+			readers := make(map[string]kvcache.SharedCPUReader, pods)
+			step := nKeys / lengths / chunk * chunk
+			for p := range pods {
+				pod := fmt.Sprintf("10.0.%d.%d:8000", p/256, p%256)
+				pool := fmt.Sprintf("node-%d", p/perNode)
+				candidates.Insert(pod)
+				readers[pod] = kvcache.SharedCPUReader{Pool: pool, BlocksPerChunk: chunk, MinLoadBlocks: chunk}
+				prefix := step * (1 + p%lengths)
+				require.NoError(b, idx.Add(ctx, nil, keys[:prefix], []kvblock.PodEntry{{PodIdentifier: pod, DeviceTier: kvcache.GPUTier}}))
+				if p%perNode == 0 {
+					require.NoError(b, idx.Add(ctx, nil, keys, []kvblock.PodEntry{{PodIdentifier: pool, DeviceTier: kvcache.NodeCPUTier}}))
+				}
+			}
+			indexer := benchMatcher(b, idx)
+			b.Run("private", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					m, err := indexer.MatchBlockKeys(ctx, keys, candidates)
+					if err != nil || len(m) != pods {
+						b.Fatalf("matched %d pods, want %d: %v", len(m), pods, err)
+					}
+				}
+			})
+			b.Run("shared", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					m, err := indexer.MatchBlockKeysWithSharedCPU(ctx, keys, len(keys), candidates, readers)
+					if err != nil || len(m) != pods {
+						b.Fatalf("matched %d pods, want %d: %v", len(m), pods, err)
+					}
+				}
+			})
 		})
 	}
 }
