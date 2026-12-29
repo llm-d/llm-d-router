@@ -745,6 +745,26 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 	}
 }
 
+// A stream that ends while it holds only keepalives, as when prefill fails,
+// still reaches the plugins, which release the request's load at its end.
+func TestSessionHandleResponseBody_EndsStreamOfOnlyComments(t *testing.T) {
+	t.Parallel()
+	director := &recordingSessionDirector{}
+	sess := NewSession(t.Context(), SessionDeps{
+		ParserRegistry: newTestParserRegistry(),
+		Director:       director,
+	})
+	sess.ModelServerStreaming = true
+	sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), true)
+
+	assert.Equal(t, []bool{true}, director.bodyCalls)
+	assert.True(t, sess.FirstTokenTimestamp.IsZero())
+}
+
 // The keepalives a stream opens with set neither the first token time nor an
 // inter-token latency sample: TTFT is the time of the first event.
 func TestSessionHandleResponseBody_TimesFirstTokenPastOpeningComments(t *testing.T) {
