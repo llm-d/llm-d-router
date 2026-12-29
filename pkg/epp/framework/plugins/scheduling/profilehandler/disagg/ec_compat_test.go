@@ -23,7 +23,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -56,7 +55,7 @@ func ecExtractor(t *testing.T, name, attribute string, keyInPool bool) *extcompa
 // ecEndpoint returns an endpoint that carries the Compat attribute under key, with the given
 // compatibility key and accepted keys.
 func ecEndpoint(key plugin.DataKey, name, compatKey string, accepts ...string) scheduling.Endpoint {
-	ep := makeEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: name}, "10.0.0.1", "8000", nil)
+	ep := kvEndpoint(name, "", "", nil)
 	ep.Put(key, &attrcompat.Compat{Key: compatKey, Accepts: accepts})
 	return ep
 }
