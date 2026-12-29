@@ -354,6 +354,12 @@ draining.
    the request ID, and constructs a `RequestContext`. Malformed input is rejected before
    the pipeline runs: an unreadable body or invalid JSON returns `400 Bad Request`, and a
    body exceeding `server.max_request_body_size` (default 64 MB) returns `413 Request Entity Too Large`.
+
+   Public `POST /v1/chat/completions` requests accept a single `Content-Encoding` of
+   `gzip` or `identity`. An absent, empty, or `identity` value leaves the body as sent.
+   For gzip, the size limit applies separately to the compressed and decoded bodies.
+   Invalid gzip returns `400 Bad Request`; unsupported or multiple codings return
+   `415 Unsupported Media Type`. Other routes do not perform this decoding or encoding check.
 2. The server calls `pipeline.Execute(ctx, reqCtx)`.
 3. [pkg/coordinator/pipeline/pipeline.go](../pkg/coordinator/pipeline/pipeline.go) runs each step in order. A
    step returning an error aborts the request, and the server maps the error to a

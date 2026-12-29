@@ -70,7 +70,7 @@ The `error_code` label on `request_error_total` and `step_errors_total` uses six
 
 **Key behaviors:**
 - The conditional-decode probe's cache-miss answer (HTTP 204, or HTTP 412 from a router without a gate plugin) is handled internally and is **not** an error. It is tracked separately by [`conditional_decode_probes_total`](#conditional_decode_probes_total-counter).
-- A client disconnect is not counted in `request_error_total` or `step_errors_total`. A step error that does not derive from the disconnect, such as an upstream status received before the client left, keeps its own `error_code`.
+- A client disconnect after the request body has been read is not counted in `request_error_total` or `step_errors_total`. A step error that does not derive from the disconnect, such as an upstream status received before the client left, keeps its own `error_code`.
 - An error response that a pipeline step writes to the client itself counts in `request_error_total` and `step_errors_total`. The `async-broker` step does this for its validation 400s (`bad_request`), a failed enqueue (503, `upstream_transport`), the hold deadline (504, `upstream_5xx`), and every error status it relays from a stored result (`upstream_4xx` / `upstream_5xx` by band, including the 499 it writes for a cancelled result).
 - `upstream_4xx`, `upstream_5xx` and `upstream_transport` are recorded for every step that calls out, including `decode` and `conditional-decode`: their reverse proxy captures the upstream status in `ModifyResponse` and transport failures in `ErrorHandler`, and both steps translate a 4xx/5xx or transport error into an `UpstreamStreamedError` before any bytes are forwarded. A transport failure carries no status code, so it classifies as `upstream_transport` instead of by status band. What stays uncountable is a failure that surfaces after streaming has begun, since the 200 and a partial body are already on the wire.
 
@@ -91,7 +91,8 @@ says so in its own row.
 Label set `{model_name}` (the request's model).
 
 Recorded by the request handler. Requests that exit early because they are malformed (body-read
-error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
+error, unsupported content encoding (415), invalid gzip, 413, invalid JSON) count as `bad_request`
+with `model_name=unknown`.
 
 | Name | Type | Notes |
 |---|---|---|
@@ -99,7 +100,7 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 | `request_error_total` | Counter | Failed requests; adds label `error_code`. |
 | `request_duration_seconds` | Histogram | End-to-end request latency; `GeneralLatencyBuckets` (5 ms to 1 h). |
 | `request_ttft_seconds` | Histogram | Time to first token of a streamed request; `GeneralLatencyBuckets` (5 ms to 1 h). |
-| `request_size_bytes` | Histogram | Request body size; `RequestSizeBuckets` (64 B to 1 GiB, powers of two). |
+| `request_size_bytes` | Histogram | Request body size; `RequestSizeBuckets` (64 B to 1 GiB, powers of two). For gzip requests: the decoded size on success (after any field stripping), the wire bytes read on a read or decode failure, and the size limit plus one byte on a 413. |
 | `request_input_tokens` | Histogram | Prompt token count, recorded after the render step; `TokenCountBuckets` (1 to ~1 M). |
 | `request_running` | Gauge | Requests in flight. |
 | `body_fields_sanitized_total` | Counter | External text requests where the coordinator stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. Uses labels `component`, `route`, and `action`. |

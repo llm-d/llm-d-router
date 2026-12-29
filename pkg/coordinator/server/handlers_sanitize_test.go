@@ -91,6 +91,7 @@ func TestHandleInference_SanitizesExternalTextRoutes(t *testing.T) {
 			}
 			require.Equal(t, "m", step.captured.Body["model"])
 			require.Equal(t, "m", origMap["model"])
+			require.EqualValues(t, len(step.captured.OriginalBody), histogramSum(t, reg, "llm_d_coordinator_request_size_bytes", map[string]string{"model_name": "m"}))
 
 			for _, line := range lines {
 				require.NotContains(t, line, "secret-fp-1", "client field values must not reach logs")

@@ -71,12 +71,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 			coordmetrics.IncRequestErrorTotal(model, code)
 		}
 	}
-	// body is declared before the defer so RecordRequestSize can observe its
-	// final length even when an early validation branch returns. Read
-	// failures land here with the partial length; 413/invalid-JSON/null
-	// branches land here with the full length. Success lands here with the
-	// parsed model.
-	var body []byte
+	// Plain bodies record the bytes read, including partial reads. Gzip bodies
+	// record decoded bytes after successful decoding, the cap plus one for a
+	// size rejection, or the wire bytes read for other read or decode failures.
+	// Stripping client fields replaces either with the sanitized length.
+	var bodySize int
 	var parseDuration time.Duration
 	var stream bool
 	var reqCtx *pipeline.RequestContext
@@ -102,7 +101,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		if firstByteAt := cw.FirstByteAt(); stream && !firstByteAt.IsZero() {
 			coordmetrics.RecordRequestTTFT(model, firstByteAt.Sub(receivedAt))
 		}
-		coordmetrics.RecordRequestSize(model, len(body))
+		coordmetrics.RecordRequestSize(model, bodySize)
 		stepDuration := time.Duration(0)
 		if reqCtx != nil {
 			stepDuration = reqCtx.StepDuration
@@ -153,15 +152,34 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 
 	var err error
 	maxBytes := s.maxRequestBodySize * config.BytesPerMB
-	body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
-	if err != nil {
-		recordRequestError(coordmetrics.ErrorCodeBadRequest)
-		reject(http.StatusBadRequest, reqcommon.ReadRequestBodyErrorMessage)
-		return
+	var gzipBody bool
+	if public && r.URL.Path == reqcommon.PathChatCompletions {
+		gzipBody, err = reqcommon.IsGzipContentEncoding(r.Header.Values(reqcommon.HeaderContentEncoding))
+		if err != nil {
+			recordRequestError(coordmetrics.ErrorCodeBadRequest)
+			reject(http.StatusUnsupportedMediaType, err.Error())
+			return
+		}
 	}
-	if int64(len(body)) > maxBytes {
+	var body []byte
+	if gzipBody {
+		body, bodySize, err = reqcommon.ReadGzipBody(r.Context(), r.Body, r.ContentLength, maxBytes)
+	} else {
+		body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
+		bodySize = len(body)
+	}
+	if errors.Is(err, reqcommon.ErrGzipBodyTooLarge) || (err == nil && int64(len(body)) > maxBytes) {
 		recordRequestError(coordmetrics.ErrorCodeBadRequest)
 		reject(http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	if err != nil {
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
+		message := reqcommon.ReadRequestBodyErrorMessage
+		if gzipBody && !errors.Is(err, reqcommon.ErrGzipBodyRead) {
+			message = "invalid gzip body"
+		}
+		reject(http.StatusBadRequest, message)
 		return
 	}
 
@@ -211,6 +229,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 			return
 		}
 		body = sanitizedBody
+		bodySize = len(body)
 	}
 	parseDuration = time.Since(parseStart)
 	parseDone = true
@@ -247,6 +266,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		headers = s.callbackHeaders(client, r.Header)
 	} else {
 		headers = r.Header.Clone()
+	}
+	if gzipBody {
+		headers.Del(reqcommon.HeaderContentEncoding)
+		headers.Del("Content-Length")
 	}
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
