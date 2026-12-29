@@ -302,7 +302,12 @@ func (b *eppResponseBody) Close() error {
 		b.finishAt(b.eofAt)
 	}
 	err := b.upstream.Close()
-	b.c.end()
+	if b.err == nil || b.err == io.EOF {
+		// The pod did not fail, so a call that is still open was given up by its caller.
+		b.c.abandon()
+	} else {
+		b.c.end()
+	}
 	return err
 }
 
@@ -327,6 +332,7 @@ func (b *eppResponseBody) drain() {
 			return
 		}
 		if err != nil {
+			b.err = err
 			return
 		}
 	}

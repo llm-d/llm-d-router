@@ -31,12 +31,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // writeChunks writes each chunk and flushes it, so the caller reads the
@@ -397,7 +400,78 @@ func TestResponseBody_CloseBeforePayloadEndsIsIncomplete(t *testing.T) {
 
 	ends, cause := d.ended()
 	assert.Equal(t, 1, ends)
-	assert.Equal(t, fwkrh.TerminationCauseError, cause, "an unread event is not a complete response")
+	assert.Equal(t, fwkrh.TerminationCauseClientDisconnect, cause, "an unread event is not a complete response, and the pod did not fail")
+}
+
+// TestResponseBody_UnfinishedStreamOutcome closes a stream that did not end. A caller that leaves a healthy pod,
+// as force_stream does with a reply it cannot buffer, is cancelled. A pod that breaks off is a failure, also when
+// it does so while Close drains the body.
+func TestResponseBody_UnfinishedStreamOutcome(t *testing.T) {
+	metrics.Register()
+	const event = "data: {\"choices\":[]}\n\n"
+	broken := iotest.ErrReader(io.ErrUnexpectedEOF)
+	for _, tc := range []struct {
+		name        string
+		rest        io.Reader // what the pod sends after the first event
+		readAll     bool
+		wantCause   fwkrh.TerminationCause
+		wantOutcome string
+	}{
+		{name: "caller_leaves", rest: strings.NewReader(event), wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeCancelled},
+		{name: "pod_breaks_off", rest: broken, readAll: true, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
+		{name: "pod_breaks_off_during_close", rest: broken, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := "unfinished-" + tc.name
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, incoming: model, target: model}
+			pod := podFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(io.MultiReader(strings.NewReader(event), tc.rest)),
+				}, nil
+			})
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod})
+
+			resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
+			require.NoError(t, err)
+			_, err = io.ReadFull(resp.Body, make([]byte, len(event)))
+			require.NoError(t, err)
+			if tc.readAll {
+				_, err = io.ReadAll(resp.Body)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			}
+			require.NoError(t, resp.Body.Close())
+
+			ends, cause := d.ended()
+			assert.Equal(t, 1, ends)
+			assert.Equal(t, tc.wantCause, cause)
+			assert.Equal(t, []string{tc.wantOutcome}, outcomesOf(t, model))
+		})
+	}
+}
+
+// outcomesOf returns the outcome labels that llm_d_epp_request_outcome_total has for model.
+func outcomesOf(t *testing.T, model string) []string {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var outcomes []string
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_request_outcome_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["model_name"] == model {
+				outcomes = append(outcomes, labels["outcome"])
+			}
+		}
+	}
+	return outcomes
 }
 
 // TestResponseBody_GzipFromPodIsDecoded sends a caller Accept-Encoding to a pod
