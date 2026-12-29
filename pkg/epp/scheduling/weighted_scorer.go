@@ -17,8 +17,21 @@ limitations under the License.
 package scheduling
 
 import (
+	"context"
+
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/internal/scoreindex"
 )
+
+// indexedScorer can write one score per input endpoint in order. ScoreInto
+// must overwrite every slot, retain no slices and agree with Score.
+type indexedScorer interface {
+	ScoreInto(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint, scoreindex.Scores)
+	// IsIndexedScorer reports whether scorer is the receiver. A type that
+	// embeds the receiver to override Score inherits both methods but is a
+	// different scorer.
+	IsIndexedScorer(scorer fwksched.Scorer) bool
+}
 
 // NewWeightedScorer initializes a new WeightedScorer and returns its pointer.
 func NewWeightedScorer(scorer fwksched.Scorer, weight float64) *WeightedScorer {
@@ -32,6 +45,12 @@ func NewWeightedScorer(scorer fwksched.Scorer, weight float64) *WeightedScorer {
 type WeightedScorer struct {
 	fwksched.Scorer
 	weight float64
+}
+
+// Checked on each use because the exported Scorer can be replaced.
+func (s *WeightedScorer) usesIndex() bool {
+	indexed, ok := s.Scorer.(indexedScorer)
+	return ok && indexed.IsIndexedScorer(s.Scorer)
 }
 
 // Weight returns the weight of the scorer.
