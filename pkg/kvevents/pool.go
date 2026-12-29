@@ -1332,11 +1332,21 @@ func (p *Pool) mappedRequestKeys(
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
 		return nil, nil
 	}
+	// An engine block at least as large as the canonical block maps only to
+	// canonical blocks it completes, so each of its request keys is credited
+	// whole. Dividing its size by the key count would fall short when the sizes
+	// do not divide: 528 tokens over nine 64-token blocks is 58 each.
+	credit := func(keys int) int {
+		if size >= canonicalBlockSize {
+			return canonicalBlockSize
+		}
+		return size / keys
+	}
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
 	for i, rks := range groups {
 		for _, rk := range rks {
 			before := held[rk]
-			held[rk] = before + size/len(rks)
+			held[rk] = before + credit(len(rks))
 			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
 				storedKeys = append(storedKeys, engineKeys[i])
 				requestKeys = append(requestKeys, rk)

@@ -4633,4 +4633,48 @@ func TestProcessEventBatch_MisalignedEngineBlocks(t *testing.T) {
 		require.Len(t, chain, 41)
 		assert.Equal(t, 41, holds(t, ctx, idx, chain, "pod-a"))
 	})
+
+	// The fourth block completes nine canonical blocks, 528/9 = 58 tokens each
+	// by count. A CPU store of the four blocks must still reuse every request key
+	// the GPU store mapped: recomputing from its tokens would drop the image the
+	// GPU store carried and index other keys.
+	t.Run("a tier store reuses the mapped request keys", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, _ := newTestPool(t, 64)
+		groupIdx := 0
+		hashes := []uint64{1, 2, 3, 4}
+		store := func(tier string, extraKeys [][]any) {
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes:     hashes,
+				Tokens:          tokens[:engineBlock*blocks],
+				BlockSize:       engineBlock,
+				ExtraKeys:       extraKeys,
+				DeviceTier:      tier,
+				GroupIdx:        &groupIdx,
+				KVCacheSpecKind: KVCacheSpecKindFullAttention,
+			}}}, "pod-a", "test-model")
+		}
+		store("GPU", [][]any{{"img-1"}, nil, nil, nil})
+
+		engineKeys := make([]kvblock.BlockHash, len(hashes))
+		for i, hash := range hashes {
+			engineKeys[i] = ModelEngineKey("test-model", hash)
+		}
+		groups, err := idx.GetRequestKeys(ctx, engineKeys)
+		require.NoError(t, err)
+		var mapped []kvblock.BlockHash
+		for _, rks := range groups {
+			mapped = append(mapped, rks...)
+		}
+		require.Len(t, mapped, engineBlock*blocks/64)
+
+		store("CPU", nil)
+		result, err := idx.Lookup(ctx, mapped, nil)
+		require.NoError(t, err)
+		for i, key := range mapped {
+			assert.True(t, slices.ContainsFunc(result[key], func(e kvblock.PodEntry) bool {
+				return e.PodIdentifier == "pod-a" && e.DeviceTier == "cpu"
+			}), "request key %d has no cpu entry", i)
+		}
+	})
 }
