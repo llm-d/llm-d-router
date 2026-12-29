@@ -44,7 +44,8 @@ where it actually sits.
 ```
 below the least-loaded bucket:  pred = floor + cur * (first.P50 - floor) / first.MeanLoad
 between two buckets:            pred = low.P50 + (cur - low.MeanLoad) * (high.P50 - low.P50) / span
-above the most-loaded bucket:   the last observed slope is extended
+above the most-loaded bucket:   pred = max(floor + cur * (last.P50 - floor) / last.MeanLoad,
+                                          extension of the last segment)
 ```
 
 **Why the curve is joined at the floor below the first bucket.** Chaining the first segment's slope
@@ -56,8 +57,11 @@ win every decision it appeared in.
 **Why a narrow segment is not interpolated across.** Two buckets separated by less than
 `minInflightGap` slope on noise, so the nearer bucket's P50 stands in for the slope.
 
-**Why a single bucket is not extrapolated.** One point has no slope, so its P50 stands alone; the
-endpoint is trusted on that value rather than predicted from a fabricated trend.
+**Why the curve keeps rising above the last bucket.** Extending the last segment alone leaves the
+prediction flat when that segment has no slope - one bucket, buckets pooled by the isotonic fit, or
+two closer than `minInflightGap`. A pod measured only at low load would then keep that low
+prediction at any load and take a whole burst. The curve therefore rises at least as fast as the
+chord from the floor through the last point; a single bucket follows that chord too.
 
 ## Endpoint states
 
