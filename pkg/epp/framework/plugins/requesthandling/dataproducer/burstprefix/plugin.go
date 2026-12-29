@@ -175,6 +175,8 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		// Once sealed, assign owns the entries outside the lock.
 		if !b.closed {
 			e.canceled = true
+			e.hashes = nil
+			e.candidates = nil
 			b.live--
 		}
 		p.mu.Unlock()

@@ -32,12 +32,12 @@ import (
 
 func TestProduceSurvivorAffinityAtSeal(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		cancelBeforeDetach bool
-		wantBlocks         int
+		name       string
+		wantBlocks []int
 	}{
-		{"before_detach", true, 0},
-		{"after_detach", false, 2},
+		{"before_detach", []int{0}},
+		{"after_detach", []int{2}},
+		{"racing_seal", []int{0, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -51,10 +51,11 @@ func TestProduceSurvivorAffinityAtSeal(t *testing.T) {
 				survivor := []fwksched.Endpoint{testEndpoint("pod1")}
 				survivorDone := make(chan error, 1)
 				peerDone := make(chan error, 1)
-				go func() { survivorDone <- p.Produce(t.Context(), tokenizedRequest(tokens), survivor) }()
 				go func() {
 					peerDone <- p.Produce(ctx, tokenizedRequest(tokens), []fwksched.Endpoint{testEndpoint("pod1")})
 				}()
+				synctest.Wait()
+				go func() { survivorDone <- p.Produce(t.Context(), tokenizedRequest(tokens), survivor) }()
 				synctest.Wait()
 
 				p.mu.Lock()
@@ -63,20 +64,25 @@ func TestProduceSurvivorAffinityAtSeal(t *testing.T) {
 				p.mu.Unlock()
 				require.Equal(t, 2, enrolled)
 
-				if tc.cancelBeforeDetach {
+				switch tc.name {
+				case "before_detach":
 					cancel()
 					require.ErrorIs(t, <-peerDone, context.Canceled)
-				}
-				require.True(t, p.detach(batch))
-				if !tc.cancelBeforeDetach {
+					p.seal(batch)
+				case "after_detach":
+					require.True(t, p.detach(batch))
 					cancel()
 					require.ErrorIs(t, <-peerDone, context.Canceled)
+					p.finish(batch)
+				case "racing_seal":
+					cancel()
+					go p.seal(batch)
+					require.ErrorIs(t, <-peerDone, context.Canceled)
 				}
-				p.finish(batch)
 				require.NoError(t, <-survivorDone)
 				value, ok := survivor[0].Get(p.dk)
 				require.True(t, ok)
-				require.Equal(t, tc.wantBlocks, value.(*attrprefix.PrefixCacheMatchInfo).MatchBlocks())
+				require.Contains(t, tc.wantBlocks, value.(*attrprefix.PrefixCacheMatchInfo).MatchBlocks())
 			})
 		})
 	}
@@ -203,5 +209,36 @@ func TestProduceCompactsCanceledRequestsOnAdmission(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, 1, value.(*attrprefix.PrefixCacheMatchInfo).MatchBlocks())
 		}
+	})
+}
+
+func TestProduceReleasesCanceledPayloadBeforeSeal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, err := newDataProducer(t.Context(), "burst", defaultConfig)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		pod := testEndpoint("pod1")
+		go func() {
+			done <- p.Produce(ctx, tokenizedRequest(make([]uint32, defaultConfig.BlockSizeTokens)), []fwksched.Endpoint{pod})
+		}()
+		synctest.Wait()
+		b := p.batch
+		require.Len(t, b.entries, 1)
+		require.NotEmpty(t, b.entries[0].hashes)
+		require.NotEmpty(t, b.entries[0].candidates)
+
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Zero(t, b.live)
+		require.Nil(t, b.entries[0].hashes)
+		require.Nil(t, b.entries[0].candidates)
+
+		p.seal(b)
+		require.Empty(t, b.entries)
+		require.Nil(t, b.entries[:1][0])
+		_, ok := pod.Get(p.dk)
+		require.False(t, ok)
 	})
 }
