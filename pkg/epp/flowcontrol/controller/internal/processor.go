@@ -158,6 +158,10 @@ type Processor struct {
 	globalRequestsRecorded bool
 	globalBytesRecorded    bool
 
+	// capacityGaugePriorities are the priority bands whose per-band capacity utilization gauges the
+	// last recording cycle listed. Only accessed from the Run goroutine.
+	capacityGaugePriorities []int
+
 	// wg is used to wait for background tasks (cleanup sweep) to complete on shutdown.
 	wg             sync.WaitGroup
 	isShuttingDown atomic.Bool
@@ -577,10 +581,13 @@ func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
 // is defined by #2102.
 //
 // Band capacities always resolve to a value (the registry supplies a fallback for unset limits), so every configured
-// band reports. Global capacity is optional, so its series is omitted when unset rather than reported as a misleading 0.
+// band reports. A band the registry removed loses its series on the next cycle. The registry does not delete them on
+// removal because a cycle that had already listed the band would write the series back.
+// Global capacity is optional, so its series is omitted when unset rather than reported as a misleading 0.
 func (p *Processor) recordCapacityUtilization() {
 	var global contracts.CapacityDimension
-	for _, priority := range p.registry.AllOrderedPriorityLevels() {
+	priorities := p.registry.AllOrderedPriorityLevels()
+	for _, priority := range priorities {
 		snapshot, err := p.registry.CapacitySnapshot(priority)
 		if err != nil {
 			// The band was deleted between listing the priority levels and the read.
@@ -599,6 +606,15 @@ func (p *Processor) recordCapacityUtilization() {
 				float64(band.ByteSize)/float64(band.CapacityBytes))
 		}
 	}
+	// A band removed after the listing above keeps its series until the next cycle.
+	for _, priority := range p.capacityGaugePriorities {
+		if !slices.Contains(priorities, priority) {
+			priorityStr := strconv.Itoa(priority)
+			metrics.DeleteFlowControlCapacityUtilizationRequests(priorityStr, p.poolName)
+			metrics.DeleteFlowControlCapacityUtilizationBytes(priorityStr, p.poolName)
+		}
+	}
+	p.capacityGaugePriorities = priorities
 
 	// All-bands rollup, only when a global capacity applies. A limit that goes away must drop
 	// its series, or Prometheus keeps the previous sample indefinitely.

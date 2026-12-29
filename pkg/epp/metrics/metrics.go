@@ -1013,6 +1013,18 @@ func RecordFlowControlCapacityUtilizationBytes(priority, inferencePool string, r
 	llmdFlowControlCapacityUtilizationBytes.WithLabelValues(priority, inferencePool).Set(ratio)
 }
 
+// DeleteFlowControlCapacityUtilizationRequests removes the request-count capacity utilization gauge of a band
+// that no longer exists.
+func DeleteFlowControlCapacityUtilizationRequests(priority, inferencePool string) {
+	llmdFlowControlCapacityUtilizationRequests.DeleteLabelValues(priority, inferencePool)
+}
+
+// DeleteFlowControlCapacityUtilizationBytes removes the byte-size capacity utilization gauge of a band that no
+// longer exists.
+func DeleteFlowControlCapacityUtilizationBytes(priority, inferencePool string) {
+	llmdFlowControlCapacityUtilizationBytes.DeleteLabelValues(priority, inferencePool)
+}
+
 // RecordFlowControlGlobalCapacityUtilizationRequests sets the all-bands request-count capacity utilization ratio
 // (occupancy/global capacity, 0.0-1.0). Global capacity is optional, so callers only invoke this when one is
 // configured; otherwise no series is emitted rather than a misleading 0.

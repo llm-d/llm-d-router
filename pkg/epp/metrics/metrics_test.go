@@ -1783,3 +1783,30 @@ func TestFlowControlOldestQueuedRequestAge(t *testing.T) {
 	Reset()
 	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlOldestQueuedRequestAge))
 }
+
+// TestFlowControlCapacityUtilizationDelete: Delete removes only the target band of the target pool.
+func TestFlowControlCapacityUtilizationDelete(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+
+	RecordFlowControlCapacityUtilizationRequests("10", "pool-a", 0.5)
+	RecordFlowControlCapacityUtilizationRequests("10", "pool-b", 0.25)
+	RecordFlowControlCapacityUtilizationRequests("20", "pool-a", 0.75)
+	RecordFlowControlCapacityUtilizationBytes("10", "pool-a", 0.5)
+	RecordFlowControlCapacityUtilizationBytes("10", "pool-b", 0.25)
+	RecordFlowControlCapacityUtilizationBytes("20", "pool-a", 0.75)
+
+	DeleteFlowControlCapacityUtilizationRequests("10", "pool-a")
+	DeleteFlowControlCapacityUtilizationBytes("10", "pool-a")
+
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlCapacityUtilizationRequests))
+	require.Equal(t, 0.25, promtestutil.ToFloat64(llmdFlowControlCapacityUtilizationRequests.WithLabelValues("10", "pool-b")),
+		"another pool's series for the same priority is kept")
+	require.Equal(t, 0.75, promtestutil.ToFloat64(llmdFlowControlCapacityUtilizationRequests.WithLabelValues("20", "pool-a")),
+		"another band of the same pool is kept")
+	require.Equal(t, 2, promtestutil.CollectAndCount(llmdFlowControlCapacityUtilizationBytes))
+	require.Equal(t, 0.25, promtestutil.ToFloat64(llmdFlowControlCapacityUtilizationBytes.WithLabelValues("10", "pool-b")),
+		"another pool's series for the same priority is kept")
+	require.Equal(t, 0.75, promtestutil.ToFloat64(llmdFlowControlCapacityUtilizationBytes.WithLabelValues("20", "pool-a")),
+		"another band of the same pool is kept")
+}
