@@ -180,10 +180,13 @@ type eval struct {
 // calibration reports what the snapshot alone says is known about an endpoint,
 // independent of any prediction.
 //
-// One published bucket counts as a baseline: an endpoint whose load stays inside
-// one doubling bucket is trusted on that bucket's P50. An endpoint whose buckets
-// are all below BucketThreshold is trusted on the merged view when that view has
-// enough mass.
+// A published bucket curve counts as a baseline only when the fitted curve rises
+// above the floor at a loaded point. A curve whose buckets have mean load zero,
+// or whose fitted P50s sit at or below the floor, has a zero slope: it predicts
+// the floor at every load and carries no ranking information, so the endpoint
+// stays on the exploration path. An endpoint whose buckets are all below
+// BucketThreshold is trusted on the merged view when that view has enough mass
+// and its P50 is above the floor.
 //
 // The floor is the snapshot's long-term service floor, gated on the cumulative
 // observation count so an endpoint that has already calibrated does not read cold
@@ -192,16 +195,21 @@ func calibration(m *attrlatency.LoadBuckets) (floor float64, hasFloor, hasBaseli
 	if m == nil || m.Floor <= 0 || float64(m.TotalRequests) < m.CalibrationThreshold {
 		return 0, false, false
 	}
-	// A curve whose only buckets have mean load zero cannot say how latency rises
-	// with load; leave the endpoint on the exploration path until it has a loaded
-	// observation.
-	for _, bucket := range m.Buckets {
-		if bucket.MeanLoad > 0 {
+	var scratch [16]attrlatency.BucketPercentiles
+	var blocks [16]pavBlock
+	curve := isotonicCurve(m.Buckets, scratch[:0], blocks[:0])
+	if len(curve) > 0 {
+		last := curve[len(curve)-1]
+		// Relative tolerance: pooling in the fit can round a P50 that equals
+		// the floor up by an ulp.
+		if last.MeanLoad > 0 && last.P50 > m.Floor*(1+1e-12) {
 			return m.Floor, true, true
 		}
+		return m.Floor, true, false
 	}
-	// No published bucket: trust the merged view only when it has enough mass.
-	if len(m.Buckets) == 0 && m.Overall.Requests >= m.CalibrationThreshold {
+	// No published bucket: trust the merged view only when it has enough mass and
+	// predicts above the floor.
+	if m.Overall.Requests >= m.CalibrationThreshold && m.Overall.P50 > m.Floor {
 		return m.Floor, true, true
 	}
 	return m.Floor, true, false
@@ -335,8 +343,8 @@ func (s *Scorer) read(endpoint fwksched.Endpoint) (percentiles *attrlatency.Load
 //
 // The curve's points are the (MeanLoad, P50) pairs the buckets publish, so a
 // bucket whose observations arrived unevenly contributes the load it actually saw
-// rather than its nominal range. A single bucket has no slope, and an endpoint with
-// no published bucket is predicted from the merged view.
+// rather than its nominal range. An endpoint with no published bucket is predicted
+// from the merged view.
 func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred float64) {
 	// The curve must not predict a faster endpoint as load rises. A noisy bucket,
 	// often the least-loaded one while the endpoint warms up, is fitted by
@@ -430,6 +438,12 @@ func isotonicCurve(buckets []attrlatency.BucketPercentiles, out []attrlatency.Bu
 
 	index := 0
 	for _, block := range blocks {
+		if block.count == 1 {
+			// Leave the published P50 exact; summing and dividing by the same
+			// weight can round it by an ulp.
+			index++
+			continue
+		}
 		mean := block.sumWeighted / block.sumWeight
 		for range block.count {
 			out[index].P50 = mean

@@ -156,7 +156,23 @@ func TestPredict(t *testing.T) {
 		}), 8.7, 0.55, true, true},
 
 		// a prediction never falls below the endpoint's own floor
-		{"floor_above_the_curve_clamps_the_prediction", with(func(m *pct) { m.Floor = 0.90 }), 4, 0.90, true, true},
+		{"floor_above_the_first_bucket_clamps_the_prediction", with(func(m *pct) { m.Floor = 0.40 }), 4, 0.40, true, true},
+
+		// a curve at or below the floor has no slope and cannot rank the endpoint
+		{"floor_above_the_curve_is_not_trusted", with(func(m *pct) { m.Floor = 0.90 }), 4, 0.90, true, false},
+		{"loaded_bucket_at_the_floor_is_not_trusted", with(func(m *pct) {
+			m.Floor = 0.05027991
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.05027991)}
+		}), 5, 0.05027991, true, false},
+		{"pooled_curve_below_the_floor_is_not_trusted", with(func(m *pct) {
+			m.Floor = 0.08
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.09), bucket(4, 0.05)}
+		}), 5, 0.08, true, false},
+		{"merged_view_at_the_floor_is_not_trusted", with(func(m *pct) {
+			m.Floor = 0.05
+			m.Buckets = nil
+			m.Overall = attrlatency.Percentiles{Requests: 100, P10: 0.05, P50: 0.05}
+		}), 5, 0.05, true, false},
 	}
 
 	for _, tc := range tests {
@@ -431,38 +447,58 @@ func TestScoreSpreadsABurstAfterLowLoad(t *testing.T) {
 	}
 }
 
-// TestScoreKeepsIdleOnlyPodOnExploration guards the calibration rule for an
-// endpoint seen only at zero load: it has a published bucket and a floor, but no
-// observation of how latency rises with load, so it must stay on the exploration
-// path instead of winning every score on a flat P50.
-func TestScoreKeepsIdleOnlyPodOnExploration(t *testing.T) {
-	// A probe rate this small makes the coin effect effectively impossible, so
-	// the suppression branch is what runs: an untrusted endpoint scores 0 when a
-	// trusted one exists.
-	s := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
-	inflight := make([]int64, 4)
-	for range 64 { // no first token comes back during the burst
-		idle := with(func(m *pct) {
-			m.Floor = 0.05
-			m.Buckets = []attrlatency.BucketPercentiles{bucket(0, 0.050)}
-		})
-		loaded := with(func(m *pct) {
-			m.Floor = 0.08
-			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.100), bucket(4, 0.160)}
-		})
-		endpoints := make([]fwksched.Endpoint, len(inflight))
-		endpoints[0] = newEndpoint(idle, &inflight[0])
-		for i := 1; i < len(endpoints); i++ {
-			endpoints[i] = newEndpoint(loaded, &inflight[i])
-		}
-		scores := s.Score(context.Background(), nil, endpoints)
-		best := 0
-		for i, endpoint := range endpoints {
-			if scores[endpoint] > scores[endpoints[best]] {
-				best = i
-			}
-		}
-		inflight[best]++
+// TestScoreKeepsFlatCurvePodOnExploration guards the calibration rule for an
+// endpoint whose fitted curve does not rise above its floor: whether the buckets
+// saw only zero load, a loaded bucket whose P50 equals the floor, a pooled curve
+// below the floor, or a merged view at the floor, the prediction is the floor at
+// every load and carries no ranking information. The endpoint must stay on the
+// exploration path instead of winning every score on that flat line.
+func TestScoreKeepsFlatCurvePodOnExploration(t *testing.T) {
+	tests := []struct {
+		name    string
+		floor   float64
+		curve   []attrlatency.BucketPercentiles
+		overall attrlatency.Percentiles
+	}{
+		{"idle_only_bucket", 0.05, []attrlatency.BucketPercentiles{bucket(0, 0.050)}, attrlatency.Percentiles{}},
+		{"loaded_bucket_at_the_floor", 0.05027991, []attrlatency.BucketPercentiles{bucket(1, 0.05027991)}, attrlatency.Percentiles{}},
+		{"pooled_curve_below_the_floor", 0.08, []attrlatency.BucketPercentiles{bucket(1, 0.09), bucket(4, 0.05)}, attrlatency.Percentiles{}},
+		{"merged_view_at_the_floor", 0.05, nil, attrlatency.Percentiles{Requests: 100, P10: 0.05, P50: 0.05}},
 	}
-	assert.Zero(t, inflight[0], "an idle-only pod must not take requests while a trusted pod exists: %v", inflight)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A probe rate this small makes the coin effect effectively impossible,
+			// so the suppression branch is what runs: an untrusted endpoint scores 0
+			// when a trusted one exists.
+			s := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
+			inflight := make([]int64, 4)
+			for range 64 { // no first token comes back during the burst
+				flat := with(func(m *pct) {
+					m.Floor = tt.floor
+					m.Buckets = tt.curve
+					if tt.overall.Requests > 0 {
+						m.Overall = tt.overall
+					}
+				})
+				loaded := with(func(m *pct) {
+					m.Floor = 0.08
+					m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.100), bucket(4, 0.160)}
+				})
+				endpoints := make([]fwksched.Endpoint, len(inflight))
+				endpoints[0] = newEndpoint(flat, &inflight[0])
+				for i := 1; i < len(endpoints); i++ {
+					endpoints[i] = newEndpoint(loaded, &inflight[i])
+				}
+				scores := s.Score(context.Background(), nil, endpoints)
+				best := 0
+				for i, endpoint := range endpoints {
+					if scores[endpoint] > scores[endpoints[best]] {
+						best = i
+					}
+				}
+				inflight[best]++
+			}
+			assert.Zero(t, inflight[0], "a flat-curve pod must not take requests while a trusted pod exists: %v", inflight)
+		})
+	}
 }

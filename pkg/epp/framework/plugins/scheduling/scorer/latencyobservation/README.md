@@ -57,6 +57,12 @@ win every decision it appeared in.
 **Why a narrow segment is not interpolated across.** Two buckets separated by less than
 `minInflightGap` slope on noise, so the nearer bucket's P50 stands in for the slope.
 
+**Why a curve at or below the floor is not trusted.** A bucket whose P50 equals the floor, or
+whose only buckets have mean load zero, has a zero slope. The prediction is clamped at the floor,
+so the endpoint would predict the same value at every load and win a burst outright. Calibration
+keeps the endpoint on the exploration path until the fitted curve rises above the floor at a loaded
+point; the merged view must likewise have a P50 above the floor.
+
 **Why the curve keeps rising above the last bucket.** Extending the last segment alone leaves the
 prediction flat when that segment has no slope - one bucket, buckets pooled by the isotonic fit, or
 two closer than `minInflightGap`. A pod measured only at low load would then keep that low
@@ -70,12 +76,12 @@ parameter of its own:
 
 - **cold**: `Floor` is zero, or `TotalRequests` is below `CalibrationThreshold`. Never observed, or
   never observed enough. Seeded optimistically at the best prediction.
-- **seed**: has a floor but no loaded observation to rank on: no published bucket, or only buckets
-  whose mean load is zero, and no merged view with enough mass. Predicts at the floor.
-- **trusted**: has a floor and either a bucket whose mean load is above zero, or no bucket and a
-  merged view whose `Requests` reaches `CalibrationThreshold`. The curve applies, or the merged view's
-  P50 when there is no bucket. An endpoint seen only at zero load stays on the exploration path until
-  it has a loaded observation.
+- **seed**: has a floor but no curve that rises above it: no published bucket, a bucket curve whose
+  fitted P50 stays at or below the floor (idle-only, P50 equal to the floor, or pooled below it), or
+  no merged view with enough mass. Predicts at the floor.
+- **trusted**: has a floor and either a bucket curve whose fitted P50 rises above the floor at a
+  loaded point, or no bucket and a merged view whose `Requests` reaches `CalibrationThreshold` and
+  whose P50 exceeds the floor. The curve applies, or the merged view's P50 when there is no bucket.
 
 An endpoint whose live in-flight load cannot be read is demoted to untrusted: the curve would be
 evaluated at an unknown load, so exploration governs it instead.
