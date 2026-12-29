@@ -45,7 +45,7 @@ func TestNonStreamingUsageBoundary(t *testing.T) {
 			w, flush := NewResponseWriter(dst, Options{CachedTokens: &cached, CreatedCacheTokens: &created, OnUsage: func(block map[string]any) {
 				calls++
 				if n, ok := CachedTokens(block); !ok || n != 64 {
-					t.Errorf("observer cached tokens = %d, present = %t", n, ok)
+					t.Errorf("observer saw %d cached tokens (present %t), want 64", n, ok)
 				}
 			}}, false)
 			padding := bytes.Repeat([]byte("x"), tc.size-len(prefix)-len(split)-len(tail))

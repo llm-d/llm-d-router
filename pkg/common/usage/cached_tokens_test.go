@@ -397,6 +397,8 @@ func TestReadFromDiscardsPartialJSONOnError(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := io.MultiReader(strings.NewReader(`{"prompt_tokens":64}}`), iotest.ErrReader(io.ErrUnexpectedEOF))
+	// Preserve the writer's existing zero return on error, even when the
+	// source delivered bytes, since it commits none of that partial input.
 	if n, err := w.(io.ReaderFrom).ReadFrom(src); n != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("ReadFrom = %d, %v, want 0, unexpected EOF", n, err)
 	}
