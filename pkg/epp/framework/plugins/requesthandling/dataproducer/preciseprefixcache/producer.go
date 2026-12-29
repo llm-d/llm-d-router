@@ -686,6 +686,9 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 				return agg, fmt.Errorf("failed to match block keys: %w", err)
 			}
 		}
+		if p.eagleTrailingBlockDrop && !format.Bigram {
+			dropTrailingEngineBlock(promptMatches, endpoints, blockSizeTokens)
+		}
 		if mm := perPromptMMContent[i]; mm != nil {
 			agg.mmTracked = true
 			if agg.mmMatches == nil {
@@ -875,5 +878,27 @@ func trimPodMatch(m kvcache.PodMatch, keep int) kvcache.PodMatch {
 		MatchedBlocks:   keep,
 		ConfirmedBlocks: min(m.ConfirmedBlocks, keep),
 		BlocksByTier:    byTier,
+	}
+}
+
+// dropTrailingEngineBlock cuts each endpoint's match by the engine block that
+// vLLM up to 0.34 drops on a prefix hit with EAGLE or MTP. An endpoint left
+// with no keys leaves the matches.
+func dropTrailingEngineBlock(matches map[string]kvcache.PodMatch, endpoints []endpointWithPodID, blockSize int) {
+	for _, ep := range endpoints {
+		m, ok := matches[ep.podID]
+		if !ok {
+			continue
+		}
+		engineBlockSize := 0
+		if metrics := ep.endpoint.GetMetrics(); metrics != nil {
+			engineBlockSize = metrics.CacheBlockSize
+		}
+		keep := keysAfterTrailingBlockDrop(m.MatchedBlocks, blockSize, engineBlockSize)
+		if keep == 0 {
+			delete(matches, ep.podID)
+			continue
+		}
+		matches[ep.podID] = trimPodMatch(m, keep)
 	}
 }
