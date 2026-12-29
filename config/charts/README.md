@@ -328,11 +328,11 @@ to remove it:
     chart sized a StatefulSet for the key, and `all-active` renders a Deployment, so the upgrade
     replaces the EPP workload object rather than rolling its Pods.
 
-Naming a mode changes the EPP pod template where the chart previously emitted no flag. `all-active`
-renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a
-release moving to it from `autoscaling.enabled` alone rolls its EPP Pods once on the upgrade. A
-release that set `crossReplica.enabled: true` already carried the flag and renders the same Pods.
-No other part of the pod template changes for the rows above.
+Moving from `autoscaling.enabled` alone to `all-active` adds `--ha-enable-leader-election=false`
+to the EPP pod template. Leader election stays off, but the added flag triggers a rollout.
+A release moving to `all-active` from `crossReplica.enabled: true` already passes this flag,
+so naming the mode alone does not trigger a rollout. If the upgrade adds
+`flowControl.crossReplica` to the selected config, the config checksum changes and the EPP Pods roll.
 
 `helm upgrade --reuse-values` carries the stored values of the release forward, including an explicit
 `enabled: false` on `router.proxy.priorityRouting` and `provider.gke.preferredBackends`, and an
@@ -395,9 +395,12 @@ The chart appends the selected syncer plugin (and `k8s-peer-discovery` for `p2p`
 
 With cross-replica sync enabled, the chart configures [queued demand sharing per priority band](../../pkg/epp/flowcontrol/README.md#publishing-priority-band-demand) by default. It sets `flowControl.crossReplica` to the same syncer, `syncInterval`, and `publishTimeout` as `dataLayer.crossReplica`.
 
-The chart reads the selected config's `featureGates` first, then `router.epp.flags.feature-gates`. The last `flowControl` entry wins. To disable flow control and omit `flowControl.crossReplica` while keeping endpoint state sync, use `--set-string router.epp.flags.feature-gates=flowControl=false`. Preserve any other gates in the same comma-separated value.
+The chart reads the selected config's `featureGates` first, then `router.epp.flags.feature-gates`. The last `flowControl` entry wins. To disable flow control and omit `flowControl.crossReplica` while keeping endpoint state sync, use `--set-string router.epp.flags.feature-gates=flowControl=false`.
 
-Validate the rendered config against any pinned EPP image before upgrading. Images that do not recognize `flowControl.crossReplica` can fail at startup before evaluating the gate. Images that recognize the field but default flow control to off require `flowControl=true` to share demand. See [Rolling back the EPP image and configuration](#rolling-back-the-epp-image-and-configuration).
+With `--set-string`, Helm treats unescaped commas as separators between values. Pass multiple gates as one JSON string, for example
+`--set-json 'router.epp.flags.feature-gates="haPopulateNonLeaderDatastore=false,flowControl=false"'`.
+
+Validate the rendered config against any pinned EPP image before upgrading. If the selected config contains `flowControl.crossReplica`, images that do not recognize the field fail at startup before evaluating the gate. Images that recognize the field but default flow control to off require `flowControl=true` to share demand. See [Rolling back the EPP image and configuration](#rolling-back-the-epp-image-and-configuration).
 
 In standalone Envoy `mode: service`, active-active configuration creates a `<release>-epp-discovery` headless Service so Envoy resolves Ready EPP pod addresses via `STRICT_DNS` and balances requests across them, including replicas added by scale-up. The chart enables EPP's gRPC health service for Envoy's active health checks; `router.epp.flags.health-checking` cannot be `false` in this mode. Upgrading an existing standalone Envoy service release with multiple active replicas or autoscaling fails if `health-checking: false` is set; remove that flag or set it to `true` before upgrading. The EPP `ClusterIP` Service is retained so enabling discovery upgrades an existing release without changing its immutable Service address. Agentgateway uses the EPP `ClusterIP` Service.
 
