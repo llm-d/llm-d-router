@@ -63,6 +63,15 @@ var (
 		[]string{"plugin_name"},
 	)
 
+	rejections = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "retry_avoidance_rejections_total",
+			Help:      metricsutil.HelpMsgWithStability("Requests the retry avoidance filter rejected because rejectAfterInternalErrors endpoints answered earlier attempts of their key with 500.", compbasemetrics.ALPHA),
+		},
+		[]string{"plugin_name"},
+	)
+
 	failOpens = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
@@ -80,7 +89,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 	if registerer == nil {
 		return nil
 	}
-	for _, collector := range []prometheus.Collector{failures, exclusions, exhaustions, failOpens} {
+	for _, collector := range []prometheus.Collector{failures, exclusions, exhaustions, rejections, failOpens} {
 		if err := registerer.Register(collector); err != nil {
 			var alreadyRegistered prometheus.AlreadyRegisteredError
 			if errors.As(err, &alreadyRegistered) && alreadyRegistered.ExistingCollector == collector {
@@ -97,5 +106,6 @@ func resetMetrics() {
 	failures.Reset()
 	exclusions.Reset()
 	exhaustions.Reset()
+	rejections.Reset()
 	failOpens.Reset()
 }

@@ -36,6 +36,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -123,16 +124,22 @@ type parameters struct {
 	// attempts of a key fail on one endpoint more, the filter stops excluding
 	// for the key until it expires. Defaults to 2.
 	MaxExcludedEndpoints *int `json:"maxExcludedEndpoints,omitempty"`
+
+	// RejectAfterInternalErrors rejects a request once this many distinct
+	// endpoints answered attempts of its key with 500. Setting it makes 500 a
+	// failure status. Defaults to 0, which never rejects.
+	RejectAfterInternalErrors int `json:"rejectAfterInternalErrors,omitempty"`
 }
 
 // config is the validated, defaulted form of parameters.
 type config struct {
-	sources              []keySource
-	failureCodes         map[int]struct{}
-	recordDisconnects    bool
-	ttl                  time.Duration
-	maxKeys              int
-	maxExcludedEndpoints int
+	sources                   []keySource
+	failureCodes              map[int]struct{}
+	recordDisconnects         bool
+	ttl                       time.Duration
+	maxKeys                   int
+	maxExcludedEndpoints      int
+	rejectAfterInternalErrors int
 }
 
 func (p *parameters) applyDefaults() {
@@ -170,6 +177,12 @@ func (p *parameters) toConfig() (config, error) {
 		}
 		codes[code] = struct{}{}
 	}
+	if p.RejectAfterInternalErrors < 0 {
+		errs = append(errs, fmt.Errorf("rejectAfterInternalErrors must not be negative, got %d", p.RejectAfterInternalErrors))
+	}
+	if p.RejectAfterInternalErrors > 0 {
+		codes[http.StatusInternalServerError] = struct{}{}
+	}
 	if len(codes) == 0 && !p.RecordDisconnects {
 		errs = append(errs, errors.New("failureCodes is empty and recordDisconnects is false, so the filter would record no failure"))
 	}
@@ -186,17 +199,19 @@ func (p *parameters) toConfig() (config, error) {
 		return config{}, errors.Join(errs...)
 	}
 	return config{
-		sources:              sources,
-		failureCodes:         codes,
-		recordDisconnects:    p.RecordDisconnects,
-		ttl:                  p.TTL.Duration,
-		maxKeys:              *p.MaxKeys,
-		maxExcludedEndpoints: *p.MaxExcludedEndpoints,
+		sources:                   sources,
+		failureCodes:              codes,
+		recordDisconnects:         p.RecordDisconnects,
+		ttl:                       p.TTL.Duration,
+		maxKeys:                   *p.MaxKeys,
+		maxExcludedEndpoints:      *p.MaxExcludedEndpoints,
+		rejectAfterInternalErrors: p.RejectAfterInternalErrors,
 	}, nil
 }
 
 // compile-time type assertions
 var _ fwksched.Filter = &RetryAvoidanceFilter{}
+var _ fwkrh.Admitter = &RetryAvoidanceFilter{}
 var _ fwkrh.ResponseBodyProcessor = &RetryAvoidanceFilter{}
 var _ fwkplugin.ConsumerPlugin = &RetryAvoidanceFilter{}
 
@@ -232,11 +247,17 @@ func NewRetryAvoidanceFilter(name string, params parameters) (*RetryAvoidanceFil
 	if err != nil {
 		return nil, fmt.Errorf("invalid parameters of the '%s' filter - %w", RetryAvoidanceFilterType, err)
 	}
-	return &RetryAvoidanceFilter{
+	f := &RetryAvoidanceFilter{
 		typedName: fwkplugin.TypedName{Type: RetryAvoidanceFilterType, Name: name},
 		cfg:       cfg,
 		failures:  newFailureStore(cfg.ttl, cfg.maxKeys, cfg.maxExcludedEndpoints),
-	}, nil
+	}
+	if cfg.rejectAfterInternalErrors > 0 {
+		// A store exhausts a key on one endpoint more than its limit, so with
+		// this limit the key is exhausted on rejectAfterInternalErrors endpoints.
+		f.internalErrors = newFailureStore(cfg.ttl, cfg.maxKeys, cfg.rejectAfterInternalErrors-1)
+	}
+	return f, nil
 }
 
 // RetryAvoidanceFilter removes, for a request, the endpoints on which earlier
@@ -247,6 +268,10 @@ type RetryAvoidanceFilter struct {
 	typedName fwkplugin.TypedName
 	cfg       config
 	failures  *failureStore
+	// internalErrors records, per key, the endpoints that answered an attempt
+	// with 500. A key exhausted in it is rejected. Nil unless
+	// rejectAfterInternalErrors is set.
+	internalErrors *failureStore
 }
 
 // TypedName returns the typed name of the plugin.
@@ -264,6 +289,24 @@ func (f *RetryAvoidanceFilter) Consumes() fwkplugin.DataDependencies {
 		}
 	}
 	return sessionutil.SourcesConsumes(attributes)
+}
+
+// Admit rejects a request once rejectAfterInternalErrors endpoints answered
+// attempts of its key with 500.
+func (f *RetryAvoidanceFilter) Admit(ctx context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) error {
+	if f.internalErrors == nil || !f.internalErrors.hasEntries() {
+		return nil
+	}
+	if !f.internalErrors.exhausted(f.resolveKey(ctx, request)) {
+		return nil
+	}
+	rejections.WithLabelValues(f.typedName.Name).Inc()
+	return errcommon.Error{
+		Code: errcommon.BadRequest,
+		Msg: fmt.Sprintf("earlier attempts of this request were answered 500 by %d endpoints",
+			f.cfg.rejectAfterInternalErrors),
+		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonFailedAttempts)},
+	}
 }
 
 // Filter removes the candidates on which an earlier attempt of the request
@@ -326,7 +369,7 @@ func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksch
 	if response == nil || !response.EndOfStream || request == nil || request.SchedulingResult == nil {
 		return
 	}
-	reason, failed := f.classifyFailure(request, response)
+	reason, code, failed := f.classifyFailure(request, response)
 	if !failed {
 		return
 	}
@@ -336,6 +379,9 @@ func (f *RetryAvoidanceFilter) ResponseBody(ctx context.Context, request *fwksch
 	}
 	if ref, ok := failedEndpoint(request, response); ok {
 		f.recordFailure(ctx, key, ref, reason)
+		if code == http.StatusInternalServerError {
+			f.recordInternalError(ctx, key, ref)
+		}
 	}
 }
 
@@ -384,16 +430,18 @@ func prefillEndpoint(request *fwksched.InferenceRequest) (endpointRef, bool) {
 	return match, found == 1
 }
 
-func (f *RetryAvoidanceFilter) classifyFailure(request *fwksched.InferenceRequest, response *fwkrh.Response) (string, bool) {
+// classifyFailure reports whether the attempt failed, why, and the HTTP status
+// it ended with, which is 0 for a disconnect.
+func (f *RetryAvoidanceFilter) classifyFailure(request *fwksched.InferenceRequest, response *fwkrh.Response) (reason string, code int, failed bool) {
 	code, hasStatus := responseStatus(response.Headers)
 	if hasStatus && code != http.StatusOK {
-		return reasonStatus, f.failed(code) || stageTimeout(request, response, code)
+		return reasonStatus, code, f.failed(code) || stageTimeout(request, response, code)
 	}
 	if status := response.Headers[grpcframe.HeaderStatus]; status != "" && grpcResponse(response.Headers) {
 		code = grpcframe.HTTPStatus(status)
-		return reasonStatus, f.failed(code) || stageTimeout(request, response, code)
+		return reasonStatus, code, f.failed(code) || stageTimeout(request, response, code)
 	}
-	return reasonDisconnect, f.cfg.recordDisconnects &&
+	return reasonDisconnect, 0, f.cfg.recordDisconnects &&
 		response.TerminationCause == fwkrh.TerminationCauseClientDisconnect && response.FirstTokenTimestamp.IsZero()
 }
 
@@ -420,6 +468,14 @@ func (f *RetryAvoidanceFilter) recordFailure(ctx context.Context, key string, re
 			"plugin", f.typedName.Name, "maxExcludedEndpoints", f.cfg.maxExcludedEndpoints)
 	}
 	failures.WithLabelValues(f.typedName.Name, reason).Inc()
+}
+
+func (f *RetryAvoidanceFilter) recordInternalError(ctx context.Context, key string, ref endpointRef) {
+	if f.internalErrors == nil || !f.internalErrors.recordFailure(key, ref) {
+		return
+	}
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("Attempts of a request were answered 500 by rejectAfterInternalErrors endpoints, rejecting it until it expires",
+		"plugin", f.typedName.Name, "rejectAfterInternalErrors", f.cfg.rejectAfterInternalErrors)
 }
 
 // servedEndpoint uses the first pick unless the proxy reports a serving
@@ -535,6 +591,11 @@ func (f *RetryAvoidanceFilter) pruneLoop(ctx context.Context, handle fwkplugin.H
 			return
 		case <-ticker.C:
 			f.failures.pruneExpired()
+			// internalErrors keeps an endpoint that left the pool: it still
+			// counts as an endpoint that answered the request with 500.
+			if f.internalErrors != nil {
+				f.internalErrors.pruneExpired()
+			}
 			if ids := handle.PodList(); ids != nil {
 				f.failures.prune(ids)
 			}

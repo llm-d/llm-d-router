@@ -37,6 +37,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -420,6 +421,103 @@ func TestStopsExcludingAfterMaxExcludedEndpoints(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(exhaustions.WithLabelValues("retry")))
 }
 
+func TestRejectsRequestAfterInternalErrorsOnTwoEndpoints(t *testing.T) {
+	f := newTestFilter(t, parameters{RejectAfterInternalErrors: 2})
+	respondedOn(f, withKey("epp-1", "req-1"), podA, "500")
+	require.NoError(t, f.Admit(t.Context(), withKey("epp-2", "req-1"), nil))
+	assert.Equal(t, []string{"b", "c"}, filterFor(f, withKey("epp-2", "req-1"), podA, podB, podC))
+
+	respondedOn(f, withKey("epp-2", "req-1"), podB, "500")
+	var denial errcommon.Error
+	require.ErrorAs(t, f.Admit(t.Context(), withKey("epp-3", "req-1"), nil), &denial)
+	assert.Equal(t, errcommon.BadRequest, denial.Code)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonFailedAttempts), denial.Headers[errcommon.RequestDroppedReasonHeaderKey])
+	assert.Equal(t, 1.0, testutil.ToFloat64(rejections.WithLabelValues("retry")))
+	require.NoError(t, f.Admit(t.Context(), withKey("epp-4", "req-2"), nil), "another request is not affected")
+	require.NoError(t, f.Admit(t.Context(), &fwksched.InferenceRequest{RequestID: "epp-5"}, nil), "a request without a key is not affected")
+	require.NoError(t, f.Admit(t.Context(), nil, nil))
+}
+
+func TestAttemptsCountedTowardRejection(t *testing.T) {
+	grpcStatus := func(status string) map[string]string {
+		return map[string]string{reqcommon.PseudoHeaderStatus: "200", reqcommon.HeaderContentType: grpcframe.MediaType, grpcframe.HeaderStatus: status}
+	}
+	httpStatus := func(status string) map[string]string {
+		return map[string]string{reqcommon.PseudoHeaderStatus: status}
+	}
+	tests := []struct {
+		name     string
+		params   parameters
+		first    map[string]string
+		second   map[string]string
+		secondOn *fwkdl.EndpointMetadata
+		rejected bool
+	}{
+		{name: "internal_errors_on_two_endpoints", params: parameters{RejectAfterInternalErrors: 2},
+			first: httpStatus("500"), second: httpStatus("500"), secondOn: podB, rejected: true},
+		{name: "grpc_internal_on_two_endpoints", params: parameters{RejectAfterInternalErrors: 2},
+			first: grpcStatus("13"), second: grpcStatus("13"), secondOn: podB, rejected: true},
+		{name: "internal_errors_on_one_endpoint", params: parameters{RejectAfterInternalErrors: 2},
+			first: httpStatus("500"), second: httpStatus("500"), secondOn: podA},
+		{name: "internal_error_then_unreachable_endpoint", params: parameters{RejectAfterInternalErrors: 2},
+			first: httpStatus("500"), second: httpStatus("503"), secondOn: podB},
+		{name: "unreachable_endpoints", params: parameters{RejectAfterInternalErrors: 2},
+			first: httpStatus("503"), second: httpStatus("503"), secondOn: podB},
+		{name: "one_endpoint_below_limit_of_three", params: parameters{RejectAfterInternalErrors: 3},
+			first: httpStatus("500"), second: httpStatus("500"), secondOn: podB},
+		{name: "not_configured", params: parameters{FailureCodes: []int{500}},
+			first: httpStatus("500"), second: httpStatus("500"), secondOn: podB},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTestFilter(t, tt.params)
+			first := withKey("epp-1", "req-1")
+			first.SchedulingResult = picked(podA)
+			f.ResponseBody(t.Context(), first, &fwkrh.Response{EndOfStream: true, Headers: tt.first,
+				TerminationCause: fwkrh.TerminationCauseNatural}, podA)
+			second := withKey("epp-2", "req-1")
+			second.SchedulingResult = picked(tt.secondOn)
+			f.ResponseBody(t.Context(), second, &fwkrh.Response{EndOfStream: true, Headers: tt.second,
+				TerminationCause: fwkrh.TerminationCauseNatural}, tt.secondOn)
+
+			err := f.Admit(t.Context(), withKey("epp-3", "req-1"), nil)
+			assert.Equal(t, tt.rejected, err != nil)
+		})
+	}
+}
+
+func TestRejectsAfterOneInternalError(t *testing.T) {
+	f := newTestFilter(t, parameters{RejectAfterInternalErrors: 1})
+	respondedOn(f, withKey("epp-1", "req-1"), podA, "500")
+	require.Error(t, f.Admit(t.Context(), withKey("epp-2", "req-1"), nil))
+}
+
+func TestRejectionExpiresAfterTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resetMetrics()
+		t.Cleanup(resetMetrics)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		handle := fwkplugin.NewEppHandle(ctx, func() []k8stypes.NamespacedName { return []k8stypes.NamespacedName{podA.ID, podB.ID} },
+			fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
+		plugin, err := Factory("retry", fwkplugin.StrictDecoder([]byte(`{"sources":[{"header":"x-request-id"}],"rejectAfterInternalErrors":2}`)), handle)
+		require.NoError(t, err)
+		f := plugin.(*RetryAvoidanceFilter)
+		respondedOn(f, withKey("epp-1", "req-1"), podA, "500")
+		respondedOn(f, withKey("epp-2", "req-1"), podB, "500")
+
+		time.Sleep(defaultTTL - time.Second)
+		require.Error(t, f.Admit(t.Context(), withKey("epp-3", "req-1"), nil))
+		time.Sleep(2 * time.Second)
+		require.NoError(t, f.Admit(t.Context(), withKey("epp-4", "req-1"), nil))
+
+		time.Sleep(pruneInterval)
+		synctest.Wait()
+		assert.False(t, f.internalErrors.hasEntries(), "the prune loop frees the expired record")
+		cancel()
+	})
+}
+
 func TestRecreatedEndpointIsNotExcluded(t *testing.T) {
 	f := newTestFilter(t, parameters{})
 	respondedOn(f, withKey("epp-1", "req-1"), podA, "503")
@@ -584,6 +682,7 @@ func TestInvalidParameters(t *testing.T) {
 		{name: "producer_without_attribute", params: parameters{Sources: []keySource{{SessionIDSource: sessionutil.SessionIDSource{Header: "h", Producer: "p"}}}},
 			errMsg: "producer is only valid with attribute"},
 		{name: "status_above_5xx", params: parameters{FailureCodes: []int{600}}, errMsg: "got 600"},
+		{name: "negative_reject_after", params: parameters{RejectAfterInternalErrors: -1}, errMsg: "rejectAfterInternalErrors must not be negative"},
 		{name: "negative_ttl", params: parameters{TTL: ptr.To(metav1Duration(-time.Second))}, errMsg: "ttl must be positive"},
 	}
 	for _, tt := range tests {
@@ -772,6 +871,33 @@ func BenchmarkFilter(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				f.Filter(ctx, retry, endpoints)
+			}
+		})
+	}
+}
+
+// BenchmarkAdmit measures a request that is admitted: with
+// rejectAfterInternalErrors unset, and with it set and the store full of other
+// keys.
+func BenchmarkAdmit(b *testing.B) {
+	ctx := log.IntoContext(b.Context(), logr.Discard())
+	for _, tc := range []struct {
+		name   string
+		params parameters
+	}{
+		{name: "not_configured"},
+		{name: "other_keys_recorded", params: parameters{RejectAfterInternalErrors: 2}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			f := newTestFilter(b, tc.params)
+			for i := range defaultMaxKeys {
+				respondedOn(f, withKey("other", fmt.Sprintf("other-%d", i)), podA, "500")
+			}
+			request := withKey("attempt", "key")
+			require.NoError(b, f.Admit(ctx, request, nil))
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = f.Admit(ctx, request, nil)
 			}
 		})
 	}

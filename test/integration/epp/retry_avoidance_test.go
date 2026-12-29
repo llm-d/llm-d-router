@@ -19,15 +19,19 @@ package epp
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	fwkepp "github.com/llm-d/llm-d-router/test/framework/epp"
 	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
 )
 
@@ -146,6 +150,45 @@ func TestRetryAvoidance_RetryOfFailedAttemptGoesElsewhere(t *testing.T) {
 		cancel()
 		assert.NotEqual(t, first, retry, "request %d was retried on the endpoint that failed its first attempt", i)
 	}
+}
+
+// TestRetryAvoidance_RejectsRequestAfterInternalErrors answers two attempts of
+// a request with 500 on two endpoints and checks that the EPP rejects the
+// third attempt, while it still routes another request.
+func TestRetryAvoidance_RejectsRequestAfterInternalErrors(t *testing.T) {
+	config := strings.Replace(fmt.Sprintf(retryAvoidanceConfigBase, "header: x-request-id", false),
+		"recordDisconnects: false", "rejectAfterInternalErrors: 2", 1)
+	h, _, _ := setupHealthHarness(t, config)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	const key = "retry-rejected"
+	before := retryFailures(t, "status")
+	client, first := sendAttempt(ctx, t, h, key)
+	answer(t, client, "500")
+	require.Eventually(t, func() bool {
+		return retryFailures(t, "status") == before+1
+	}, 10*time.Second, time.Millisecond, "the first failed attempt was not recorded")
+	client, second := sendAttempt(ctx, t, h, key)
+	answer(t, client, "500")
+	require.Eventually(t, func() bool {
+		return retryFailures(t, "status") == before+2
+	}, 10*time.Second, time.Millisecond, "the second failed attempt was not recorded")
+	require.NotEqual(t, first, second)
+
+	client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(ctx)
+	require.NoError(t, err)
+	responses, err := fwkepp.StreamedRequest(t, client, newRoutedRequest(map[string]string{reqcommon.RequestIDHeaderKey: key}), 1)
+	require.NoError(t, err)
+	require.Len(t, responses, 1)
+	rejection := responses[0].GetImmediateResponse()
+	require.NotNil(t, rejection, "want an immediate response")
+	assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejection.GetStatus().GetCode())
+	reason, _ := immediateHeader(responses[0], errcommon.RequestDroppedReasonHeaderKey)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonFailedAttempts), reason)
+
+	client, _ = sendAttempt(ctx, t, h, "retry-other")
+	answer(t, client, "200")
 }
 
 func TestRetryAvoidance_FinalStatus(t *testing.T) {

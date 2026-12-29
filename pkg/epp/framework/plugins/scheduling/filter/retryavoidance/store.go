@@ -137,6 +137,16 @@ func (s *failureStore) excluded(key string) []endpointRef {
 	return rec.endpoints
 }
 
+// exhausted reports whether attempts of the key failed on more than
+// maxExcluded endpoints.
+func (s *failureStore) exhausted(key string) bool {
+	if !s.cache.Has(key) {
+		return false
+	}
+	item := s.cache.Get(key)
+	return item != nil && item.Value().exhausted
+}
+
 // prune drops the failed endpoints that are no longer in the pool, and the
 // records left with none. A record keeps its remaining TTL.
 func (s *failureStore) prune(active []fwkdl.ID) {
