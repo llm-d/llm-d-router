@@ -67,15 +67,22 @@ func makeDLEndpoint(name string, kvUsage float64) fwkdl.Endpoint {
 	return fwkdl.NewEndpoint(meta, metrics)
 }
 
-func makeRequest(id string, promptTokens int) *fwksched.InferenceRequest {
+func makeRequestWithPriority(id string, promptTokens int, priority int) *fwksched.InferenceRequest {
 	tokens := make([]uint32, promptTokens)
 	return &fwksched.InferenceRequest{
 		RequestID: id,
+		Objectives: fwksched.RequestObjectives{
+			Priority: priority,
+		},
 		Body: &fwkrequest.InferenceRequestBody{
 			TokenizedRequest: fwkrequest.NewTokenizedRequest([][]uint32{tokens}),
 			Stream:           true,
 		},
 	}
+}
+
+func makeRequest(id string, promptTokens int) *fwksched.InferenceRequest {
+	return makeRequestWithPriority(id, promptTokens, 0)
 }
 
 func newTestProducer(t *testing.T, cfg Config) (*Producer, *time.Time) {
@@ -413,6 +420,59 @@ func TestUncensoredResidencyDefaultOffAndRenewalUnbiased(t *testing.T) {
 		snap := p.Evaluate(*now)
 		require.InDelta(t, 100.0, snap.Roles["colocated"].UncensoredOutTokens, 1e-6)
 	})
+}
+
+func TestPrioritySlicing(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.InitialEta = 0.80
+	cfg.PeakPrefillThroughput = 10000.0
+	cfg.DefaultPromptTokens = 500.0
+	cfg.DefaultOutputTokens = 100.0
+	cfg.MaxNumSeqs = 20
+	cfg.TargetTPOTSeconds = 0.05
+	cfg.TPOTBaseSeconds = 0.01
+	cfg.TPOTStepSlope = 0.002
+	cfg.TPOTMemSlope = 0.0
+
+	p, now := newTestProducer(t, cfg)
+	ep := makeDLEndpoint("vllm-0", 0.1)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+
+	// 2 req/s critical + 8 req/s sheddable over 20s (including flow-control shed requests via RequestAbandoned).
+	for i := 0; i < 40; i++ {
+		require.NoError(t, p.Produce(t.Context(), makeRequestWithPriority(fmt.Sprintf("c-%d", i), 500, 10), nil))
+	}
+	for i := 0; i < 160; i++ {
+		p.RequestAbandoned(t.Context(), makeRequestWithPriority(fmt.Sprintf("s-%d", i), 500, -1))
+	}
+
+	snap := p.Evaluate(*now)
+	require.InDelta(t, 10.0, snap.Roles["colocated"].DemandRPS["all"], 0.01)
+	require.InDelta(t, 2.0, snap.Roles["colocated"].DemandRPS["critical"], 0.01)
+	require.InDelta(t, 8.0, snap.Roles["colocated"].DemandRPS["sheddable"], 0.01)
+	require.Greater(t, snap.Roles["colocated"].RequiredReplicas["all"], snap.Roles["colocated"].RequiredReplicas["critical"])
+	require.InDelta(t,
+		snap.Roles["colocated"].RequiredReplicas["all"],
+		snap.Roles["colocated"].RequiredReplicas["critical"]+snap.Roles["colocated"].RequiredReplicas["sheddable"],
+		1e-6,
+	)
+
+	// Custom threshold: priority 0 becomes sheddable and priority >= 10 stays critical;
+	// idle scopes report 0 required replicas.
+	customCfg := cfg
+	customCfg.CriticalPriorityThreshold = 10
+	pCustom, nowCustom := newTestProducer(t, customCfg)
+	require.NoError(t, pCustom.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	idle := pCustom.Evaluate(*nowCustom)
+	require.Zero(t, idle.Roles["colocated"].RequiredReplicas["critical"])
+	require.Zero(t, idle.Roles["colocated"].RequiredReplicas["sheddable"])
+	for i := 0; i < 20; i++ {
+		require.NoError(t, pCustom.Produce(t.Context(), makeRequestWithPriority(fmt.Sprintf("hi-%d", i), 500, 10), nil))
+		require.NoError(t, pCustom.Produce(t.Context(), makeRequestWithPriority(fmt.Sprintf("lo-%d", i), 500, 0), nil))
+	}
+	customSnap := pCustom.Evaluate(*nowCustom)
+	require.InDelta(t, 1.0, customSnap.Roles["colocated"].DemandRPS["critical"], 0.01)
+	require.InDelta(t, 1.0, customSnap.Roles["colocated"].DemandRPS["sheddable"], 0.01)
 }
 
 func TestFactoryMetricsRegistrationAndDAGScoping(t *testing.T) {

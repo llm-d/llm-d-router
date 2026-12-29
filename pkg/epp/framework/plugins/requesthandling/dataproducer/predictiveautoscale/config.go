@@ -72,31 +72,36 @@ type Config struct {
 
 	// UncensoredResidency enables opt-in active-stream right-censoring correction (default false).
 	UncensoredResidency bool `json:"uncensoredResidency,omitempty"`
+
+	// CriticalPriorityThreshold classifies requests with Objectives.Priority >=
+	// CriticalPriorityThreshold into scope="critical" (and lower priorities into scope="sheddable").
+	CriticalPriorityThreshold int `json:"criticalPriorityThreshold,omitempty"`
 }
 
 // DefaultConfig holds conservative production defaults.
 func DefaultConfig() Config {
 	return Config{
-		EvaluationInterval:    "5s",
-		DemandWindow:          "20s",
-		WorkloadWindow:        "120s",
-		TargetTTFTSeconds:     2.0,
-		TargetTPOTSeconds:     0.08,
-		InitialEta:            0.80,
-		PeakPrefillThroughput: 10000.0,
-		PrefillBaseSeconds:    0.015,
-		AttentionQuadCoeff:    0.0,
-		MaxNumSeqs:            64,
-		KVCacheTokenBudget:    65536.0,
-		KVReserveFraction:     0.10,
-		SystemPrefixTokens:    0.0,
-		TPOTBaseSeconds:       0.015,
-		TPOTStepSlope:         0.001,
-		TPOTMemSlope:          1e-6,
-		DefaultPromptTokens:   512.0,
-		DefaultOutputTokens:   128.0,
-		DefaultOutputCV2:      0.25,
-		UncensoredResidency:   false,
+		EvaluationInterval:        "5s",
+		DemandWindow:              "20s",
+		WorkloadWindow:            "120s",
+		TargetTTFTSeconds:         2.0,
+		TargetTPOTSeconds:         0.08,
+		InitialEta:                0.80,
+		PeakPrefillThroughput:     10000.0,
+		PrefillBaseSeconds:        0.015,
+		AttentionQuadCoeff:        0.0,
+		MaxNumSeqs:                64,
+		KVCacheTokenBudget:        65536.0,
+		KVReserveFraction:         0.10,
+		SystemPrefixTokens:        0.0,
+		TPOTBaseSeconds:           0.015,
+		TPOTStepSlope:             0.001,
+		TPOTMemSlope:              1e-6,
+		DefaultPromptTokens:       512.0,
+		DefaultOutputTokens:       128.0,
+		DefaultOutputCV2:          0.25,
+		UncensoredResidency:       false,
+		CriticalPriorityThreshold: 0,
 	}
 }
 
@@ -123,6 +128,7 @@ type resolvedConfig struct {
 	defaultOutputTokens         float64
 	defaultOutputCV2            float64
 	uncensoredResidency         bool
+	criticalPriorityThreshold   int
 }
 
 func (c Config) resolve(pluginName string) (resolvedConfig, error) {
@@ -145,6 +151,7 @@ func (c Config) resolve(pluginName string) (resolvedConfig, error) {
 		defaultPromptTokens:         c.DefaultPromptTokens,
 		defaultOutputTokens:         c.DefaultOutputTokens,
 		defaultOutputCV2:            c.DefaultOutputCV2,
+		criticalPriorityThreshold:   c.CriticalPriorityThreshold,
 	}
 	if out.poolName == "" {
 		out.poolName = pluginName

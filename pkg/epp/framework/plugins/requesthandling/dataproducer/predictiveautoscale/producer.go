@@ -228,7 +228,7 @@ func (p *Producer) recordArrivalOnceLocked(request *fwksched.InferenceRequest, n
 		}
 		p.seenArrivals[request.RequestID] = now
 	}
-	p.model.recordArrival(now)
+	p.model.recordArrival(now, p.isCritical(request))
 }
 
 // Produce records demand arrival, refreshes scraped endpoint metrics, and records
@@ -468,6 +468,13 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 	snap := p.lastSnapshot
 	p.mu.Unlock()
 	return json.Marshal(snap)
+}
+
+func (p *Producer) isCritical(request *fwksched.InferenceRequest) bool {
+	if request == nil {
+		return true
+	}
+	return request.Objectives.Priority >= p.cfg.criticalPriorityThreshold
 }
 
 func (p *Producer) updateEndpointMetricsLocked(ep *endpointSnapshot, m *fwkdl.Metrics) {
