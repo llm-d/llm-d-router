@@ -674,11 +674,43 @@ func TestProduce_CostModel_PullWaitPrefersIdleSourceOneBlockShort(t *testing.T) 
 	loadSource(t, off, 8, 0)
 	picks := pickCounts(t, off, 100)
 	assert.Positive(t, picks["10.0.0.2:7777"], "without pullWaitMicrosecondsPerToken pod-b stays a candidate: %v", picks)
+	assert.Positive(t, picks["10.0.0.3:7777"], "pod-c is within one block: %v", picks)
 
 	on := newPressureProducer(t, `{"trackInFlightPulls": true, "costModel": {`+costModel+`, "pullWaitMicrosecondsPerToken": 3.9}}`)
 	loadSource(t, on, 8, 0)
 	picks = pickCounts(t, on, 100)
 	assert.Equal(t, map[string]int{"10.0.0.3:7777": 100}, picks)
+}
+
+// releasingEndpoint runs release when its metrics are read, which is between
+// the read of the ranked pull tokens and the pick.
+type releasingEndpoint struct {
+	scheduling.Endpoint
+	release func()
+}
+
+func (e releasingEndpoint) GetMetrics() *fwkdl.Metrics {
+	e.release()
+	return e.Endpoint.GetMetrics()
+}
+
+// A pull that ends while a source is picked does not change the pull tokens
+// that the decision reports: they are the ones the source was picked with.
+func TestProduce_ReportsThePullTokensOfThePick(t *testing.T) {
+	p := newPressureProducer(t, `{"trackInFlightPulls": true, "pullPressureTokens": 512}`)
+	pulls := loadSource(t, p, 2, 0)
+	source := releasingEndpoint{Endpoint: endpoint(p.Producer, "pod-b", "10.0.0.2", 4), release: func() {
+		for _, req := range pulls {
+			p.ResponseBody(t.Context(), req, chunk(true, false), nil)
+		}
+	}}
+	req := &scheduling.InferenceRequest{RequestID: "req"}
+	require.NoError(t, p.Produce(t.Context(), req, []scheduling.Endpoint{source}))
+	requirePulls(t, "test", 0)
+
+	best, ok := scheduling.ReadRequestAttribute[*bestMatchPeer](req, p.attrKey())
+	require.True(t, ok)
+	assert.Equal(t, 2*pullTokens, best.pullTokens)
 }
 
 func TestPluginFactory_PullPressureValidation(t *testing.T) {

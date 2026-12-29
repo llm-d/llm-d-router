@@ -177,10 +177,10 @@ func (c *CostModelConfig) busy(waitingQueue int) bool {
 // token this source holds short of the best-cached one. The computing pod's
 // own terms are equal across sources and drop out. The shortfall is priced
 // without the fleet credit, which depends on the computing pod: the credit
-// scales every source's shortfall by the same factor, so the ranking is
-// unchanged when SourceWaitMs is 0, and with a non-zero SourceWaitMs the
-// ranking undervalues cache for a loaded computing pod. pullTokens are the
-// source's ranked pull tokens, priced at PullWaitMicrosecondsPerToken.
+// scales every source's shortfall by the same factor, but not the waits. So the
+// ranking is unchanged only when the waits of all sources are equal; otherwise
+// it undervalues cache for a loaded computing pod. pullTokens are the source's
+// ranked pull tokens, priced at PullWaitMicrosecondsPerToken.
 func (c *CostModelConfig) sourceCost(cached, maxCached, waitingQueue, pullTokens int) float64 {
 	cost := float64(maxCached-cached) * (c.PrefillMicrosecondsPerToken - c.TransferMicrosecondsPerToken) / 1000
 	if c.busy(waitingQueue) {
@@ -568,6 +568,10 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 			}
 			if p.pulls != nil {
 				best.endpoint, best.pullTokens = p.pulls.source(md.ID, md.Address)
+				if p.weighsPulls() {
+					// The value the source was picked with.
+					best.pullTokens = candidates[chosen].pullTokens
+				}
 			}
 		}
 	}
