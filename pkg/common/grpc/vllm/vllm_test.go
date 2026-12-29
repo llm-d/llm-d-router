@@ -21,6 +21,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -47,6 +49,53 @@ func TestFullMethodNames(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, cases); diff != "" {
 		t.Fatalf("method names mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestSubscribeKvEventsResponse(t *testing.T) {
+	t.Parallel()
+
+	desc, err := protoregistry.GlobalFiles.FindDescriptorByName("vllm.KvEvents.SubscribeKvEvents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	method := desc.(protoreflect.MethodDescriptor)
+	if method.IsStreamingClient() || !method.IsStreamingServer() ||
+		method.Input().FullName() != "vllm.SubscribeKvEventsRequest" ||
+		method.Output().FullName() != "vllm.SubscribeKvEventsResponse" {
+		t.Fatalf("want SubscribeKvEventsRequest -> stream SubscribeKvEventsResponse, got %v", method)
+	}
+
+	responseType, err := protoregistry.GlobalTypes.FindMessageByName(method.Output().FullName())
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := responseType.New()
+	// Field 1 wraps a batch with sequence number 42, rank zero, and one clear event.
+	wire := []byte{0x0a, 0x08, 0x08, 42, 0x18, 0, 0x22, 0x02, 0x1a, 0}
+	if err := proto.Unmarshal(wire, response.Interface()); err != nil {
+		t.Fatal(err)
+	}
+	batchField := response.Descriptor().Fields().ByName("batch")
+	if batchField == nil || !response.Has(batchField) || batchField.Message().FullName() != "vllm.KvEventBatch" {
+		t.Fatalf("want nested KvEventBatch, got %v", response.Interface())
+	}
+	batch := response.Get(batchField).Message()
+	fields := batch.Descriptor().Fields()
+	if seq := batch.Get(fields.ByName("sequence_number")).Uint(); seq != 42 {
+		t.Fatalf("batch sequence number = %d, want 42", seq)
+	}
+	rank := fields.ByName("data_parallel_rank")
+	if !batch.Has(rank) || batch.Get(rank).Uint() != 0 {
+		t.Fatalf("want explicit rank zero, got %v", batch.Interface())
+	}
+	events := batch.Get(fields.ByName("events")).List()
+	if events.Len() != 1 {
+		t.Fatalf("batch has %d events, want 1", events.Len())
+	}
+	event := events.Get(0).Message()
+	if !event.Has(event.Descriptor().Fields().ByName("all_blocks_cleared")) {
+		t.Fatalf("want clear event, got %v", event.Interface())
 	}
 }
 

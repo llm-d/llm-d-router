@@ -570,3 +570,29 @@ func TestSourceExtractCancelsGRPCRetryOnDelete(t *testing.T) {
 	ids, _ := s.subscribers.GetActiveSubscribers()
 	require.Empty(t, ids)
 }
+
+func TestSourceTransportConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		config  string
+		wantErr string
+	}{
+		{name: "serving_stream_needs_no_socket_port", config: `{"transport":"grpc","podDiscoveryConfig":{"socketPort":0}}`},
+		{name: "default_socket_requires_port", config: `{"podDiscoveryConfig":{"socketPort":0}}`, wantErr: "socketPort must be positive"},
+		{name: "unknown_transport", config: `{"transport":"other"}`, wantErr: "unsupported KV event transport"},
+		{name: "wrong_engine", config: `{"transport":"grpc","engineType":"sglang"}`, wantErr: "requires the vllm engine"},
+		{name: "snapshot_socket", config: `{"transport":"grpc","podDiscoveryConfig":{"snapshotSocketPort":1234}}`, wantErr: "snapshotSocketPort"},
+		{name: "rank_lookup_port", config: `{"transport":"grpc","podDiscoveryConfig":{"grpcBasePort":1234}}`, wantErr: "grpcBasePort"},
+		{name: "wire_recording", config: `{"transport":"grpc","eventRecordingPath":"unused"}`, wantErr: "eventRecordingPath"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handle := plugin.NewEppHandle(t.Context(), nil)
+			_, err := Factory("events", plugin.StrictDecoder(json.RawMessage(tc.config)), handle)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

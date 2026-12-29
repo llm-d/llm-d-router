@@ -27,6 +27,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
 var (
@@ -81,7 +82,8 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 }
 
 // ensureSubscriber idempotently installs a KV-events subscriber for the given
-// endpoint, dialing SocketPort + RankIndex to match standard inference-engine port offsetting
+// endpoint. The protobuf stream uses the serving port. The ZMQ path dials
+// SocketPort + RankIndex to match standard inference-engine port offsetting
 // (one ZMQ PUB socket per DP rank on the same pod IP), the endpoint's ZMQPort
 // when discovery sets one, or SocketPort + the global DP rank reported by the
 // engine's GetServerInfo server when GrpcBasePort is set. A ZMQPort endpoint
@@ -93,6 +95,9 @@ func (p *Producer) ensureSubscriber(ctx context.Context, meta *fwkdl.EndpointMet
 	}
 	endpointKey := meta.ID.String()
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
+	if p.kvEventsConfig.Transport == kvevents.TransportGRPC {
+		return srckvevents.EnsureServingStream(p.subscriberCtx, p.subscribersManager, meta)
+	}
 	if meta.ZMQPort == 0 && p.kvEventsConfig.PodDiscoveryConfig.GrpcBasePort > 0 {
 		srckvevents.ReconcileSubscriberGRPC(p.subscriberCtx, p.subscribersManager, meta, p.kvEventsConfig)
 		return nil
