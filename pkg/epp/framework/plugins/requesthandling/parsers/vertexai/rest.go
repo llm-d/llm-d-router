@@ -49,8 +49,21 @@ const (
 
 	openAIChatCompletionsPath = "/chat/completions"
 	openAICompletionsPath     = "/completions"
+	openAIEmbeddingsPath      = "/embeddings"
 	openAIResponsesPath       = "/responses"
 )
+
+// invokeOpenAIRoutes maps an invoke tail that names an OpenAI API to that API.
+var invokeOpenAIRoutes = map[string]string{
+	"chat/completions":    openAIChatCompletionsPath,
+	"v1/chat/completions": openAIChatCompletionsPath,
+	"completions":         openAICompletionsPath,
+	"v1/completions":      openAICompletionsPath,
+	"embeddings":          openAIEmbeddingsPath,
+	"v1/embeddings":       openAIEmbeddingsPath,
+	"responses":           openAIResponsesPath,
+	"v1/responses":        openAIResponsesPath,
+}
 
 // compile-time type validation
 var _ fwkrh.Parser = &VertexAIRESTParser{}
@@ -107,26 +120,22 @@ func (p *VertexAIRESTParser) Claims() fwkrh.Claims {
 
 // ParseRequest parses a Vertex AI REST request.
 //
-// An OpenAI-compatible payload is delegated to the OpenAI parser so scheduling sees
-// the prompt. The OpenAI route is fixed for chat completions and otherwise chosen
-// from the payload's shape. Any other payload -- a dedicated endpoint may front any
-// container, e.g. a TensorFlow model served {"instances": [...]} -- is forwarded
-// untouched rather than rejected.
+// When the request is identified as an OpenAI API call (see openAIRoute), it is
+// delegated to the OpenAI parser so scheduling sees the prompt, and a payload that
+// fails validation is rejected with the OpenAI parser's error, exactly as
+// openai-parser would reject it. Forwarding it instead would let malformed
+// requests through and bypass the Director's transfer-field drop, which applies
+// only to parsed payloads.
 //
-// An unparsed request still keeps response processing, as an opaque response. If
-// EPP stopped intercepting once the request was routed, the request would be
-// released from in-flight accounting at that moment: every endpoint would look
-// idle and scheduling would degrade to a random pick, sending requests to busy
-// replicas of single-request containers while others sit idle.
+// Any other request -- a dedicated endpoint may front any container, e.g. a
+// TensorFlow model served {"instances": [...]} -- is forwarded untouched as an
+// opaque response. EPP still keeps the request until its response ends: if it
+// stopped intercepting once the request was routed, the request would be released
+// from in-flight accounting at that moment, every endpoint would look idle, and
+// scheduling would degrade to a random pick, sending requests to busy replicas of
+// single-request containers while others sit idle.
 func (p *VertexAIRESTParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
-	targetPath := ""
-	if fwkrequest.MatchPathSuffix(fwkrequest.GetRequestPath(headers), chatCompletionsPathSuffix) &&
-		!isInvokePath(fwkrequest.GetRequestPath(headers)) {
-		targetPath = openAIChatCompletionsPath
-	}
-	if targetPath == "" {
-		targetPath = resolveOpenAIPath(body)
-	}
+	targetPath := openAIRoute(fwkrequest.GetRequestPath(headers), body)
 	if targetPath == "" {
 		return opaquePassthrough(body), nil
 	}
@@ -136,11 +145,28 @@ func (p *VertexAIRESTParser) ParseRequest(ctx context.Context, body []byte, head
 		headersCopy = make(map[string]string, 1)
 	}
 	headersCopy[parsers.MethodPathKey] = targetPath
-	parseResult, err := p.openAIParser.ParseRequest(ctx, body, headersCopy)
-	if err != nil || parseResult == nil || parseResult.Body == nil {
-		return opaquePassthrough(body), nil
+	return p.openAIParser.ParseRequest(ctx, body, headersCopy)
+}
+
+// openAIRoute returns the OpenAI API path a request is identified as, or "" when
+// it is not identified as an OpenAI call. In order:
+//
+//  1. An invoke path whose container-defined tail names an OpenAI API, e.g.
+//     .../invoke/v1/embeddings, is that API.
+//  2. The endpoint's OpenAI-compatible route, .../chat/completions, is chat
+//     completions.
+//  3. Otherwise the payload's shape decides, but only where it is unambiguous:
+//     "messages" is chat completions and "prompt" is completions. A bare "input"
+//     is shared by embeddings and Responses, so it is not identified.
+func openAIRoute(path string, body []byte) string {
+	if tail, ok := invokeTail(path); ok {
+		if route, ok := invokeOpenAIRoutes[strings.Trim(tail, "/")]; ok {
+			return route
+		}
+	} else if fwkrequest.MatchPathSuffix(path, chatCompletionsPathSuffix) {
+		return openAIChatCompletionsPath
 	}
-	return parseResult, nil
+	return openAIRouteFromShape(body)
 }
 
 // ParseResponse extracts usage from the model server's JSON or SSE response. It
@@ -163,18 +189,21 @@ func opaquePassthrough(body []byte) *fwkrh.ParseResult {
 	}
 }
 
-// isInvokePath reports whether path is a Vertex AI invoke path, whose tail is
-// container-defined and therefore says nothing about the payload.
-func isInvokePath(path string) bool {
+// invokeTail returns the container-defined part of a Vertex AI invoke path, the
+// part after "/invoke/", and whether path is an invoke path at all.
+func invokeTail(path string) (string, bool) {
 	segment := "/" + invokePathSegment + "/"
 	at := strings.Index(path, segment)
-	return at >= 0 && at+len(segment) < len(path)
+	if at < 0 || at+len(segment) == len(path) {
+		return "", false
+	}
+	return path[at+len(segment):], true
 }
 
-// resolveOpenAIPath picks the OpenAI path matching the shape of a payload, or ""
-// when it matches none: messages -> /chat/completions, prompt -> /completions,
-// input -> /responses.
-func resolveOpenAIPath(payload []byte) string {
+// openAIRouteFromShape identifies an OpenAI payload by an unambiguous top-level
+// field: "messages" -> /chat/completions, "prompt" -> /completions. It returns ""
+// for anything else, including a payload that is not a JSON object.
+func openAIRouteFromShape(payload []byte) string {
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &probe); err != nil {
 		return ""
@@ -184,8 +213,6 @@ func resolveOpenAIPath(payload []byte) string {
 		return openAIChatCompletionsPath
 	case probe["prompt"] != nil:
 		return openAICompletionsPath
-	case probe["input"] != nil:
-		return openAIResponsesPath
 	default:
 		return ""
 	}

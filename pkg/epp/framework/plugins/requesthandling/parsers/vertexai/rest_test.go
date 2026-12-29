@@ -43,6 +43,8 @@ func requestKind(body *fwkrequest.InferenceRequestBody) string {
 		return "completions"
 	case body.Responses != nil:
 		return "responses"
+	case body.Embeddings != nil:
+		return "embeddings"
 	default:
 		return "raw"
 	}
@@ -67,6 +69,7 @@ func TestVertexAIRESTParserClaims(t *testing.T) {
 // endpoint forwards: predict, rawPredict, streamRawPredict, chat completions and
 // invoke.
 func TestVertexAIRESTParserParseRequest(t *testing.T) {
+	const embeddingsBody = `{"model":"m","input":"hello world"}`
 	tests := []struct {
 		name     string
 		path     string
@@ -75,17 +78,21 @@ func TestVertexAIRESTParserParseRequest(t *testing.T) {
 	}{
 		{"chat completions", restEndpoint + "/chat/completions", chatBody, "chat"},
 		{"chat completions with query", restEndpoint + "/chat/completions?alt=sse", chatBody, "chat"},
-		{"chat completions bad payload", restEndpoint + "/chat/completions", `{"messages":"not a list"}`, "raw"},
 		{"rawPredict chat payload", restEndpoint + ":rawPredict", chatBody, "chat"},
 		{"rawPredict tensorflow payload", restEndpoint + ":rawPredict", tfBody, "raw"},
 		{"rawPredict non-json payload", restEndpoint + ":rawPredict", "\x89PNG", "raw"},
+		// A bare "input" is shared by embeddings and Responses: not identified.
+		{"rawPredict bare input payload", restEndpoint + ":rawPredict", embeddingsBody, "raw"},
 		{"streamRawPredict completions payload", restEndpoint + ":streamRawPredict", completionBody, "completions"},
 		{"predict tensorflow payload", restEndpoint + ":predict", tfBody, "raw"},
 		{"invoke opaque payload", restEndpoint + "/invoke/predict", `{"image_bytes":"aGVsbG8="}`, "raw"},
-		{"invoke completions payload", restEndpoint + "/deployedModels/42/invoke/generate", completionBody, "completions"},
-		// An invoke path's tail is container-defined, so the payload, not the
-		// path, picks the OpenAI route.
-		{"invoke chat-looking path, completions payload", restEndpoint + "/invoke/v1/chat/completions", completionBody, "completions"},
+		{"invoke completions payload, unnamed tail", restEndpoint + "/deployedModels/42/invoke/generate", completionBody, "completions"},
+		// An invoke tail that names an OpenAI API decides the route.
+		{"invoke v1/embeddings", restEndpoint + "/invoke/v1/embeddings", embeddingsBody, "embeddings"},
+		{"invoke embeddings without v1", restEndpoint + "/invoke/embeddings", embeddingsBody, "embeddings"},
+		{"invoke v1/responses", restEndpoint + "/invoke/v1/responses", embeddingsBody, "responses"},
+		{"invoke v1/completions", restEndpoint + "/invoke/v1/completions", completionBody, "completions"},
+		{"invoke v1/chat/completions", restEndpoint + "/invoke/v1/chat/completions", chatBody, "chat"},
 	}
 
 	parser := NewVertexAIRESTParser()
@@ -112,6 +119,35 @@ func TestVertexAIRESTParserParseRequest(t *testing.T) {
 			}
 			if !res.OpaqueResponse {
 				t.Error("OpaqueResponse = false, want the response streamed through for an unparsed request")
+			}
+		})
+	}
+}
+
+// TestVertexAIRESTParserRejectsInvalidOpenAIPayloads covers payloads identified as
+// OpenAI calls that fail validation. They must be rejected like openai-parser
+// rejects them, not forwarded opaquely: an opaque RawPayload would also skip the
+// Director's transfer-field drop, letting a client smuggle kv_transfer_params to
+// the engine by adding one invalid field.
+func TestVertexAIRESTParserRejectsInvalidOpenAIPayloads(t *testing.T) {
+	const smuggled = `{"messages":"not-an-array","kv_transfer_params":{"remote_host":"10.0.0.1"}}`
+	tests := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"chat completions route", restEndpoint + "/chat/completions", smuggled},
+		{"rawPredict identified by shape", restEndpoint + ":rawPredict", smuggled},
+		{"invoke tail naming chat completions", restEndpoint + "/invoke/v1/chat/completions", smuggled},
+		{"invoke tail naming chat completions, completions body", restEndpoint + "/invoke/v1/chat/completions", completionBody},
+	}
+
+	parser := NewVertexAIRESTParser()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := parser.ParseRequest(context.Background(), []byte(tc.body), map[string]string{":path": tc.path})
+			if err == nil {
+				t.Fatalf("ParseRequest = %+v, want an error", res)
 			}
 		})
 	}

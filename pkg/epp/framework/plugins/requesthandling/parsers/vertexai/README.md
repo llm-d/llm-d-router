@@ -40,7 +40,13 @@ A Vertex AI dedicated endpoint forwards requests over HTTP, with the model serve
 | `chat/completions` | Path suffix | The endpoint's OpenAI-compatible route |
 | `invoke` | Path segment | Matches `.../invoke/<anything>`; the tail is container-defined |
 
-OpenAI-compatible payloads are delegated to the OpenAI parser. The route is fixed for chat completions and otherwise chosen from the payload: `messages` → `/chat/completions`, `prompt` → `/completions`, `input` → `/responses`. Any other payload (for example a TensorFlow `{"instances": [...]}` body) is forwarded unchanged as an opaque response. EPP still tracks the request until its response ends, so in-flight load scorers can tell busy replicas from idle ones.
+A request identified as an OpenAI API call is delegated to the OpenAI parser, and rejected with the OpenAI parser's error (400) if the payload fails validation. It is identified, in order:
+
+1. by an invoke path whose tail names an OpenAI API (`v1/chat/completions`, `v1/completions`, `v1/embeddings`, `v1/responses`, with or without `v1/`);
+2. by the endpoint's `chat/completions` route;
+3. by an unambiguous payload field: `messages` → `/chat/completions`, `prompt` → `/completions`. A bare `input` is shared by embeddings and Responses, so it does not identify a request.
+
+Any other request (for example a TensorFlow `{"instances": [...]}` body) is forwarded unchanged as an opaque response. EPP still tracks the request until its response ends, so in-flight load scorers can tell busy replicas from idle ones.
 
 ## Configuration
 
