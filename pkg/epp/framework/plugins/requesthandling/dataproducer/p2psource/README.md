@@ -71,12 +71,45 @@ available.
 
 - `prefixMatchInfoProducerName` (string, optional): Name of the prefix-cache producer instance that supplies `PrefixCacheMatchInfo`. Empty selects the default unnamed producer.
 - `minCachedTokenDelta` (int, optional, default: `1`): Minimum cached-token advantage required to write the source. Must be `>= 1`. Higher values avoid transfers for prefixes that are cheap to recompute.
+- `dropPulledCopies` (bool, optional, default: `false`): Asks the engine to drop the CPU copies a request pulled from a peer when the request finishes. See [Dropping pulled CPU copies](#dropping-pulled-cpu-copies).
 - `prefillProfileName` (string, optional): P/D disaggregation prefill profile containing the endpoint that computes the prefix. Unset follows the prefill profile name in the scheduling result, then `prefill`. An explicit name must match a configured scheduling profile. If the profile has no target, the primary profile target is used. See [Prefill profile name](#prefill-profile-name).
 - `p2pConnectorPort` (int, optional, default: `7777`): `OffloadingConnector` P2P tier port of data parallel rank 0 on every endpoint; rank `r` listens on `p2pConnectorPort + r`, which must stay within 1-65535: an endpoint beyond that is skipped as a source, and a request to a prefill endpoint beyond it fails. Must match the P2P tier's configured port.
 - `costModel` (object, optional): When set, the source is written only when the pull's gain exceeds its cost, evaluated after the `minCachedTokenDelta` floor. Omitted, the fixed-delta decision applies. See [Cost model](#cost-model).
 - `trackInFlightPulls` (bool, optional, default: `false`): Counts the pulls this producer has directed at each source endpoint and the prompt tokens they pull, and exports them as the `llm_d_epp_p2p_inflight_pulls` and `llm_d_epp_p2p_inflight_pull_tokens` gauges. See [In-flight pulls](#in-flight-pulls).
 - `pullPressureTokens` (int, optional, default: `0`): Requires `trackInFlightPulls`, and is rejected with `costModel`, which has `pullWaitMicrosecondsPerToken`. A source is sampled with weight `1/(1 + waiting queue + ranked pull tokens / pullPressureTokens)`, so `pullPressureTokens` pulled tokens weigh as much as one waiting request. `0` leaves the weight at `1/(1+waiting queue)`. See [In-flight pulls](#in-flight-pulls).
 - `ttftByDecision` (bool, optional, default: `false`): Records the TTFT of each streaming request whose stream ends naturally in `llm_d_epp_p2p_source_request_ttft_seconds`, labelled with this producer's decision. Adds a response-body hook to the producer.
+
+## Dropping pulled CPU copies
+
+By default a pulled prefix ends up in the CPU tier of both the source and the
+puller. With `dropPulledCopies: true`, a request that carries a source also
+carries the `kv_hints` action `cpu.invalidate` with `scope: "promotions"`. When
+the request finishes, the engine drops the CPU copies that the request fetched
+from a secondary tier. Copies stored from the GPU, copies that were already
+local, leased copies, and copies another request is reading at that moment stay.
+
+Turn it on when the working set does not fit in the CPU tier of the pool, so
+that a second copy evicts other history. Leave it off when the working set fits:
+a kept copy then saves a later pull and costs nothing.
+
+Limits:
+
+- The producer needs tier data from the `precise-prefix-cache-producer`. A
+  source without tier data gets no action.
+- The engine needs the `cpu.invalidate` action with the `promotions` scope, and
+  must accept `kv_hints` on its HTTP routes. An engine that does not accept the
+  field ignores it and keeps the copy.
+- The copy stays until the request finishes, so a long generation frees it late.
+- The pool keeps the copy of the source only while the source keeps it. When the
+  source evicts it or restarts before the request finishes, no CPU copy is left
+  and a later request may have to compute the prefix again.
+- The copy can come back. A later request on the same pod that hits the prefix in
+  the GPU cache, and loads nothing from CPU or a peer, stores it in CPU again.
+- A prefill request that carries `kv_transfer_params.remote_decoder` gets no
+  action: its decoder reads the prefill pod's CPU tier, and dropping the copies
+  can take blocks from an overlapping prefill on the same pod. The sidecar
+  removes the action in the same case, so update the sidecars before you turn the
+  option on.
 
 ## Cost model
 
