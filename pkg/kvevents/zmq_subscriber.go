@@ -248,6 +248,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 	frames := make(chan zmq4.Msg)
 	// frameWaiting is set while a received frame waits to be taken from frames.
+	// It stays unset when the cursor is not polled.
 	var frameWaiting atomic.Bool
 	recvErr := make(chan error, 1)
 	stop := make(chan struct{})
@@ -259,10 +260,14 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				recvErr <- err
 				return
 			}
-			frameWaiting.Store(true)
+			if polls {
+				frameWaiting.Store(true)
+			}
 			select {
 			case frames <- msg:
-				frameWaiting.Store(false)
+				if polls {
+					frameWaiting.Store(false)
+				}
 			case <-stop:
 				return
 			}
