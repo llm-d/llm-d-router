@@ -439,6 +439,8 @@ plugins:
           keyLabel: llm-d.ai/ec-compat-key
           acceptLabelPrefix: accept.ec-compat.llm-d.ai/
   - type: ec-compat-filter
+  - type: always-disagg-pd-decider
+  - type: always-disagg-multimodal-decider
   - type: disagg-profile-handler
     parameters:
       deciders:
@@ -459,6 +461,8 @@ schedulingProfiles:
 
 #### Limitations
 
+- The plugin is Alpha, so the EPP must run with `--allow-experimental-plugins`.
+- The filter has an effect only with `disagg-profile-handler`. With [`header-profile-handler`](../headerprofile/README.md), each stage is a separate scheduling call, no endpoints are published, and the filter keeps every candidate. A deployment with a `DisaggregatedSet` gets the pairing rule from [`disaggregatedset-rollout-screener`](../../../requesthandling/screener/disaggregatedsetrollout/README.md).
 - In `decode-first` order, the encode candidates are compared with the decode pick also when a prefill stage runs for the request. The filter can remove an encode endpoint whose encoder cache the prefill endpoints can read. When it removes every encode candidate, the request runs without an encode stage. In E/P/D, give the decode endpoints a key that the encode endpoints match.
 - The filter has no fallback for a stage that must run. When it removes every candidate of that stage, the request fails. Without the filter, the same request is sent to an incompatible pair. The request fails in two cases:
   - `decode-first` E/P/D, when the decode pick can read the encode pick and no prefill candidate can. The encode pick is compared with the decode pick only, and the prefill stage must run after it. This occurs when the decode endpoints accept a key that the prefill endpoints do not accept. It also occurs during a rollout of the key label, when the encode and decode endpoints carry the key before the prefill endpoints. To prevent it, make sure that a prefill endpoint can read each encode key that the decode endpoints can read, and add the key label to the prefill endpoints first.
