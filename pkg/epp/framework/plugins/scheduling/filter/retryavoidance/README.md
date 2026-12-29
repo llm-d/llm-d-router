@@ -27,13 +27,13 @@ A key's failures are remembered for `ttl` after its latest failure, for at most 
 
 ## Rejecting a request
 
-A request can be the cause of its own failures: an input that triggers a model server bug fails on every endpoint it reaches, and each retry moves it to another endpoint. When the bug stops the model server, every attempt takes an endpoint out of the pool.
+When a request triggers a model server bug, retries can cause the same failure on other servers.
 
-With `rejectAfterInternalErrors` set to N, the filter rejects a request once N distinct endpoints answered attempts of its key with `500`. The rejection is a `400` with `x-llm-d-request-dropped-reason: rejected-failed-attempts`. It lasts until the key expires, `ttl` after the Nth endpoint answered.
+With `rejectAfterInternalErrors` set to N, the filter records the distinct endpoints that returned `500` for each retry key. Once the count reaches N, the EPP rejects subsequent attempts of that key with `400` and `x-llm-d-request-dropped-reason: rejected-failed-attempts`. The rejection ends `ttl` after the Nth distinct endpoint returned `500`, or sooner if the record is evicted.
 
-Only a `500` counts, or a gRPC status that maps to it. A model server returns `500` for an error specific to one request, while `502`, `503` and `504` describe an endpoint that was unreachable or overloaded, so a pool-wide outage does not get requests rejected. Setting the parameter makes `500` a failure status even when `failureCodes` leaves it out, so each retry goes to an endpoint that has not answered the request.
+Enabling rejection adds `500` to `failureCodes`. The existing exclusion rules still apply, including the fallback when every candidate has failed. Only HTTP `500` and gRPC statuses that map to it count toward N. A disconnect without a status does not count.
 
-A model server that stops also answers `500` to the other requests it was running. Such a request is rejected only if that happens to it on N endpoints within `ttl`.
+Other requests running on a server when it exits can also receive `500`. If that happens on N distinct endpoints for the same key while the filter retains the failures, the EPP rejects retries of that request too.
 
 Use a request key. With a session key or a trace ID, the rejection applies to every request that shares the key.
 
