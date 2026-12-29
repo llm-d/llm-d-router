@@ -213,6 +213,34 @@ func TestOTLPExporterDefaultsToPlaintextLoopback(t *testing.T) {
 	}
 }
 
+// The SDK reads an empty variable as unset, so the loopback default has to stay
+// plaintext when a manifest renders the transport variables empty.
+func TestOTLPExporterDefaultsToPlaintextLoopbackForEmptyVariables(t *testing.T) {
+	for _, key := range otlpTransportEnv {
+		t.Setenv(key, "")
+	}
+
+	lis, err := net.Listen("tcp", localGRPCEndpoint)
+	if err != nil {
+		t.Skipf("cannot bind the default OTLP port: %v", err)
+	}
+	c := serveCollector(t, nil, lis)
+
+	t.Setenv("OTEL_TRACES_EXPORTER", "otlp")
+	t.Setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	if err := exportOneSpan(ctx, t); err != nil {
+		t.Fatalf("ExportSpans() to the loopback default error = %v", err)
+	}
+
+	if spans, _ := c.received(); spans != 1 {
+		t.Errorf("collector received %d spans, want 1", spans)
+	}
+}
+
 // Without a certificate in the environment nothing populates gRPC credentials,
 // so a pinned plaintext transport is the only reason an https endpoint would
 // reach a plaintext collector. The export must fail instead.
