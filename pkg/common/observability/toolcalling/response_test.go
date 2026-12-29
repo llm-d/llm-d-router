@@ -190,6 +190,23 @@ func TestResponseDetectorJSON(t *testing.T) {
 			body:    `{"choices":[{"message":{"function_call":{}}}]}`,
 		},
 		{
+			name:    "maximum_depth_in_skipped_value",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"ignored":` + strings.Repeat("[", 9999) + `"tool_calls"` + strings.Repeat("]", 9999) + "}",
+		},
+		{
+			name:       "excessive_depth_in_skipped_value",
+			surface:    reqcommon.APITypeChatCompletions,
+			body:       `{"ignored":` + strings.Repeat("[", 10000) + `"tool_calls"` + strings.Repeat("]", 10000) + "}",
+			incomplete: true,
+		},
+		{
+			name:       "trailing_value_after_tool_call",
+			surface:    reqcommon.APITypeChatCompletions,
+			body:       `{"choices":[{"message":{"tool_calls":[null]}}]} null`,
+			incomplete: true,
+		},
+		{
 			name:       "malformed response",
 			surface:    reqcommon.APITypeChatCompletions,
 			body:       `{"choices":[`,

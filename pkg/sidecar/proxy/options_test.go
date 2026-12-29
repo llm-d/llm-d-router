@@ -120,6 +120,7 @@ func TestSidecarConfiguration(t *testing.T) {
 		health-path: /inline/health
 	}`, constants.KVConnectorNIXLV2, constants.ECExampleConnector)
 	invalidInlineYAML := "{port: 8200, invalid-yaml}"
+	invalidDurationsYAML := "{prefill-retry-backoff: 100, prefill-timeout: soon, decode-header-timeout: 5}"
 
 	// -- file YAML for testing ---
 	validYAMLPath := createConfigWithValidYAML(t)
@@ -418,6 +419,42 @@ func TestSidecarConfiguration(t *testing.T) {
 			},
 			expectedError: fmt.Errorf("flags --%s and --%s are mutually exclusive", inlineConfiguration, configurationFile),
 		},
+		{
+			name: "unitless_yaml_prefill_retry_backoff",
+			inputFlags: map[string]any{
+				inlineConfiguration: "prefill-retry-backoff: 100",
+			},
+			expectedError: errors.New(`invalid prefill-retry-backoff in sidecar configuration: time: missing unit in duration "100"`),
+		},
+		{
+			name: "unitless_yaml_prefill_timeout",
+			inputFlags: map[string]any{
+				inlineConfiguration: "prefill-timeout: 30",
+			},
+			expectedError: errors.New(`invalid prefill-timeout in sidecar configuration: time: missing unit in duration "30"`),
+		},
+		{
+			name: "unitless_yaml_decode_header_timeout",
+			inputFlags: map[string]any{
+				inlineConfiguration: "decode-header-timeout: 5",
+			},
+			expectedError: errors.New(`invalid decode-header-timeout in sidecar configuration: time: missing unit in duration "5"`),
+		},
+		{
+			name: "flags_beat_invalid_yaml_durations",
+			inputFlags: map[string]any{
+				inlineConfiguration: invalidDurationsYAML,
+				prefillRetryBackoff: "2s",
+				prefillTimeout:      "3s",
+				decodeHeaderTimeout: "4s",
+			},
+			expected: func(o *Options) {
+				o.PrefillRetryBackoff = 2 * time.Second
+				o.PrefillTimeout = 3 * time.Second
+				o.DecodeHeaderTimeout = 4 * time.Second
+				o.inlineConfiguration = invalidDurationsYAML
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -683,14 +720,14 @@ func TestToolCallingTelemetryOption(t *testing.T) {
 	opts := NewOptions()
 	require.False(t, opts.EnableToolCallingTelemetry)
 	enabled := true
-	opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled})
+	require.NoError(t, opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled}))
 	require.True(t, opts.EnableToolCallingTelemetry)
 
 	opts = NewOptions()
 	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
 	opts.AddFlags(fs)
 	require.NoError(t, fs.Parse([]string{"--enable-tool-calling-telemetry=false"}))
-	opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled})
+	require.NoError(t, opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled}))
 	require.False(t, opts.EnableToolCallingTelemetry)
 
 	opts = NewOptions()
@@ -735,7 +772,7 @@ func TestECMooncakeOptions(t *testing.T) {
 
 	t.Run("YAML sets port and local host", func(t *testing.T) {
 		opts := NewOptions()
-		opts.mergeYAMLConfiguration(yamlConfiguration{ECMooncakePort: 19019, ECMooncakePodIP: "decode.local"})
+		require.NoError(t, opts.mergeYAMLConfiguration(yamlConfiguration{ECMooncakePort: 19019, ECMooncakePodIP: "decode.local"}))
 		require.Equal(t, 19019, opts.ECMooncakePort)
 		require.Equal(t, "decode.local", opts.ECMooncakePodIP)
 	})

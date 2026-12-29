@@ -9,6 +9,7 @@ The HTTP Data Source is a base implementation for data layer sources that retrie
 -   Pluggable response parsers.
 -   Directly polls endpoints based on their addressable metadata.
 -   Does not follow HTTP redirects. A redirect response fails the poll, so a polled endpoint cannot point the request at another address.
+-   Optional `Authorization` header on every request (`WithAuthorization`). A poll rejected with 401 or 403 is logged as an error at most once a minute per source.
 
 ## Usage in Other Plugins
 
