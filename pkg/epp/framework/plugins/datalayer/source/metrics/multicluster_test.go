@@ -154,6 +154,36 @@ func TestMultiClusterMetricsDataSourceEndpointPaths(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMultiClusterMetricsDataSourceOverridesPeerPathLabel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pool := strings.TrimPrefix(r.URL.Path, "/metrics/")
+		_, _ = w.Write([]byte(`held{llm_d_metrics_path="peer",inference_pool="` + pool + `"} 1` + "\n"))
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	src, err := NewHTTPMultiClusterMetricsDataSource(u.Scheme, u.Path, "mc")
+	require.NoError(t, err)
+	paths := []string{"/metrics/prefill", "/metrics/decode"}
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		MetricsHost: u.Host,
+		Labels:      map[string]string{MetricsPathsLabel: strings.Join(paths, ",")},
+	}, nil)
+	got, err := src.Poll(t.Context(), ep)
+	require.NoError(t, err)
+
+	series := got["held"].GetMetric()
+	require.Len(t, series, len(paths))
+	for i, metric := range series {
+		labels := map[string][]string{}
+		for _, label := range metric.GetLabel() {
+			labels[label.GetName()] = append(labels[label.GetName()], label.GetValue())
+		}
+		require.Equal(t, []string{paths[i]}, labels[MetricsPathSeriesLabel])
+		require.Equal(t, []string{strings.TrimPrefix(paths[i], "/metrics/")}, labels["inference_pool"])
+	}
+}
+
 // A scrape goes to the configured proxy, and the request names the endpoint.
 func TestMultiClusterMetricsDataSourceFactoryHonorsProxyURL(t *testing.T) {
 	const metricsHost = "peer.invalid:9090"
