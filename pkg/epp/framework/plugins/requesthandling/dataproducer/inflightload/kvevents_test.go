@@ -1051,6 +1051,82 @@ func TestKVEventPrefillCompletion_SharedClientSessionAllMultimodalBlockMatchesNo
 	require.Zero(t, pendingWatch(name))
 }
 
+// Unlabeled SGLang media sentinels that fit in uint32 stay literal in the
+// event. A private stamp still completes when the final block matches.
+func TestKVEventPrefillCompletion_PrivateStampLiteralMediaBeforeFinalBlock(t *testing.T) {
+	t.Parallel()
+	const (
+		pageSize           = 4
+		placeholder uint32 = 151655
+		sentinel    uint32 = 1_000_123
+	)
+	for _, tc := range []struct {
+		name   string
+		bigram bool
+	}{{name: "without_lookahead"}, {name: "with_lookahead", bigram: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := "kv-private-literal-media-" + tc.name
+			producer := newKVEventsProducer(t, name)
+			ctx := t.Context()
+			prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+			decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+			prefillID := fullEndpointName("prefill-0")
+
+			prompt := slices.Concat(slices.Repeat([]uint32{placeholder}, pageSize), seq(500, pageSize))
+			if tc.bigram {
+				prompt = append(prompt, 900)
+			}
+			req := newStampedRequest(name, prompt)
+			require.NoError(t, producer.PreRequest(ctx, req, pdResult(prefill, decode)))
+			require.Equal(t, int64(1), producer.requestTracker.get(prefillID))
+
+			event := slices.Clone(prompt[:2*pageSize])
+			for i := range pageSize {
+				event[i] = sentinel
+			}
+			batch := kvevents.EventBatch{Events: []kvevents.GenericEvent{&kvevents.BlockStoredEvent{
+				SessionID: &name, BlockSize: pageSize, Tokens: event,
+			}}}
+			if tc.bigram {
+				batch = bigramStoreBatch(name, event, pageSize, prompt[2*pageSize])
+			}
+			require.NoError(t, producer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: decodeSource}, batch))
+			require.Zero(t, producer.requestTracker.get(prefillID))
+			require.Zero(t, pendingWatch(name))
+			require.Equal(t, float64(1), completions(name, signalKVEvent))
+		})
+	}
+}
+
+func TestKVEventPrefillCompletion_SharedClientSessionCanonicalLookahead(t *testing.T) {
+	t.Parallel()
+	const (
+		name               = "kv-shared-canonical-lookahead"
+		pageSize           = 4
+		placeholder uint32 = 151655
+	)
+	producer := newKVEventsProducer(t, name)
+	ctx := t.Context()
+	prefill := newEventEndpoint("prefill-0", bylabel.RolePrefill, prefillAddress)
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillID := fullEndpointName("prefill-0")
+	source := kvevents.EventSource{Endpoint: decodeSource}
+
+	prompt := append(seq(500, pageSize), placeholder)
+	req := newStampedRequest("req-lookahead", prompt)
+	req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+	require.NoError(t, producer.PreRequest(ctx, req, pdResult(prefill, decode)))
+
+	require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("shared", prompt[:pageSize], pageSize, 999)))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillID), "a different literal lookahead does not complete the request")
+
+	require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("shared", prompt[:pageSize], pageSize, kvblock.CanonicalMMToken)))
+	require.Zero(t, producer.requestTracker.get(prefillID))
+	require.Zero(t, pendingWatch(name))
+	require.Equal(t, float64(1), completions(name, signalKVEvent))
+}
+
 func TestKVEventPrefillCompletion_GeneratedBlockCompletesHeldPrompt(t *testing.T) {
 	t.Parallel()
 	producer := newKVEventsProducer(t, "kv-generated-block")

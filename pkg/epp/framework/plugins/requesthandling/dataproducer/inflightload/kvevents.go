@@ -84,8 +84,9 @@ type pendingPrefill struct {
 	prompt []uint32
 }
 
-// markStored matches the event's tokens, as far back as both reach, against the
-// prompt tokens ending at its last full block or, for a private stamp, a block
+// markStored matches the event's tokens against the prompt tokens ending at its
+// last full block. A shared stamp compares the whole run, as far back as both
+// reach. A private stamp compares only the last full block, or a block
 // containing generated tokens. Bigram events include one lookahead token.
 func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *uint32) bool {
 	if blockSize <= 0 || len(tokens) < blockSize || (blockSize == 1 && !p.disaggregated) {
@@ -100,6 +101,12 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 	}
 	end = end / blockSize * blockSize
 	n := min(len(tokens), end)
+	if p.ownStamp {
+		// The private stamp identifies the request. Earlier blocks may carry
+		// unlabeled SGLang media sentinels that differ from the prompt's
+		// placeholders, so only the last full block is compared.
+		n = blockSize
+	}
 	// Under a shared stamp, an event reaching back past the prompt's start
 	// stores a longer prompt that ends in the same tokens.
 	if (p.ownStamp || len(tokens) <= end) && eventTokensMatch(p.prompt[end-n:end], tokens[len(tokens)-n:]) &&
