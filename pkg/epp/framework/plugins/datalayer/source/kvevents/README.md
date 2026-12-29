@@ -95,7 +95,7 @@ including the model revision, hash settings and isolation domain. A label
 declares membership. It cannot detect a failed engine attach. A missing
 node IP, missing binding or model mismatch leaves only private matches.
 
-### Example for a live trial
+### Node pool configuration
 
 The following EPP config uses a vLLM event stream for each engine and a
 separate pool publisher on each node. Replace `test-model` with the served
@@ -146,7 +146,7 @@ schedulingProfiles:
     weight: 2
 ```
 
-For the [kvpoold prototype](https://github.com/llm-d/llm-d-kv-cache/pull/764),
+For the [kvpoold event publisher](https://github.com/llm-d/llm-d-kv-cache/pull/764),
 label the attached engine pod templates `cache: blue`. Enable
 `self_describing_kv_events` in `PoolOffloadingSpec` and enable vLLM KV events.
 Set the daemon's `--kv-events-endpoint` to `tcp://*:5557` with a topic of
@@ -157,42 +157,48 @@ port stays on the pod IP. The local IPC socket is for engine data access.
 
 `chunkSizeTokens` is a complete retrieval unit and must be a positive
 multiple of the producer's `blockSizeTokens`. `minLoadTokens` defaults to
-one chunk for vLLM offloading. Set it to 1 for a reader that can load any
+one chunk. Set it to 1 for a reader that can load any
 positive suffix, rounded up to a router block. Only unsalted text requests
 with matching block geometry use the shared matcher. The event source
 requires complete CPU stores with token IDs. It ignores hash-only stores.
-A nonzero cache group or a store with an unsupported attention kind disables
+A CPU event with a nonzero cache group or unsupported attention kind disables
 the affected pool until its last reader detaches. A stream that omits group
 metadata still requires a single-group deployment.
 
 Use a single authoritative feed per pool. LMCache MP L1 requires an adapter
 that publishes compatible events. For the tested 0.5.9 configuration, set
 `minLoadTokens: 1` and disable `lmcache.mp.eager_prefetch` so lookup starts at
-the reader's GPU prefix. The adapter must signal upstream event loss and
-publisher changes even if it generates its own sequence numbers.
+the reader's GPU prefix. LMCache MP 0.5.9 with vLLM 0.35.0 can still load
+from L1 when `selective-kv-policy` sets `kv_transfer_params.max_load_tokens`
+to zero. Verify connector support before using this setting to disable loads.
+The adapter must signal upstream event loss and publisher changes even if
+it generates its own sequence numbers.
 Per-engine CPU relays can duplicate shared entries as private hits.
-Disable overlapping relays for this trial. The LMCache coordinator directory
+Disable overlapping relays. The LMCache coordinator directory
 uses native keys and requires a separate adapter.
 
 The producer rejects `speculativeIndexing` when `minLoadTokens` exceeds
 one router block. An unconfirmed GPU prefix can leave fewer blocks than
-the connector's minimum load. Leave speculation disabled for the trial.
+the connector's minimum load.
 
 The matcher compares the confirmed private prefix with the confirmed GPU
 prefix followed by a legal pool load. It keeps private scoring on a tie.
 A pool load cannot bridge a gap to a later private CPU or GPU suffix.
+When configuring `indexerConfig.kvCacheBackendConfigs`, include a positive
+`node_cpu` weight. The configured list replaces the defaults.
 
 Use one publisher per socket with contiguous sequence numbers. Keep the
 default `kv@` topic filter so every numbered batch reaches the subscriber.
-Model filtering happens after sequence checking. A gap,
-backwards sequence, detected disconnect or undecodable message clears that
-pool's entries. Private engine entries and other pools survive. A missing last
-event can go undetected until another message or a disconnect.
+Model filtering happens after sequence checking. A gap, repeat, backwards
+sequence, detected disconnect, malformed frame or undecodable payload
+clears that pool's entries. Private engine entries and other pools survive.
+A missing last event can go undetected until another message or a disconnect.
 
 The source learns live stores after subscription. Recovery does not restore
 warm inventory. A store whose parent is unavailable increments
 `llm_d_epp_kv_cache_events_stores_skipped_total` with
 `reason="unresolved_parent"`. It needs replay after the parent arrives.
 The daemon's replay endpoint cannot serve the router's snapshot protocol.
-Leave `snapshotSocketPort` unset. Compare router predictions with engine loads
-in a test deployment before using these scores for production routing.
+The factory rejects a nonzero `snapshotSocketPort`. Compare router predictions
+with engine loads in a test deployment before using these scores for
+production routing.

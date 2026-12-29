@@ -294,8 +294,8 @@ func (p *PrefixCacheMatchInfo) ConfirmedCachedBlockCount() int {
 	return p.confirmedCachedBlockCount
 }
 
-// WithCachedBlocksByTier sets the per-device-tier contiguous cached-block
-// counts and returns the receiver for chaining. Takes ownership of the map;
+// WithCachedBlocksByTier sets the tier counts described by CachedBlocksByTier
+// and returns the receiver for chaining. Takes ownership of the map;
 // the caller must not mutate it after the call.
 func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[string]int) *PrefixCacheMatchInfo {
 	p.gpuBlocks = 0
@@ -376,7 +376,7 @@ func (p *PrefixCacheMatchInfo) RangeCachedBlocksByTier(fn func(tier string, bloc
 	}
 }
 
-// CachedBlocksForTier returns the contiguous cached-block count for tier and
+// CachedBlocksForTier returns the prefix length for tier and
 // reports whether the tier is present. Standard tiers are read inline without
 // allocating a map.
 func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
@@ -408,8 +408,9 @@ func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
 	return 0, false
 }
 
-// CachedBlocksByTier returns, per device tier, the unweighted count of
-// contiguous cached prefix blocks the endpoint holds in that tier. Nil means
+// CachedBlocksByTier returns unweighted prefix lengths by tier. For shared
+// CPU readers, node_cpu includes the GPU prefix plus the credited shared
+// suffix and is absent when private matching wins. Nil means
 // the producer supplies no tier data. Callers must not mutate the map.
 // This method allocates a map when tier counts are stored inline. Hot-path
 // callers should use CachedBlocksForTier or RangeCachedBlocksByTier.

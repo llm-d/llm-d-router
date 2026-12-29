@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strings"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -187,6 +188,21 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	}
 	if parameters.IndexerConfig.BackendConfigs == nil {
 		parameters.IndexerConfig.BackendConfigs = kvcache.DefaultKVCacheBackendConfig()
+	}
+	if parameters.SharedCPUEventsSourceRef != "" {
+		var weight float64
+		// Match tierScoringFromBackends: the last configured weight wins.
+		for _, backend := range parameters.IndexerConfig.BackendConfigs {
+			if backend == nil {
+				return nil, errors.New("indexerConfig.kvCacheBackendConfigs cannot contain null entries")
+			}
+			if strings.ToLower(backend.Name) == kvcache.NodeCPUTier {
+				weight = backend.Weight
+			}
+		}
+		if weight <= 0 {
+			return nil, errors.New("sharedCPUEventsSourceRef requires a positive node_cpu weight in indexerConfig.kvCacheBackendConfigs")
+		}
 	}
 	if parameters.KVEventsSourceRef != "" {
 		var fields struct {
@@ -736,6 +752,7 @@ func (p *Producer) matchPrompts(ctx context.Context, span trace.Span,
 				// The last key can complete a CPU chunk even when it cannot score.
 				promptMatches, err = p.kvCacheIndexer.MatchBlockKeysWithSharedCPU(ctx, blockKeys, servable, endpointSet, readers)
 			} else {
+				// Private matching uses only servable blocks. The total includes every key.
 				promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, blockKeys[:servable], endpointSet)
 			}
 			if err != nil {

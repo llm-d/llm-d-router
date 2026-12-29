@@ -361,6 +361,15 @@ func TestSelectiveKVThresholdPolicy(t *testing.T) {
 		wantBodyDirty bool
 	}{
 		{
+			name:   "shared_cpu_threshold",
+			byTier: map[string]int{"gpu": 4, "node_cpu": 20},
+		},
+		{
+			name:         "shared_cpu_below_threshold",
+			byTier:       map[string]int{"gpu": 5, "node_cpu": 20},
+			wantDisabled: true, wantBodyDirty: true,
+		},
+		{
 			name:          "small external prefix recomputes",
 			byTier:        map[string]int{"gpu": 10, "cpu": 20},
 			wantDisabled:  true,
