@@ -27,7 +27,7 @@ type ReplicaCounter interface {
 	// and whether a count has been observed. It does not access the store.
 	// After the store or a peer becomes unreachable it keeps returning the last
 	// observed count. ok is false until the first successful publication, or
-	// without a store until peer discovery has had time to deliver. A draining
-	// peer is not counted.
+	// without a store until peer discovery is ready. A draining peer is not
+	// counted.
 	ActiveReplicas() (count int, ok bool)
 }

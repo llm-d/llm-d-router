@@ -151,6 +151,7 @@ func SetupPeerDiscovery(mgr ctrl.Manager, handle fwkplugin.Handle, rawConfig *co
 	if self, ok := disc.(fwkdl.SelfIdentifier); ok {
 		peerStore.SetSelfID(self.SelfID())
 	}
+	peerStore.SetReady(disc.Ready())
 	connectPeerStore(handle, peerStore, logger, extraSyncers...)
 	notifier := fwkdl.NewPeerNotifier(peerStore)
 	return mgr.Add(runnable.NoLeaderElection(manager.RunnableFunc(func(ctx context.Context) error {
