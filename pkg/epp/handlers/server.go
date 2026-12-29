@@ -269,12 +269,20 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	go func() {
 		for {
 			req, err := srv.Recv()
+			msg := recvResult{req: req, err: err}
+			// A receiver already waiting on the handoff takes the frame without
+			// going through the multi-way select; otherwise wait for a receiver
+			// or for the stream to close.
 			select {
-			case recvCh <- recvResult{req: req, err: err}:
-			case <-readerDone:
-				return
-			case <-streamDone:
-				return
+			case recvCh <- msg:
+			default:
+				select {
+				case recvCh <- msg:
+				case <-readerDone:
+					return
+				case <-streamDone:
+					return
+				}
 			}
 			if err != nil {
 				return
@@ -283,35 +291,40 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	}()
 
 	var sessDone <-chan struct{}
+	ctxDone := ctx.Done()
 
 	for {
-		var req *extProcPb.ProcessingRequest
-		var recvErr error
-
+		// A frame that is already waiting is taken without the four-way
+		// select; only an idle stream waits on the timer and cancellation.
+		var result recvResult
 		select {
-		case result := <-recvCh:
-			req = result.req
-			recvErr = result.err
-		case <-bodyTimeoutC:
-			stopBodyTimer()
-			err := errcommon.Error{
-				Code: errcommon.RequestTimeout,
-				Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
-			}
-			sess.RecordError(err)
-			return sendRequestError(ctx, srv, sess, logger, err)
-		case <-sessDone:
-			if reply := sess.EvictionReply(); reply != nil {
-				return srv.Send(localReplyToImmediateResponse(reply))
-			}
-			if ctx.Err() != nil {
+		case result = <-recvCh:
+		default:
+			select {
+			case result = <-recvCh:
+			case <-bodyTimeoutC:
+				stopBodyTimer()
+				err := errcommon.Error{
+					Code: errcommon.RequestTimeout,
+					Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
+				}
+				sess.RecordError(err)
+				return sendRequestError(ctx, srv, sess, logger, err)
+			case <-sessDone:
+				if reply := sess.EvictionReply(); reply != nil {
+					return srv.Send(localReplyToImmediateResponse(reply))
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				sessDone = nil
+				continue
+			case <-ctxDone:
 				return ctx.Err()
 			}
-			sessDone = nil
-			continue
-		case <-ctx.Done():
-			return ctx.Err()
 		}
+		req := result.req
+		recvErr := result.err
 
 		if recvErr == io.EOF || status.Code(recvErr) == codes.Canceled {
 			return nil
@@ -347,6 +360,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			action, err = sess.OnRequestHeaders(hdrCtx, reqIn.toEngineInput(v.RequestHeaders.GetEndOfStream()))
 			if callCtx := sess.CallContext(); callCtx != nil {
 				ctx = callCtx
+				ctxDone = ctx.Done()
 				logger = sess.Logger()
 				loggerTrace = logger.V(logutil.TRACE)
 			}
