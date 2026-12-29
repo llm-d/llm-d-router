@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/uuid"
 	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -126,7 +127,22 @@ func (d *SharedCPU) AddConsumer(owner plugin.TypedName, c events.EventConsumer, 
 	if blockSize <= 0 || d.config.ChunkSizeTokens%blockSize != 0 {
 		return errors.New(SharedCPUPluginType + " chunkSizeTokens must be a multiple of blockSizeTokens")
 	}
-	return d.stream.AddConsumer(owner, c)
+	if c == nil {
+		return fmt.Errorf("%s bound a nil KV event consumer", owner)
+	}
+	return d.stream.AddConsumer(owner, sharedConsumer{EventConsumer: c, version: &d.version})
+}
+
+// Source can reset an individual consumer after a failed batch. Invalidate
+// matches even when the other consumers keep their inventory.
+type sharedConsumer struct {
+	events.EventConsumer
+	version *atomic.Uint64
+}
+
+func (c sharedConsumer) Reset(ctx context.Context, source events.EventSource) error {
+	defer c.version.Add(1)
+	return c.EventConsumer.Reset(ctx, source)
 }
 
 // Extract tracks reader membership independently of the engine publishers.
@@ -208,16 +224,12 @@ func (d *SharedCPU) Reader(meta *fwkdl.EndpointMetadata, model string, blockSize
 // Reset drops only this subscription's inventory. An incompatible stream
 // stays disabled across reconnects until its last reader detaches.
 func (d *SharedCPU) Reset(ctx context.Context, source events.EventSource) error {
-	defer d.version.Add(1)
 	return d.stream.Reset(ctx, source)
 }
 
 // ProcessEvents accepts one full-attention group. A mixed stream cannot
 // prove that all required groups of a chunk are readable.
 func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource, batch events.EventBatch) error {
-	if source.ModelName != d.config.ModelName {
-		return nil
-	}
 	d.mu.RLock()
 	pool := d.byGeneration[source.Endpoint]
 	disabled := pool == nil || pool.unsupported
@@ -225,20 +237,28 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 	if disabled {
 		return nil
 	}
+	if source.ModelName != d.config.ModelName {
+		metrics.EventsDropped.WithLabelValues(pool.location, "pool_model_mismatch").Inc()
+		return nil
+	}
 	kept := make([]events.GenericEvent, 0, len(batch.Events))
 	cleared := false
 	for _, event := range batch.Events {
 		switch e := event.(type) {
 		case *events.BlockStoredEvent:
+			if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) {
+				continue
+			}
 			if (e.GroupIdx != nil && *e.GroupIdx != 0) ||
 				(e.KVCacheSpecKind != "" && e.KVCacheSpecKind != events.KVCacheSpecKindFullAttention) {
-				return d.disable(ctx, source)
+				return d.disable(ctx, source, e, e.GroupIdx, e.KVCacheSpecKind)
 			}
-			// A hash-only placeholder cannot establish pool residency.
-			if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) || e.BlockSize <= 0 ||
-				len(e.Tokens) == 0 || len(e.Tokens)%d.config.ChunkSizeTokens != 0 ||
-				len(e.Tokens)%e.BlockSize != 0 || len(e.Tokens)/e.BlockSize != len(e.BlockHashes) ||
-				e.LoraName != nil || e.LoraID != nil || e.MaskMMTokens || e.LookaheadToken != nil {
+			if reason := d.skipReason(e); reason != "" {
+				kind := e.KVCacheSpecKind
+				if kind == "" {
+					kind = events.KVCacheSpecKindUnknown
+				}
+				metrics.KVEventStoresSkipped.WithLabelValues(string(kind), reason).Inc()
 				continue
 			}
 			store := *e
@@ -249,7 +269,7 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 				continue
 			}
 			if e.GroupIdx != nil && *e.GroupIdx != 0 {
-				return d.disable(ctx, source)
+				return d.disable(ctx, source, e, e.GroupIdx, "")
 			}
 			removal := *e
 			removal.DeviceTier = kvcache.NodeCPUTier
@@ -277,12 +297,35 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 	return d.stream.ProcessEvents(ctx, source, batch)
 }
 
-func (d *SharedCPU) disable(ctx context.Context, source events.EventSource) error {
-	d.mu.Lock()
-	if pool := d.byGeneration[source.Endpoint]; pool != nil {
-		pool.unsupported = true
-		metrics.EventsDropped.WithLabelValues(pool.location, "unsupported_pool_layout").Inc()
+func (d *SharedCPU) skipReason(e *events.BlockStoredEvent) string {
+	switch {
+	case len(e.Tokens) == 0:
+		return "hash_only"
+	case len(e.Tokens)%d.config.ChunkSizeTokens != 0:
+		return "partial_chunk"
+	case e.BlockSize <= 0 || len(e.Tokens)%e.BlockSize != 0 || len(e.Tokens)/e.BlockSize != len(e.BlockHashes):
+		return "invalid_block_layout"
+	case e.LoraName != nil || e.LoraID != nil:
+		return "lora"
+	case e.MaskMMTokens:
+		return "mm_mask"
+	case e.LookaheadToken != nil:
+		return "lookahead"
+	default:
+		return ""
 	}
+}
+
+func (d *SharedCPU) disable(ctx context.Context, source events.EventSource, event events.GenericEvent, group *int, kind events.KVCacheSpecKind) error {
+	d.mu.Lock()
+	pool := d.byGeneration[source.Endpoint]
+	if pool == nil || pool.unsupported {
+		d.mu.Unlock()
+		return nil
+	}
+	pool.unsupported = true
 	d.mu.Unlock()
+	metrics.EventsDropped.WithLabelValues(pool.location, "unsupported_pool_layout").Inc()
+	log.FromContext(ctx).Info("Disabled shared CPU pool with unsupported cache layout", "location", pool.location, "event", fmt.Sprintf("%T", event), "group", group, "kind", kind)
 	return d.Reset(ctx, source)
 }

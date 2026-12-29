@@ -21,12 +21,15 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/go-zeromq/zmq4"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	events "github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -84,6 +87,10 @@ func TestSharedCPUReaderLifecycle(t *testing.T) {
 	moved.NodeAddress = "127.0.0.2"
 	_, ok = src.Reader(moved, "model", 16)
 	require.False(t, ok)
+	replaced := md.Clone()
+	replaced.Address = "10.0.0.2"
+	_, ok = src.Reader(replaced, "model", 16)
+	require.False(t, ok)
 	stale := md.Clone()
 	delete(stale.Labels, "cache")
 	version := src.Version()
@@ -97,29 +104,79 @@ func TestSharedCPUReaderLifecycle(t *testing.T) {
 	require.NotEqual(t, a.Pool, b.Pool)
 }
 
-func TestSharedCPURejectsIncompleteStoresAndForeignRemovals(t *testing.T) {
-	cfg := json.RawMessage(`{"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},"modelName":"model","chunkSizeTokens":16}`)
-	inst, err := SharedCPUFactory("pool", plugin.StrictDecoder(cfg), plugin.NewEppHandle(t.Context(), nil))
+func newPoolSubscription(t *testing.T, c *recordingConsumer) (*SharedCPU, *fwkdl.EndpointMetadata, events.EventSource) {
+	t.Helper()
+	ctx := t.Context()
+	pub := zmq4.NewPub(ctx)
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	t.Cleanup(func() { _ = pub.Close() })
+	port := pub.Addr().(*net.TCPAddr).Port
+	cfg := fmt.Sprintf(`{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":%d},"modelName":"model","chunkSizeTokens":16}`, port)
+	inst, err := SharedCPUFactory("pool", plugin.StrictDecoder(json.RawMessage(cfg)), plugin.NewEppHandle(ctx, nil))
 	require.NoError(t, err)
 	src := inst.(*SharedCPU)
-	c := &recordingConsumer{name: "index"}
-	err = src.AddConsumer(c.TypedName(), c, 16)
-	require.NoError(t, err)
+	require.NoError(t, src.AddConsumer(c.TypedName(), c, 16))
 	md := &fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "a"}, Address: "10.0.0.1", Port: "8000", NodeAddress: "127.0.0.1", Labels: map[string]string{"cache": "blue"}}
-	require.NoError(t, src.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: fwkdl.NewEndpoint(md, nil)}))
+	require.NoError(t, src.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: fwkdl.NewEndpoint(md, nil)}))
 	reader, ok := src.Reader(md, "model", 16)
 	require.True(t, ok)
-	source := events.EventSource{Endpoint: reader.Pool, ModelName: "model", Sequence: 1}
-	placeholder := &events.BlockStoredEvent{DeviceTier: "CPU", BlockHashes: []uint64{1}}
-	require.NoError(t, src.ProcessEvents(t.Context(), source, events.EventBatch{Events: []events.GenericEvent{placeholder}}))
+	require.Eventually(t, func() bool { return src.Version() > 0 }, 5*time.Second, time.Millisecond)
+	return src, md, events.EventSource{Endpoint: reader.Pool, ModelName: "model", Sequence: 1}
+}
+
+func TestSharedCPURejectsIncompleteStoresAndForeignRemovals(t *testing.T) {
+	c := &recordingConsumer{name: "index"}
+	src, md, source := newPoolSubscription(t, c)
+	tokens := make([]uint32, 16)
+	hashes := []uint64{1}
+	for _, tt := range []struct {
+		name, reason string
+		store        events.BlockStoredEvent
+	}{
+		{name: "hash_only", reason: "hash_only", store: events.BlockStoredEvent{BlockSize: 16, BlockHashes: hashes}},
+		{name: "partial_chunk", reason: "partial_chunk", store: events.BlockStoredEvent{Tokens: tokens[:8], BlockSize: 8, BlockHashes: hashes}},
+		{name: "zero_size", reason: "invalid_block_layout", store: events.BlockStoredEvent{Tokens: tokens, BlockHashes: hashes}},
+		{name: "partial_block", reason: "invalid_block_layout", store: events.BlockStoredEvent{Tokens: tokens, BlockSize: 15, BlockHashes: hashes}},
+		{name: "hash_count", reason: "invalid_block_layout", store: events.BlockStoredEvent{Tokens: tokens, BlockSize: 16}},
+		{name: "lora_id", reason: "lora", store: events.BlockStoredEvent{Tokens: tokens, BlockSize: 16, BlockHashes: hashes, LoraID: new(int)}},
+		{name: "lora_name", reason: "lora", store: events.BlockStoredEvent{Tokens: tokens, BlockSize: 16, BlockHashes: hashes, LoraName: new(string)}},
+		{name: "mm_mask", reason: "mm_mask", store: events.BlockStoredEvent{Tokens: tokens, BlockSize: 16, BlockHashes: hashes, MaskMMTokens: true}},
+		{name: "lookahead", reason: "lookahead", store: events.BlockStoredEvent{Tokens: tokens, BlockSize: 16, BlockHashes: hashes, LookaheadToken: new(uint32)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &tt.store
+			store.DeviceTier = "CPU"
+			skipped := metrics.KVEventStoresSkipped.WithLabelValues("unknown", tt.reason)
+			before := testutil.ToFloat64(skipped)
+			require.NoError(t, src.ProcessEvents(t.Context(), source, events.EventBatch{Events: []events.GenericEvent{store}}))
+			require.Zero(t, c.lastSequence())
+			require.Equal(t, before+1, testutil.ToFloat64(skipped))
+		})
+	}
+	group := 1
+	foreign := events.EventBatch{Events: []events.GenericEvent{
+		&events.BlockStoredEvent{DeviceTier: "GPU", GroupIdx: &group},
+		&events.BlockRemovedEvent{DeviceTier: "GPU", GroupIdx: &group},
+		&events.BlockRemovedEvent{DeviceTier: "GPU", BlockHashes: []uint64{1}},
+	}}
+	require.NoError(t, src.ProcessEvents(t.Context(), source, foreign))
 	require.Zero(t, c.lastSequence())
-	source.Sequence++
-	removal := &events.BlockRemovedEvent{DeviceTier: "GPU", BlockHashes: []uint64{1}}
-	require.NoError(t, src.ProcessEvents(t.Context(), source, events.EventBatch{Events: []events.GenericEvent{removal}}))
-	require.Zero(t, c.lastSequence())
+	_, ok := src.Reader(md, "model", 16)
+	require.True(t, ok)
 	version := src.Version()
 	source.Sequence++
+	placeholder := &events.BlockStoredEvent{DeviceTier: "CPU", BlockHashes: []uint64{1}}
 	require.NoError(t, src.ProcessEvents(t.Context(), source, events.EventBatch{Events: []events.GenericEvent{placeholder, &events.AllBlocksClearedEvent{}}}))
+	require.Equal(t, source.Sequence, c.lastSequence())
+	require.Greater(t, src.Version(), version)
+}
+
+func TestSharedCPUConsumerPanicInvalidatesMatch(t *testing.T) {
+	c := &recordingConsumer{name: "index", panics: true}
+	src, _, source := newPoolSubscription(t, c)
+	version := src.Version()
+	store := &events.BlockStoredEvent{DeviceTier: "CPU", Tokens: make([]uint32, 16), BlockSize: 16, BlockHashes: []uint64{1}}
+	require.NoError(t, src.ProcessEvents(t.Context(), source, events.EventBatch{Events: []events.GenericEvent{store}}))
 	require.Equal(t, source.Sequence, c.lastSequence())
 	require.Greater(t, src.Version(), version)
 }
@@ -136,28 +193,23 @@ func TestSharedCPURejectsMixedGroups(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			cfg := json.RawMessage(`{"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},"modelName":"model","chunkSizeTokens":16}`)
-			inst, err := SharedCPUFactory("pool", plugin.StrictDecoder(cfg), plugin.NewEppHandle(ctx, nil))
-			require.NoError(t, err)
-			src := inst.(*SharedCPU)
 			c := &recordingConsumer{name: "index"}
-			err = src.AddConsumer(c.TypedName(), c, 16)
-			require.NoError(t, err)
-			a := &fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "a"}, Address: "10.0.0.1", Port: "8000", NodeAddress: "127.0.0.1", Labels: map[string]string{"cache": "blue"}}
+			src, a, source := newPoolSubscription(t, c)
 			b := a.Clone()
 			b.ID.Name, b.NodeAddress = "b", "127.0.0.2"
-			for _, md := range []*fwkdl.EndpointMetadata{a, b} {
-				require.NoError(t, src.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: fwkdl.NewEndpoint(md, nil)}))
-			}
-			reader, ok := src.Reader(a, "model", 16)
-			require.True(t, ok)
-			source := events.EventSource{Endpoint: reader.Pool, ModelName: "other", Sequence: 1}
+			require.NoError(t, src.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: fwkdl.NewEndpoint(b, nil)}))
+			source.ModelName = "other"
+			mismatch := metrics.EventsDropped.WithLabelValues("shared-cpu/pool/127.0.0.1", "pool_model_mismatch")
+			before := testutil.ToFloat64(mismatch)
 			store := &events.BlockStoredEvent{DeviceTier: "CPU", Tokens: make([]uint32, 16), BlockSize: 16, BlockHashes: []uint64{1}}
 			batch := events.EventBatch{Events: []events.GenericEvent{store, tt.event}}
 			require.NoError(t, src.ProcessEvents(ctx, source, batch))
-			_, ok = src.Reader(a, "model", 16)
+			require.Equal(t, before+1, testutil.ToFloat64(mismatch))
+			_, ok := src.Reader(a, "model", 16)
 			require.True(t, ok)
 			source.ModelName = "model"
+			disabled := metrics.EventsDropped.WithLabelValues("shared-cpu/pool/127.0.0.1", "unsupported_pool_layout")
+			count := testutil.ToFloat64(disabled)
 			version := src.Version()
 			require.NoError(t, src.ProcessEvents(ctx, source, batch))
 			_, ok = src.Reader(a, "model", 16)
@@ -165,6 +217,7 @@ func TestSharedCPURejectsMixedGroups(t *testing.T) {
 			require.Greater(t, src.Version(), version)
 			require.NoError(t, src.ProcessEvents(ctx, source, events.EventBatch{Events: []events.GenericEvent{store}}))
 			require.Zero(t, c.lastSequence())
+			require.Equal(t, count+1, testutil.ToFloat64(disabled))
 			require.NoError(t, src.Reset(ctx, source))
 			_, ok = src.Reader(a, "model", 16)
 			require.False(t, ok)
@@ -173,7 +226,7 @@ func TestSharedCPURejectsMixedGroups(t *testing.T) {
 			require.NoError(t, src.ProcessEvents(ctx, source, batch))
 			fresh, ok := src.Reader(a, "model", 16)
 			require.True(t, ok)
-			require.NotEqual(t, reader.Pool, fresh.Pool)
+			require.NotEqual(t, source.Endpoint, fresh.Pool)
 			_, ok = src.Reader(b, "model", 16)
 			require.True(t, ok)
 		})

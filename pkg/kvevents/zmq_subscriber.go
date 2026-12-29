@@ -341,15 +341,15 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		}
 
 		if z.snapshotEndpoint == "" {
-			// A per-endpoint subscriber reads a single publisher, so a backwards
-			// sequence means the engine restarted with an empty cache. The bound
-			// global socket interleaves many publishers, so its sequences move
-			// backwards without a restart.
-			if z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq+1 {
+			// A backwards sequence signals a restart on a single publisher.
+			// Contiguous streams also reset on gaps and repeats. Reapplying a
+			// store twice would suppress its next removal in the dedup filter.
+			// A global socket interleaves independent publishers.
+			if z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq && seq-z.lastLiveSeq > 1 {
 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
 				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
 				z.resetForSource(topic)
-			} else if z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq {
+			} else if z.sourceEndpoint != "" && z.hasLastLiveSeq && (seq < z.lastLiveSeq || (z.resetOnLoss && seq == z.lastLiveSeq)) {
 				logger.Info("Detected event sequence reset, clearing pod state",
 					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 					"endpoint", z.endpoint)

@@ -381,14 +381,26 @@ func TestZMQSubscriber_SnapshotRebuildsServingEndpoint(t *testing.T) {
 }
 
 func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
+	shared := []kvevents.SubscriberOption{kvevents.WithResetOnLoss()}
+	topic := []byte("kv@10.0.0.1:8000@TestModel")
+	malformed := []zmq4.Msg{zmq4.NewMsgFrom(topic, []byte{2}, []byte{1})}
+	undecodable := []zmq4.Msg{zmq4.NewMsgFrom(topic, seqFrame(2), []byte{0xc1})}
 	for _, tt := range []struct {
 		name        string
 		options     []kvevents.SubscriberOption
+		before      []zmq4.Msg
+		seq         uint64
 		wantOldHits int
 		wantGaps    float64
 	}{
-		{"engine", nil, 1, 0},
-		{"shared_pool", []kvevents.SubscriberOption{kvevents.WithResetOnLoss()}, 0, 1},
+		{name: "engine", seq: 7, wantOldHits: 1},
+		{name: "engine_repeat", seq: 1, wantOldHits: 1},
+		{name: "engine_malformed", before: malformed, seq: 3, wantOldHits: 1},
+		{name: "engine_undecodable", before: undecodable, seq: 3, wantOldHits: 1},
+		{name: "shared_pool", options: shared, seq: 7, wantGaps: 1},
+		{name: "shared_repeat", options: shared, seq: 1},
+		{name: "shared_malformed", options: shared, before: malformed, seq: 3},
+		{name: "shared_undecodable", options: shared, before: undecodable, seq: 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -403,7 +415,7 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 				return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
 			}, 5*time.Second, 10*time.Millisecond)
 
-			h := subscriberHarness{ctx: ctx, index: index, pub: pub, topic: []byte("kv@10.0.0.1:8000@TestModel")}
+			h := subscriberHarness{ctx: ctx, index: index, pub: pub, topic: topic}
 			h.send(t, 1, buildDistinctBlockStoredPayload(t, 100))
 			require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 10*time.Millisecond)
 			key, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
@@ -411,7 +423,10 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 			gaps := readCounterVec(t, metrics.EventsSequenceGaps, t.Name())
 			missed := readCounterVec(t, metrics.EventsMissed, t.Name())
 
-			h.send(t, 7, buildDistinctBlockStoredPayload(t, 200))
+			for _, msg := range tt.before {
+				require.NoError(t, pub.Send(msg))
+			}
+			h.send(t, tt.seq, buildDistinctBlockStoredPayload(t, 200))
 			require.Eventually(t, func() bool { return h.indexed(200) }, 5*time.Second, 10*time.Millisecond)
 			hits, err := index.Lookup(ctx, []kvblock.BlockHash{key}, nil)
 			require.NoError(t, err)
