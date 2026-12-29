@@ -293,15 +293,6 @@ func (detector *ResponseDetector) observeJSON(body []byte) {
 		detector.detectionIncomplete = true
 		return
 	}
-	if found {
-		// The whole payload was validated above, so the walk can stop here.
-		detector.toolCallPresent = true
-		return
-	}
-	if decoder.PeekKind() != jsontext.KindInvalid {
-		detector.detectionIncomplete = true
-		return
-	}
 	detector.toolCallPresent = found
 }
 
