@@ -113,7 +113,9 @@ Compares the uncached portion of the request prompt against a configurable thres
 6. Compute uncached suffix length.
 7. Return true (disaggregate) if uncached tokens ≥ `nonCachedTokens`.
 
-With `prefillBusyTokens` set, it is asked once more after the prefill profile has picked an endpoint. If that endpoint has at least `prefillBusyTokens` tokens in flight, the decode endpoint prefills the request, unless its KV cache utilization has reached `decodeKVCacheUtilThreshold`.
+With `prefillBusyTokens` set, it is asked once more after the prefill profile has picked an endpoint. If that endpoint has at least `prefillBusyTokens` tokens in flight, the decode endpoint prefills the request, unless its KV cache utilization has reached `decodeKVCacheUtilThreshold` or its latest metrics scrape did not report it. Between two scrapes a burst can push the decode endpoint past the threshold.
+
+Only the endpoint the prefill profile picked is checked. Give that profile a load-aware scorer such as `token-load-scorer`; with prefix affinity alone, requests move to the decode endpoint while other prefill endpoints are idle.
 
 #### How It Works
 
@@ -131,6 +133,7 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 - `PrefixCacheMatchInfo` — endpoint attribute from the prefix producer named by `prefixMatchInfoProducerName` (approximate by default), read from the decode endpoint.
 - `request.Body.TokenizedPrompt` — token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
 - `InFlightLoad` — endpoint attribute from the producer named by `inFlightLoadProducerName`, read from the prefill endpoint when `prefillBusyTokens` is set. The default producer is created when the configuration has none.
+- KV cache utilization of the decode endpoint, from the `core-metrics-extractor`, when `decodeKVCacheUtilThreshold` is set.
 
 #### Configuration
 

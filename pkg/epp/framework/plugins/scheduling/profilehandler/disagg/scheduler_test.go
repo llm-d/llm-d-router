@@ -18,6 +18,7 @@ package disagg_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -40,6 +41,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
@@ -142,6 +144,7 @@ func TestPDSchedule(t *testing.T) {
 		},
 		PrimaryProfileName: decode,
 		PrefillProfileName: prefill,
+		PrefillDeclined:    true,
 	}
 
 	tests := []struct {
@@ -368,26 +371,37 @@ func TestPDSchedule(t *testing.T) {
 
 // A burst of 400-token prompts goes to the prefill endpoint until it has
 // prefillBusyTokens in flight. The decode endpoint then prefills the rest,
-// unless its KV cache is too full. The load comes from the real producer.
+// unless its KV cache is too full. The load comes from the real producer, which
+// charges the decode endpoint for the prompts it prefills.
 func TestPDSchedule_BusyPrefillEndpoint(t *testing.T) {
 	for _, tt := range []struct {
-		name       string
-		decodeKV   float64
-		wantRemote []bool
+		name             string
+		producerParams   string
+		decodeKV         float64
+		wantRemote       []bool
+		wantDecodeTokens int64
 	}{
-		{"decode_endpoint_has_room", 0.5, []bool{true, true, true, false, false}},
-		{"decode_endpoint_is_full", 0.9, []bool{true, true, true, true, true}},
+		{"decode_endpoint_has_room", `{}`, 0.5, []bool{true, true, true, false, false}, 5 * 400},
+		{"decode_endpoint_is_full", `{}`, 0.9, []bool{true, true, true, true, true}, 5 * 400},
+		{
+			"output_tokens_estimated", `{"addEstimatedOutputTokens": true, "maxEstimatedOutputTokens": 100}`,
+			0.5, []bool{true, true, true, false, false}, 5*100 + 2*400,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			plugin, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, nil, fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
+			plugin, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, json.NewDecoder(strings.NewReader(tt.producerParams)),
+				fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
 			require.NoError(t, err)
 			producer := plugin.(*inflightload.InFlightLoadProducer)
+			scrapedAt := time.Now()
 			newEndpoint := func(role string, kvUsage float64) fwksched.Endpoint {
+				samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", scrapedAt, 0)
+				samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, kvUsage)
 				endpoint := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
 					ID:     k8stypes.NamespacedName{Name: role},
 					Labels: map[string]string{bylabel.RoleLabel: role},
-				}, &fwkdl.Metrics{KVCacheUsagePercent: kvUsage})
+				}, &fwkdl.Metrics{KVCacheUsagePercent: kvUsage, UpdateTime: scrapedAt, ScalarSamples: samples.Result()})
 				require.NoError(t, producer.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
 				endpoint.GetAttributes().Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 400, 1))
 				return fwksched.NewEndpoint(endpoint.GetMetadata(), endpoint.GetMetrics(), endpoint.GetAttributes())
@@ -415,6 +429,9 @@ func TestPDSchedule_BusyPrefillEndpoint(t *testing.T) {
 				assert.Equal(t, wantRemote, remote, "request %d", i+1)
 				require.NoError(t, producer.PreRequest(ctx, req, result))
 			}
+			load, ok := endpoints[1].Get(attrconcurrency.InFlightLoadDataKey)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantDecodeTokens, load.(*attrconcurrency.InFlightLoad).Tokens)
 		})
 	}
 }

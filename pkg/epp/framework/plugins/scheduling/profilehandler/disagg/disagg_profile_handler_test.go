@@ -805,8 +805,10 @@ func TestHandler_PD_BusyPrefillPickServesDecodeOnly(t *testing.T) {
 				require.NoError(t, err)
 				if tt.wantPath == metricsutil.DisaggPathDecodeOnly {
 					assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+					assert.True(t, res.PrefillDeclined)
 				} else {
 					assert.Contains(t, res.ProfileResults, DefaultPrefillProfile)
+					assert.False(t, res.PrefillDeclined)
 				}
 			})
 		}

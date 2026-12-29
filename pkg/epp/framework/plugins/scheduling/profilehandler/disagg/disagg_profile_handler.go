@@ -578,7 +578,8 @@ func (h *Handler) ProcessResults(
 		// decode pod instead of failing the request.
 		return nil, fmt.Errorf("prefill profile %q was required but produced no result", h.prefillProfile)
 	}
-	if prefillRes := profileResults[h.prefillProfile]; prefillRes != nil {
+	prefillRes, prefillEvaluated := profileResults[h.prefillProfile]
+	if prefillRes != nil {
 		updatedResults[h.prefillProfile] = prefillRes
 	}
 
@@ -589,6 +590,7 @@ func (h *Handler) ProcessResults(
 	return &scheduling.SchedulingResult{
 		PrimaryProfileName: h.decodeProfile,
 		PrefillProfileName: h.prefillProfile,
+		PrefillDeclined:    prefillEvaluated && prefillRes == nil,
 		ProfileResults:     updatedResults,
 	}, nil
 }

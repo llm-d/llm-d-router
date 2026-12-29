@@ -510,8 +510,8 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 - `nonCachedTokens`: Non-cached suffix length in tokens at which the plugin's gate fires: it triggers disaggregation for normal requests, or answers HTTP 204 No Content for `Prefer: if-available` requests. `0` disables both.
 - `promptTokens`: Minimum prompt length in tokens before the plugin's routing and gating logic applies. Prompts shorter than this run locally on the decode worker without remote prefill; the conditional-decode gate honors the same shortcut. `0` disables it.
 - `prefixMatchInfoProducerName`: Name of the prefix-cache producer whose cache state the decider reads for both the disaggregation decision and the conditional-decode gate. If unspecified, the `approx-prefix-cache-producer` is used.
-- `prefillBusyTokens`: Tokens in flight at which a prefill endpoint counts as busy. When the picked prefill endpoint is busy, the decode worker prefills the request locally. `0` (default) disables it. The conditional-decode gate ignores it.
-- `decodeKVCacheUtilThreshold`: KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays remote although the prefill endpoint is busy. `0` (default) sets no limit.
+- `prefillBusyTokens`: Tokens in flight at which a prefill endpoint counts as busy. When the picked prefill endpoint is busy, the decode worker prefills the request locally. Use it with a load-aware scorer in the prefill profile, because other prefill endpoints are not considered. `0` (default) disables it. The conditional-decode gate ignores it.
+- `decodeKVCacheUtilThreshold`: KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays remote although the prefill endpoint is busy. It also stays remote while the utilization is unknown. The value comes from the latest metrics scrape, so it is not a hard limit. `0` (default) sets no limit.
 
 **Conditional-decode gate**
 
