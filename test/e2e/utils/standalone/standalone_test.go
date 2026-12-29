@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -820,4 +821,27 @@ func TestStandalonePortForwardWaitsForExit(t *testing.T) {
 	}
 	close(exited)
 	<-closed
+}
+
+func TestStandaloneChartEPPVerbosity(t *testing.T) {
+	cfg := testConfig("e2e-verbosity")
+	cfg.EPPVerbosity = 3
+
+	router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workload *unstructured.Unstructured
+	for _, obj := range router.objects {
+		if obj.GetName() == eppName && obj.GetKind() == testutils.KindDeployment {
+			workload = obj
+		}
+	}
+	template := decodeStandalonePodTemplate(t, workload)
+	args := containerByName(t, template.Spec.Containers, "epp").Args
+	for _, want := range []string{"--v=3", "--drain-timeout=0"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("EPP args %v do not contain %q", args, want)
+		}
+	}
 }

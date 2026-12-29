@@ -35,6 +35,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -58,6 +59,10 @@ type EncodeStep struct {
 func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if gwClient == nil {
 		return nil, errors.New("encode: gateway client is required")
+	}
+	if err := rejectUnknownParams(EncodeStepName, params, "max_parallel", ParamECConnector,
+		config.ParamWorkerFormat, config.ParamUseOpenAIFormat); err != nil {
+		return nil, err
 	}
 	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {

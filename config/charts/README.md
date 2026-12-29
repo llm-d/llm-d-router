@@ -185,7 +185,7 @@ The EPP config of the engine comes from the same values as in the other charts: 
 `router.linked` configures the router Deployment. The chart does not read `router.epp.image` and `router.epp.resources`: set `router.linked.image` and `router.linked.resources`. The chart rejects these values, which have no effect on `cmd/router`:
 
 *   Each `router.epp.flags` key other than `allow-experimental-plugins` and `feature-gates`.
-*   The other `router.epp.*` values of the EPP Deployment: `replicas`, `haMode`, `autoscaling`, `podDisruptionBudget`, `env`, `podSecurityContext`, `securityContext`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `lifecycle`, `terminationGracePeriodSeconds`, `volumes`, `volumeMounts`, `extraContainerPorts`, `deploymentStrategy` and `minReadySeconds`. The error message names the `router.linked` value to use, when there is one.
+*   The other `router.epp.*` values for the EPP workload: `replicas`, `haMode`, `autoscaling`, `podDisruptionBudget`, `env`, `podSecurityContext`, `securityContext`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `lifecycle`, `terminationGracePeriodSeconds`, `volumes`, `volumeMounts`, `extraContainerPorts`, `annotations`, `deploymentStrategy` and `minReadySeconds`. The error message names the `router.linked` value to use, when there is one.
 *   `router.proxy`, `router.coordinator.enabled`, `router.coordinator.eppTopology=perRole`, `router.coordinator.roles.<role>.epp`, `router.callerAuth`, `router.latencyPredictor`, `router.tokenizer`, `router.inferenceObjectives` and `router.inferencePool.create=true`.
 
 The replicas of the router (`router.linked.replicas`) are all active. With more than one replica, set `router.epp.crossReplica` to share the endpoint state:
@@ -479,6 +479,24 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
   endpoints/<release>-epp -n <namespace> --timeout=5m
 ```
 
+**3. Exclude the EPP Deployment from Argo CD Application health** (multi-replica EPP with leader election)
+
+Argo CD counts the standby replicas when assessing the EPP Deployment. Its health
+is `Progressing` until the rollout exceeds `progressDeadlineSeconds`, then
+`Degraded`. Set the annotation below to exclude the EPP Deployment from the
+Application's aggregate health status. See [Ignoring child resource health checks in Applications](https://argo-cd.readthedocs.io/en/stable/operator-manual/health/#ignoring-child-resource-health-check-in-applications).
+
+```yaml
+router:
+  epp:
+    replicas: 2
+    haMode: leader-elected
+    annotations:
+      argocd.argoproj.io/ignore-healthcheck: "true"
+```
+
+The Application can report `Healthy` with zero ready EPP replicas if its
+other resources are healthy.
 
 #### EPP Core Configuration Parameters
 
@@ -555,6 +573,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.tolerations` | Tolerations for EPP pods. | `[]` |
 | `router.epp.topologySpreadConstraints` | Topology spread constraints for EPP pods. Each entry needs a `labelSelector` matching the EPP pod labels. | `[]` |
 | `router.epp.priorityClassName` | PriorityClass for EPP pods. | `""` |
+| `router.epp.annotations` | String-valued annotations added to `metadata.annotations` on the EPP Deployment or StatefulSet. | `{}` |
 | `router.epp.podLabels` | Extra labels added to the EPP pod template. | `{}` |
 | `router.epp.podSecurityContext` | Pod-level `securityContext` for EPP pods, inherited by the EPP, proxy sidecar, and sidecar-mode latency predictor containers. | `{}` |
 | `router.epp.securityContext` | Container-level `securityContext` for the EPP container. | `{}` |
@@ -1440,8 +1459,8 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
 | `router.coordinator.eppTopology` | Which EPP takes a call: `single` or `perRole`; see [Roles and the EPP config](#roles-and-the-epp-config). | `single` |
 | `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). The built-in EPP config and the `perRole` topology require `decode`. | `false` for `encode`, `true` for `prefill` and `decode` |
-| `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `queue-scorer` |
-| `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. | `queue-scorer` |
+| `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `endpoint-health-filter`, `queue-scorer` |
+| `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. A list replaces the default one. | `endpoint-health-filter`, `queue-scorer` |
 | `router.coordinator.roles.<role>.matchLabels` | `perRole`: labels that select the pods of the role. A key set to `null` drops the default label. | `llm-d.ai/role: <role>` |
 | `router.coordinator.roles.<role>.epp` | `perRole`: a map merged over `router.epp` for the EPP of the role, for example `replicas`, `resources` or `pluginsConfig`. Maps merge; lists and scalars are replaced. Rejected in the `single` topology and for a role that is not enabled. | unset |
 | `router.coordinator.renderService.enabled` | Render a Service `<release>-render` over the model server pods, for the `render` step of the coordinator. A `render` step without `params.address` gets the address of this Service. Without the Service, the chart rejects such a step. | `false` |
@@ -1506,6 +1525,7 @@ router:
           prefix-cache-scorer:
             type: prefix-cache-scorer
         profile:
+          - pluginRef: endpoint-health-filter
           - pluginRef: prefix-cache-scorer
             weight: 3
           - pluginRef: queue-scorer

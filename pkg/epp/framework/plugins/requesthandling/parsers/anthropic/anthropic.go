@@ -196,36 +196,20 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 }
 
 // inputTokens accumulates the three Messages API input counts across the events
-// of one chunk. input_tokens counts only the tokens that were neither read from
-// nor written to the prompt cache, so the prompt the server processed is
-// input_tokens + cache_read_input_tokens + cache_creation_input_tokens.
-//
-// Each bucket is updated only by a positive value so a later event that omits
-// or zeroes a bucket keeps the count an earlier event reported.
+// of one chunk, and whether any event reported cache_read_input_tokens.
 type inputTokens struct {
-	input         int
-	cacheRead     int
-	cacheCreation int
-	hasRead       bool
+	usagecommon.MessagesInput
+	hasRead bool
 }
 
 func (t *inputTokens) add(usg map[string]any) {
-	if input, _ := usagecommon.Count(usg[reqcommon.FieldInputTokens]); input > 0 {
-		t.input = input
-	}
-	if read, ok := usagecommon.Count(usg[reqcommon.FieldCacheReadInputTokens]); ok {
+	if t.Add(usg) {
 		t.hasRead = true
-		if read > 0 {
-			t.cacheRead = read
-		}
-	}
-	if creation, _ := usagecommon.Count(usg[reqcommon.FieldCacheCreationInputTokens]); creation > 0 {
-		t.cacheCreation = creation
 	}
 }
 
 func (t inputTokens) apply(usage *request.Usage) {
-	if total := t.input + t.cacheRead + t.cacheCreation; total > 0 {
+	if total := t.PromptTokens(); total > 0 {
 		usage.PromptTokens = total
 	}
 	// An explicit zero records a cache miss in PromptTokenDetails. The metrics
@@ -233,7 +217,7 @@ func (t inputTokens) apply(usage *request.Usage) {
 	// so dropping the zero leaves the misses out of the histogram and inflates
 	// the reported hit rate.
 	if t.hasRead {
-		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: t.cacheRead}
+		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: t.CacheRead}
 	}
 }
 
@@ -302,10 +286,7 @@ func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 	tokens.apply(usage)
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	resp.Usage = usage
-	resp.DisjointInputTokens = &fwkrh.DisjointInputTokens{
-		Uncached:      tokens.input,
-		CacheRead:     tokens.cacheRead,
-		CacheCreation: tokens.cacheCreation,
-	}
+	disjoint := fwkrh.DisjointInputTokens(tokens.MessagesInput)
+	resp.DisjointInputTokens = &disjoint
 	return resp
 }
