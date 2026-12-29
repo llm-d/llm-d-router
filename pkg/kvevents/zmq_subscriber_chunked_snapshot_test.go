@@ -53,6 +53,8 @@ type chunkedSnapshotServer struct {
 	hangUp bool
 	// gate, when set, holds each snapshot reply until it is closed.
 	gate chan struct{}
+	// cursorGate, when set, holds each cursor reply until it is closed.
+	cursorGate chan struct{}
 	// laterCursor, when set, is the cursor of every chunk after the first.
 	laterCursor *int64
 	// cursorStep is added to cursor after each cursor reply, as by an engine
@@ -97,7 +99,7 @@ func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnap
 			client := msg.Frames[0]
 			if string(msg.Frames[2]) == "cursor" {
 				server.mu.Lock()
-				withoutTopic := server.withoutTopic
+				withoutTopic, gate := server.withoutTopic, server.cursorGate
 				header, err := server.header(server.status, server.cursor, 0, 0)
 				server.cursor += server.cursorStep
 				server.mu.Unlock()
@@ -108,6 +110,13 @@ func startChunkedSnapshotServer(t *testing.T, ctx context.Context) (*chunkedSnap
 					continue
 				}
 				server.cursors.Add(1)
+				if gate != nil {
+					select {
+					case <-gate:
+					case <-ctx.Done():
+						return
+					}
+				}
 				if err := router.Send(zmq4.NewMsgFrom(client, []byte{}, header)); err != nil {
 					return
 				}
@@ -458,6 +467,34 @@ func TestSGLangChunkedSnapshot_IdleCursorAtTheStreamChangesNothing(t *testing.T)
 	require.Eventually(t, func() bool { return server.cursors.Load() >= 3 }, 5*time.Second, 20*time.Millisecond)
 	assert.True(t, resident(h, 100))
 	assert.Equal(t, int32(1), server.requests.Load(), "a cursor the stream has reached needs no reload")
+}
+
+func TestSGLangChunkedSnapshot_FrameThatArrivesDuringACursorPollIsNotLost(t *testing.T) {
+	h, server := newChunkedSnapshotHarnessWithTimers(t, fastCursorPoll, func(s *chunkedSnapshotServer) {
+		s.cursor = 5
+		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
+	})
+	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 5*time.Millisecond)
+
+	// Each batch is in flight at a poll, and waits to be read together with
+	// the next tick once the reply is released. The subscriber takes either
+	// first, hence the repetition.
+	for seq := uint64(6); seq < 14; seq++ {
+		gate := make(chan struct{})
+		server.mu.Lock()
+		server.cursor = int64(seq)
+		server.cursorGate = gate
+		polls := server.cursors.Load()
+		server.mu.Unlock()
+		require.Eventually(t, func() bool { return server.cursors.Load() > polls }, 5*time.Second, 5*time.Millisecond)
+		h.send(t, seq, identified(t, buildSGLangStoredPayload(t, 100+seq), 0))
+		<-time.After(3 * fastCursorPoll.CursorPoll)
+		close(gate)
+		require.Eventually(t, func() bool { return resident(h, 100+seq) }, 5*time.Second, 5*time.Millisecond,
+			"the batch must be indexed from its frame")
+	}
+	assert.Equal(t, int32(1), server.requests.Load(), "no batch was lost, so the snapshot on connect is the only one")
+	assert.Zero(t, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(t.Name())))
 }
 
 func TestSGLangChunkedSnapshot_IdleCursorAheadReloads(t *testing.T) {

@@ -704,6 +704,104 @@ func TestV2SequenceRetractionAtWindowLimitAccepted(t *testing.T) {
 	assert.Zero(t, s.seqTotalBytes)
 }
 
+func TestV2SequenceMultiPageRecovery(t *testing.T) {
+	const (
+		base          = 10
+		initialSlots  = 16
+		withdrawnSlot = 1
+		addedHash     = uint64(42)
+		ttl           = time.Second
+	)
+
+	// Each retained prompt costs 1 MiB including slot overhead.
+	initial := make([][]byte, initialSlots)
+	for i := range initial {
+		initial[i] = make([]byte, (1<<20)-sequencedElementOverhead)
+		initial[i][0] = byte(i)
+	}
+	initialTip := base + uint64(len(initial))
+
+	added := make([]byte, seqTargetPageBytes)
+	binary.LittleEndian.PutUint64(added, addedHash)
+	retract := encodeRetract(base + withdrawnSlot)
+
+	// A replay from base includes the withdrawn slot with an empty payload.
+	replay := slices.Concat(initial, [][]byte{added, retract})
+	replay[withdrawnSlot] = nil
+	replayTip := base + uint64(len(replay))
+
+	for _, tc := range []struct {
+		name          string
+		retryAfter    time.Duration
+		retryEpoch    uint64
+		wantOldRecord bool
+	}{
+		{name: "ttl_expiry", retryAfter: ttl + time.Millisecond, retryEpoch: 1, wantOldRecord: false},
+		{name: "new_epoch", retryAfter: 200 * time.Millisecond, retryEpoch: 2, wantOldRecord: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, h := newSequenceTestSyncer(t, ttl, 100*time.Millisecond)
+			registerPrefixEndpoints(t, s, h, testEndpointID)
+			apply := func(at time.Time, epoch, start uint64, elems ...[]byte) []*v2pb.RepairRange {
+				t.Helper()
+				active, repairs := s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+					EndpointId: testEndpointID, Epoch: epoch, Base: base, Start: start, Elements: elems,
+				}}, 1, at)
+				require.True(t, active)
+				return repairs
+			}
+
+			t0 := at(0)
+			for i, elem := range initial {
+				require.Empty(t, apply(t0, 1, base+uint64(i), elem))
+			}
+			require.Equal(t, maxSequencedWindowBytes, s.seqTotalBytes)
+
+			// The retraction that would make room for the new prompt falls on the next page.
+			rejectedAt := t0.Add(time.Millisecond)
+			require.Empty(t, apply(rejectedAt, 1, initialTip, added))
+			require.Zero(t, s.seqTotalBytes)
+			require.Empty(t, s.seqPeerBytes)
+			require.Empty(t, peerPrompts(t, s, h, testEndpointID))
+
+			require.Empty(t, apply(rejectedAt.Add(100*time.Millisecond), 1, initialTip+1, retract))
+			set, seq, receivedAt, ok := storedPrefix(s, testEndpointID, "peer-1")
+			require.True(t, ok)
+			require.Nil(t, set)
+			require.True(t, seq.rejected)
+			require.True(t, receivedAt.Equal(rejectedAt))
+
+			retryAt := rejectedAt.Add(tc.retryAfter)
+			s.expire(retryAt)
+			_, _, _, hasOldRecord := storedPrefix(s, testEndpointID, "peer-1")
+			require.Equal(t, tc.wantOldRecord, hasOldRecord)
+
+			repairs := apply(retryAt, tc.retryEpoch, replayTip)
+			want := []*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: tc.retryEpoch, From: base}}
+			require.Empty(t, cmp.Diff(want, repairs, protocmp.Transform()))
+			var wantBytes int64
+			for i, elem := range replay {
+				require.Empty(t, apply(retryAt, tc.retryEpoch, base+uint64(i), elem))
+				wantBytes += sequencedElementOverhead + int64(len(elem))
+			}
+
+			set, seq, _, ok = storedPrefix(s, testEndpointID, "peer-1")
+			require.True(t, ok)
+			require.NotNil(t, set)
+			assert.False(t, seq.rejected)
+			assert.Equal(t, tc.retryEpoch, seq.epoch)
+			assert.Zero(t, seq.want)
+			assert.Equal(t, replayTip, set.SequenceTip())
+			assert.Equal(t, wantBytes, s.seqTotalBytes)
+			prompts := peerPrompts(t, s, h, testEndpointID)
+			require.Len(t, prompts, len(replay))
+			assert.Empty(t, prompts[withdrawnSlot])
+			require.Len(t, prompts[initialSlots], len(added)/8)
+			assert.Equal(t, addedHash, prompts[initialSlots][0])
+		})
+	}
+}
+
 func TestV2SequenceBatchFinalizesRepairs(t *testing.T) {
 	tests := []struct {
 		name   string
