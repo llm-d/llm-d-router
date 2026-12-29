@@ -1363,10 +1363,11 @@ that earlier step:
 | vLLM HTTP, `kv-nixl` | `prefill` | `encode`, `prefill` |
 
 When the earlier step did not run for the request, only the failed step runs again. The
-gateway schedules each leg of a re-run, so a leg can reach a different worker. After the
-last re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg
-answers the client `503`, also when re-runs are disabled. The `step_reruns_total` metric
-counts the re-runs.
+gateway schedules each leg of a re-run, so a leg can reach a different worker. A re-run
+does not relay response headers from the failed attempt it replaces. After the last
+re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg answers
+the client `503`, also when re-runs are disabled. The `step_reruns_total` metric counts
+the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.

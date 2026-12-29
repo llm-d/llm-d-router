@@ -116,7 +116,7 @@ func TestInMemoryStatsLifecycle(t *testing.T) {
 		require.Equal(t, clearBefore, evictions("clear"))
 
 		// Clearing the last pod empties the key. The engine mapping is
-		// intentionally left behind: it is LRU-bounded and self-heals.
+		// intentionally left behind: it is idle and goes when the table is full.
 		require.NoError(t, idx.Clear(ctx, podB.PodIdentifier))
 		stats = idx.Stats()
 		require.Equal(t, 0, stats.ResidentKeys)

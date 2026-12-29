@@ -161,6 +161,15 @@ func TestAdmitDecisions(t *testing.T) {
 	cold := makeEndpoint("cold", 10, 9000)
 	all := []fwksched.Endpoint{hot, warm, cold}
 
+	// The precise producer stores the rounded-down tier score alongside the prefix length.
+	cpu := makeEndpoint("cpu", -1, -1)
+	cpu.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(5, 7, 16).WithCachedBlockCount(7))
+	hinted := makeEndpoint("hinted", -1, -1)
+	hinted.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(3, 7, 16).
+		WithCachedBlockCount(7).WithConfirmedCachedBlockCount(0))
+	boosted := makeEndpoint("boosted", -1, -1)
+	boosted.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(10, 7, 16).WithCachedBlockCount(2))
+
 	tests := []struct {
 		name        string
 		config      func(Config) Config
@@ -186,6 +195,26 @@ func TestAdmitDecisions(t *testing.T) {
 			saturation:  0.9,
 			endpoints:   []fwksched.Endpoint{cold, warm},
 			wantOutcome: outcomeAdmittedHot,
+		},
+		{
+			name:        "cpu_pinned_full_hit",
+			config:      func(c Config) Config { c.MinHitRatio = 0.8; return c },
+			saturation:  0.9,
+			endpoints:   []fwksched.Endpoint{cpu},
+			wantOutcome: outcomeAdmittedHot,
+		},
+		{
+			name:        "speculative_prefix_counts_in_full",
+			saturation:  0.9,
+			endpoints:   []fwksched.Endpoint{hinted},
+			wantOutcome: outcomeAdmittedHot,
+		},
+		{
+			name:        "high_weight_short_prefix",
+			saturation:  0.9,
+			endpoints:   []fwksched.Endpoint{boosted},
+			wantCode:    errcommon.ResourceExhausted,
+			wantOutcome: outcomeShedCold,
 		},
 		{
 			name:        "no hit anywhere is a cold shed",
