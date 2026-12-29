@@ -586,6 +586,73 @@ func TestRunConcurrentPDDecodeFailureCancelsPrefill(t *testing.T) {
 	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, delta)
 }
 
+// SGLang ends a stream that decode rejected with status 200, so only the error
+// in it tells the sidecar to stop waiting for prefill.
+func TestRunConcurrentPDDecodeStreamErrorCancelsPrefill(t *testing.T) {
+	previous := concurrentPrefillGrace
+	concurrentPrefillGrace = 100 * time.Millisecond
+	t.Cleanup(func() { concurrentPrefillGrace = previous })
+
+	const done = "data: [DONE]\n\n"
+	decodeFailed := stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}
+	for _, tt := range []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantDelta  stageMetrics
+	}{
+		{
+			name:       "error_event",
+			body:       `data: {"error":{"message":"input too long","code":400}}` + "\n\n" + done,
+			wantStatus: http.StatusOK,
+			wantDelta:  decodeFailed,
+		},
+		{
+			name:       "abort_chunk",
+			body:       `data: {"text":"","meta_info":{"finish_reason":{"type":"abort","message":"input too long","status_code":400}}}` + "\n\n" + done,
+			wantStatus: http.StatusOK,
+			wantDelta:  decodeFailed,
+		},
+		{
+			name:       "batch_item_error_event",
+			body:       `data: {"error":{"message":"input too long","code":400},"index":0}` + "\n\n" + done,
+			wantStatus: http.StatusOK,
+			wantDelta:  decodeFailed,
+		},
+		{
+			name:       "success_waits_for_prefill",
+			body:       `data: {"text":"error","meta_info":{"finish_reason":{"type":"stop"}}}` + "\n\n" + done,
+			wantStatus: http.StatusGatewayTimeout,
+			wantDelta:  stageMetrics{prefillCount: 1, prefillErrors: 1, decodeCount: 1},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := newHeldPrefill(t)
+			decoderURL, err := url.Parse("http://decoder:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL})
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				<-prefill.started
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tt.body))
+			})
+
+			body := []byte(`{"input_ids":[1],"stream":true}`)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			before := snapshotStageMetrics(t)
+			s.runConcurrentPD(rec, req, body, body, prefill.host(), constants.KVConnectorSGLang, true, nil, nil, false)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			if tt.wantStatus == http.StatusOK {
+				assert.Equal(t, tt.body, rec.Body.String())
+			}
+			prefill.requireCancelled(t)
+			assert.Equal(t, tt.wantDelta, snapshotStageMetrics(t).delta(before))
+		})
+	}
+}
+
 // A decode that aborts after sending headers (the reverse proxy panics with
 // http.ErrAbortHandler) cancels prefill.
 func TestRunConcurrentPDDecodeAbortCancelsPrefill(t *testing.T) {

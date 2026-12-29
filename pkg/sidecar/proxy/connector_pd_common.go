@@ -276,8 +276,9 @@ func (s *Server) runConcurrentPD(
 
 	decodeReq = decodeReq.WithContext(dCtx)
 	decodeWriter, decodeStatus := captureResponseStatus(clientWriter)
+	decodeStreamError := false
 	decodeFailed := func() bool {
-		return decodeStatus.failed() ||
+		return decodeStreamError || decodeStatus.failed() ||
 			(deferred != nil && deferred.responseStarted() && deferred.failed()) ||
 			grpcframe.HasErrorStatus(decodeWriter.Header())
 	}
@@ -350,8 +351,14 @@ func (s *Server) runConcurrentPD(
 	if streaming {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
-		// trailers-only response or in the trailers the writer buffers.
-		decodeError := decodeStatus.statusCode >= http.StatusBadRequest ||
+		// trailers-only response or in the trailers the writer buffers. SGLang
+		// sends an error in the event stream of a 200 instead. Decode has finished
+		// every item of a batch here, so an error with an index counts too.
+		if connector == constants.KVConnectorSGLang && reqcommon.IsEventStream(decodeStatus.header.Get(reqcommon.HeaderContentType)) {
+			held := deferred.heldBody()
+			decodeStreamError = reqcommon.SSEChunkErrorStatus(held) != 0 || reqcommon.SGLangGenerateAbortStatus(held) != 0
+		}
+		decodeError := decodeStreamError || decodeStatus.statusCode >= http.StatusBadRequest ||
 			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
 		if decodeError && deferred.commit(w) {
 			cancelPrefill()
