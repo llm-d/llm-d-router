@@ -202,6 +202,11 @@ func (s *ReplaceMediaURLsStep) Execute(ctx context.Context, reqCtx *pipeline.Req
 	// and inline parts would reorder a request mixing audio_url and input_audio.
 	var refs []mediaRef
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if apiType == reqcommon.APITypeVLLMGenerate {
+		// A generate body has no prompt items to rewrite, and the render step
+		// records its media count.
+		return nil
+	}
 	if mayContainMedia(reqCtx.Body, apiType) {
 		if items, ok := promptItems(reqCtx.Body, apiType); ok {
 			var err error
