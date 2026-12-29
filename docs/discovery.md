@@ -479,10 +479,10 @@ In multi-node SGLang deployments, rank numbering can restart on each node
 while KV-event publishers use global data-parallel ranks. Set
 `podDiscoveryConfig.grpcBasePort` to query `GetServerInfo` at
 `grpcBasePort + rankIndex` and use the reported global rank to offset the
-KV-event and snapshot ports. The default (`0`) disables gRPC discovery.
+KV-event and snapshot ports. The default (`0`) disables that rank lookup.
 
-An explicit `zmqPort` skips gRPC discovery and uses that exact port for
-live events only, without snapshots.
+With ZMQ transport, an explicit `zmqPort` skips rank lookup and uses that
+exact port for live events only, without snapshots.
 
 ```yaml
 endpoints:
@@ -496,8 +496,41 @@ endpoints:
     zmqPort: 7002
 ```
 
-`kvEventsConfig.eventRecordingPath` appends every event message the
-subscribers hand to the pool to that file as a length-delimited record.
+To receive vLLM KV events over its serving gRPC listener, set
+`kvEventsConfig.transport: grpc`. For a shared `kv-events-source`, set
+`parameters.transport: grpc` on the source instead. Set each discovered
+endpoint's `port` to the serving listener. Start the engine with
+`enable_kv_cache_events: true` and `publisher: zmq` in its
+`--kv-events-config`; the serving frontend relays those events to subscribers.
+Use a trusted network because the subscriber connection is plaintext.
+
+The subscriber asks `Control.GetKvEventSources` for a `grpc` source with
+`protobuf` encoding, schema version 1, and an explicit rank. A listener shared
+by several ranks must have rank-aware discovery metadata so the subscriber can
+select the advertised routing rank. Other endpoints require a single matching
+advertisement. Endpoint IDs with the same serving address and routing rank
+selection share a subscription until the last ID is removed. Do not mix
+rank-routed and unranked endpoints at the same serving address. An endpoint
+rejected for mixing them subscribes once the conflicting ones are removed. The subscriber
+gets the served model name from `GetModelInfo` and opens `SubscribeKvEvents`
+on the same connection. It does not dial ports from the advertisement or
+fall back to ZMQ. Socket port settings and topic
+filters do not route this stream. Leave `grpcBasePort`, `snapshotSocketPort`,
+and `eventRecordingPath` unset.
+
+Each stream response is limited to 16 MiB. The subscriber validates the whole
+batch before applying any event and waits for the index worker before reading
+the next batch. A forward sequence gap is logged and counted, but there is no
+snapshot or replay to recover a missing event. A missed removal can leave a
+stale hit until a later removal or clear. Reconnecting keeps indexed state
+unless discovery reports a different model or rank, which also clears learned
+cache geometry. A sequence rewind resets that rank's indexed state. This
+includes a new stream whose first valid batch reuses the last sequence number.
+Unsupported or denied subscriptions are retried every five seconds until
+the endpoint is removed or the subscriber shuts down.
+
+With ZMQ, `kvEventsConfig.eventRecordingPath` appends every event message
+the subscribers hand to the pool to that file as a length-delimited record.
 Control messages are not captured. The recording is what
 `Pool.ReplayFile` feeds back through a pool, so a captured session can be
 replayed against an index change; set it only for a capture session, since

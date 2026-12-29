@@ -152,7 +152,7 @@ var (
 			compbasemetrics.ALPHA),
 	}, []string{tagLabel})
 
-	// SubscriberActive tracks the number of ZMQ subscribers currently managed by
+	// SubscriberActive tracks the number of ZMQ and gRPC subscribers currently managed by
 	// the SubscriberManager. A subscriber is counted from creation until it is
 	// removed, so the gauge includes subscribers that are retrying a failed
 	// connection; it is a measure of intent, not of live connectivity. Pair it
@@ -160,22 +160,22 @@ var (
 	SubscriberActive = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_active_subscribers",
 		Help: metricsutil.HelpMsgWithStability(
-			"Number of ZMQ subscribers currently managed, including those retrying a failed connection",
+			"Number of ZMQ and gRPC subscribers currently managed, including those retrying a failed connection",
 			compbasemetrics.ALPHA),
 	})
-	// SubscriberReconnections counts ZMQ subscriber reconnection attempts,
+	// SubscriberReconnections counts ZMQ and gRPC subscriber reconnection attempts,
 	// labeled by the pod identifier the subscriber is bound to.
 	SubscriberReconnections = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_subscriber_reconnections_total",
 		Help: metricsutil.HelpMsgWithStability(
-			"Total number of ZMQ subscriber reconnection attempts", compbasemetrics.ALPHA),
+			"Total number of ZMQ and gRPC subscriber reconnection attempts", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
-	// MessagesReceived counts raw messages received from ZMQ subscribers. The
+	// MessagesReceived counts messages received by ZMQ and gRPC subscribers. The
 	// rate of message ingestion can be derived via rate() in Prometheus.
 	MessagesReceived = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_messages_received_total",
 		Help: metricsutil.HelpMsgWithStability(
-			"Total number of messages received from ZMQ subscribers", compbasemetrics.ALPHA),
+			"Total number of messages received by ZMQ and gRPC subscribers", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
 	// ZMQErrors counts errors encountered by ZMQ subscribers, labeled by the
 	// pod identifier and the operation that failed (e.g. "connect", "recv").
@@ -216,11 +216,11 @@ var (
 		Help: metricsutil.HelpMsgWithStability(
 			"Number of worker shards (capacity) in the event processing pool", compbasemetrics.ALPHA),
 	})
-	// EventsSequenceGaps counts detected ZMQ sequence number gaps per pod.
+	// EventsSequenceGaps counts detected ZMQ and gRPC sequence number gaps per pod.
 	EventsSequenceGaps = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_sequence_gaps_total",
 		Help: metricsutil.HelpMsgWithStability(
-			"Total number of KV-event sequence gaps detected by ZMQ subscribers", compbasemetrics.ALPHA),
+			"Total number of KV-event sequence gaps detected by ZMQ and gRPC subscribers", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
 	// EventsMissed counts missed KV-event sequence numbers inferred from gaps.
 	EventsMissed = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -230,7 +230,7 @@ var (
 	}, []string{podIdentifierLabel})
 	// EventsDropped counts KV-event messages dropped before indexing, labeled by
 	// pod identifier and drop reason (e.g. "malformed_frame", "replay_cooldown", "decode_error",
-	// "topic_pod_mismatch").
+	// "topic_pod_mismatch", "rank_mismatch", "resource_exhausted").
 	EventsDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_dropped_total",
 		Help: metricsutil.HelpMsgWithStability(

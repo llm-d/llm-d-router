@@ -149,7 +149,7 @@ func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (
 	if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
 		return nil, errors.New("kv-events-source requires per-endpoint pod discovery without a global zmqEndpoint")
 	}
-	if cfg.PodDiscoveryConfig.SocketPort <= 0 {
+	if cfg.Transport != events.TransportGRPC && cfg.PodDiscoveryConfig.SocketPort <= 0 {
 		return nil, fmt.Errorf("kv-events-source socketPort must be positive, got %d", cfg.PodDiscoveryConfig.SocketPort)
 	}
 	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
@@ -290,6 +290,9 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	}
 	if meta.Address == "" {
 		return nil
+	}
+	if s.config.Transport == events.TransportGRPC {
+		return EnsureServingStream(s.ctx, s.subscribers, meta)
 	}
 	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
 		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)

@@ -3,8 +3,10 @@
 # Extract upstream CRD versions from go.mod so references stay in sync with Go dependencies.
 GIE_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api-inference-extension)
 GATEWAY_API_VERSION ?= $(shell go list -m -f '{{.Version}}' sigs.k8s.io/gateway-api)
-# Pinned vllm-project/vllm ref (tag or commit SHA) for upstream vLLM .proto schemas (rust/proto).
+# Pinned vllm-project/vllm ref for the inference and Control schemas (rust/proto).
 VLLM_REF ?= a5f630aad68edefed6a7dce97082cf7482e5bda8
+# vLLM v0.36.0 exposes the KV stream with a response envelope.
+VLLM_KV_EVENTS_REF ?= 770a0d5eab903ce8c34f7fd24334cb190dabae94
 # Pinned sgl-project/sglang ref (tag or commit SHA) for SGLang .proto schemas.
 SGLANG_REF ?= c19eb5a94c714e12f3701f3986c339a50231a3ed
 
@@ -87,18 +89,22 @@ generate-proto-vllm-engine: protoc-gen-go protoc-gen-go-grpc ## Generate Go bind
 		--go-grpc_out=module=github.com/llm-d/llm-d-router:. \
 		pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/proto/*.proto
 
-generate-proto-vllm-upstream: buf protoc-gen-go protoc-gen-go-grpc ## Generate upstream vLLM Go bindings from vllm-project/vllm@$(VLLM_REF).
+generate-proto-vllm-upstream: buf protoc-gen-go protoc-gen-go-grpc ## Generate upstream vLLM inference, Control, and KV event Go bindings.
 	PATH="$(LOCALBIN):$$PATH" $(BUF) generate \
 		--template $(VLLM_GRPC_DIR)/buf.gen.yaml \
 		--path inference.proto \
 		--path control.proto \
 		"https://github.com/vllm-project/vllm.git#ref=$(VLLM_REF),subdir=rust/proto,depth=1"
+	PATH="$(LOCALBIN):$$PATH" $(BUF) generate \
+		--template $(VLLM_GRPC_DIR)/buf.kv-events.gen.yaml \
+		--path kv_events.proto \
+		"https://github.com/vllm-project/vllm.git#ref=$(VLLM_KV_EVENTS_REF),subdir=rust/proto,depth=1"
 
 .PHONY: verify-vllm-proto
-verify-vllm-proto: generate-proto-vllm-upstream ## Check that upstream vLLM Go bindings match vllm-project/vllm@$(VLLM_REF).
+verify-vllm-proto: generate-proto-vllm-upstream ## Check that the vLLM Go bindings match their pinned schemas.
 	@status="$$(git status --porcelain -- $(VLLM_GRPC_DIR))"; \
 	if [ -n "$$status" ]; then \
-		echo "ERROR: $(VLLM_GRPC_DIR) differs from vllm-project/vllm@$(VLLM_REF). Run 'make generate-proto-vllm-upstream' and commit the result:"; \
+		echo "ERROR: $(VLLM_GRPC_DIR) differs from the pinned schemas. Run 'make generate-proto-vllm-upstream' and commit the result:"; \
 		echo "$$status"; \
 		git diff -- $(VLLM_GRPC_DIR); \
 		exit 1; \

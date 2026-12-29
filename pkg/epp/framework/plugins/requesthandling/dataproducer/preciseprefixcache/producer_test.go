@@ -2104,6 +2104,10 @@ func (f *fakeSubscriberManager) FinishLookup(
 	return f.EnsureSubscriber(ctx, id, source, endpoint, snapshot, topic, true)
 }
 
+func (f *fakeSubscriberManager) EnsureGRPCSubscriber(context.Context, string, string, string, kvevents.DiscoverGRPCSource) error {
+	panic("unexpected gRPC subscription")
+}
+
 func (f *fakeSubscriberManager) EnsureSubscriber(
 	_ context.Context,
 	id, sourceEndpoint, endpoint, snapshotEndpoint, _ string,

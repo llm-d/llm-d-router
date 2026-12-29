@@ -32,6 +32,8 @@ type EventSource struct {
 	Sequence  uint64
 	// Retired is set on Reset when the endpoint is removed.
 	Retired bool
+	// ResetGeometry is set on Reset when discovery identifies a different model or rank.
+	ResetGeometry bool
 	// Resync marks a reset or batch that rebuilds the endpoint for the
 	// consumers that requested a resync. On a Resync reset, Sequence is the
 	// last wire sequence the rebuild covers.
@@ -98,8 +100,8 @@ func (p *Pool) ProcessEvents(ctx context.Context, source EventSource, batch Even
 	return nil
 }
 
-// Reset clears indexed residency and, for retired endpoints, learned formats.
+// Reset clears indexed residency and discards learned geometry on retirement or replacement.
 func (p *Pool) Reset(ctx context.Context, source EventSource) error {
-	p.clearPod(ctx, source.Endpoint, source.Retired)
+	p.clearPod(ctx, source.Endpoint, source.Retired || source.ResetGeometry)
 	return nil
 }

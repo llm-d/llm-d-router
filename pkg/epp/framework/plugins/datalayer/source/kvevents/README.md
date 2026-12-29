@@ -24,13 +24,16 @@ plugins:
 ```
 
 Parameters use the existing `kvevents.Config`, plus `stampSessionID`.
-Per-endpoint discovery is required; global socket mode is unsupported. Live and
-snapshot ports are offset by the endpoint's rank. `replaySocketPort` is
+Per-endpoint discovery is required; global socket mode is unsupported. With
+the default ZMQ transport, live and snapshot ports are offset by the endpoint's rank. `replaySocketPort` is
 deprecated and ignored.
 
 For SGLang deployments with node-local rank numbering, set
 `podDiscoveryConfig.grpcBasePort` to the gRPC port of local rank zero.
-See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-events).
+Set `parameters.transport: grpc` for a vLLM source that advertises protobuf
+KV events on its serving port. This does not change how producers bind to the
+source. See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-events)
+for the discovery requirements and live-only recovery limits.
 
 `stampSessionID` (`bool`, optional) controls whether consumers bound to the
 source, such as `inflight-load-producer`, stamp a request-id session onto
@@ -55,9 +58,8 @@ own.
 `ProcessEvents` receives the serving endpoint, model, wire sequence, and decoded
 batch. Wire `AllBlocksCleared` events remain in the batch. `Reset` invalidates
 observations after an engine restart, a rebuild from a snapshot, a sequence gap
-with a snapshot configured, subscriber attachment, or endpoint removal. A socket
-reconnect keeps consumer state, and the first frame after it recovers missed
-events from a snapshot. Without `snapshotSocketPort`, a dropped frame or an
+with a snapshot configured, subscriber attachment, or endpoint removal. A reconnect keeps consumer state. A ZMQ subscriber with snapshots can recover
+missed events after reconnecting. Without `snapshotSocketPort`, a dropped frame or an
 undecodable message keeps consumer state and the missed events stay missed.
 `EventSource.Retired` identifies endpoint removal. Consumers that retain logical
 lineage should mark it incomplete on reset and resolve current residency
@@ -72,5 +74,5 @@ rebuild leaves the other consumers alone and is retried. Rebuilds for one endpoi
 are at least 30 seconds apart. Without `snapshotSocketPort`, the reset consumer
 rebuilds from live events alone.
 
-`socketPort` must be positive. The source's state dump lists the endpoints with
+For ZMQ, `socketPort` must be positive. The source's state dump lists the endpoints with
 an active subscriber and the plugins with a bound consumer.
