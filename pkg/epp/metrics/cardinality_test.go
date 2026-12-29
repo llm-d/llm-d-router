@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -401,6 +402,56 @@ func TestFairnessIDLabelLimitAppliesToRecordedMetrics(t *testing.T) {
 			require.Equal(t, test.wantSeries, promtestutil.CollectAndCount(llmdFlowControlRequestEnqueueDuration))
 		})
 	}
+}
+
+// A scrape of the registered collector reports every series from the start, follows lookups, and
+// reads the limiter that the latest SetFairnessIDLabelLimit call installed.
+func TestLabelLimitCollector(t *testing.T) {
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(1)
+	oldModels := modelLabelLimiter
+	modelLabelLimiter = metricsutil.NewBoundedLabel(2)
+	t.Cleanup(func() { modelLabelLimiter = oldModels })
+
+	requireLabelLimits(t, metricsutil.LabelStats{Limit: 2}, metricsutil.LabelStats{Limit: 1})
+
+	for _, model := range []string{"a", "a", "b", "c", "bad-\xff"} {
+		BoundModelName(model)
+	}
+	for _, id := range []string{"team-a", "team-b", "team-c", reqcommon.DefaultFairnessID} {
+		metricsutil.BoundFairnessID(id)
+	}
+	models := metricsutil.LabelStats{Values: 2, Limit: 2, LimitOverflows: 1, InvalidOverflows: 1}
+	requireLabelLimits(t, models, metricsutil.LabelStats{Values: 1, Limit: 1, LimitOverflows: 2})
+
+	metricsutil.SetFairnessIDLabelLimit(3)
+	metricsutil.BoundFairnessID("bad-\xff")
+	requireLabelLimits(t, models, metricsutil.LabelStats{Limit: 3, InvalidOverflows: 1})
+}
+
+func requireLabelLimits(t *testing.T, models, fairnessIDs metricsutil.LabelStats) {
+	t.Helper()
+	want := fmt.Sprintf(`
+# HELP llm_d_epp_metric_label_limit [ALPHA] Maximum number of distinct values the metric label limit admits.
+# TYPE llm_d_epp_metric_label_limit gauge
+llm_d_epp_metric_label_limit{limiter="fairness_id"} %d
+llm_d_epp_metric_label_limit{limiter="model_name"} %d
+# HELP llm_d_epp_metric_label_overflow_total [ALPHA] Total number of metric label lookups folded into the overflow label value, by reason.
+# TYPE llm_d_epp_metric_label_overflow_total counter
+llm_d_epp_metric_label_overflow_total{limiter="fairness_id",reason="invalid"} %d
+llm_d_epp_metric_label_overflow_total{limiter="fairness_id",reason="limit"} %d
+llm_d_epp_metric_label_overflow_total{limiter="model_name",reason="invalid"} %d
+llm_d_epp_metric_label_overflow_total{limiter="model_name",reason="limit"} %d
+# HELP llm_d_epp_metric_label_values [ALPHA] Number of distinct values holding a slot under the metric label limit.
+# TYPE llm_d_epp_metric_label_values gauge
+llm_d_epp_metric_label_values{limiter="fairness_id"} %d
+llm_d_epp_metric_label_values{limiter="model_name"} %d
+`,
+		fairnessIDs.Limit, models.Limit,
+		fairnessIDs.InvalidOverflows, fairnessIDs.LimitOverflows, models.InvalidOverflows, models.LimitOverflows,
+		fairnessIDs.Values, models.Values)
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(want),
+		"llm_d_epp_metric_label_values", "llm_d_epp_metric_label_limit", "llm_d_epp_metric_label_overflow_total"))
 }
 
 // Each resolution is counted under its bounded ID, and folded IDs also count as overflow
