@@ -743,6 +743,77 @@ func TestSourceResetsAfterFailedRemovalOnlyForResync(t *testing.T) {
 	})
 }
 
+// A failed startup or gap reset leaves entries behind, so its consumer waits for
+// the next resync, which no other consumer sees.
+func TestSourceResyncsOnlyTheConsumerWhoseFullResetFailed(t *testing.T) {
+	ctx := t.Context()
+	index, other := &recordingConsumer{name: "index", resetErr: errors.New("refused")}, &recordingConsumer{name: "other"}
+	s := &Source{
+		consumers:   []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
+		subscribers: events.NewSubscriberManager(nil),
+	}
+	require.ErrorIs(t, s.Reset(ctx, events.EventSource{Endpoint: "engine:8000"}), index.resetErr)
+	index.resetErr = nil
+
+	require.NoError(t, s.Reset(ctx, events.EventSource{Endpoint: "engine:8000", Sequence: 1, Resync: true}))
+	require.NoError(t, s.ProcessEvents(ctx, events.EventSource{Endpoint: "engine:8000", Resync: true}, events.EventBatch{}))
+	batch, reset := "batch:engine:8000", "reset:engine:8000"
+	require.Equal(t, []string{reset, reset, batch}, index.operations)
+	require.Equal(t, []string{reset}, other.operations)
+}
+
+// No snapshot can replace the entries of a live-only endpoint, so a refused
+// removal must not drop them.
+func TestSourceKeepsLiveOnlyEndpointAfterFailedRemoval(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pub := zmq4.NewPub(ctx)
+	defer pub.Close()
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.SocketPort = listenPort(t, pub.Addr())
+	cfg.PodDiscoveryConfig.SnapshotSocketPort = 0
+	s, err := New(ctx, "events", cfg)
+	require.NoError(t, err)
+	index, other := &recordingConsumer{name: "index"}, &recordingConsumer{name: "other"}
+	require.NoError(t, s.AddConsumer(index.TypedName(), index))
+	require.NoError(t, s.AddConsumer(other.TypedName(), other))
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "engine"}, Address: "127.0.0.1", Port: "8000"}, nil)
+	require.NoError(t, s.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	payload, err := msgpack.Marshal([]any{1.0, []any{}, nil})
+	require.NoError(t, err)
+	var seq uint64
+	send := func(t require.TestingT) {
+		seq++
+		frame := make([]byte, 8)
+		binary.BigEndian.PutUint64(frame, seq)
+		require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)))
+	}
+	delivered := func(sequence uint64) func() bool {
+		return func() bool { return index.lastSequence() >= sequence && other.lastSequence() >= sequence }
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		send(c)
+		require.True(c, delivered(1)())
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Eventually(t, delivered(seq), 5*time.Second, time.Millisecond)
+	resets := index.resets()
+
+	setErr := func(err error) {
+		index.mu.Lock()
+		defer index.mu.Unlock()
+		index.err = err
+	}
+	setErr(fmt.Errorf("%w: refused", events.ErrIndexWrite))
+	send(t)
+	require.Eventually(t, delivered(seq), 5*time.Second, time.Millisecond)
+	setErr(nil)
+	send(t)
+	require.Eventually(t, delivered(seq), 5*time.Second, time.Millisecond)
+	require.Equal(t, resets, index.resets())
+}
+
 func TestSourceForgetsRetiredEndpointAfterFailedReset(t *testing.T) {
 	index := &recordingConsumer{name: "index", resetErr: errors.New("refused")}
 	s := &Source{consumers: []consumer{{owner: index.TypedName(), EventConsumer: index}}, subscribers: events.NewSubscriberManager(nil)}
