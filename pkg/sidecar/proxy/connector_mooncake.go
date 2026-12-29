@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
@@ -165,13 +166,11 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 	}
 	// Use the prefill rank the EPP picked. Refresh once when a cached map lacks
 	// an explicit rank, and fail if it is still absent. When no rank is set,
-	// Go map iteration spreads prefill load across multi-rank pods.
+	// pick uniformly across the cached ranks to spread prefill load evenly.
 	dpRank, _ = ctx.Value(prefillDPRankKey).(string)
 	var engineID string
 	if dpRank == "" {
-		for dpRank, engineID = range engineMap {
-			break
-		}
+		dpRank, engineID = pickMooncakeRank(engineMap)
 	} else {
 		var ok bool
 		engineID, ok = engineMap[dpRank]
@@ -208,6 +207,26 @@ func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort
 		reqcommon.FieldRemoteEngineID:   engineID,
 	}
 	return dpRank, prefillKV, decodeKV, nil
+}
+
+// pickMooncakeRank returns a dp_rank chosen uniformly at random from engineMap
+// and its engine_id. Ranging over a small Go map biases the first entry toward
+// the slot following empty slots (with two entries, one comes first 7 times in
+// 8), so picking the k-th yielded entry for a uniform k avoids skew without
+// allocating.
+func pickMooncakeRank(engineMap map[string]string) (string, string) {
+	if len(engineMap) == 0 {
+		return "", ""
+	}
+	target := rand.IntN(len(engineMap)) // #nosec G404 -- non-crypto use, load distribution across DP ranks
+	i := 0
+	for dpRank, engineID := range engineMap {
+		if i == target {
+			return dpRank, engineID
+		}
+		i++
+	}
+	return "", ""
 }
 
 // getMooncakeEngineMap returns the dp_rank -> engine_id mapping for the given
