@@ -759,24 +759,27 @@ func TestStreamErrorStatus(t *testing.T) {
 		name   string
 		frames []byte
 		want   int
+		// wantItem is the HasErrorItem result.
+		wantItem bool
 	}{
 		{name: "frame", frames: frames(frame), want: 0},
-		{name: "server_error_code", frames: frames(withCode(502)), want: 502},
-		{name: "client_error_code", frames: frames(withCode(400)), want: 400},
-		{name: "no_code", frames: frames(withCode(0)), want: 500},
-		{name: "code_out_of_range", frames: frames(withCode(600)), want: 500},
-		{name: "empty_error", frames: frames(errItem(&sglangapiv1.GenerateStreamError{})), want: 500},
-		{name: "undecodable_error", frames: frames(undecodable), want: 500},
-		{name: "indexed_error", frames: frames(indexed), want: 0},
-		{name: "error_after_frame_and_indexed_error", frames: frames(frame, indexed, withCode(504)), want: 504},
-		{name: "first_error_wins", frames: frames(withCode(400), withCode(502)), want: 400},
-		{name: "frame_then_error_in_one_message", frames: frames(slices.Concat(frame, withCode(502))), want: 502},
+		{name: "server_error_code", frames: frames(withCode(502)), want: 502, wantItem: true},
+		{name: "client_error_code", frames: frames(withCode(400)), want: 400, wantItem: true},
+		{name: "no_code", frames: frames(withCode(0)), want: 500, wantItem: true},
+		{name: "code_out_of_range", frames: frames(withCode(600)), want: 500, wantItem: true},
+		{name: "empty_error", frames: frames(errItem(&sglangapiv1.GenerateStreamError{})), want: 500, wantItem: true},
+		{name: "undecodable_error", frames: frames(undecodable), want: 500, wantItem: true},
+		{name: "indexed_error", frames: frames(indexed), want: 0, wantItem: true},
+		{name: "error_after_frame_and_indexed_error", frames: frames(frame, indexed, withCode(504)), want: 504, wantItem: true},
+		{name: "first_error_wins", frames: frames(withCode(400), withCode(502)), want: 400, wantItem: true},
+		{name: "frame_then_error_in_one_message", frames: frames(slices.Concat(frame, withCode(502))), want: 502, wantItem: true},
 		{name: "error_then_frame_in_one_message", frames: frames(slices.Concat(withCode(502), frame)), want: 0},
 		{name: "no_frames", frames: nil, want: 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, StreamErrorStatus(tc.frames))
+			require.Equal(t, tc.wantItem, HasErrorItem(tc.frames))
 		})
 	}
 

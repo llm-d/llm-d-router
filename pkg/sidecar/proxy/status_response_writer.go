@@ -479,6 +479,14 @@ func (w *deferredCommitWriter) failed() bool {
 	return w.headerFlushed && grpcframe.HasErrorStatus(w.dst.Header())
 }
 
+// heldBody returns the output still held back from the client. Call only after
+// the decode goroutine exits so no writes remain in flight.
+func (w *deferredCommitWriter) heldBody() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buffer.Bytes()
+}
+
 // responseStarted reports whether decode's status/headers have reached the
 // client. Callers that need to fail a request after the commit point use it to
 // choose between writing their own error status, which is only possible while
