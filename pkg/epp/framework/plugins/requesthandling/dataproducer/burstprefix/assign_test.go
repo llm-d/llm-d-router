@@ -326,6 +326,84 @@ func TestAssign_OverflowGuardBalancesBeyondCap(t *testing.T) {
 		"members beyond k*replicas must rebalance evenly rather than drop")
 }
 
+func TestAssign_TokenBalanceSplitsOverflowAcrossGroups(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+	// Each replica prefills each prompt once. The fifth sample in each group
+	// should go to a different replica, even though the token costs stay tied.
+	a := group(5, []prefixhash.BlockHash{1, 2}, replicas)
+	// Candidate order can change without changing which workers are eligible.
+	b := group(5, []prefixhash.BlockHash{3, 4}, []fwksched.Endpoint{replicas[1], replicas[0]})
+
+	entries := concat(a, b)
+	assign(entries, 1, 0, true)
+
+	assert.Equal(t, map[string]int{"pod1": 5, "pod2": 5}, counts(entries))
+}
+
+func TestAssign_TokenOverflowIncludesRunningRequests(t *testing.T) {
+	first, second := testEndpoint("pod1"), testEndpoint("pod2")
+	second.GetMetrics().RunningRequestsSize = 2
+	entries := group(8, []prefixhash.BlockHash{1, 2}, []fwksched.Endpoint{first, second})
+
+	assign(entries, 1, 0, true)
+
+	assert.Equal(t, map[string]int{"pod1": 5, "pod2": 3}, counts(entries))
+}
+
+func TestAssign_TokenOverflowAfterPartialGroup(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3"), testEndpoint("pod4")}
+	// The first group leaves one replica with a lower prefix cost. Once
+	// all four have the next prompt, that cost no longer changes.
+	partial := group(3, []prefixhash.BlockHash{1, 2}, replicas)
+	full := group(8, []prefixhash.BlockHash{3}, replicas)
+	entries := concat(partial, full)
+	assign(entries, 1, 0, true)
+
+	assert.Equal(t, map[string]int{"pod1": 3, "pod2": 3, "pod3": 2, "pod4": 3}, counts(entries))
+}
+
+// The spread profile routes eight samples per prompt over four replicas.
+// Each replica gets one copy before the overflow path places the other four.
+func TestAssign_TokenSpreadRolloutOverflowStaysEven(t *testing.T) {
+	replicas := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3"), testEndpoint("pod4")}
+	var groups [][]*entry
+	for g := 0; g < 32; g++ {
+		first := prefixhash.BlockHash(10 * (g + 1))
+		groups = append(groups, group(8, []prefixhash.BlockHash{first, first + 1}, replicas))
+	}
+	entries := concat(groups...)
+	assign(entries, 1, 0, true)
+
+	assert.Equal(t, map[string]int{"pod1": 64, "pod2": 64, "pod3": 64, "pod4": 64}, counts(entries))
+}
+
+// The longer prompt is placed first. Its overflow must leave room on pod2 for
+// the shorter prompt's samples that a screener pinned there.
+func TestAssign_TokenOverflowLeavesRoomForPinnedSamples(t *testing.T) {
+	pod1, pod2 := testEndpoint("pod1"), testEndpoint("pod2")
+	pod2.GetMetrics().RunningRequestsSize = 1
+	replicas := []fwksched.Endpoint{pod1, pod2}
+	long := []prefixhash.BlockHash{4, 5, 6, 7}
+	short := []prefixhash.BlockHash{1, 2, 3}
+	entries := concat(
+		group(1, long, replicas[1:]), group(4, long, replicas),
+		group(3, short, replicas[1:]), group(1, short, replicas))
+
+	assign(entries, 1, 0, true)
+
+	assert.Equal(t, map[string]int{"pod1": 5, "pod2": 4}, counts(entries))
+}
+
+func TestAssign_TokenOverflowKeepsDifferentCandidateSets(t *testing.T) {
+	pods := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2"), testEndpoint("pod3")}
+	// Equal-sized sets can differ even when each prompt has a single set.
+	first := group(4, []prefixhash.BlockHash{1, 2}, pods[:2])
+	second := group(2, []prefixhash.BlockHash{3}, pods[1:])
+	assign(concat(first, second), 1, 0, true)
+	assert.Equal(t, map[string]int{"pod1": 3, "pod2": 1}, counts(first))
+	assert.Equal(t, map[string]int{"pod2": 1, "pod3": 1}, counts(second))
+}
+
 // A screener (e.g. endpoint-pin-screener) can narrow one request's candidates.
 // When such a request opens the window but is not placed, the groups after it
 // must still spread over their own candidates.

@@ -162,6 +162,7 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 
 	shared := sharedPrefixKeys(groups, order, minColocateBlocks)
 	var groupUnits, singleUnits []string
+	largestGroup := 0
 	counts := map[string]int{} // prefix-block count per placed unit, computed once
 	// Screeners narrow candidates per request, so a unit is split into parts
 	// whose members share a candidate, and each part is placed only on those.
@@ -172,6 +173,7 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 		switch {
 		case len(groups[key]) >= 2:
 			groupUnits = append(groupUnits, key)
+			largestGroup = max(largestGroup, len(groups[key]))
 		case shared[key]:
 			singleUnits = append(singleUnits, key)
 		default:
@@ -208,21 +210,44 @@ func assign(entries []*entry, k, minColocateBlocks int, byTokens bool) {
 	maxShare := (total + len(seen) - 1) / len(seen) // ceil: fair share per replica
 
 	idx := newBatchIndex()
-	load := map[string]int{} // per-replica load in the balancing unit (requests or blocks)
+	load := map[string]int{} // requests or prefix blocks, depending on balanceBy
+	var assigned map[string]int
+	// Only track requests if a group can exceed the cap across the whole pool.
+	// Compare by division so a large configured cap cannot overflow.
+	if byTokens && k != unlimitedPerReplica && (largestGroup-1)/len(seen) >= k && sameCandidates(entries, seen) {
+		assigned = make(map[string]int, len(seen))
+	}
 	// Groups first, then prefix-sharing singletons: same order as before, without
 	// allocating a combined slice.
 	for _, key := range groupUnits {
 		perReplica := map[string]int{} // shared by the unit's parts so they share k
 		for _, part := range parts[key] {
-			placeGroup(part.members, part.candidates, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
+			placeGroup(part.members, part.candidates, k, minColocateBlocks, maxShare, counts[key], idx, load, assigned, perReplica, byTokens)
 		}
 	}
 	for _, key := range singleUnits {
 		perReplica := map[string]int{} // shared by the unit's parts so they share k
 		for _, part := range parts[key] {
-			placeGroup(part.members, part.candidates, k, minColocateBlocks, maxShare, counts[key], idx, load, perReplica, byTokens)
+			placeGroup(part.members, part.candidates, k, minColocateBlocks, maxShare, counts[key], idx, load, assigned, perReplica, byTokens)
 		}
 	}
+}
+
+// A flexible request can otherwise take capacity needed by a later pinned
+// request. Keep token placement unchanged when candidate sets differ, even
+// across groups. Candidate order and running-request snapshots can vary.
+func sameCandidates(entries []*entry, pool map[fwkdl.ID]bool) bool {
+	for _, e := range entries {
+		if len(e.candidates) != len(pool) {
+			return false
+		}
+		for _, c := range e.candidates {
+			if !pool[c.id] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // unitPart is a set of a unit's members with the same candidate endpoints.
@@ -272,7 +297,7 @@ func sortByPrefixLen(keys []string, counts map[string]int) {
 // group) spill to least-loaded replicas. The unit's blocks are then recorded so
 // later units can match against it. perReplica counts the unit's requests
 // already on each replica, across all of its parts.
-func placeGroup(members []*entry, replicas []candidate, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load, perReplica map[string]int, byTokens bool) {
+func placeGroup(members []*entry, replicas []candidate, k, minColocateBlocks, maxShare, cost int, idx *batchIndex, load, assigned, perReplica map[string]int, byTokens bool) {
 	if len(replicas) == 0 {
 		return
 	}
@@ -289,7 +314,13 @@ func placeGroup(members []*entry, replicas []candidate, k, minColocateBlocks, ma
 
 	i := 0
 	for i < len(members) {
-		target := pickReplica(replicas, perReplica, k, load, matches, minColocateBlocks, maxShare, preferMatch)
+		var target candidate
+		if assigned != nil && i/len(replicas) >= k {
+			// All members have the same candidates, so every replica is now at the cap.
+			target = pickOverflow(replicas, assigned, load)
+		} else {
+			target = pickReplica(replicas, perReplica, k, load, matches, minColocateBlocks, maxShare, preferMatch)
+		}
 		id := target.id
 		name := id.String()
 
@@ -308,6 +339,9 @@ func placeGroup(members []*entry, replicas []candidate, k, minColocateBlocks, ma
 		}
 		firstTouch := perReplica[name] == 0
 		perReplica[name] += run
+		if assigned != nil {
+			assigned[name] += run
+		}
 		switch {
 		case !byTokens:
 			load[name] += run
@@ -329,6 +363,23 @@ func placeGroup(members []*entry, replicas []candidate, k, minColocateBlocks, ma
 			idx.add(hashes, m.assigned.String())
 		}
 	}
+}
+
+// Each replica has already been charged for this prompt. Further samples
+// add no prefix cost but still need a response. Balance outstanding requests,
+// retaining the usual token ordering for ties.
+func pickOverflow(replicas []candidate, assigned, load map[string]int) candidate {
+	best := replicas[0]
+	bestName := best.id.String()
+	fewest := best.running + assigned[bestName]
+	for _, r := range replicas[1:] {
+		name := r.id.String()
+		pending := r.running + assigned[name]
+		if pending < fewest || (pending == fewest && less(r, name, load, best, bestName)) {
+			best, bestName, fewest = r, name, pending
+		}
+	}
+	return best
 }
 
 // pickReplica chooses the target replica for the next run of a group. When
