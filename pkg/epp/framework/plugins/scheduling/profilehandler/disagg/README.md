@@ -460,7 +460,10 @@ schedulingProfiles:
 #### Limitations
 
 - In `decode-first` order, the encode candidates are compared with the decode pick also when a prefill stage runs for the request. The filter can remove an encode endpoint whose encoder cache the prefill endpoints can read. When it removes every encode candidate, the request runs without an encode stage. In E/P/D, give the decode endpoints a key that the encode endpoints match.
-- A request fails when its encode pick carries a key that no prefill candidate can read. In `decode-first` E/P/D, this occurs during a rollout of the key label when the encode and decode endpoints carry the key before the prefill endpoints. Add the label to the prefill endpoints first. During the rollout, a request can run without an encode stage.
+- The filter has no fallback for a stage that must run. When it removes every candidate of that stage, the request fails. Without the filter, the same request is sent to an incompatible pair. The request fails in two cases:
+  - `decode-first` E/P/D, when the decode pick can read the encode pick and no prefill candidate can. The encode pick is compared with the decode pick only, and the prefill stage must run after it. This occurs when the decode endpoints accept a key that the prefill endpoints do not accept. It also occurs during a rollout of the key label, when the encode and decode endpoints carry the key before the prefill endpoints. To prevent it, make sure that a prefill endpoint can read each encode key that the decode endpoints can read, and add the key label to the prefill endpoints first.
+  - `prefill-first`, for a request without a prefill pick: each request in E/PD, and a request without a P/D route in E/P/D. The encode profile runs before the decode profile, so no reader is picked and the encode candidates are not compared. The request fails when no decode candidate can read the encode pick. To prevent it, make sure that a decode endpoint can read each encode key in the pool.
+- During a rollout of the key label, a request can run without an encode stage.
 
 ---
 
