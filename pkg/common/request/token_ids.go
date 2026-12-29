@@ -116,14 +116,31 @@ func (a RawTokenIDs) Len() int { return a.count }
 
 // IDs returns an independent slice of the validated tokens.
 func (a RawTokenIDs) IDs() []uint32 {
-	// Bound the upfront allocation to 128 KiB. Longer arrays grow as
-	// their validated tokens are materialized.
-	const maxInitialCapacity = 32 * 1024
-	capacity := min(a.count, maxInitialCapacity)
-	ids := make([]uint32, 0, capacity)
 	if a.count == 0 {
-		return ids
+		return []uint32{}
 	}
+
+	// Bound the upfront allocation to 128 KiB. Longer arrays grow as
+	// their validated tokens are materialized. Choose a fixed capacity
+	// rather than passing the request-derived count to make.
+	var capacity int
+	switch {
+	case a.count <= 16:
+		capacity = 16
+	case a.count <= 64:
+		capacity = 64
+	case a.count <= 256:
+		capacity = 256
+	case a.count <= 1024:
+		capacity = 1024
+	case a.count <= 4096:
+		capacity = 4096
+	case a.count <= 16384:
+		capacity = 16384
+	default:
+		capacity = 32768
+	}
+	ids := make([]uint32, 0, capacity)
 	for elem := range bytes.SplitSeq(a.data[1:len(a.data)-1], []byte{','}) {
 		n, _ := strconv.ParseFloat(string(elem), 64)
 		ids = append(ids, uint32(n))
