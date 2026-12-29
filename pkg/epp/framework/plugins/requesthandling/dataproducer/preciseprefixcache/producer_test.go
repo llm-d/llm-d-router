@@ -2338,31 +2338,31 @@ func TestTrimPodMatch(t *testing.T) {
 		want kvcache.PodMatch
 	}{
 		{
-			name: "one tier: the score follows the blocks kept",
+			name: "one_tier_the_score_follows_the_blocks_kept",
 			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
 			keep: 100,
 			want: kvcache.PodMatch{WeightedScore: 100, MatchedBlocks: 100, ConfirmedBlocks: 100, BlocksByTier: map[string]int{"gpu": 100}},
 		},
 		{
-			name: "tiers of different weights: the score is scaled by the share kept",
+			name: "tiers_of_different_weights_the_score_is_scaled_by_the_share_kept",
 			in:   kvcache.PodMatch{WeightedScore: 140, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 100}},
 			keep: 100,
 			want: kvcache.PodMatch{WeightedScore: 140.0 * 100 / 150, MatchedBlocks: 100, ConfirmedBlocks: 100, BlocksByTier: map[string]int{"gpu": 100}},
 		},
 		{
-			name: "chains shorter than keep stay as they are",
+			name: "chains_shorter_than_keep_stay_as_they_are",
 			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 60, BlocksByTier: map[string]int{"gpu": 60}},
 			keep: 100,
 			want: kvcache.PodMatch{WeightedScore: 100, MatchedBlocks: 100, ConfirmedBlocks: 60, BlocksByTier: map[string]int{"gpu": 60}},
 		},
 		{
-			name: "keep at the match length changes nothing",
+			name: "keep_at_the_match_length_changes_nothing",
 			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
 			keep: 150,
 			want: kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
 		},
 		{
-			name: "keep zero leaves an empty match",
+			name: "keep_zero_leaves_an_empty_match",
 			in:   kvcache.PodMatch{WeightedScore: 50, MatchedBlocks: 50, ConfirmedBlocks: 50, BlocksByTier: map[string]int{"gpu": 50}},
 			keep: 0,
 			want: kvcache.PodMatch{WeightedScore: 0, MatchedBlocks: 0, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"gpu": 0}},
@@ -2392,10 +2392,10 @@ func TestProduce_EagleTrailingBlockDrop(t *testing.T) {
 		matched     int
 		want        int
 	}{
-		{"option off keeps the whole match", false, engineBlock, 8, 8},
-		{"two engine blocks keep one", true, engineBlock, 8, 4},
-		{"a single engine block is dropped", true, engineBlock, 4, 0},
-		{"an endpoint without a block size is left alone", true, 0, 8, 8},
+		{"option_off_keeps_the_whole_match", false, engineBlock, 8, 8},
+		{"two_engine_blocks_keep_one", true, engineBlock, 8, 4},
+		{"a_single_engine_block_is_dropped", true, engineBlock, 4, 0},
+		{"an_endpoint_without_a_block_size_is_left_alone", true, 0, 8, 8},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := utils.NewTestContext(t)

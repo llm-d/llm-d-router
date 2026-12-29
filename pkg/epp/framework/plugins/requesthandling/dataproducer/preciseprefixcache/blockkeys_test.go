@@ -180,7 +180,7 @@ func TestCountMMMatchedTokens(t *testing.T) {
 		want            int
 	}{
 		{name: "no features", features: nil, matchLen: 5, blockSizeTokens: 16, want: 0},
-		{name: "no match", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: 16}}, matchLen: 0, blockSizeTokens: 16, want: 0},
+		{name: "no_match", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: 16}}, matchLen: 0, blockSizeTokens: 16, want: 0},
 		{
 			name:            "fully matched feature",
 			features:        []fwkrequest.MultiModalFeature{{Offset: 0, Length: 256}},
@@ -261,7 +261,7 @@ func TestCountMMMatchedBlocks(t *testing.T) {
 		wantMMMatched int
 	}{
 		{name: "no mm indices", mmBlockIdx: nil, matchLen: 5, wantMMMatched: 0},
-		{name: "no match", mmBlockIdx: []int{0, 1, 2}, matchLen: 0, wantMMMatched: 0},
+		{name: "no_match", mmBlockIdx: []int{0, 1, 2}, matchLen: 0, wantMMMatched: 0},
 		{name: "all mm indices matched", mmBlockIdx: []int{0, 1, 2}, matchLen: 3, wantMMMatched: 3},
 		{name: "partial mm match", mmBlockIdx: []int{0, 5, 10}, matchLen: 6, wantMMMatched: 2},
 		{name: "match boundary excludes index equal to matchLen", mmBlockIdx: []int{0, 3, 5}, matchLen: 3, wantMMMatched: 1},
@@ -411,13 +411,13 @@ func TestKeysAfterTrailingBlockDrop(t *testing.T) {
 		engineBlockSize int
 		want            int
 	}{
-		{"two engine blocks keep one", 100, 16, 800, 50},
-		{"three engine blocks keep two", 150, 16, 800, 100},
-		{"one engine block keeps none", 50, 16, 800, 0},
-		{"a partial engine block does not count", 120, 16, 800, 50},
-		{"less than one engine block", 30, 16, 800, 0},
-		{"no match", 0, 16, 800, 0},
-		{"unknown engine block size leaves the match alone", 100, 16, 0, 100},
+		{"two_engine_blocks_keep_one", 100, 16, 800, 50},
+		{"three_engine_blocks_keep_two", 150, 16, 800, 100},
+		{"one_engine_block_keeps_none", 50, 16, 800, 0},
+		{"a_partial_engine_block_does_not_count", 120, 16, 800, 50},
+		{"less_than_one_engine_block", 30, 16, 800, 0},
+		{"no_match", 0, 16, 800, 0},
+		{"unknown_engine_block_size_leaves_the_match_alone", 100, 16, 0, 100},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
