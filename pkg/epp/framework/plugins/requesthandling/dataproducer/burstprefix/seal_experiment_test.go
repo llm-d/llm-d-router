@@ -95,7 +95,6 @@ func BenchmarkProduceCohort(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			cfg := defaultConfig
 			cfg.BlockSizeTokens = 4
-			cfg.WindowDurationMs = 100
 			p, err := newDataProducer(b.Context(), "burst", cfg)
 			require.NoError(b, err)
 			type call struct {
@@ -108,6 +107,13 @@ func BenchmarkProduceCohort(b *testing.B) {
 			request := tokenizedRequest([]uint32{1, 2, 3, 4, 5, 6, 7, 8})
 			b.ReportAllocs()
 			for b.Loop() {
+				// Start with an open batch so Produce never arms a window timer.
+				// This iteration alone controls when the batch seals.
+				cohortBatch := &batch{sealed: make(chan struct{})}
+				p.mu.Lock()
+				p.batch = cohortBatch
+				p.mu.Unlock()
+
 				for i := range calls {
 					ctx, cancel := context.WithCancel(b.Context())
 					calls[i] = call{ctx, cancel, []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}, make(chan error, 1)}
@@ -116,18 +122,16 @@ func BenchmarkProduceCohort(b *testing.B) {
 					go func() { call.done <- p.Produce(call.ctx, request, call.pods) }()
 				}
 
-				deadline := time.Now().Add(p.window)
-				var batch *batch
+				deadline := time.Now().Add(5 * time.Second)
 				for {
 					p.mu.Lock()
-					batch = p.batch
-					ready := batch != nil && len(batch.entries) == cohort
+					ready := len(cohortBatch.entries) == cohort
 					p.mu.Unlock()
 					if ready {
 						break
 					}
 					if time.Now().After(deadline) {
-						b.Fatal("cohort did not enroll within one window")
+						b.Fatal("timed out waiting for cohort to enroll")
 					}
 					runtime.Gosched()
 				}
@@ -140,10 +144,7 @@ func BenchmarkProduceCohort(b *testing.B) {
 						b.Fatalf("canceled Produce returned %v", err)
 					}
 				}
-				if !p.detach(batch) {
-					b.Fatal("window elapsed before all cancellations completed")
-				}
-				p.finish(batch)
+				p.seal(cohortBatch)
 				for _, call := range calls[tc.canceled:] {
 					if err := <-call.done; err != nil {
 						b.Fatal(err)
@@ -153,4 +154,54 @@ func BenchmarkProduceCohort(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestProduceCompactsCanceledRequestsOnAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.MaxBatchSize = 4
+		cfg.BlockSizeTokens = 4
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+
+		enqueue := func(ctx context.Context, tokens []uint32) (fwksched.Endpoint, <-chan error) {
+			pod := testEndpoint("pod1")
+			done := make(chan error, 1)
+			go func() { done <- p.Produce(ctx, tokenizedRequest(tokens), []fwksched.Endpoint{pod}) }()
+			synctest.Wait()
+			return pod, done
+		}
+		shared := []uint32{1, 2, 3, 4}
+		other := []uint32{5, 6, 7, 8}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, first := enqueue(ctx, other)
+		survivor, done := enqueue(t.Context(), shared)
+		_, second := enqueue(ctx, other)
+		_, third := enqueue(ctx, other)
+		cancel()
+		for _, result := range []<-chan error{first, second, third} {
+			require.ErrorIs(t, <-result, context.Canceled)
+		}
+
+		peer, peerDone := enqueue(t.Context(), shared)
+		// Check before seal, which would otherwise hide skipped compaction.
+		p.mu.Lock()
+		occupied := len(p.batch.entries)
+		p.mu.Unlock()
+		require.Equal(t, 2, occupied)
+
+		_, a := enqueue(t.Context(), other)
+		_, b := enqueue(t.Context(), other)
+		err = p.Produce(t.Context(), tokenizedRequest(other), []fwksched.Endpoint{testEndpoint("pod1")})
+		require.ErrorContains(t, err, "maxBatchSize 4 reached")
+		for _, result := range []<-chan error{done, peerDone, a, b} {
+			require.NoError(t, <-result)
+		}
+		for _, pod := range []fwksched.Endpoint{survivor, peer} {
+			value, ok := pod.Get(p.dk)
+			require.True(t, ok)
+			require.Equal(t, 1, value.(*attrprefix.PrefixCacheMatchInfo).MatchBlocks())
+		}
+	})
 }
