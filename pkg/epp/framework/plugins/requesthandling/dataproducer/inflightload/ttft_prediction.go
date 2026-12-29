@@ -80,8 +80,7 @@ type ttftDispatch struct {
 	// uncachedPromptTokens is the request's prompt tokens not cached on the
 	// endpoint (u). Estimated output tokens are excluded.
 	uncachedPromptTokens int64
-	// predictedCachedTokens is the prefix producer's cached-token count
-	// (CachedBlockCount * BlockSizeTokens) in tokenized units.
+	// predictedCachedTokens is in the prefix producer's tokenized units.
 	predictedCachedTokens int64
 	promptTokens          int64
 	dispatchedAt          time.Time
@@ -159,8 +158,8 @@ func (p *InFlightLoadProducer) peerTokens(ctx context.Context, rawSyncer fwkplug
 	return 0
 }
 
-// predictedCachedTokens returns the prefix producer's cached token count in
-// tokenized units (CachedBlockCount * BlockSizeTokens), or 0 when absent.
+// predictedCachedTokens uses the producer's estimate to account for partial
+// blocks in each prompt. Block-only matches use the unweighted block count.
 func predictedCachedTokens(endpoint fwksched.Endpoint, prefixMatchInfoKey fwkplugin.DataKey) int64 {
 	if endpoint == nil {
 		return 0
@@ -172,6 +171,9 @@ func predictedCachedTokens(endpoint fwksched.Endpoint, prefixMatchInfoKey fwkplu
 	info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
 	if !ok || info == nil || info.BlockSizeTokens() <= 0 {
 		return 0
+	}
+	if info.HasCachedTokens() {
+		return nonNeg(int64(info.CachedTokens()))
 	}
 	return nonNeg(int64(info.CachedBlockCount()) * int64(info.BlockSizeTokens()))
 }
