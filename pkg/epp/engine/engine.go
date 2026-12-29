@@ -50,6 +50,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -287,6 +288,9 @@ func (e *Engine) Start(ctx context.Context) error {
 			logCtx = log.IntoContext(ctx, e.logger)
 		}
 		datalayerlogger.StartMetricsLogger(logCtx, e.datastore, e.refreshPrometheusMetricsInterval, e.metricsStalenessThreshold)
+		if handle := e.PluginHandle(); handle != nil && !disaggregatedsetrollout.Configured(handle.GetAllPlugins()) {
+			go disaggregatedsetrollout.WatchUnscreened(logCtx, e.datastore, e.refreshPrometheusMetricsInterval)
+		}
 	}
 	if e.runMode != RunModeNonK8s {
 		<-ctx.Done()

@@ -39,6 +39,7 @@ func resetMetrics(t *testing.T) {
 	revisionGatingShare.Reset()
 	revisionSelectionTotal.Reset()
 	revisionCacheAffinityTotal.Reset()
+	unscreenedRevisions.Reset()
 }
 
 func selectionCount(revision string, source selectionSource) float64 {

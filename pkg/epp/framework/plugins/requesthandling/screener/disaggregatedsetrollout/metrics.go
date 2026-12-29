@@ -88,6 +88,18 @@ var (
 		},
 		[]string{"plugin_type", "plugin_name", "outcome"},
 	)
+
+	unscreenedRevisions = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      metricsPrefix + "_unscreened_revisions",
+			Help: metricsutil.HelpMsgWithStability(
+				"Revisions of a DisaggregatedSet among the pool's endpoints while no "+PluginType+" is configured.",
+				compbasemetrics.ALPHA,
+			),
+		},
+		[]string{"disaggregatedset"},
+	)
 )
 
 // selectionSource labels how the Screener chose a request's revision.
@@ -122,6 +134,7 @@ func registerMetrics() {
 			revisionGatingShare,
 			revisionSelectionTotal,
 			revisionCacheAffinityTotal,
+			unscreenedRevisions,
 		)
 	})
 }
