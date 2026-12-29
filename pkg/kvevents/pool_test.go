@@ -4537,6 +4537,35 @@ func misalignedChain(ctx context.Context, pool *Pool, pod string, tokens []uint3
 	}
 }
 
+// Bigram keys follow the engine page, not the canonical block, so a bigram
+// store whose parent is missing is an unresolved parent whatever its page size.
+// Neither the sub-canonical nor the misaligned skip applies to it.
+func TestProcessEventBatch_BigramMissingParentIsUnresolvedParent(t *testing.T) {
+	label := cacheKindLabel(KVCacheSpecKindFullAttention)
+	unresolved := metrics.KVEventStoresSkipped.WithLabelValues(label, reasonUnresolvedParent)
+	subCanonical := metrics.KVEventStoresSkipped.WithLabelValues(label, reasonUnresolvedSubCanonicalParent)
+	misaligned := metrics.KVEventStoresSkipped.WithLabelValues(label, reasonUnresolvedMisalignedParent)
+	for _, page := range []int{32, 80} {
+		t.Run(fmt.Sprintf("page_%d", page), func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, _, _ := newTestPool(t, 64)
+			before := []float64{counterValue(t, unresolved), counterValue(t, subCanonical), counterValue(t, misaligned)}
+			lookahead := uint32(7)
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes:     []uint64{901},
+				ParentHash:      900,
+				Tokens:          makeTokens(page),
+				LookaheadToken:  &lookahead,
+				BlockSize:       page,
+				KVCacheSpecKind: KVCacheSpecKindFullAttention,
+			}}}, "pod-a", "test-model")
+			assert.Equal(t, float64(1), counterValue(t, unresolved)-before[0], "counted as an unresolved parent")
+			assert.Zero(t, counterValue(t, subCanonical)-before[1], "not a sub-canonical skip")
+			assert.Zero(t, counterValue(t, misaligned)-before[2], "not a misaligned skip")
+		})
+	}
+}
+
 // An engine block of 528 tokens is not a multiple of a 64-token canonical
 // block, so only every fourth one ends on a canonical boundary. A store chained
 // on one of the others cannot be placed on the request hash chain: it is

@@ -1779,11 +1779,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// A larger engine block that ends mid canonical block names no
 					// request key either: its child would be hashed from the wrong
 					// offset.
+					// Bigram keys follow the engine page, so format.BlockSize is the
+					// page size there and neither case applies.
 					reason := ""
 					switch {
-					case subCanonicalStore(ev, p.tokenProcessor.BlockSize()):
+					case subCanonicalStore(ev, format.BlockSize):
 						reason = reasonUnresolvedSubCanonicalParent
-					case misalignedStore(ev, p.tokenProcessor.BlockSize()):
+					case misalignedStore(ev, format.BlockSize):
 						reason = reasonUnresolvedMisalignedParent
 					}
 					if reason != "" {
