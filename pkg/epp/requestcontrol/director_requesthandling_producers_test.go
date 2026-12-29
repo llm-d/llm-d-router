@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,11 +29,17 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/contextlengthaware"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
 func TestConfigApplyDataProducerPhases(t *testing.T) {
@@ -181,6 +188,67 @@ func TestDirector_RequestHandlingProducerFailureSkipsDependents(t *testing.T) {
 	require.NoError(t, err, "a failed producer must not fail the request")
 
 	assert.Equal(t, []string{"pre"}, recorder.order)
+}
+
+func TestDirectorMissingPromptEligibility(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		neutral  bool
+		wantPods []string
+	}{
+		{"neutral_on", true, []string{"short", "long"}},
+		{"neutral_off", false, []string{"short"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params, err := json.Marshal(map[string]bool{"enableFiltering": true, "neutralOnMissingPrompt": tt.neutral})
+			require.NoError(t, err)
+			created, err := contextlengthaware.Factory("missing-prompt-router", fwkplugin.StrictDecoder(params), nil)
+			require.NoError(t, err)
+			router := created.(*contextlengthaware.ContextLengthAware)
+
+			producer := &chainProducer{
+				name: "missing-prompt-tokenizer", produces: tokenizer.TokenizedPromptDataKey,
+				hang: true, timeout: 20 * time.Millisecond,
+			}
+			picker := maxscore.NewMaxScorePicker(2)
+			handler := single.NewSingleProfileHandler()
+			datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer, router, picker, handler})
+			profile := scheduling.NewSchedulerProfile().WithName("default").
+				WithFilters(router).
+				WithScorers(scheduling.NewWeightedScorer(router, 1)).
+				WithPicker(picker)
+			scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler,
+				map[string]fwksched.SchedulerProfile{"default": profile}))
+			cfg := NewConfig().WithRequestHandlingDataProducers(producer)
+			dir, ctx := newSinglePodDirectorWith(t, scheduler, cfg)
+			dir.endpointCandidates = &mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{
+				fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID: types.NamespacedName{Namespace: "default", Name: "short"}, Address: "192.168.1.100", Port: "8000",
+					Labels: map[string]string{contextlengthaware.DefaultContextLengthLabel: "0-134"},
+				}, nil),
+				fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID: types.NamespacedName{Namespace: "default", Name: "long"}, Address: "192.168.1.101", Port: "8000",
+					Labels: map[string]string{contextlengthaware.DefaultContextLengthLabel: "135-158"},
+				}, nil),
+			}}
+
+			reqCtx, request := requestHandlingTestRequest(t, "missing-prompt")
+			parsed, err := reqCtx.Parser.ParseRequest(ctx, request.RawBody, request.Headers)
+			require.NoError(t, err)
+			result, err := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+			require.NoError(t, err)
+			// The producer timeout can fire before its goroutine starts.
+			require.Eventually(t, producer.ran.Load, time.Second, time.Millisecond)
+			require.Nil(t, result.SchedulingRequest.Body.TokenizedRequest)
+
+			targets := result.SchedulingRequest.SchedulingResult.ProfileResults["default"].TargetEndpoints
+			gotPods := make([]string, 0, len(targets))
+			for _, endpoint := range targets {
+				gotPods = append(gotPods, endpoint.GetMetadata().ID.Name)
+			}
+			assert.ElementsMatch(t, tt.wantPods, gotPods)
+		})
+	}
 }
 
 // TestDirector_ReleasesRequestHandlingProducerStateWhenScreenersEliminateAll
