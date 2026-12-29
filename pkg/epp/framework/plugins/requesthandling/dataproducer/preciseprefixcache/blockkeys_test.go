@@ -180,7 +180,7 @@ func TestCountMMMatchedTokens(t *testing.T) {
 		want            int
 	}{
 		{name: "no features", features: nil, matchLen: 5, blockSizeTokens: 16, want: 0},
-		{name: "no_match", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: 16}}, matchLen: 0, blockSizeTokens: 16, want: 0},
+		{name: "no match", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: 16}}, matchLen: 0, blockSizeTokens: 16, want: 0},
 		{
 			name:            "fully matched feature",
 			features:        []fwkrequest.MultiModalFeature{{Offset: 0, Length: 256}},
@@ -261,7 +261,7 @@ func TestCountMMMatchedBlocks(t *testing.T) {
 		wantMMMatched int
 	}{
 		{name: "no mm indices", mmBlockIdx: nil, matchLen: 5, wantMMMatched: 0},
-		{name: "no_match", mmBlockIdx: []int{0, 1, 2}, matchLen: 0, wantMMMatched: 0},
+		{name: "no match", mmBlockIdx: []int{0, 1, 2}, matchLen: 0, wantMMMatched: 0},
 		{name: "all mm indices matched", mmBlockIdx: []int{0, 1, 2}, matchLen: 3, wantMMMatched: 3},
 		{name: "partial mm match", mmBlockIdx: []int{0, 5, 10}, matchLen: 6, wantMMMatched: 2},
 		{name: "match boundary excludes index equal to matchLen", mmBlockIdx: []int{0, 3, 5}, matchLen: 3, wantMMMatched: 1},
