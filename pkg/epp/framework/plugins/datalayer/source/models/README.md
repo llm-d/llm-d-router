@@ -7,7 +7,7 @@ The Models Data Source polls inference server pods for model information and pas
 ## What it does
 
 1. Iterates over every ready endpoint associated with the `InferencePool`.
-2. Issues a `GET <scheme>://<endpoint-ip>:<port>/<path>` request to each endpoint.
+2. Fetches `GET <scheme>://<endpoint-ip>:<port>/<path>`. Endpoints with the same URL share a request per scrape slot by default in steady state.
 3. Parses the `/v1/models` response.
 4. Dispatches the parsed response directly to any extractors wired to this source via `dataLayer: sources:`.
 

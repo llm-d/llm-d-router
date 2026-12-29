@@ -8,7 +8,7 @@ The Health Data Source probes a health URL on every endpoint and records whether
 
 ## What it does
 
-1. On every poll, issues a `GET <scheme>://<endpoint-address>:<port><path>` request to each endpoint.
+1. Probes `GET <scheme>://<endpoint-address>:<port><path>`. Endpoints with the same URL share a request per scrape slot by default in steady state.
 2. Counts the poll as successful when the endpoint answers `200 OK`. The response body is read and discarded, never parsed, so any body is accepted.
 3. Counts the poll as failed on any other status (for example `503` while a model server loads, or `412` from a proxy that is not ready), on a connection error, or when no response arrives within the poll's one-second limit.
 
