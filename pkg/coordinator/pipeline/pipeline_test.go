@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 )
@@ -1022,4 +1024,240 @@ func TestExecute_StepRerunRecordsPeerFailedStepLabel(t *testing.T) {
 	require.Equal(t, 2, decodeAttempts)
 	require.InDelta(t, 1.0, stepRerunCount(t, reg, "prefill"), 1e-9)
 	require.Zero(t, stepRerunCount(t, reg, "decode"))
+}
+
+func TestExecute_StepRerunRestoresDownstreamHeaders(t *testing.T) {
+	const (
+		renderHdr  = "x-render-hdr"
+		probeHdr   = "x-probe-hdr"
+		prefillHdr = "x-prefill-hdr"
+	)
+	var (
+		prefillForwarded []map[string]string
+		prefillPhaseHdrs []map[string]string
+		decodeForwarded  []map[string]string
+		decisionIDs      []string
+	)
+	recordDecision := func(rc *RequestContext) {
+		decisionIDs = append(decisionIDs, rc.RevisionDecisionID)
+	}
+	steps := []Step{
+		&mockStep{name: "render", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			rc.CaptureResponseHeaders(http.Header{http.CanonicalHeaderKey(renderHdr): {"r1"}})
+			return nil
+		}},
+		&mockStep{name: "conditional-decode", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			rc.CaptureResponseHeaders(http.Header{http.CanonicalHeaderKey(probeHdr): {"p1"}})
+			return nil
+		}},
+		&mockStep{name: "prefill", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			prefillForwarded = append(prefillForwarded, rc.ForwardedHeaders())
+			prefillPhaseHdrs = append(prefillPhaseHdrs, rc.PhaseRequestHeaders())
+			if len(prefillForwarded) == 1 {
+				rc.CaptureResponseHeaders(http.Header{
+					http.CanonicalHeaderKey(reqcommon.DisaggregatedRevisionHeaderKey): {"rev-draining"},
+					http.CanonicalHeaderKey(prefillHdr):                               {"shard-1"},
+				})
+				return nil
+			}
+			rc.CaptureResponseHeaders(http.Header{
+				http.CanonicalHeaderKey(reqcommon.DisaggregatedRevisionHeaderKey): {"rev-healthy"},
+			})
+			return nil
+		}},
+		&mockStep{name: "decode", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			decodeForwarded = append(decodeForwarded, rc.ForwardedHeaders())
+			if len(decodeForwarded) == 1 {
+				return &StepRerunError{
+					Step:  "decode",
+					From:  "prefill",
+					Cause: &UpstreamError{Step: "decode", StatusCode: http.StatusBadGateway},
+				}
+			}
+			return nil
+		}},
+	}
+	p, err := NewWithForwardResponseHeaders(steps, []string{reqcommon.DisaggregatedRevisionHeaderKey, renderHdr, probeHdr, prefillHdr})
+	require.NoError(t, err)
+	p.SetMaxStepReruns(1)
+
+	require.NoError(t, p.Execute(t.Context(), &RequestContext{}))
+
+	require.Len(t, prefillForwarded, 2)
+	require.Len(t, decodeForwarded, 2)
+	require.Equal(t, "r1", prefillForwarded[1][renderHdr])
+	require.Equal(t, "p1", prefillForwarded[1][probeHdr])
+	require.Empty(t, prefillForwarded[1][reqcommon.DisaggregatedRevisionHeaderKey])
+	require.Empty(t, prefillForwarded[1][prefillHdr])
+
+	routingAuth, err := url.ParseQuery(prefillPhaseHdrs[1][reqcommon.TrustedRoutingAuthHeaderKey])
+	require.NoError(t, err)
+	require.Equal(t, "r1", routingAuth.Get(renderHdr))
+	require.Equal(t, "p1", routingAuth.Get(probeHdr))
+	require.Empty(t, routingAuth.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, routingAuth.Get(prefillHdr))
+
+	require.Equal(t, "r1", decodeForwarded[1][renderHdr])
+	require.Equal(t, "p1", decodeForwarded[1][probeHdr])
+	require.Equal(t, "rev-healthy", decodeForwarded[1][reqcommon.DisaggregatedRevisionHeaderKey])
+	require.Empty(t, decodeForwarded[1][prefillHdr])
+
+	require.Len(t, decisionIDs, 6)
+	require.NotEmpty(t, decisionIDs[0])
+	for i, id := range decisionIDs {
+		require.Equal(t, decisionIDs[0], id, "invocation %d", i)
+	}
+	require.Equal(t, decisionIDs[0], prefillForwarded[1][reqcommon.RevisionDecisionIDHeaderKey])
+	require.Equal(t, decisionIDs[0], decodeForwarded[1][reqcommon.RevisionDecisionIDHeaderKey])
+}
+
+func TestExecute_StepRerunOverwritesStepHeaderSnapshotOnReentry(t *testing.T) {
+	const (
+		encHdr     = "x-enc-hdr"
+		prefillHdr = "x-prefill-hdr"
+	)
+	upstream := &UpstreamError{Step: "upstream", StatusCode: http.StatusBadGateway}
+	var (
+		encodeForwarded  []map[string]string
+		prefillForwarded []map[string]string
+		decodeForwarded  []map[string]string
+		decisionIDs      []string
+	)
+	recordDecision := func(rc *RequestContext) {
+		decisionIDs = append(decisionIDs, rc.RevisionDecisionID)
+	}
+	steps := []Step{
+		&mockStep{name: "encode", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			encodeForwarded = append(encodeForwarded, rc.ForwardedHeaders())
+			if len(encodeForwarded) == 1 {
+				rc.CaptureResponseHeaders(http.Header{http.CanonicalHeaderKey(encHdr): {"A"}})
+				return nil
+			}
+			rc.CaptureResponseHeaders(http.Header{http.CanonicalHeaderKey(encHdr): {"B"}})
+			return nil
+		}},
+		&mockStep{name: "prefill", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			prefillForwarded = append(prefillForwarded, rc.ForwardedHeaders())
+			switch len(prefillForwarded) {
+			case 1:
+				return &StepRerunError{Step: "prefill", From: "encode", Cause: upstream}
+			case 2:
+				rc.CaptureResponseHeaders(http.Header{
+					http.CanonicalHeaderKey(prefillHdr): {"P2"},
+					http.CanonicalHeaderKey(encHdr):     {"stale-prefill-2"},
+				})
+				return nil
+			default:
+				return nil
+			}
+		}},
+		&mockStep{name: "decode", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			decodeForwarded = append(decodeForwarded, rc.ForwardedHeaders())
+			if len(decodeForwarded) == 1 {
+				return &StepRerunError{Step: "decode", From: "prefill", Cause: upstream}
+			}
+			return nil
+		}},
+	}
+	p, err := NewWithForwardResponseHeaders(steps, []string{encHdr, prefillHdr})
+	require.NoError(t, err)
+	p.SetMaxStepReruns(2)
+
+	require.NoError(t, p.Execute(t.Context(), &RequestContext{}))
+
+	require.Len(t, encodeForwarded, 2)
+	require.Len(t, prefillForwarded, 3)
+	require.Len(t, decodeForwarded, 2)
+	require.Equal(t, "A", prefillForwarded[0][encHdr])
+	require.Empty(t, encodeForwarded[1][encHdr])
+	require.Equal(t, "B", prefillForwarded[1][encHdr])
+	require.Equal(t, "B", prefillForwarded[2][encHdr])
+	require.Empty(t, prefillForwarded[2][prefillHdr])
+	require.Equal(t, "B", decodeForwarded[1][encHdr])
+	require.Empty(t, decodeForwarded[1][prefillHdr])
+
+	require.Len(t, decisionIDs, 7)
+	require.NotEmpty(t, decisionIDs[0])
+	for i, id := range decisionIDs {
+		require.Equal(t, decisionIDs[0], id, "invocation %d", i)
+	}
+}
+
+func TestExecute_StepRerunIsolatesRestoredSnapshotAcrossRepeatedRewinds(t *testing.T) {
+	const (
+		encHdr     = "x-enc-hdr"
+		prefillHdr = "x-prefill-hdr"
+	)
+	upstream := &UpstreamError{Step: "decode", StatusCode: http.StatusBadGateway}
+	var (
+		prefillForwarded []map[string]string
+		decodeForwarded  []map[string]string
+		decisionIDs      []string
+	)
+	recordDecision := func(rc *RequestContext) {
+		decisionIDs = append(decisionIDs, rc.RevisionDecisionID)
+	}
+	steps := []Step{
+		&mockStep{name: "encode", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			rc.CaptureResponseHeaders(http.Header{http.CanonicalHeaderKey(encHdr): {"enc-1"}})
+			return nil
+		}},
+		&mockStep{name: "prefill", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			prefillForwarded = append(prefillForwarded, rc.ForwardedHeaders())
+			switch len(prefillForwarded) {
+			case 1:
+				rc.CaptureResponseHeaders(http.Header{
+					http.CanonicalHeaderKey(encHdr):     {"mutated-1"},
+					http.CanonicalHeaderKey(prefillHdr): {"p1"},
+				})
+			case 2:
+				rc.CaptureResponseHeaders(http.Header{
+					http.CanonicalHeaderKey(encHdr):     {"mutated-2"},
+					http.CanonicalHeaderKey(prefillHdr): {"p2"},
+				})
+			}
+			return nil
+		}},
+		&mockStep{name: "decode", fn: func(_ context.Context, rc *RequestContext) error {
+			recordDecision(rc)
+			decodeForwarded = append(decodeForwarded, rc.ForwardedHeaders())
+			if len(decodeForwarded) <= 2 {
+				return &StepRerunError{Step: "decode", From: "prefill", Cause: upstream}
+			}
+			return nil
+		}},
+	}
+	p, err := NewWithForwardResponseHeaders(steps, []string{encHdr, prefillHdr})
+	require.NoError(t, err)
+	p.SetMaxStepReruns(2)
+
+	require.NoError(t, p.Execute(t.Context(), &RequestContext{}))
+
+	require.Len(t, prefillForwarded, 3)
+	require.Len(t, decodeForwarded, 3)
+	for i, fwd := range prefillForwarded {
+		require.Equal(t, "enc-1", fwd[encHdr], "prefill attempt %d", i+1)
+		require.Empty(t, fwd[prefillHdr], "prefill attempt %d", i+1)
+	}
+	require.Equal(t, "mutated-1", decodeForwarded[0][encHdr])
+	require.Equal(t, "p1", decodeForwarded[0][prefillHdr])
+	require.Equal(t, "mutated-2", decodeForwarded[1][encHdr])
+	require.Equal(t, "p2", decodeForwarded[1][prefillHdr])
+	require.Equal(t, "enc-1", decodeForwarded[2][encHdr])
+	require.Empty(t, decodeForwarded[2][prefillHdr])
+
+	require.Len(t, decisionIDs, 7)
+	require.NotEmpty(t, decisionIDs[0])
+	for i, id := range decisionIDs {
+		require.Equal(t, decisionIDs[0], id, "invocation %d", i)
+	}
 }
