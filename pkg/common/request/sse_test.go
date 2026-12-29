@@ -27,9 +27,12 @@ func TestIsEventStream(t *testing.T) {
 		contentType string
 		want        bool
 	}{
+		{name: "plain", contentType: "text/event-stream", want: true},
 		{name: "with_charset", contentType: "text/event-stream; charset=utf-8", want: true},
 		{name: "upper_case", contentType: "Text/Event-Stream", want: true},
+		{name: "with_whitespace", contentType: " text/event-stream ", want: true},
 		{name: "grpc", contentType: "application/grpc", want: false},
+		{name: "prefix_only", contentType: "text/event-streamer", want: false},
 		{name: "empty", contentType: "", want: false},
 	}
 	for _, tt := range tests {
@@ -77,6 +80,12 @@ func TestSSEIsDone(t *testing.T) {
 	}{
 		{name: "terminator", payload: "[DONE]", want: true},
 		{name: "terminator with padding", payload: " [DONE] ", want: true},
+		{name: "terminator with tabs and newlines", payload: "\t[DONE]\r\n", want: true},
+		{name: "terminator with unicode space", payload: "\u00a0[DONE]", want: true},
+		{name: "terminator after text", payload: "x[DONE]", want: false},
+		{name: "terminator too long", payload: "[DONE]x", want: false},
+		{name: "terminator truncated", payload: "[DON", want: false},
+		{name: "json with terminator text", payload: `{"content":"[DONE]"}`, want: false},
 		{name: "json", payload: `{"a":1}`, want: false},
 		{name: "empty", payload: "", want: false},
 	}
