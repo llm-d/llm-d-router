@@ -348,9 +348,6 @@ func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred f
 		}
 		return max(floor+cur*(first.P50-floor)/first.MeanLoad, floor)
 	}
-	if len(curve) == 1 {
-		return max(first.P50, floor)
-	}
 
 	for i := 0; i+1 < len(curve); i++ {
 		if cur <= curve[i+1].MeanLoad {
@@ -358,10 +355,21 @@ func (s *Scorer) predict(m *attrlatency.LoadBuckets, floor, cur float64) (pred f
 		}
 	}
 
-	// Above the most-loaded bucket the last observed slope is extended, which is the
-	// only segment the data supports past its end.
-	last := len(curve) - 1
-	return max(s.interpolate(curve[last-1], curve[last], cur), floor)
+	// Above the most-loaded bucket the curve rises at least as fast as the chord
+	// from the floor through the last point. Extending the last segment alone
+	// leaves the prediction flat when that segment has no rise - a single bucket,
+	// pooled buckets, or two closer than minInflightGap - and a pod measured only
+	// at low load would keep that low prediction at any load and take a whole
+	// burst.
+	last := curve[len(curve)-1]
+	if last.MeanLoad <= 0 {
+		return max(last.P50, floor)
+	}
+	pred = floor + cur*(last.P50-floor)/last.MeanLoad
+	if len(curve) > 1 {
+		pred = max(pred, s.interpolate(curve[len(curve)-2], last, cur))
+	}
+	return max(pred, floor)
 }
 
 // pavBlock is one pooled block of the isotonic regression: the weighted sum of

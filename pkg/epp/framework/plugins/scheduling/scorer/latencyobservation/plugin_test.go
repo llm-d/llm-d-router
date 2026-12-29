@@ -19,6 +19,7 @@ package latencyobservation
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -117,7 +118,7 @@ func TestPredict(t *testing.T) {
 		// no bucket: the merged view answers when it has enough mass, otherwise the floor does
 		{"no_buckets_trusted_on_the_merged_view", with(func(m *pct) { m.Buckets = nil }), 5, 0.55, true, true},
 		{"no_buckets_below_the_merged_threshold", with(func(m *pct) { m.Buckets = nil; m.Overall.Requests = 5 }), 5, 0.20, true, false},
-		{"one_bucket_is_trusted_on_its_p50", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.35, true, true},
+		{"one_bucket_is_trusted_on_its_p50", with(func(m *pct) { m.Buckets = m.Buckets[:1] }), 5, 0.3875, true, true},
 
 		// isotonic pooling is weighted by each bucket's Requests: a sparse warmup
 		// bucket must not pull the curve up. (0.5, 0.069, n=5) and (1.5, 0.039, n=45)
@@ -371,5 +372,47 @@ func BenchmarkScoreEightBuckets(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		s.Score(ctx, nil, endpoints)
+	}
+}
+
+// TestScoreSpreadsABurstAfterLowLoad guards the extrapolation above the last
+// bucket: when that segment has no rise (a single bucket, pooled buckets, or two
+// closer than minInflightGap) a flat prediction lets a pod measured only at low
+// load take a whole burst. The chord from the floor through the last point keeps
+// the prediction rising.
+func TestScoreSpreadsABurstAfterLowLoad(t *testing.T) {
+	tests := []struct {
+		name    string
+		buckets []attrlatency.BucketPercentiles
+	}{
+		{"single_bucket_at_load_1", []attrlatency.BucketPercentiles{bucket(1, 0.100)}},
+		{"buckets_0_to_3", []attrlatency.BucketPercentiles{bucket(0, 0.080), bucket(1, 0.100), bucket(2.5, 0.130)}},
+		{"last_segment_pooled_by_isotonic_fit", []attrlatency.BucketPercentiles{bucket(1, 0.100), bucket(4, 0.150), bucket(8, 0.130)}},
+		{"last_segment_rising", []attrlatency.BucketPercentiles{bucket(1, 0.100), bucket(4, 0.130), bucket(8, 0.150)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewScorer(DefaultConfig)
+			inflight := make([]int64, 4)
+			for range 64 { // no first token comes back during the burst
+				endpoints := make([]fwksched.Endpoint, len(inflight))
+				for i := range endpoints {
+					curve := slices.Clone(tt.buckets)
+					for j := range curve {
+						curve[j].P50 *= 1 + 0.01*float64(i) // each pod is 1% slower
+					}
+					endpoints[i] = newEndpoint(with(func(m *pct) { m.Floor, m.Buckets = 0.05, curve }), &inflight[i])
+				}
+				scores := s.Score(context.Background(), nil, endpoints)
+				best := 0
+				for i, endpoint := range endpoints {
+					if scores[endpoint] > scores[endpoints[best]] {
+						best = i
+					}
+				}
+				inflight[best]++
+			}
+			assert.LessOrEqual(t, slices.Max(inflight), int64(20), "requests in flight per pod: %v", inflight)
+		})
 	}
 }
