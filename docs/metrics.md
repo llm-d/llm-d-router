@@ -518,6 +518,8 @@ decisions.
 | `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered; the log line carries the stack. A panic in a plugin that prepares data for a request or decides on it failed that request with an internal error (an `OrderingPolicy` fails both requests it was comparing). A panic in a plugin that observes a response or ranks requests for eviction left the request running. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
+| `llm_d_epp_model_inference_up` | Gauge | `endpoint_name`, `namespace`, `port`, `producer_name`, `target_model_name` | 1 after verified business output or a successful probe, 0 after a failed probe. Absent for unknown or expired results. |
+| `llm_d_epp_model_inference_probes_total` | Counter | `producer_name`, `outcome`, `reason` | Completed probes including superseded results. Excludes probes discarded on endpoint removal, replacement or shutdown. |
 
 ### Configuration reload
 

@@ -365,6 +365,12 @@ flowControl:
 // TestRunValidateConfig drives --validate-config through Run, which main turns
 // into the exit code: a nil error exits 0 and any error exits 1.
 func TestRunValidateConfig(t *testing.T) {
+	health := editBase(t, "- type: decode-filter", "- type: decode-filter\n- type: model-inference-health\n- type: models-responder")
+	source := strings.Replace(health, "- type: models-responder", "- type: models-responder\n- {type: models-data-source, name: discovery, parameters: {interval: 10s}}", 1)
+	bound := source + "dataLayer: {sources: [{pluginRef: discovery}]}\n"
+	duplicate := strings.Replace(source, "- type: models-responder", "- {type: models-data-source, name: other}", 1) +
+		"dataLayer: {sources: [{pluginRef: discovery}, {pluginRef: other}]}\n"
+	alpha := []string{"--pool-name=epp", "--allow-experimental-plugins=true"}
 	tests := []struct {
 		name         string
 		configText   string
@@ -377,6 +383,14 @@ func TestRunValidateConfig(t *testing.T) {
 			configText: validateConfigBase,
 			args:       []string{"--pool-name=epp"},
 		},
+		{name: "health_bound_source", configText: bound, args: alpha},
+		{name: "health_without_responder", configText: strings.Replace(bound, "- type: models-responder", "", 1), args: alpha},
+		{name: "health_alone", configText: strings.Replace(health, "- type: models-responder", "", 1), args: alpha, wantErr: "model-inference-health requires"},
+		{name: "health_missing_source", configText: health, args: alpha, wantErr: "model-inference-health requires"},
+		{name: "health_unbound_source", configText: source, args: alpha, wantErr: "model-inference-health requires"},
+		{name: "health_multiple_sources", configText: duplicate, args: alpha, wantErr: "exactly one models-data-source"},
+		{name: "health_missing_interval", configText: strings.Replace(bound, "interval: 10s", "", 1), args: alpha, wantErr: "positive interval"},
+		{name: "responder_only", configText: strings.Replace(health, "- type: model-inference-health", "", 1), args: alpha},
 		{
 			name:         "matching_startup_revision",
 			configText:   validateConfigBase,

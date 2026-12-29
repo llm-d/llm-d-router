@@ -40,6 +40,8 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	srcmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/models"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/modelhealth"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -340,6 +342,18 @@ func InstantiateConfig(
 
 	// Let plugins declare their datalayer source/extractor dependencies before Configure().
 	for _, p := range handle.GetAllPlugins() {
+		// Dependencies resolve by type. A responder's implicit source has no polling interval.
+		if p.TypedName().Type == modelhealth.InferenceHealthProducerType {
+			var sources []fwkdl.PollingDispatcher
+			for _, src := range cfg.DataConfig.Sources {
+				if d, ok := src.Plugin.(fwkdl.PollingDispatcher); ok && d.TypedName().Type == srcmodels.ModelsDataSourceType {
+					sources = append(sources, d)
+				}
+			}
+			if len(sources) != 1 || sources[0].Interval() <= 0 {
+				return nil, nil, nil, fmt.Errorf("%s requires exactly one %s with a positive interval in dataLayer.sources", p.TypedName().Type, srcmodels.ModelsDataSourceType)
+			}
+		}
 		if registrant, ok := p.(fwkdl.Registrant); ok {
 			if err := registrant.RegisterDependencies(dlRuntime); err != nil {
 				return nil, nil, nil, fmt.Errorf("plugin %s RegisterDependencies: %w", p.TypedName(), err)
