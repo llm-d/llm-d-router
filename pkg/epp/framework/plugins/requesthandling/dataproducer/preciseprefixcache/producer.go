@@ -80,6 +80,12 @@ type PluginConfig struct {
 	// lands, so a same-prefix request inside the TTL would see a full hit there
 	// and be sent decode-only.
 	SeedDecodeWhenDisaggregated bool `json:"seedDecodeWhenDisaggregated,omitempty"`
+	// EagleTrailingBlockDrop models the trailing block drop of vLLM up to
+	// 0.34 with EAGLE or MTP speculative decoding. On a prefix hit that engine
+	// recomputes the last matched engine block, so the match of an endpoint
+	// that reports its block size is cut by one engine block. Endpoints with
+	// bigram keys, such as vLLM with lookahead hashing, are left alone.
+	EagleTrailingBlockDrop bool `json:"eagleTrailingBlockDrop,omitempty"`
 }
 
 var (
@@ -133,6 +139,7 @@ type Producer struct {
 	speculative                 *kvcache.SpeculativeIndex
 	speculativeLifecycleRelease bool
 	seedDecode                  bool
+	eagleTrailingBlockDrop      bool
 
 	blockSizeTokens int
 
@@ -334,6 +341,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		speculative:                 speculative,
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
+		eagleTrailingBlockDrop:      config.EagleTrailingBlockDrop,
 		blockSizeTokens:             tokenProcessor.BlockSize(),
 		subscriberCtx:               ctx,
 	}
