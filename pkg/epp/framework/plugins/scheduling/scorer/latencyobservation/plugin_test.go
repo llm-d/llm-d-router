@@ -194,6 +194,14 @@ func TestPredictIsMonotoneInLoad(t *testing.T) {
 	closelySpaced := with(func(m *pct) {
 		m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.03), bucket(2, 0.09), bucket(3, 0.15), bucket(4, 0.30)}
 	})
+	singleBucket := with(func(m *pct) {
+		m.Floor = 0.05
+		m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.100)}
+	})
+	pooledLastSegment := with(func(m *pct) {
+		m.Floor = 0.05
+		m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.100), bucket(4, 0.150), bucket(8, 0.130)}
+	})
 
 	tests := []struct {
 		name    string
@@ -202,6 +210,8 @@ func TestPredictIsMonotoneInLoad(t *testing.T) {
 		{"rising", trusted()},
 		{"decreasing_buckets", decreasing},
 		{"segments_narrower_than_mininflightgap", closelySpaced},
+		{"single_bucket_above_last", singleBucket},
+		{"pooled_last_segment", pooledLastSegment},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -426,7 +436,10 @@ func TestScoreSpreadsABurstAfterLowLoad(t *testing.T) {
 // observation of how latency rises with load, so it must stay on the exploration
 // path instead of winning every score on a flat P50.
 func TestScoreKeepsIdleOnlyPodOnExploration(t *testing.T) {
-	s := NewScorer(DefaultConfig)
+	// A probe rate this small makes the coin effect effectively impossible, so
+	// the suppression branch is what runs: an untrusted endpoint scores 0 when a
+	// trusted one exists.
+	s := NewScorer(DefaultConfig).WithExplorationRate(1e-9)
 	inflight := make([]int64, 4)
 	for range 64 { // no first token comes back during the burst
 		idle := with(func(m *pct) {
@@ -451,5 +464,5 @@ func TestScoreKeepsIdleOnlyPodOnExploration(t *testing.T) {
 		}
 		inflight[best]++
 	}
-	assert.LessOrEqual(t, inflight[0], int64(20), "requests in flight per pod: %v", inflight)
+	assert.Zero(t, inflight[0], "an idle-only pod must not take requests while a trusted pod exists: %v", inflight)
 }
