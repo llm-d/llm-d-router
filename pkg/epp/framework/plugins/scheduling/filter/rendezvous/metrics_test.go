@@ -62,6 +62,26 @@ func TestDecisionMetrics(t *testing.T) {
 	}
 }
 
+// TestSpillCountedWithoutStick: with stickTtlSeconds 0 a spill is not remembered, but it still counts.
+func TestSpillCountedWithoutStick(t *testing.T) {
+	decisions.Reset()
+	guard := newGuard()
+	f := newFilter(t, noStick(), guard)
+	endpoints := []scheduling.Endpoint{shared("a", "1"), shared("b", "1"), shared("c", "1")}
+	request := withSession(sessionOnA(t, f, endpoints))
+	request.RequestID = "r1"
+
+	guard.full = map[string]bool{"a": true}
+	f.Filter(t.Context(), request, endpoints)
+	if err := f.PreRequest(t.Context(), request, picked("c")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := testutil.ToFloat64(decisions.WithLabelValues(f.typedName.Name, "c", decisionSpill)); got != 1 {
+		t.Errorf("spill to c counted %v, want 1", got)
+	}
+}
+
 func TestRegisterMetrics(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	for i := 0; i < 2; i++ {

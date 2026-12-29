@@ -272,12 +272,12 @@ func New(ctx context.Context, name string, config Config, guard scheduling.Filte
 	// Room, staleness and spill memory all need the guard's pool metrics.
 	if guard != nil {
 		f.maxAge = maxAge
+		f.pending = plugin.NewPluginState(ctx)
 		if ttl > 0 {
 			// Each use rewrites an entry, so a spilled conversation stays as long as it is used.
 			f.ttl = time.Duration(ttl * float64(time.Second))
 			f.moved = ttlcache.New(ttlcache.WithTTL[uint64, movedEntry](f.ttl),
 				ttlcache.WithCapacity[uint64, movedEntry](maxMovedKeys), ttlcache.WithDisableTouchOnHit[uint64, movedEntry]())
-			f.pending = plugin.NewPluginState(ctx)
 		}
 	}
 	return f, nil
@@ -515,7 +515,9 @@ func (f *Filter) PreRequest(ctx context.Context, request *scheduling.InferenceRe
 	}
 	f.pending.Delete(request.RequestID)
 	final := target.GetMetadata().ID.String()
-	f.remember(s.key, final, final == s.home)
+	if f.moved != nil {
+		f.remember(s.key, final, final == s.home)
+	}
 	log.FromContext(ctx).V(logging.DEBUG).Info("Rendezvous - picked endpoint", "plugin", f.typedName.Name,
 		"chosen", s.home, "endpoint", final, "by", "score", "spilled", final != s.home)
 	if final != s.home {
