@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -28,6 +29,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 )
+
+// minAutoBlockSize floors auto-derived blockSizeTokens so engines with tiny
+// page sizes (such as SGLang page_size=1) do not hash one key per token.
+const minAutoBlockSize = 16
 
 type endpointBlockSizeObservation struct {
 	effective int
@@ -43,6 +48,7 @@ type blockSizeTracker struct {
 	mu                  sync.RWMutex
 	auto                bool
 	activeBlockSize     int
+	knownPods           map[string]struct{}
 	endpoints           map[string]endpointBlockSizeObservation
 	warnedBelowEngine   map[string]int
 	warnedHeterogeneous bool
@@ -53,6 +59,7 @@ func newBlockSizeTracker(auto bool, initialBlockSize int) *blockSizeTracker {
 	return &blockSizeTracker{
 		auto:              auto,
 		activeBlockSize:   initialBlockSize,
+		knownPods:         make(map[string]struct{}),
 		endpoints:         make(map[string]endpointBlockSizeObservation),
 		warnedBelowEngine: make(map[string]int),
 	}
@@ -78,12 +85,19 @@ func (p *Producer) reconcileEndpointBlockSizes(ctx context.Context, endpoints []
 		if md == nil {
 			continue
 		}
+		if p.podSelector != nil && !p.podSelector.Matches(labels.Set(md.Labels)) {
+			continue
+		}
+		podID := p.indexPodIdentifier(md)
+		if _, known := t.knownPods[podID]; !known {
+			changed = true
+			break
+		}
 		m := ep.GetMetrics()
 		eff := m.EffectiveCacheBlockSize()
 		if eff <= 0 {
 			continue
 		}
-		podID := p.indexPodIdentifier(md)
 		prev, ok := t.endpoints[podID]
 		if !ok || prev.effective != eff || prev.raw != m.CacheBlockSize || prev.reported != m.CacheEffectiveBlockSize {
 			changed = true
@@ -97,24 +111,35 @@ func (p *Producer) reconcileEndpointBlockSizes(ctx context.Context, endpoints []
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	obsChanged := false
 	for _, ep := range endpoints {
 		md := ep.GetMetadata()
 		if md == nil {
 			continue
 		}
+		if p.podSelector != nil && !p.podSelector.Matches(labels.Set(md.Labels)) {
+			continue
+		}
+		podID := p.indexPodIdentifier(md)
+		t.knownPods[podID] = struct{}{}
 		m := ep.GetMetrics()
 		eff := m.EffectiveCacheBlockSize()
 		if eff <= 0 {
 			continue
 		}
-		podID := p.indexPodIdentifier(md)
-		t.endpoints[podID] = endpointBlockSizeObservation{
+		obs := endpointBlockSizeObservation{
 			effective: eff,
 			raw:       m.CacheBlockSize,
 			reported:  m.CacheEffectiveBlockSize,
 		}
+		if prev, ok := t.endpoints[podID]; !ok || prev != obs {
+			t.endpoints[podID] = obs
+			obsChanged = true
+		}
 	}
-	p.evaluateBlockSizeLocked(ctx)
+	if obsChanged {
+		p.evaluateBlockSizeLocked(ctx)
+	}
 }
 
 func (p *Producer) observeEndpointBlockSize(ctx context.Context, podID string, m *fwkdl.Metrics) {
@@ -123,6 +148,10 @@ func (p *Producer) observeEndpointBlockSize(ctx context.Context, podID string, m
 		return
 	}
 	eff := m.EffectiveCacheBlockSize()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.knownPods[podID] = struct{}{}
 	if eff <= 0 {
 		return
 	}
@@ -131,9 +160,6 @@ func (p *Producer) observeEndpointBlockSize(ctx context.Context, podID string, m
 		raw:       m.CacheBlockSize,
 		reported:  m.CacheEffectiveBlockSize,
 	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if prev, ok := t.endpoints[podID]; ok && prev == obs {
 		return
 	}
@@ -148,6 +174,7 @@ func (p *Producer) removeEndpointBlockSize(ctx context.Context, podID string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	delete(t.knownPods, podID)
 	if _, ok := t.endpoints[podID]; !ok {
 		return
 	}
@@ -170,26 +197,30 @@ func (p *Producer) evaluateBlockSizeLocked(ctx context.Context) {
 
 	logger := log.FromContext(ctx).WithName(p.typedName.String())
 
+	if t.auto && maxSize > 0 {
+		derived := max(maxSize, minAutoBlockSize)
+		if derived != t.activeBlockSize {
+			prev := t.activeBlockSize
+			if p.applyDerivedBlockSizeLocked(ctx, derived) {
+				t.activeBlockSize = derived
+				logger.Info("Derived blockSizeTokens from endpoint metrics",
+					"blockSizeTokens", derived,
+					"previousBlockSizeTokens", prev,
+				)
+			}
+		}
+	}
+
 	if minSize > 0 && minSize != maxSize {
 		if !t.warnedHeterogeneous {
 			t.warnedHeterogeneous = true
-			logger.Info("WARNING: endpoints report different effective KV block sizes; keeping current blockSizeTokens",
+			logger.Info("WARNING: endpoints report different effective KV block sizes",
 				"blockSizeTokens", t.activeBlockSize,
 				"observedBlockSizes", distinctObservedBlockSizes(t.endpoints),
 			)
 		}
 	} else {
 		t.warnedHeterogeneous = false
-		if t.auto && minSize > 0 && minSize != t.activeBlockSize {
-			prev := t.activeBlockSize
-			if p.applyDerivedBlockSizeLocked(ctx, minSize) {
-				t.activeBlockSize = minSize
-				logger.Info("Derived blockSizeTokens from endpoint metrics",
-					"blockSizeTokens", minSize,
-					"previousBlockSizeTokens", prev,
-				)
-			}
-		}
 	}
 
 	mismatch := 0
@@ -226,19 +257,35 @@ func (p *Producer) applyDerivedBlockSizeLocked(ctx context.Context, newSize int)
 	p.blockSizeTokens.Store(int64(newSize))
 
 	// Clear any index entries hashed under the prior block size so lookups do
-	// not mix keys from two geometries.
-	for podID := range p.blockSizeTracker.endpoints {
-		if p.ownedPool != nil {
+	// not mix keys from two geometries, and request a resync when a snapshot
+	// port is configured so the snapshot loaded on join is rebuilt under the
+	// new block size.
+	for podID := range p.blockSizeTracker.knownPods {
+		switch {
+		case p.ownedPool != nil:
 			p.ownedPool.ResetPod(podID)
-		} else if p.kvCacheIndexer != nil {
-			if idx := p.kvCacheIndexer.KVBlockIndex(); idx != nil {
-				if err := idx.Clear(ctx, podID); err != nil {
-					log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to clear pod from index", "podIdentifier", podID)
-				}
+			if p.subscribersManager != nil {
+				p.subscribersManager.RequestResync(podID)
 			}
+		case p.sharedSource != nil && p.sharedEvents != nil:
+			p.clearPodIndex(ctx, podID)
+			p.sharedSource.RequestResync(p.sharedEvents, podID)
+		default:
+			p.clearPodIndex(ctx, podID)
 		}
 	}
 	return true
+}
+
+func (p *Producer) clearPodIndex(ctx context.Context, podID string) {
+	if p.kvCacheIndexer == nil {
+		return
+	}
+	if idx := p.kvCacheIndexer.KVBlockIndex(); idx != nil {
+		if err := idx.Clear(ctx, podID); err != nil {
+			log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to clear pod from index", "podIdentifier", podID)
+		}
+	}
 }
 
 func distinctObservedBlockSizes(endpoints map[string]endpointBlockSizeObservation) []int {

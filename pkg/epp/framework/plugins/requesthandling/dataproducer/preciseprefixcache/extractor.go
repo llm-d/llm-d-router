@@ -25,36 +25,79 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
 
 var (
 	_ fwkdl.EndpointExtractor = &Producer{}
+	_ fwkdl.EndpointExtractor = &blockSizeEndpointExtractor{}
 	_ fwkdl.Registrant        = &Producer{}
 )
 
-// RegisterDependencies requests endpoint events for per-pod subscriptions.
-// A global zmqEndpoint can leave discoverPods enabled but needs no such events,
-// and a bound kv-events-source follows the endpoints itself.
-func (p *Producer) RegisterDependencies(r fwkdl.Registrar) error {
+// managesPerPodSubscribers reports whether this producer opens and retires
+// per-pod KV-event subscribers on endpoint lifecycle events.
+func (p *Producer) managesPerPodSubscribers() bool {
 	kc := p.kvEventsConfig
-	if p.sharedEvents != nil || !kc.DiscoverPods || kc.PodDiscoveryConfig == nil || kc.ZMQEndpoint != "" {
-		return nil
+	return p.sharedEvents == nil && kc != nil && kc.DiscoverPods && kc.PodDiscoveryConfig != nil && kc.ZMQEndpoint == ""
+}
+
+// blockSizeEndpointExtractor tracks endpoint add/update/delete events for
+// blockSizeTracker without opening or closing per-pod ZMQ subscribers. It is
+// registered when the producer uses kvEventsSourceRef, a global zmqEndpoint,
+// or discoverPods: false so pods removed during rollouts leave the tracker.
+type blockSizeEndpointExtractor struct {
+	producer *Producer
+}
+
+func (e *blockSizeEndpointExtractor) TypedName() plugin.TypedName {
+	return e.producer.TypedName()
+}
+
+func (e *blockSizeEndpointExtractor) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+	e.producer.extractEndpointBlockSize(ctx, event)
+	return nil
+}
+
+// RegisterDependencies requests endpoint events. When per-pod discovery is
+// active the producer itself handles subscriptions and block-size tracking;
+// otherwise a lightweight block-size extractor tracks endpoint lifecycle so
+// removed pods do not stay pinned in blockSizeTracker.
+func (p *Producer) RegisterDependencies(r fwkdl.Registrar) error {
+	var extractor fwkdl.EndpointExtractor = p
+	if !p.managesPerPodSubscribers() {
+		extractor = &blockSizeEndpointExtractor{producer: p}
 	}
 	return r.Register(fwkdl.PendingRegistration{
 		Owner:      p.TypedName(),
 		SourceType: sourcenotifications.EndpointNotificationSourceType,
-		Extractor:  p,
+		Extractor:  extractor,
 		DefaultSource: sourcenotifications.NewEndpointDataSource(
 			sourcenotifications.EndpointNotificationSourceType, sourcenotifications.EndpointNotificationSourceType),
 	})
 }
 
+func (p *Producer) extractEndpointBlockSize(ctx context.Context, event fwkdl.EndpointEvent) {
+	meta := event.Endpoint.GetMetadata()
+	if meta == nil || meta.ID.Name == "" {
+		return
+	}
+	matchesSelector := p.podSelector == nil || p.podSelector.Matches(labels.Set(meta.Labels))
+	switch {
+	case event.Type == fwkdl.EventAddOrUpdate && matchesSelector:
+		p.observeEndpointBlockSize(ctx, p.indexPodIdentifier(meta), event.Endpoint.GetMetrics())
+	case event.Type == fwkdl.EventAddOrUpdate || event.Type == fwkdl.EventDelete:
+		p.removeEndpointBlockSize(ctx, p.indexPodIdentifier(meta))
+	}
+}
+
 // Extract subscribes matching endpoints to per-pod KV events when discovery is
-// enabled. Deleted endpoints and endpoints that stop matching lose their
-// subscriber and cached index entries.
+// enabled and keeps blockSizeTracker aligned with endpoint lifecycle. Deleted
+// endpoints and endpoints that stop matching lose their subscriber and cached
+// index entries.
 func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+	p.extractEndpointBlockSize(ctx, event)
 	if p.sharedEvents != nil || !p.kvEventsConfig.DiscoverPods || p.kvEventsConfig.PodDiscoveryConfig == nil {
 		return nil
 	}
@@ -69,10 +112,8 @@ func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 	matchesSelector := p.podSelector == nil || p.podSelector.Matches(labels.Set(meta.Labels))
 	switch {
 	case event.Type == fwkdl.EventAddOrUpdate && matchesSelector:
-		p.observeEndpointBlockSize(ctx, p.indexPodIdentifier(meta), event.Endpoint.GetMetrics())
 		return p.ensureSubscriber(ctx, meta)
 	case event.Type == fwkdl.EventAddOrUpdate || event.Type == fwkdl.EventDelete:
-		p.removeEndpointBlockSize(ctx, p.indexPodIdentifier(meta))
 		removed := p.subscribersManager.RemoveSubscriber(ctx, endpointKey)
 		if !removed && event.Type == fwkdl.EventAddOrUpdate {
 			return nil

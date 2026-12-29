@@ -570,3 +570,87 @@ func TestSourceExtractCancelsGRPCRetryOnDelete(t *testing.T) {
 	ids, _ := s.subscribers.GetActiveSubscribers()
 	require.Empty(t, ids)
 }
+
+func TestSourceRequestResyncRebuildsOnlyTargetConsumer(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	listen := func(sock zmq4.Socket) int {
+		require.NoError(t, sock.Listen("tcp://127.0.0.1:0"))
+		_, port, err := net.SplitHostPort(sock.Addr().String())
+		require.NoError(t, err)
+		n, err := strconv.Atoi(port)
+		require.NoError(t, err)
+		return n
+	}
+	pub, rep := zmq4.NewPub(ctx), zmq4.NewRep(ctx)
+	defer pub.Close()
+	defer rep.Close()
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.SocketPort = listen(pub)
+	cfg.PodDiscoveryConfig.SnapshotSocketPort = listen(rep)
+
+	var seq atomic.Uint64
+	var snapshots atomic.Int32
+	go func() {
+		for {
+			if _, err := rep.Recv(); err != nil {
+				return
+			}
+			snapshots.Add(1)
+			cut := make([]byte, 8)
+			binary.BigEndian.PutUint64(cut, seq.Load())
+			if err := rep.Send(zmq4.NewMsgFrom(cut, make([]byte, 16))); err != nil {
+				return
+			}
+		}
+	}()
+
+	s, err := New(ctx, "events", cfg)
+	require.NoError(t, err)
+	target, other := &recordingConsumer{name: "target"}, &recordingConsumer{name: "other"}
+	require.NoError(t, s.AddConsumer(target.TypedName(), target))
+	require.NoError(t, s.AddConsumer(other.TypedName(), other))
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID:      types.NamespacedName{Name: "engine"},
+		Address: "127.0.0.1",
+		Port:    "8000",
+	}, nil)
+	require.NoError(t, s.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+
+	payload, err := msgpack.Marshal([]any{1.0, []any{[]any{string(events.EventTypeAllBlocksCleared)}}, nil})
+	require.NoError(t, err)
+	send := func() {
+		frame := make([]byte, 8)
+		binary.BigEndian.PutUint64(frame, seq.Add(1))
+		require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)))
+	}
+	require.Eventually(t, func() bool { send(); return target.lastSequence() > 0 && other.lastSequence() > 0 },
+		5*time.Second, 20*time.Millisecond)
+	require.Equal(t, int32(1), snapshots.Load())
+
+	countResets := func(rec *recordingConsumer) int {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		n := 0
+		for _, op := range rec.operations {
+			if op == "reset:127.0.0.1:8000" {
+				n++
+			}
+		}
+		return n
+	}
+	otherResetsBefore := countResets(other)
+	targetResetsBefore := countResets(target)
+
+	require.True(t, s.RequestResync(target, "127.0.0.1:8000"))
+	require.Eventually(t, func() bool { send(); return snapshots.Load() == 2 }, 5*time.Second, 20*time.Millisecond)
+	resumeFrom := seq.Load()
+	require.Eventually(t, func() bool {
+		send()
+		return target.lastSequence() > resumeFrom && other.lastSequence() > resumeFrom
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Equal(t, targetResetsBefore+1, countResets(target), "target consumer must receive the resync reset")
+	require.Equal(t, otherResetsBefore, countResets(other), "other consumers must not be reset by target's resync")
+	require.False(t, s.RequestResync(target, "127.0.0.1:9999"), "unknown endpoint must return false")
+}

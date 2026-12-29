@@ -319,6 +319,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			debugLogger.Error(err, "Failed to receive message from zmq subscriber", "endpoint", z.endpoint)
 			return
 		case <-poll:
+			if z.resync.Load() {
+				if requested, _ := z.rebuild(ctx, z.snapshotTopic, rebuildResync); requested {
+					continue
+				}
+			}
 			if z.pollCursor(ctx, decoder, &frameWaiting) {
 				// Start reconnects, and the snapshot loads on connect.
 				return
@@ -844,7 +849,7 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 		z.hasLastLiveSeq = false
 		z.cursorAhead, z.countedCursor = -1, -1
 	}
-	if err == nil && onConnect {
+	if err == nil && (onConnect || topic == "") {
 		topic = z.snapshotTopic
 	}
 	if err == nil && z.publisherID != nil && !bytes.Equal(publisherID, z.publisherID) {

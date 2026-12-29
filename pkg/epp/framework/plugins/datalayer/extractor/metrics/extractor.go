@@ -334,6 +334,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			}
 			populateCacheInfoMetrics(&clone, metric, blockSizeLabel, numBlocksLabel, &errs)
 			observe(blockSize, float64(clone.CacheBlockSize))
+			observe(effectiveBlockSize, float64(clone.CacheEffectiveBlockSize))
 			observe(prefixMatchUnit, float64(clone.CachePrefixMatchUnit))
 			observe(numBlocks, float64(clone.CacheNumBlocks))
 			updated = true

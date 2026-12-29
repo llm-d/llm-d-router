@@ -105,8 +105,15 @@ type subscriberManager interface {
 		remoteSocket bool,
 	) error
 	RemoveSubscriber(ctx context.Context, podIdentifier string) bool
+	RequestResync(sourceEndpoint string) bool
 	GetActiveSubscribers() ([]string, []string)
 	Shutdown(ctx context.Context)
+}
+
+// sharedEventSource is the subset of srckvevents.Source used to request a
+// snapshot resync for a single consumer bound via kvEventsSourceRef.
+type sharedEventSource interface {
+	RequestResync(consumer kvevents.EventConsumer, sourceEndpoint string) bool
 }
 
 // Producer is a DataProducer plugin that maintains a KV-block prefix-cache
@@ -153,6 +160,7 @@ type Producer struct {
 	sharedEvents *kvevents.Pool
 	poolEvents   *kvevents.Pool
 	sharedCPU    *srckvevents.SharedCPU
+	sharedSource sharedEventSource
 }
 
 // ConfigParser decodes the plugin parameters over their defaults. The loader
@@ -262,6 +270,10 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p.sharedEvents); err != nil {
 			return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
+		}
+		p.sharedSource = source
+		if p.podSelector == nil {
+			p.podSelector = source.PodSelector()
 		}
 	}
 	if pools != nil {

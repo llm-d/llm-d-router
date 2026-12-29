@@ -98,6 +98,7 @@ const (
 	kvCacheUsage
 	adapters // MaxActiveModels, with ActiveModels and WaitingModels
 	blockSize
+	effectiveBlockSize
 	prefixMatchUnit
 	numBlocks
 	tokenCapacity
@@ -321,6 +322,8 @@ func (e *sharedEndpoint) apply(ext *Extractor, mapping *Mapping, in *scrape) {
 			m.MaxActiveModels, m.ActiveModels, m.WaitingModels = int(o.Value), in.ActiveModels, in.WaitingModels
 		case blockSize:
 			m.CacheBlockSize = int(o.Value)
+		case effectiveBlockSize:
+			m.CacheEffectiveBlockSize = int(o.Value)
 		case prefixMatchUnit:
 			m.CachePrefixMatchUnit = int(o.Value)
 		case numBlocks:

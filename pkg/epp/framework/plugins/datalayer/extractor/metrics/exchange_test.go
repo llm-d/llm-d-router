@@ -96,7 +96,10 @@ func scraped(queue float64, optional ...float64) sourcemetrics.PrometheusMetricM
 		defaultTotalRunningRequestsMetric:   gaugeFamily(2),
 		defaultKvCacheUsagePercentageMetric: gaugeFamily(0.4),
 		"vllm:cache_config_info": labeledFamily(map[string]string{
-			CacheConfigBlockSizeInfoMetricName: "16", CacheConfigPrefixMatchUnitMetricName: "64", CacheConfigNumGPUBlocksMetricName: "900",
+			CacheConfigBlockSizeInfoMetricName:      "16",
+			CacheConfigEffectiveBlockSizeMetricName: "32",
+			CacheConfigPrefixMatchUnitMetricName:    "64",
+			CacheConfigNumGPUBlocksMetricName:       "900",
 		}),
 	}
 	for _, value := range optional {

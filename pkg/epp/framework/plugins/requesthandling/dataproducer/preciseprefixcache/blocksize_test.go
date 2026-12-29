@@ -24,12 +24,14 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	eppdatalayer "github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -213,7 +215,7 @@ func TestProducer_ExplicitBlockSizeBelowEngineWarnsOnceAndSetsMetric(t *testing.
 	assert.Equal(t, 0.0, blockSizeMismatchEndpointsGauge(t, pluginName))
 }
 
-func TestProducer_HeterogeneousEndpointBlockSizesKeepsConfiguredAndWarnsOnce(t *testing.T) {
+func TestProducer_HeterogeneousEndpointBlockSizesDerivesLargestAndWarnsOnce(t *testing.T) {
 	cases := []struct {
 		name           string
 		tpCfg          *kvblock.TokenProcessorConfig
@@ -221,10 +223,10 @@ func TestProducer_HeterogeneousEndpointBlockSizesKeepsConfiguredAndWarnsOnce(t *
 		wantMismatches float64
 	}{
 		{
-			name:           "auto_keeps_default_on_heterogeneous_endpoints",
+			name:           "auto_uses_largest_on_heterogeneous_endpoints",
 			tpCfg:          nil,
-			wantBlockSize:  16,
-			wantMismatches: 2,
+			wantBlockSize:  256,
+			wantMismatches: 0,
 		},
 		{
 			name:           "explicit_keeps_configured_on_heterogeneous_endpoints",
@@ -257,6 +259,141 @@ func TestProducer_HeterogeneousEndpointBlockSizesKeepsConfiguredAndWarnsOnce(t *
 			assert.Equal(t, tc.wantBlockSize, p.currentBlockSize())
 			assert.Equal(t, tc.wantMismatches, blockSizeMismatchEndpointsGauge(t, pluginName))
 			assert.Equal(t, 1, strings.Count(logBuf.String(), "endpoints report different effective KV block sizes"))
+		})
+	}
+}
+
+func TestProducer_AutoDerivesBlockSizeFloorsAt16ForSmallPageSize(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	const pluginName = "auto-sglang-page-size-1"
+	p := newTestBlockSizeProducer(ctx, t, pluginName, nil)
+
+	// SGLang reports page_size=1 on most platforms; auto must floor at 16
+	// instead of hashing one key per token.
+	epSGLang := endpointWithMetrics("sglang-0", "10.0.0.1", &datalayer.Metrics{
+		CacheBlockSize: 1,
+	})
+	require.NoError(t, p.Produce(ctx, blockSizeTestRequest("req-sglang", 64), []scheduling.Endpoint{epSGLang}))
+	assert.Equal(t, 16, p.currentBlockSize())
+	assert.Equal(t, 0.0, blockSizeMismatchEndpointsGauge(t, pluginName))
+
+	// Adding a larger endpoint raises auto to 64; removing it returns to the 16 floor.
+	epVLLM := endpointWithMetrics("vllm-0", "10.0.0.2", &datalayer.Metrics{
+		CacheBlockSize: 64,
+	})
+	require.NoError(t, p.Produce(ctx, blockSizeTestRequest("req-mixed", 128), []scheduling.Endpoint{epSGLang, epVLLM}))
+	assert.Equal(t, 64, p.currentBlockSize())
+
+	p.removeEndpointBlockSize(ctx, p.indexPodIdentifier(epVLLM.GetMetadata()))
+	assert.Equal(t, 16, p.currentBlockSize())
+}
+
+type fakeSharedEventSource struct {
+	mu      sync.Mutex
+	resyncs []string
+}
+
+func (f *fakeSharedEventSource) RequestResync(_ kvevents.EventConsumer, sourceEndpoint string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resyncs = append(f.resyncs, sourceEndpoint)
+	return true
+}
+
+func TestProducer_AutoDeriveRequestsResyncForSnapshotSubscribers(t *testing.T) {
+	t.Run("owned_subscribers", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		p := newTestBlockSizeProducer(ctx, t, "auto-resync-owned", nil)
+		fakeSM := &fakeSubscriberManager{
+			sourceEndpoints:   []string{"10.0.0.1:8080", "10.0.0.2:8080"},
+			snapshotEndpoints: []string{"tcp://10.0.0.1:5558", "tcp://10.0.0.2:5558"},
+		}
+		p.subscribersManager = fakeSM
+
+		// Second pod joined before its metrics were scraped; both must resync
+		// when the first pod triggers an auto block-size update.
+		epPending := endpointWithMetrics("pod-pending", "10.0.0.2", &datalayer.Metrics{})
+		epScraped := endpointWithMetrics("pod-scraped", "10.0.0.1", &datalayer.Metrics{
+			CacheBlockSize:          64,
+			CacheEffectiveBlockSize: 256,
+		})
+		require.NoError(t, p.Produce(ctx, blockSizeTestRequest("req-resync", 512), []scheduling.Endpoint{epPending, epScraped}))
+		assert.Equal(t, 256, p.currentBlockSize())
+		assert.ElementsMatch(t, []string{"10.0.0.1:8080", "10.0.0.2:8080"}, fakeSM.resyncs)
+	})
+
+	t.Run("shared_kv_events_source", func(t *testing.T) {
+		handle, _ := newHandle(t)
+		instance, err := PluginFactory("auto-resync-shared", json.NewDecoder(strings.NewReader(
+			`{"kvEventsSourceRef":"events","tokenProcessorConfig":{"blockSizeTokens":"auto"}}`,
+		)), handle)
+		require.NoError(t, err)
+		p := instance.(*Producer)
+		fakeSrc := &fakeSharedEventSource{}
+		p.sharedSource = fakeSrc
+
+		ep := endpointWithMetrics("pod-shared", "10.0.0.1", &datalayer.Metrics{
+			CacheBlockSize:          64,
+			CacheEffectiveBlockSize: 256,
+		})
+		require.NoError(t, p.Produce(handle.Context(), blockSizeTestRequest("req-shared", 512), []scheduling.Endpoint{ep}))
+		assert.Equal(t, 256, p.currentBlockSize())
+		assert.Equal(t, []string{"10.0.0.1:8080"}, fakeSrc.resyncs)
+	})
+}
+
+func TestProducer_RemovedPodUnsticksAutoAcrossNonDiscoveryModes(t *testing.T) {
+	cases := []struct {
+		name   string
+		params string
+	}{
+		{
+			name:   "kvEventsSourceRef",
+			params: `{"kvEventsSourceRef":"events","tokenProcessorConfig":{"blockSizeTokens":"auto"}}`,
+		},
+		{
+			name:   "global_zmqEndpoint",
+			params: `{"kvEventsConfig":{"zmqEndpoint":"tcp://127.0.0.1:0","allowUntrustedPublishers":true},"tokenProcessorConfig":{"blockSizeTokens":"auto"}}`,
+		},
+		{
+			name:   "discoverPods_false",
+			params: `{"kvEventsConfig":{"discoverPods":false},"tokenProcessorConfig":{"blockSizeTokens":"auto"}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handle, _ := newHandle(t)
+			ctx := handle.Context()
+			instance, err := PluginFactory("rollout-"+tc.name, json.NewDecoder(strings.NewReader(tc.params)), handle)
+			require.NoError(t, err)
+			p := instance.(*Producer)
+
+			rt := eppdatalayer.NewRuntime(0)
+			require.NoError(t, p.RegisterDependencies(rt))
+			require.NoError(t, rt.Configure(nil, logr.Discard()))
+
+			oldEP := endpointWithMetrics("pod-old", "10.0.0.1", &datalayer.Metrics{
+				CacheBlockSize:          64,
+				CacheEffectiveBlockSize: 256,
+			})
+			newEP := endpointWithMetrics("pod-new", "10.0.0.2", &datalayer.Metrics{
+				CacheBlockSize: 64,
+			})
+
+			oldRuntimeEP := rt.NewEndpoint(ctx, oldEP.GetMetadata())
+			rt.NewEndpoint(ctx, newEP.GetMetadata())
+			require.NoError(t, p.Produce(ctx, blockSizeTestRequest("rollout-mid", 512), []scheduling.Endpoint{oldEP, newEP}))
+			assert.Equal(t, 256, p.currentBlockSize())
+
+			// Deleting the old pod via runtime notifications must evict it from
+			// blockSizeTracker so auto drops to the new pod's 64-token block size.
+			rt.ReleaseEndpoint(oldRuntimeEP)
+			assert.Equal(t, 64, p.currentBlockSize())
 		})
 	}
 }

@@ -2088,6 +2088,7 @@ type fakeSubscriberManager struct {
 	sourceEndpoints   []string
 	endpoints         []string
 	snapshotEndpoints []string
+	resyncs           []string
 }
 
 func (*fakeSubscriberManager) StartLookup(ctx context.Context, _ string) context.Context {
@@ -2121,6 +2122,15 @@ func (f *fakeSubscriberManager) EnsureSubscriber(
 	return nil
 }
 func (f *fakeSubscriberManager) RemoveSubscriber(_ context.Context, _ string) bool { return false }
+func (f *fakeSubscriberManager) RequestResync(sourceEndpoint string) bool {
+	f.resyncs = append(f.resyncs, sourceEndpoint)
+	for i, src := range f.sourceEndpoints {
+		if src == sourceEndpoint && i < len(f.snapshotEndpoints) && f.snapshotEndpoints[i] != "" {
+			return true
+		}
+	}
+	return false
+}
 func (f *fakeSubscriberManager) GetActiveSubscribers() ([]string, []string) {
 	return f.ids, f.endpoints
 }

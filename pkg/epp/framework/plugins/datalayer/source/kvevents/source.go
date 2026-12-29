@@ -69,8 +69,9 @@ type Source struct {
 	mu             sync.RWMutex
 	started        bool
 	consumers      []consumer
-	// resyncMu guards resyncs. Each endpoint's entry is read and written by
-	// the pool worker that owns the endpoint.
+	// resyncMu guards resyncs and every entry's pending, active, and
+	// skipThrough maps, which are read by pool workers and updated on
+	// consumer-initiated resync requests.
 	resyncMu sync.Mutex
 	resyncs  map[string]*resyncState
 }
@@ -391,15 +392,47 @@ func SubscriberEndpoints(meta *fwkdl.EndpointMetadata, cfg *events.PodDiscoveryC
 	return zmqEndpoint, snapshotEndpoint
 }
 
+// PodSelector returns the pod label selector configured on this source.
+func (s *Source) PodSelector() labels.Selector {
+	return s.selector
+}
+
+// RequestResync asks snapshot-capable subscribers of sourceEndpoint to rebuild
+// only consumer's state from a snapshot without disturbing other consumers
+// bound to this source. Returns true when a snapshot-capable subscriber
+// accepted the resync request.
+func (s *Source) RequestResync(consumer events.EventConsumer, sourceEndpoint string) bool {
+	if consumer == nil || sourceEndpoint == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	idx := -1
+	for i, c := range s.consumers {
+		if c.EventConsumer == consumer {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	s.markConsumerPendingResync(idx, sourceEndpoint)
+	if !s.subscribers.RequestResync(sourceEndpoint) {
+		s.unmarkConsumerPendingResync(idx, sourceEndpoint)
+		return false
+	}
+	return true
+}
+
 // ProcessEvents delivers a batch to every consumer. A resync batch reaches
 // only the consumers being resynced, which skip shared batches the rebuild
 // covers.
 func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, batch events.EventBatch) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	state := s.resyncState(source.Endpoint, false)
 	for i, c := range s.consumers {
-		if !state.delivers(i, source) {
+		if !s.deliversToConsumer(i, source) {
 			continue
 		}
 		if err := invoke(func() error { return c.ProcessEvents(ctx, source, batch) }); err != nil {
@@ -410,10 +443,7 @@ func (s *Source) ProcessEvents(ctx context.Context, source events.EventSource, b
 			// The stream is continuous, so the subscriber sees no gap; the
 			// reset consumer gets its state back from a rebuild of the endpoint.
 			// It leaves a running resync, whose earlier batches it dropped.
-			state = s.resyncState(source.Endpoint, true)
-			delete(state.active, i)
-			delete(state.skipThrough, i)
-			state.pending[i] = true
+			s.markConsumerPendingResync(i, source.Endpoint)
 			s.subscribers.RequestResync(source.Endpoint)
 		}
 	}
@@ -428,11 +458,7 @@ func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	defer s.mu.RUnlock()
 	var targets map[int]bool
 	if source.Resync {
-		state := s.resyncState(source.Endpoint, true)
-		targets, state.active, state.pending = state.pending, state.pending, map[int]bool{}
-		for i := range targets {
-			state.skipThrough[i] = source.Sequence
-		}
+		targets = s.beginConsumerResync(source.Endpoint, source.Sequence)
 	} else {
 		s.resyncMu.Lock()
 		delete(s.resyncs, source.Endpoint)
@@ -450,16 +476,58 @@ func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 	return errors.Join(errs...)
 }
 
-// resyncState returns the endpoint's resync state, creating it when create
-// is set.
-func (s *Source) resyncState(endpoint string, create bool) *resyncState {
+func (s *Source) deliversToConsumer(i int, source events.EventSource) bool {
+	s.resyncMu.Lock()
+	defer s.resyncMu.Unlock()
+	return s.resyncs[source.Endpoint].delivers(i, source)
+}
+
+func (s *Source) markConsumerPendingResync(i int, endpoint string) {
+	s.resyncMu.Lock()
+	defer s.resyncMu.Unlock()
+	state := s.resyncStateLocked(endpoint)
+	delete(state.active, i)
+	delete(state.skipThrough, i)
+	state.pending[i] = true
+}
+
+func (s *Source) unmarkConsumerPendingResync(i int, endpoint string) {
 	s.resyncMu.Lock()
 	defer s.resyncMu.Unlock()
 	state := s.resyncs[endpoint]
-	if state == nil && create {
-		if s.resyncs == nil {
-			s.resyncs = map[string]*resyncState{}
-		}
+	if state == nil {
+		return
+	}
+	delete(state.pending, i)
+	if len(state.pending) == 0 && len(state.active) == 0 && len(state.skipThrough) == 0 {
+		delete(s.resyncs, endpoint)
+	}
+}
+
+func (s *Source) beginConsumerResync(endpoint string, sequence uint64) map[int]bool {
+	s.resyncMu.Lock()
+	defer s.resyncMu.Unlock()
+	state := s.resyncStateLocked(endpoint)
+	targets := make(map[int]bool, len(state.pending))
+	active := make(map[int]bool, len(state.pending))
+	for i := range state.pending {
+		targets[i] = true
+		active[i] = true
+		state.skipThrough[i] = sequence
+	}
+	state.active = active
+	state.pending = map[int]bool{}
+	return targets
+}
+
+// resyncStateLocked returns the endpoint's resync state, creating it when absent.
+// Caller must hold resyncMu.
+func (s *Source) resyncStateLocked(endpoint string) *resyncState {
+	if s.resyncs == nil {
+		s.resyncs = map[string]*resyncState{}
+	}
+	state := s.resyncs[endpoint]
+	if state == nil {
 		state = &resyncState{pending: map[int]bool{}, active: map[int]bool{}, skipThrough: map[int]uint64{}}
 		s.resyncs[endpoint] = state
 	}

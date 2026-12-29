@@ -71,34 +71,38 @@ func TestProducer_RegisterDependencies(t *testing.T) {
 		assert.Equal(t, sourcenotifications.EndpointNotificationSourceType, reg.DefaultSource.TypedName().Type)
 	})
 
-	t.Run("pod discovery disabled registers nothing", func(t *testing.T) {
+	t.Run("pod discovery disabled registers block-size lifecycle extractor only", func(t *testing.T) {
 		p, _ := newRegistrationProducer(false, "")
 		r := &recordingRegistrar{}
 		require.NoError(t, p.RegisterDependencies(r))
-		assert.Empty(t, r.registrations)
+		require.Len(t, r.registrations, 1)
+		assert.IsType(t, &blockSizeEndpointExtractor{}, r.registrations[0].Extractor)
 	})
 
-	t.Run("pod discovery without a discovery config registers nothing", func(t *testing.T) {
+	t.Run("pod discovery without a discovery config registers block-size lifecycle extractor only", func(t *testing.T) {
 		p, _ := newRegistrationProducer(true, "")
 		p.kvEventsConfig.PodDiscoveryConfig = nil
 		r := &recordingRegistrar{}
 		require.NoError(t, p.RegisterDependencies(r))
-		assert.Empty(t, r.registrations)
+		require.Len(t, r.registrations, 1)
+		assert.IsType(t, &blockSizeEndpointExtractor{}, r.registrations[0].Extractor)
 	})
 
-	t.Run("global socket with the default discoverPods registers nothing", func(t *testing.T) {
+	t.Run("global socket with the default discoverPods registers block-size lifecycle extractor only", func(t *testing.T) {
 		p, _ := newRegistrationProducer(true, "tcp://0.0.0.0:5557")
 		r := &recordingRegistrar{}
 		require.NoError(t, p.RegisterDependencies(r))
-		assert.Empty(t, r.registrations)
+		require.Len(t, r.registrations, 1)
+		assert.IsType(t, &blockSizeEndpointExtractor{}, r.registrations[0].Extractor)
 	})
 
-	t.Run("a bound kv-events-source registers nothing", func(t *testing.T) {
+	t.Run("a bound kv-events-source registers block-size lifecycle extractor only", func(t *testing.T) {
 		p, _ := newRegistrationProducer(true, "")
 		p.sharedEvents = &kvevents.Pool{}
 		r := &recordingRegistrar{}
 		require.NoError(t, p.RegisterDependencies(r))
-		assert.Empty(t, r.registrations)
+		require.Len(t, r.registrations, 1)
+		assert.IsType(t, &blockSizeEndpointExtractor{}, r.registrations[0].Extractor)
 	})
 }
 
