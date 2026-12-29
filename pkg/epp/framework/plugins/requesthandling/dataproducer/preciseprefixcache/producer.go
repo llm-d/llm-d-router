@@ -385,6 +385,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	}
 	if config.SharedCPUEventsSourceRef != "" {
 		producer.poolEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
+		producer.poolEvents.SetEventFreshness(indexer.EventFreshness())
 	}
 	if subscribersManager != nil {
 		producer.subscribersManager = subscribersManager
