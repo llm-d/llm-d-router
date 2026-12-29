@@ -673,7 +673,9 @@ func TestSourceRebuildsIndexAfterFailedRemoval(t *testing.T) {
 	otherResets := other.resets()
 	refuse.Store(true)
 	send(t, payload([]any{string(events.EventTypeBlockRemoved), []uint64{1}}))
-	require.Eventually(t, func() bool { return refused.Load() == 1 }, 5*time.Second, time.Millisecond)
+	// The other consumer gets the batch after the index consumer's error is handled.
+	require.Eventually(t, func() bool { return other.lastSequence() == seq.Load() }, 5*time.Second, time.Millisecond)
+	require.Equal(t, int32(1), refused.Load())
 	refuse.Store(false)
 	// The index keeps its entries until the snapshot is there.
 	require.Equal(t, int32(1), snapshots.Load())

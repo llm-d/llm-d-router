@@ -568,5 +568,15 @@ func TestStandalonePoolContinuesAfterFailedRemovals(t *testing.T) {
 		require.True(c, residentBlock(c, p, endpoint, 200))
 	}, 5*time.Second, time.Millisecond)
 	p.Shutdown(t.Context())
-	require.Len(t, refused, 2, "one log line for the removal and one for the reset")
+	close(refused)
+	counts := map[string]int{}
+	for line := range refused {
+		require.Contains(t, line, endpoint)
+		for _, msg := range []string{"Failed to remove KV blocks from index", "Failed to clear pod from index"} {
+			if strings.Contains(line, msg) {
+				counts[msg]++
+			}
+		}
+	}
+	require.Equal(t, map[string]int{"Failed to remove KV blocks from index": 1, "Failed to clear pod from index": 1}, counts)
 }
