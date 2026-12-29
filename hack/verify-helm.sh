@@ -191,8 +191,8 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   if [ "${key}" == "vllm-grpc-gke" ]; then
     epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
     gke_yaml="${output_dir}/llm-d-router-gateway/templates/gke.yaml"
-    if ! grep -q "pluginRef: vllminference-parser" "${epp_yaml}" || ! grep -q "pluginRef: vllmgrpc-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
-      echo "Validation failed: vllminference-parser, vllmgrpc-parser, and passthrough-parser not found in rendered output for test: ${key}"
+    if ! grep -q "pluginRef: vllminference-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
+      echo "Validation failed: vllminference-parser and passthrough-parser not found in rendered output for test: ${key}"
       exit 1
     fi
     if ! grep -q 'appProtocol: "kubernetes.io/h2c"' "${epp_yaml}"; then
@@ -762,8 +762,8 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   fi
   if [ "${key}" == "vllm-grpc" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
-    if ! grep -q "pluginRef: vllminference-parser" "${epp_yaml}" || ! grep -q "pluginRef: vllmgrpc-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
-      echo "Validation failed: vllminference-parser, vllmgrpc-parser, and passthrough-parser not found in rendered output for test: ${key}"
+    if ! grep -q "pluginRef: vllminference-parser" "${epp_yaml}" || ! grep -q "pluginRef: passthrough-parser" "${epp_yaml}"; then
+      echo "Validation failed: vllminference-parser and passthrough-parser not found in rendered output for test: ${key}"
       exit 1
     fi
     if [ "$(grep -c 'http2_protocol_options: {}' "${epp_yaml}")" -lt 2 ]; then
@@ -1893,7 +1893,7 @@ done
 echo "Verifying router.modelServers.type and protocol case normalization..."
 for chart in llm-d-router-gateway llm-d-router-standalone; do
   for engine_case in \
-    "vLLM:GRPC:absent:vllminference-parser,vllmgrpc-parser,passthrough-parser" \
+    "vLLM:GRPC:absent:vllminference-parser,passthrough-parser" \
     "SGLang:GRPC:sglang:sglanggrpc-parser,passthrough-parser" \
     "SGLang:HTTP:sglang:openai-parser,anthropic-parser,sglanghttp-parser,systemone-parser,passthrough-parser" \
     "Triton:HTTP:triton:passthrough-parser"; do
@@ -1972,7 +1972,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     rh_expect "${rh_file}" grpcAllowedMethods "${rh_methods_want}"
     rh_expect "${rh_file}" bodyFieldsSanitizationPolicy '"trustCaller"'
   done
-  rh_expect default-plugins.yaml 'parsers | map(.pluginRef)' '["vllminference-parser","vllmgrpc-parser","passthrough-parser"]'
+  rh_expect default-plugins.yaml 'parsers | map(.pluginRef)' '["vllminference-parser","passthrough-parser"]'
   rh_expect payload-agnostic.yaml 'parsers | map(.pluginRef)' '["passthrough-parser"]'
 
   # An HTTP pool renders no parser list. The values still render.
@@ -2770,9 +2770,16 @@ done
 client_gateway_output="${TEMP_DIR}/client-gateway-headers.yaml"
 client_gateway_render --set router.modelServers.protocol=grpc > "${client_gateway_output}" || exit 1
 if ! "${YQ}" -e "${client_gateway_expr}"'
-  | (any_c(. == "/vllm.grpc.engine.VllmEngine/Embed") and any_c(. == "/vllm.Inference/GenerateStream"))
+  | (any_c(. == "/vllm.Inference/GenerateStream") and (any_c(. == "/vllm.grpc.engine.VllmEngine/Embed") | not))
 ' "${client_gateway_output}" >/dev/null; then
-  echo "Expected client matches for active vLLM gRPC parsers"
+  echo "Expected client matches for vllminference-parser only"
+  exit 1
+fi
+client_gateway_render --set router.modelServers.protocol=grpc --set-json 'router.epp.parsers=["vllmgrpc-parser","passthrough-parser"]' > "${client_gateway_output}" || exit 1
+if ! "${YQ}" -e "${client_gateway_expr}"'
+  | (any_c(. == "/vllm.grpc.engine.VllmEngine/Embed") and (any_c(. == "/vllm.Inference/GenerateStream") | not))
+' "${client_gateway_output}" >/dev/null; then
+  echo "Expected client matches for vllmgrpc-parser only"
   exit 1
 fi
 client_gateway_render --set httpRoute.baseModel=selected \
