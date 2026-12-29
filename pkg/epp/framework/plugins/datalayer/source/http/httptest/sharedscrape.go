@@ -33,8 +33,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-// SharedScrapeTTLContract checks opt-in slot sharing for sources that poll
-// independently by default. Set portOverride for sources with a fixed port.
+// SharedScrapeTTLContract checks default slot sharing and explicit overrides. Set portOverride for sources with a fixed port.
 func SharedScrapeTTLContract(t *testing.T, factory fwkplugin.FactoryFunc, srv *httptest.Server, hits *atomic.Int32, portOverride bool) {
 	t.Helper()
 	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
@@ -45,7 +44,9 @@ func SharedScrapeTTLContract(t *testing.T, factory fwkplugin.FactoryFunc, srv *h
 		params string
 		want   int32
 	}{
-		{name: "omitted", params: ``, want: 24},
+		{name: "omitted", params: ``, want: 3},
+		{name: "interval_without_ttl", params: `"interval":"20s"`, want: 3},
+		{name: "interval_with_sharing_disabled", params: `"interval":"20s","sharedScrapeTTL":"0s"`, want: 24},
 		{name: "explicit_auto", params: `"sharedScrapeTTL":"auto"`, want: 3},
 		{name: "empty", params: `"sharedScrapeTTL":""`, want: 24},
 		{name: "zero", params: `"sharedScrapeTTL":"0s"`, want: 24},

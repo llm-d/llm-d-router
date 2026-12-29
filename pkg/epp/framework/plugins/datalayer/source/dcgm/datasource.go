@@ -44,10 +44,9 @@ type dcgmDatasourceParams struct {
 	// Interval is the scrape period (e.g. "1s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
-	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
-	// DCGM URL, such as the data-parallel ranks of one model server or the pods
-	// of one node with UseNodeAddress, share one scrape per TTL. A duration requires Interval and
-	// must be shorter than it. "auto" shares each scrape slot. Empty disables sharing.
+	// SharedScrapeTTL defaults to "auto", which shares polls by URL and scrape
+	// slot. A duration requires Interval and must be shorter than it. Empty
+	// or "0s" disables sharing.
 	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
@@ -101,5 +100,6 @@ func defaultDCGMConfigParams() *dcgmDatasourceParams {
 		Path:               defaultDCGMPath,
 		Port:               defaultDCGMPort,
 		InsecureSkipVerify: defaultDCGMInsecureSkipVerify,
+		SharedScrapeTTL:    http.SharedScrapeAuto,
 	}
 }

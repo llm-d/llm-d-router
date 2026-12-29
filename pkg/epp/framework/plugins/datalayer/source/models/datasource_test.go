@@ -186,24 +186,30 @@ func TestModelsDataSourceSendsVLLMAPIKey(t *testing.T) {
 	assert.NoError(t, defaultSrc.Dispatch(t.Context(), ep))
 }
 
-func TestModelsDataSourceWithoutVLLMAPIKey(t *testing.T) {
+func TestDefaultModelsDataSourceSharesScrapesWithoutVLLMAPIKey(t *testing.T) {
 	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "")
 	var gotAuth atomic.Value
+	var hits atomic.Int32
 	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		hits.Add(1)
 		gotAuth.Store(r.Header.Values("Authorization"))
 		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"m"}]}`)
 	}))
 	defer srv.Close()
 	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
 	require.NoError(t, err)
-	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
-		ID:      types.NamespacedName{Namespace: "default", Name: "ep"},
-		Address: host,
-		Port:    port,
-	}, nil)
-
 	src, err := NewDefaultHTTPModelsDataSource("models")
 	require.NoError(t, err)
-	require.NoError(t, src.Dispatch(t.Context(), ep))
+	end := time.Now().Add(time.Minute)
+	for _, name := range []string{"rank-zero", "rank-one"} {
+		meta := &fwkdl.EndpointMetadata{
+			ID:      types.NamespacedName{Namespace: "default", Name: name},
+			Address: host,
+			Port:    port,
+		}
+		ctx := fwkdl.WithScrapeSlot(t.Context(), fwkdl.ScrapeSlot{Index: 1, End: end, Metadata: meta})
+		require.NoError(t, src.Dispatch(ctx, fwkdl.NewEndpoint(meta, nil)))
+	}
+	assert.Equal(t, int32(1), hits.Load())
 	assert.Empty(t, gotAuth.Load())
 }

@@ -27,10 +27,10 @@ The Models Data Source polls inference server pods for model information and pas
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
 - `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same models URL
-  share a scrape. Choose `"auto"` to share each scrape slot without setting an interval.
+  share one scrape per slot by default (`"auto"`), including when `interval` is omitted.
   A duration such as `"2s"` requires an `interval` and must be shorter than it.
   Allow for the interval to round down. A shared scrape failure counts as a failed
-  poll for each endpoint that receives it. Omit this setting or use `""` or `"0s"`
+  poll for each endpoint that receives it. Use `""` or `"0s"`
   to scrape each endpoint separately.
 
 ```yaml

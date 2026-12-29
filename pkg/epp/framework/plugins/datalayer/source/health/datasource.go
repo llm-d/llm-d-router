@@ -73,9 +73,9 @@ type healthDatasourceParams struct {
 	// Interval is the probe period (e.g. "2s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
-	// SharedScrapeTTL (e.g. "500ms") lets endpoints that resolve to the same
-	// probe URL, such as the data-parallel ranks of one model server, share one
-	// probe per TTL. Must be shorter than Interval. Empty disables sharing.
+	// SharedScrapeTTL defaults to "auto", which shares polls by URL and scrape
+	// slot. A duration requires Interval and must be shorter than it. Empty
+	// or "0s" disables sharing.
 	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
@@ -112,7 +112,7 @@ func HealthDataSourceFactory(name string, parameters *json.Decoder, _ fwkplugin.
 		return nil, err
 	}
 
-	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	sharedOpt, err := http.ParseSharedScrapeMode(cfg.SharedScrapeTTL)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +139,7 @@ func defaultDataSourceConfigParams() *healthDatasourceParams {
 		Scheme:             defaultHealthScheme,
 		Path:               defaultHealthPath,
 		InsecureSkipVerify: defaultHealthInsecureSkipVerify,
+		SharedScrapeTTL:    http.SharedScrapeAuto,
 	}
 }
 

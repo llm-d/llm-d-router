@@ -54,7 +54,12 @@ An engine stuck in a collective or a GPU call leaves its API server running: `/m
 - `clientCertPath` / `clientKeyPath` (string, optional): Client certificate for mTLS. Set both together.
 - `proxyURL` (string, optional): HTTP proxy (`http://` or `https://`) that every probe is sent to instead of dialing the endpoint, for endpoints reachable only through a proxy, such as a sidecar that adds mTLS.
 - `interval` (string, optional): Probe period (for example `"2s"`). Rounded to the nearest multiple of `--refresh-metrics-interval` (default 50ms). Omit to probe every base tick.
-- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same probe URL share one probe per TTL (for example `"1s"`). Use it on a data-parallel pool with several ranks behind one port, so the model server is probed once per TTL instead of once per rank. Each rank still records its own `PollStatus` from the shared result. Requires `interval` and must be shorter than it; `interval` is rounded to the base tick, so leave headroom. Omit to probe every endpoint separately.
+- `sharedScrapeTTL` (string, optional, default `"auto"`): Endpoints with the same probe
+  URL share one probe per scrape slot, including when `interval` is omitted.
+  Each endpoint records its own `PollStatus`. A shared probe failure counts
+  as a failed poll for each endpoint that receives it. A duration such as `"1s"`
+  requires an `interval` and must be shorter than it. Allow for the interval
+  to round down. Use `""` or `"0s"` to probe each endpoint separately.
 
 The source needs no extractor. List it under `dataLayer.sources` without extractors, and set the filter's `pollSource` to its name:
 
