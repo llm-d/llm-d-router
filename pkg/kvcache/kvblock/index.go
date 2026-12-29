@@ -133,6 +133,8 @@ type Index interface {
 	//   many:1 (engine=16, canonical=64) -> 16 eng, 4 req -> E0..E3->R0, E4..E7->R1, ...
 	//   1:many (engine=128, canonical=64) -> 2 eng, 4 req -> E0->[R0,R1], E1->[R2,R3]
 	//
+	// Equal lengths pair the keys up, so E0,E0,E1,E1 is the same as E0,E1 in the last case.
+	//
 	// In the many:1 case only an engine key that ends a canonical block names one.
 	// The others end inside it, so their mapping holds the request key followed by
 	// EmptyBlockHash and GetRequestKey rejects them: a child chained on such a key

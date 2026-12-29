@@ -1006,7 +1006,8 @@ type StepFactory func(gwClient *gateway.Client, params map[string]any) (Step, er
 `gwClient` is the shared gateway HTTP client; a step that does not call the gateway
 ignores it. `params` is the `params:` block from the step's config entry. The factory
 validates and typed-extracts the parameters it needs and returns the constructed step, or
-an error that aborts startup.
+an error that aborts startup. It rejects a key that it does not read, so that a misspelled
+key does not leave its setting on the default without notice.
 
 ### Steps over five points
 
@@ -1044,6 +1045,9 @@ type ExampleStep struct {
 }
 
 func NewExampleStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
+    if err := rejectUnknownParams(ExampleStepName, params, "threshold"); err != nil {
+        return nil, err
+    }
     threshold := 0
     if v, ok := params["threshold"].(int); ok {
         if v < 0 {
@@ -1359,10 +1363,11 @@ that earlier step:
 | vLLM HTTP, `kv-nixl` | `prefill` | `encode`, `prefill` |
 
 When the earlier step did not run for the request, only the failed step runs again. The
-gateway schedules each leg of a re-run, so a leg can reach a different worker. After the
-last re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg
-answers the client `503`, also when re-runs are disabled. The `step_reruns_total` metric
-counts the re-runs.
+gateway schedules each leg of a re-run, so a leg can reach a different worker. A re-run
+does not relay response headers from the failed attempt it replaces. After the last
+re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg answers
+the client `503`, also when re-runs are disabled. The `step_reruns_total` metric counts
+the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
@@ -1402,7 +1407,12 @@ pipeline:
 ```
 
 An unknown `type` fails startup with `unknown step type: <type>` from the registry. A
-factory that rejects its `params` fails startup with the factory's error.
+factory that rejects its `params` fails startup with the factory's error. A key that the
+step does not read fails startup with `<type>: unknown params: <keys>`, or, for
+`async-broker`, with `async-broker: invalid params: json: unknown field "<key>"`. Some
+pipeline settings have an error message of their own when a step sets them:
+`kv_connector_params` under any step, and `worker_format`, `use_openai_format` and the
+`force_stream` keys under `decode` and `conditional-decode`.
 
 ## References
 

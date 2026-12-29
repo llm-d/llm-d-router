@@ -315,3 +315,31 @@ func TestServesDecode(t *testing.T) {
 		})
 	}
 }
+
+// TestHasPrefillRole verifies that TPOT neutralization applies to prefill-only
+// roles (prefill and encode-prefill) and excludes decode-capable, encode-only,
+// and unlabeled endpoints.
+func TestHasPrefillRole(t *testing.T) {
+	tests := []struct {
+		name      string
+		roleLabel string
+		labels    map[string]string
+		want      bool
+	}{
+		{name: "role_label_not_configured", labels: map[string]string{"role": bylabel.RolePrefill}, want: false},
+		{name: "no_role_label", roleLabel: "role", want: false},
+		{name: "empty_role", roleLabel: "role", labels: map[string]string{"role": ""}, want: false},
+		{name: "prefill", roleLabel: "role", labels: map[string]string{"role": bylabel.RolePrefill}, want: true},
+		{name: "encode_prefill", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncodePrefill}, want: true},
+		{name: "decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleDecode}, want: false},
+		{name: "prefill_decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RolePrefillDecode}, want: false},
+		{name: "encode_prefill_decode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncodePrefillDecode}, want: false},
+		{name: "encode", roleLabel: "role", labels: map[string]string{"role": bylabel.RoleEncode}, want: false},
+		{name: "unknown_role", roleLabel: "role", labels: map[string]string{"role": "custom"}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, hasPrefillRole(tt.roleLabel, createTestEndpointWithLabels("ep", 0.1, 0, 0, tt.labels)))
+		})
+	}
+}

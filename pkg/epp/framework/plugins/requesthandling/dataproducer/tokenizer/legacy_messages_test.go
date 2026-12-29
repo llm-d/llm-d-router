@@ -566,7 +566,7 @@ func TestAutoMessagesDiscoveryRetry(t *testing.T) {
 }
 
 func TestAutoMessagesDiscoveryWarmup(t *testing.T) {
-	t.Setenv(vllmAPIKeyEnvVar, "warmup-secret")
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "warmup-secret")
 	var calls, auth []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.URL.Path)

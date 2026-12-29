@@ -305,11 +305,15 @@ func (f *EndpointHealthFilter) Consumes() fwkplugin.DataDependencies {
 func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	logger := log.FromContext(ctx)
+	var statusBuf [64]*fwkdl.PollStatus // no allocation for pools of up to 64 endpoints
 	var statuses []*fwkdl.PollStatus
 	if f.tracker.cfg.pollFailureThreshold > 0 {
-		statuses = make([]*fwkdl.PollStatus, len(endpoints))
-		for i, endpoint := range endpoints {
-			statuses[i], _ = fwkdl.ReadAttribute[*fwkdl.PollStatus](endpoint, f.pollStatusKey)
+		statuses = statusBuf[:0]
+		if len(endpoints) > len(statusBuf) {
+			statuses = make([]*fwkdl.PollStatus, 0, len(endpoints))
+		}
+		for _, endpoint := range endpoints {
+			statuses = append(statuses, peekPollStatus(endpoint, f.pollStatusKey))
 		}
 	}
 	healthy := f.tracker.filter(logger, endpoints, statuses, f.now())
@@ -320,6 +324,24 @@ func (f *EndpointHealthFilter) Filter(ctx context.Context, _ *fwksched.Inference
 		return endpoints
 	}
 	return healthy
+}
+
+// attributePeeker reads an attribute without cloning it.
+type attributePeeker interface {
+	Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+}
+
+// peekPollStatus returns the endpoint's poll status, or nil when its source
+// never failed. The tracker only reads it, so it is not cloned.
+func peekPollStatus(endpoint fwksched.Endpoint, key fwkplugin.DataKey) *fwkdl.PollStatus {
+	var raw fwkdl.Cloneable
+	if peeker, ok := endpoint.(attributePeeker); ok {
+		raw, _ = peeker.Peek(key)
+	} else {
+		raw, _ = endpoint.Get(key)
+	}
+	status, _ := raw.(*fwkdl.PollStatus)
+	return status
 }
 
 // ResponseHeader counts the response status toward the serving endpoint's
