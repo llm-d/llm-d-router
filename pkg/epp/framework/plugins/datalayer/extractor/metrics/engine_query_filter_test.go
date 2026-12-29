@@ -446,7 +446,7 @@ func TestMetricsDataSourceFilteredScrapeFeedsExtractPerServerKind(t *testing.T) 
 			wantFamilies: []string{
 				"vllm:cache_config_info", "vllm:e2e_request_latency_seconds", "vllm:iteration_tokens_total",
 				"vllm:kv_cache_usage_perc", "vllm:kv_offload_total_bytes_total",
-				"vllm:num_requests_running", "vllm:num_requests_waiting",
+				"vllm:num_requests_running", "vllm:num_requests_waiting", "vllm:prompt_tokens_total",
 			},
 			want: scheduling{waiting: 3, running: 5, kv: 0.25},
 		},
