@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-zeromq/zmq4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,7 +201,20 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 	}
 }
 
+func TestRedisIndexWithoutSharedCPU(t *testing.T) {
+	server := miniredis.RunT(t)
+	handle, _ := newHandle(t)
+	raw := fmt.Sprintf(`{
+		"kvEventsSourceRef":"events",
+		"indexerConfig":{"kvBlockIndexConfig":{"redisConfig":{"address":%q}}}
+	}`, server.Addr())
+	_, err := PluginFactory("precise", json.NewDecoder(strings.NewReader(raw)), handle)
+	require.NoError(t, err)
+	require.Positive(t, server.TotalConnectionCount())
+}
+
 func TestSharedCPURejectsAmbiguousEngineIdentity(t *testing.T) {
+	server := miniredis.RunT(t)
 	handle, _ := newHandle(t)
 	pools, err := srckvevents.SharedCPUFactory("pools", json.NewDecoder(strings.NewReader(`{
         "podDiscoveryConfig":{"podLabelSelector":"cache=blue"},
@@ -210,6 +224,11 @@ func TestSharedCPURejectsAmbiguousEngineIdentity(t *testing.T) {
 	handle.AddPlugin("pools", pools)
 	for _, tt := range []struct{ name, raw, want string }{
 		{"speculative_multi_block_minimum", `{"kvEventsSourceRef":"events","sharedCPUEventsSourceRef":"pools","speculativeIndexing":true,"tokenProcessorConfig":{"blockSizeTokens":16}}`, "speculativeIndexing"},
+		{
+			"redis_index",
+			fmt.Sprintf(`{"kvEventsSourceRef":"events","sharedCPUEventsSourceRef":"pools","indexerConfig":{"kvBlockIndexConfig":{"redisConfig":{"address":%q}}}}`, server.Addr()),
+			"sharedCPUEventsSourceRef cannot be used with indexerConfig.kvBlockIndexConfig.redisConfig",
+		},
 		{"global", `{"kvEventsConfig":{"zmqEndpoint":"tcp://127.0.0.1:0"},"sharedCPUEventsSourceRef":"pools"}`, "per-endpoint"},
 		{"disabled_discovery", `{"kvEventsConfig":{"discoverPods":false},"sharedCPUEventsSourceRef":"pools"}`, "per-endpoint"},
 		{"engine_source_as_pool", `{"sharedCPUEventsSourceRef":"events"}`, "not an instance of *kvevents.SharedCPU"},
@@ -220,6 +239,7 @@ func TestSharedCPURejectsAmbiguousEngineIdentity(t *testing.T) {
 			require.ErrorContains(t, err, tt.want)
 		})
 	}
+	require.Zero(t, server.TotalConnectionCount())
 }
 
 func TestSharedCPUSpeculativeSingleBlockMinimum(t *testing.T) {

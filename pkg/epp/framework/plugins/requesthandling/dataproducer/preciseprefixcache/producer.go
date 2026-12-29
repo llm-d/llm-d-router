@@ -182,6 +182,9 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	if parameters.IndexerConfig == nil {
 		return nil, errors.New("indexerConfig is required")
 	}
+	if index := parameters.IndexerConfig.KVBlockIndexConfig; parameters.SharedCPUEventsSourceRef != "" && index != nil && index.RedisConfig != nil {
+		return nil, errors.New("sharedCPUEventsSourceRef cannot be used with indexerConfig.kvBlockIndexConfig.redisConfig")
+	}
 	if parameters.IndexerConfig.BackendConfigs == nil {
 		parameters.IndexerConfig.BackendConfigs = kvcache.DefaultKVCacheBackendConfig()
 	}
