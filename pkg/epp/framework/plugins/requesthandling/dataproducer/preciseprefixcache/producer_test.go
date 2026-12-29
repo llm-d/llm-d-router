@@ -2378,3 +2378,58 @@ func TestTrimPodMatch(t *testing.T) {
 		})
 	}
 }
+
+// With eagleTrailingBlockDrop the producer cuts an endpoint's match by one
+// engine block, as vLLM up to 0.34 does on a prefix hit with EAGLE or MTP.
+func TestProduce_EagleTrailingBlockDrop(t *testing.T) {
+	const addr = "10.0.0.1:8080"
+	const engineBlock = 4 * testBlockSize // 4 keys per engine block
+
+	for _, tt := range []struct {
+		name        string
+		drop        bool
+		engineBlock int
+		matched     int
+		want        int
+	}{
+		{"option off keeps the whole match", false, engineBlock, 8, 8},
+		{"two engine blocks keep one", true, engineBlock, 8, 4},
+		{"a single engine block is dropped", true, engineBlock, 4, 0},
+		{"an endpoint without a block size is left alone", true, 0, 8, 8},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(_ context.Context, tokens []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return make([]kvblock.BlockHash, len(tokens)/testBlockSize), nil
+				},
+				matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						addr: {WeightedScore: float64(tt.matched), MatchedBlocks: tt.matched, ConfirmedBlocks: tt.matched, BlocksByTier: map[string]int{"gpu": tt.matched}},
+					}, nil
+				},
+			}
+			p := newProducerWithIndexer(ctx, idx)
+			p.eagleTrailingBlockDrop = tt.drop
+			endpoints := []scheduling.Endpoint{
+				endpointWithMetrics("pod-a", "10.0.0.1", &fwkdl.Metrics{CacheBlockSize: tt.engineBlock}),
+			}
+			request := &scheduling.InferenceRequest{
+				RequestID: "drop", TargetModel: "test-model",
+				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 12*testBlockSize+1)}},
+				}},
+			}
+
+			require.NoError(t, p.Produce(ctx, request, endpoints))
+
+			value, ok := endpoints[0].Get(p.dk)
+			require.True(t, ok)
+			info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, info.CachedBlockCount())
+			assert.Equal(t, tt.want, info.MatchBlocks())
+			assert.Equal(t, tt.want, info.ConfirmedCachedBlockCount())
+		})
+	}
+}
