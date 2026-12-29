@@ -523,20 +523,34 @@ func TestServer_createRoutesResponsesRejectsStatefulFields(t *testing.T) {
 // error envelope of the API the request was sent to.
 func TestServer_SSRFDeniedPrefillAnswersWithErrorEnvelope(t *testing.T) {
 	for _, tc := range []struct {
-		apiType reqcommon.APIType
-		want    string
+		name     string
+		apiType  reqcommon.APIType
+		encoding string
+		p2p      string
+		want     string
 	}{
-		{reqcommon.APITypeChatCompletions, `{"error":{"message":"Forbidden: prefill target not allowed by SSRF protection","type":"permission_error","code":403}}`},
-		{reqcommon.APITypeMessages, `{"type":"error","error":{"type":"permission_error","message":"Forbidden: prefill target not allowed by SSRF protection"}}`},
+		{name: "chat_completions", apiType: reqcommon.APITypeChatCompletions, want: `{"error":{"message":"Forbidden: prefill target not allowed by SSRF protection","type":"permission_error","code":403}}`},
+		{name: "messages", apiType: reqcommon.APITypeMessages, want: `{"type":"error","error":{"type":"permission_error","message":"Forbidden: prefill target not allowed by SSRF protection"}}`},
+		{name: "gzip_chat", apiType: reqcommon.APITypeChatCompletions, encoding: "gzip", want: `{"error":{"message":"Forbidden: prefill target not allowed by SSRF protection","type":"permission_error","code":403}}`},
+		{name: "gzip_chat_p2p", apiType: reqcommon.APITypeChatCompletions, encoding: "gzip", p2p: "prefill-peer:7777", want: `{"error":{"message":"Forbidden: prefill P2P address not allowed by SSRF protection","type":"permission_error","code":403}}`},
 	} {
-		t.Run(tc.apiType.String(), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			const target = "10.0.0.1:8000"
 			s := NewProxy(Config{Port: "8000"})
 			s.allowlistValidator = &AllowlistValidator{enabled: true, allowedTargets: set.New[string]()}
 			s.handlePDConnector = func(http.ResponseWriter, *http.Request, string, p2pRouting, reqcommon.APIType) {
 				t.Error("P/D connector must not run for a denied prefill target")
 			}
-			req := httptest.NewRequest(http.MethodPost, tc.apiType.Path(), strings.NewReader(`{}`))
-			req.Header.Set(routing.PrefillEndpointHeader, "10.0.0.1:8000")
+			body := &toolCallingTestBody{body: `{}`, err: io.EOF}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.apiType.Path(), body)
+			req.Header.Set(routing.PrefillEndpointHeader, target)
+			if tc.encoding != "" {
+				req.Header.Set(reqcommon.HeaderContentEncoding, tc.encoding)
+			}
+			if tc.p2p != "" {
+				s.allowlistValidator.allowedTargets.Insert(target)
+				req.Header.Set(routing.KVCachePrefillHeader, tc.p2p)
+			}
 			recorder := httptest.NewRecorder()
 
 			s.disaggregatedPrefillHandler(tc.apiType)(recorder, req)
@@ -544,6 +558,7 @@ func TestServer_SSRFDeniedPrefillAnswersWithErrorEnvelope(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, recorder.Code)
 			assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 			assert.JSONEq(t, tc.want, recorder.Body.String())
+			assert.Zero(t, body.reads)
 		})
 	}
 }

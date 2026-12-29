@@ -44,6 +44,13 @@ itself.
   and no `Allow` header on every path.
 - **answered**: the component answers the request itself, without a backend.
 
+On `/v1/chat/completions`, the sidecar accepts a request body with one `gzip`
+content coding and forwards it decoded. It answers any other coding except
+`identity`, including a stacked or repeated one, with a 415, and a gzip body
+above 64 MiB, compressed or decoded, with a 413. gRPC requests are not decoded,
+and neither is a request for an unknown data-parallel replica that no stage
+reads, which gets a 400 for the replica.
+
 When the sidecar reads a request body and refuses it, it answers in the error
 envelope of the request's API: Anthropic errors for `/v1/messages`, OpenAI
 errors for the other HTTP paths. On `/sglang.api.v1.SglangService/Generate`,
