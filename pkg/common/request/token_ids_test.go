@@ -72,6 +72,19 @@ func TestParseTokenIDs(t *testing.T) {
 	}
 }
 
+func TestRawTokenIDsMaterializesBeyondInitialCapacity(t *testing.T) {
+	const count = 32*1024 + 1
+	raw := json.RawMessage("[" + strings.Repeat("1,", count-1) + "2]")
+	tokens, ok := scanTokenIDs(raw)
+	if !ok {
+		t.Fatal("scanTokenIDs rejected a valid token array")
+	}
+	ids := tokens.IDs()
+	if len(ids) != count || ids[0] != 1 || ids[count-1] != 2 {
+		t.Fatalf("materialized %d token IDs, want %d with the original endpoints", len(ids), count)
+	}
+}
+
 func TestParseTokenIDsNamesTheOffendingIndex(t *testing.T) {
 	tests := []struct {
 		name   string
