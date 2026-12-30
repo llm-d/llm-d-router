@@ -178,7 +178,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
               sleep:
                 seconds: 5
         {{- end }}
-        {{- with $proxy.securityContext }}
+        {{- with include "llm-d-router.containerSecurityContext" (dict "overrides" $proxy.securityContext) | fromYaml }}
           securityContext:
           {{- toYaml . | nindent 12 }}
         {{- end }}
@@ -251,7 +251,7 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
           {{- if not .Values.router.monitoring.prometheus.auth.enabled }}
               - --metrics-endpoint-auth=false
           {{- end }}
-          {{- with .Values.router.epp.securityContext }}
+          {{- with include "llm-d-router.containerSecurityContext" (dict "overrides" .Values.router.epp.securityContext) | fromYaml }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}

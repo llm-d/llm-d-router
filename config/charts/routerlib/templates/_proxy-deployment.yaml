@@ -164,7 +164,7 @@ spec:
               sleep:
                 seconds: 5
         {{- end }}
-        {{- with $proxy.securityContext }}
+        {{- with include "llm-d-router.containerSecurityContext" (dict "overrides" $proxy.securityContext) | fromYaml }}
           securityContext:
           {{- toYaml . | nindent 12 }}
         {{- end }}

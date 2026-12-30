@@ -692,6 +692,8 @@ The proxy pod defaults to a 70-second shutdown budget. On Kubernetes 1.30+, the 
 
 In service mode with the built-in Envoy configuration, set `router.proxy.gracefulDrain.enabled: true` and use an Envoy image with `bash`, GNU `timeout`, `awk`, `sleep`, and `cat` (for example, `docker.io/envoyproxy/envoy:v1.40.2`). The hook asks Envoy to fail its health checks, retries the listener drain request through the loopback admin API, then waits for active inference requests within the same time budget. With `router.coordinator.enabled: true`, it also waits for the active Coordinator calls on the gateway listener. The hook leaves normal connection reuse unchanged. Set `router.proxy.terminationGracePeriodSeconds` to cover the longest requests you want to keep during a rollout, plus time for the hook and shutdown. This setting replaces the default sleep hook and cannot be used with a custom `router.proxy.lifecycle`.
 
+An Envoy image that does not declare a non-root `USER` also needs a nonzero numeric `router.proxy.securityContext.runAsUser`, such as `10000`. Without it, the chart's `runAsNonRoot: true` default prevents the kubelet from starting the container.
+
 ### Standalone Proxy Autoscaling (Service Mode)
 
 In standalone service mode (`router.proxy.mode: service`), the proxy runs as an independent Deployment and Service that can be autoscaled using Kubernetes HorizontalPodAutoscaler (HPA v2). When enabled via `router.proxy.autoscaling.enabled: true`, Helm omits `spec.replicas` on the proxy Deployment and generates an HPA targeting the proxy Deployment.

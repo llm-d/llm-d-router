@@ -1,14 +1,6 @@
 router:
   epp:
-    securityContext:
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      runAsNonRoot: true
-      capabilities:
-        drop:
-          - ALL
     networkPolicy:
-      enabled: true
       extraIngress: []
   # Internal marker read by the templates this chart shares with
   # llm-d-router-gateway. They cannot rely on the chart name, which Helm
@@ -64,6 +56,7 @@ router:
 
     # Opt in to listener draining for the built-in Envoy configuration in service mode.
     # Set router.proxy.image to an Envoy image with bash, GNU timeout, awk, sleep, and cat.
+    # An image without a non-root USER needs a nonzero numeric router.proxy.securityContext.runAsUser.
     gracefulDrain:
       enabled: false
 
@@ -99,13 +92,10 @@ router:
     # router.epp.podSecurityContext apply instead.
     podAnnotations: {}
     podSecurityContext: {}
-    securityContext:
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      runAsNonRoot: true
-      capabilities:
-        drop:
-          - ALL
+    # Container-level securityContext for the proxy container. For an image
+    # without a non-root USER, replace {} with:
+    #   runAsUser: 10000
+    securityContext: {}
 
     # Autoscaling configuration for the proxy Deployment (when mode=service).
     # When enabled, a HorizontalPodAutoscaler (HPA) resource is created targeting the proxy Deployment.

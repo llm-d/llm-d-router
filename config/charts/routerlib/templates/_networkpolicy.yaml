@@ -3,10 +3,28 @@
 {{- $networkPolicy := $epp.networkPolicy | default dict -}}
 {{- $p2pPort := "" -}}
 {{- $extraPortsOnEPP := eq (include "llm-d-router.epp.extraServicePortsOnEPP" .) "true" -}}
+{{- $sidecarProxy := false -}}
+{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") (eq (include "llm-d-router.proxyMode" .) "sidecar") -}}
+{{- $proxy := include "llm-d-router.proxy" . | fromYaml -}}
+{{- $sidecarProxy = eq (toString (dig "enabled" false $proxy)) "true" -}}
+{{- end -}}
 {{- if eq (include "llm-d-router.crossReplica.activeType" .) "p2p" -}}
 {{- $p2pPort = include "llm-d-router.crossReplica.p2pPort" . -}}
 {{- end -}}
-{{- if dig "enabled" true $networkPolicy }}
+{{- $policyEnabled := false -}}
+{{- if kindIs "map" $networkPolicy -}}
+  {{- if hasKey $networkPolicy "enabled" -}}
+    {{- $enabled := index $networkPolicy "enabled" -}}
+    {{- if kindIs "invalid" $enabled -}}
+      {{- $policyEnabled = ne $p2pPort "" -}}
+    {{- else -}}
+      {{- $policyEnabled = eq (toString $enabled) "true" -}}
+    {{- end -}}
+  {{- else -}}
+    {{- $policyEnabled = ne $p2pPort "" -}}
+  {{- end -}}
+{{- end -}}
+{{- if $policyEnabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -33,6 +51,12 @@ spec:
         - protocol: {{ .protocol | default "TCP" }}
           port: {{ .targetPort | default .port }}
     {{- end }}
+    {{- end }}
+    {{- if $sidecarProxy }}
+      {{- range include "llm-d-router.proxy.sidecarPolicyPorts" . | fromYamlArray }}
+        - protocol: TCP
+          port: {{ . }}
+      {{- end }}
     {{- end }}
     {{- if $p2pPort }}
     - from:
