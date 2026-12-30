@@ -1040,17 +1040,19 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *RequestCont
 	}
 	rewriter, ok := reqCtx.Parser.(fwkrh.ModelNameRewriter)
 	if !ok {
-		logger.Info("Warning: parser does not implement ModelNameRewriter, skipping model rewrite")
+		d.warnSkippedModelRewrite(ctx, reqCtx, "parser does not implement ModelNameRewriter")
 		return nil
 	}
 	payload, ok := inferenceRequestBody.Payload.(fwkrequest.MarshalablePayload)
 	if !ok {
-		logger.Info("Warning: payload does not implement MarshalablePayload, skipping model rewrite")
+		d.warnSkippedModelRewrite(ctx, reqCtx, "payload does not implement MarshalablePayload")
 		return nil
 	}
 	d.applyWeightedModelRewrite(ctx, reqCtx)
-	// Native generate APIs allow requests without a model.
-	if reqCtx.TargetModelName == "" && inferenceRequestBody.Generate == nil {
+	// Native generate APIs and multipart forms allow requests without a model.
+	_, isForm := payload.(fwkrequest.MultipartPayload)
+	modelOptional := inferenceRequestBody.Generate != nil || (isForm && inferenceRequestBody.Model == "")
+	if reqCtx.TargetModelName == "" && !modelOptional {
 		return errcommon.Error{Code: errcommon.BadRequest, Msg: "model not found in request body"}
 	}
 	if reqCtx.TargetModelName == inferenceRequestBody.Model {
@@ -1063,6 +1065,17 @@ func (d *Director) modelRewriteIfNeeded(ctx context.Context, reqCtx *RequestCont
 	inferenceRequestBody.Payload = rewritten
 	inferenceRequestBody.Mutated = true
 	return nil
+}
+
+// warnSkippedModelRewrite logs that a request keeps its model name although an
+// InferenceModelRewrite rule or the rewrite header selects another one.
+func (d *Director) warnSkippedModelRewrite(ctx context.Context, reqCtx *RequestContext, reason string) {
+	rule, rewriteName := d.datastore.ModelRewriteGet(reqCtx.IncomingModelName)
+	if rule == nil && reqCtx.TargetModelName == reqCtx.IncomingModelName {
+		return
+	}
+	log.FromContext(ctx).Info("Warning: "+reason+", skipping model rewrite",
+		"parser", reqCtx.Parser.TypedName().Type, "model", reqCtx.IncomingModelName, "modelRewrite", rewriteName)
 }
 
 // streamUsageRequestIfNeeded asks for usage in a streamed response whose client

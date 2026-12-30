@@ -34,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
@@ -55,6 +56,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -82,6 +84,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
@@ -387,27 +390,146 @@ func TestRepackageProtoPayload(t *testing.T) {
 	require.Equal(t, len(reqCtx.Request.RawBody), reqCtx.RequestSize)
 }
 
-func TestVideoRawPayloadIsForwardedUnchanged(t *testing.T) {
-	raw := []byte("--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nalias\r\n" +
-		"--test\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\na cat\r\n--test--\r\n")
+func TestDirector_ModelRewriteMultipart(t *testing.T) {
+	const (
+		modelHeader = "--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+		otherParts  = "--test\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\na cat\r\n" +
+			"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n\x00\xff\r\n"
+		end = "--test--\r\n"
+	)
+	rewrite := func(name string, matches ...v1alpha2.Match) []*v1alpha2.InferenceModelRewrite {
+		return []*v1alpha2.InferenceModelRewrite{{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{{
+				Matches: matches,
+				Targets: []v1alpha2.TargetModel{{ModelRewrite: "real-model"}},
+			}}},
+		}}
+	}
+	aliasRule := rewrite("alias-rule", v1alpha2.Match{Model: &v1alpha2.ModelMatch{Value: "alias"}})
+	for _, tt := range []struct {
+		name         string
+		rewrites     []*v1alpha2.InferenceModelRewrite
+		headerTarget string
+		raw          string
+		wantTarget   string
+		wantBody     string
+	}{
+		{
+			name:       "matching_rule",
+			rewrites:   aliasRule,
+			raw:        modelHeader + "alias\r\n" + otherParts + end,
+			wantTarget: "real-model",
+			wantBody:   modelHeader + "real-model\r\n" + otherParts + end,
+		},
+		{
+			name:         "rewrite_header",
+			headerTarget: "real-model",
+			raw:          modelHeader + "alias\r\n" + otherParts + end,
+			wantTarget:   "real-model",
+			wantBody:     modelHeader + "real-model\r\n" + otherParts + end,
+		},
+		{
+			name:       "no_matching_rule",
+			rewrites:   aliasRule,
+			raw:        modelHeader + "other\r\n" + otherParts + end,
+			wantTarget: "other",
+			wantBody:   modelHeader + "other\r\n" + otherParts + end,
+		},
+		{
+			name:     "no_model",
+			rewrites: aliasRule,
+			raw:      otherParts + end,
+			wantBody: otherParts + end,
+		},
+		{
+			name:       "no_model_with_generic_rule",
+			rewrites:   rewrite("generic-rule"),
+			raw:        otherParts + end,
+			wantTarget: "real-model",
+			wantBody:   otherParts + modelHeader + "real-model\r\n" + end,
+		},
+	} {
+		for _, path := range []string{
+			reqcommon.PathAudioTranscriptions, "/v1/audio/translations", "/v1/images/edits", "/v1/videos", "/v1/videos/sync",
+		} {
+			t.Run(tt.name+strings.ReplaceAll(path, "/", "_"), func(t *testing.T) {
+				parser := openai.NewOpenAIParser()
+				parsed, err := parser.ParseRequest(t.Context(), []byte(tt.raw), map[string]string{
+					":path": path, "content-type": "multipart/form-data; boundary=test",
+				})
+				require.NoError(t, err)
+				reqCtx := &RequestContext{
+					Request:           &Request{RawBody: []byte(tt.raw)},
+					Parser:            parser,
+					IncomingModelName: parsed.Body.Model,
+					TargetModelName:   tt.headerTarget,
+				}
+				director := &Director{datastore: &mockDatastore{rewrites: tt.rewrites}}
+				require.NoError(t, director.modelRewriteIfNeeded(t.Context(), reqCtx, parsed.Body))
+				require.Equal(t, tt.wantTarget, reqCtx.TargetModelName)
+				require.Equal(t, tt.wantBody != tt.raw, parsed.Body.Mutated)
+				require.NoError(t, director.repackage(t.Context(), reqCtx, parsed.Body))
+				require.Equal(t, tt.wantBody, string(reqCtx.Request.RawBody))
+				require.Equal(t, len(tt.wantBody), reqCtx.RequestSize)
+			})
+		}
+	}
+}
+
+func TestDirector_ModelRewriteRuleWithoutTargetsRejectsMultipart(t *testing.T) {
+	raw := []byte("--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nalias\r\n--test--\r\n")
 	parser := openai.NewOpenAIParser()
-	parsed, err := parser.ParseRequest(context.Background(), raw, map[string]string{
-		":path": "/v1/videos", "content-type": "multipart/form-data; boundary=test",
+	parsed, err := parser.ParseRequest(t.Context(), raw, map[string]string{
+		":path": reqcommon.PathAudioTranscriptions, "content-type": "multipart/form-data; boundary=test",
 	})
 	require.NoError(t, err)
-	require.Equal(t, "alias", parsed.Body.Model)
-	require.IsType(t, fwkrequest.RawPayload(nil), parsed.Body.Payload)
+	director := &Director{datastore: &mockDatastore{rewrites: []*v1alpha2.InferenceModelRewrite{{
+		Spec: v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{{}}},
+	}}}}
+	reqCtx := &RequestContext{Request: &Request{RawBody: raw}, Parser: parser, IncomingModelName: parsed.Body.Model}
+	err = director.modelRewriteIfNeeded(t.Context(), reqCtx, parsed.Body)
+	var modelErr errcommon.Error
+	require.ErrorAs(t, err, &modelErr)
+	require.Equal(t, errcommon.BadRequest, modelErr.Code)
+}
 
-	reqCtx := &RequestContext{
-		Request: &Request{RawBody: raw}, Parser: parser,
-		IncomingModelName: "alias", TargetModelName: "backend",
+func TestDirector_SkippedModelRewriteWarning(t *testing.T) {
+	genericRule := []*v1alpha2.InferenceModelRewrite{{
+		ObjectMeta: metav1.ObjectMeta{Name: "generic-rule"},
+		Spec: v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{{
+			Targets: []v1alpha2.TargetModel{{ModelRewrite: "real-model"}},
+		}}},
+	}}
+	rawPayload := &fwkrequest.InferenceRequestBody{Payload: fwkrequest.RawPayload("raw")}
+	for _, tt := range []struct {
+		name         string
+		parser       fwkrh.Parser
+		rewrites     []*v1alpha2.InferenceModelRewrite
+		headerTarget string
+		want         string
+	}{
+		{name: "parser_without_rule", parser: passthrough.NewPassthroughParser()},
+		{name: "parser_with_rule", parser: passthrough.NewPassthroughParser(), rewrites: genericRule, want: "parser does not implement ModelNameRewriter"},
+		{name: "parser_with_rewrite_header", parser: passthrough.NewPassthroughParser(), headerTarget: "real-model", want: "parser does not implement ModelNameRewriter"},
+		{name: "payload_without_rule", parser: openai.NewOpenAIParser()},
+		{name: "payload_with_rule", parser: openai.NewOpenAIParser(), rewrites: genericRule, want: "payload does not implement MarshalablePayload"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs []string
+			ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{}))
+			director := &Director{datastore: &mockDatastore{rewrites: tt.rewrites}}
+			reqCtx := &RequestContext{Request: &Request{}, Parser: tt.parser, TargetModelName: tt.headerTarget}
+			require.NoError(t, director.modelRewriteIfNeeded(ctx, reqCtx, rawPayload))
+			require.Equal(t, tt.headerTarget, reqCtx.TargetModelName)
+			if tt.want == "" {
+				require.Empty(t, logs)
+				return
+			}
+			require.Len(t, logs, 1)
+			require.Contains(t, logs[0], tt.want)
+		})
 	}
-	director := &Director{}
-	require.NoError(t, director.modelRewriteIfNeeded(context.Background(), reqCtx, parsed.Body))
-	require.False(t, parsed.Body.Mutated)
-	require.NoError(t, director.repackage(context.Background(), reqCtx, parsed.Body))
-	require.Equal(t, raw, reqCtx.Request.RawBody)
-	require.Equal(t, len(raw), reqCtx.RequestSize)
 }
 
 // --- Mocks ---

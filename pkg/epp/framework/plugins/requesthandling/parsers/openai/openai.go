@@ -291,14 +291,18 @@ func isStreamingRequest(apiType string, bodyMap map[string]any) (bool, error) {
 	return streamFormat == "sse" || streamFormat == "audio", nil
 }
 
-// RewriteModelName writes the resolved model into the request payload map.
+// RewriteModelName writes the resolved model into the request payload map or
+// the multipart form.
 func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, model string) (request.MarshalablePayload, error) {
-	m, ok := payload.(request.PayloadMap)
-	if !ok {
+	switch m := payload.(type) {
+	case request.PayloadMap:
+		m[reqcommon.FieldModel] = model
+		return m, nil
+	case request.MultipartPayload:
+		return m.WithModel(model), nil
+	default:
 		return payload, nil
 	}
-	m[reqcommon.FieldModel] = model
-	return m, nil
 }
 
 // RequestStreamUsage sets stream_options.include_usage on a streamed chat
@@ -952,58 +956,99 @@ func parseDecisionsRequest(body []byte) (*fwkrh.ParseResult, error) {
 	return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: false}, nil
 }
 
-func parseMultipartFields(body []byte, headers map[string]string, kind string, visit func(string, []byte) error) error {
+func parseMultipartFields(body []byte, headers map[string]string, kind string, visit func(string, []byte) error) (request.MultipartPayload, error) {
 	return parseMultipartForm(body, headers, kind, visit, nil, nil)
 }
 
 // parseMultipartForm walks a multipart/form-data body, handing scalar fields
 // to visit and file parts whose name wantFile accepts to visitFile. File parts
-// no callback accepts are drained without capture.
+// no callback accepts are drained without capture. The returned payload holds
+// body and the position of its model field.
 func parseMultipartForm(body []byte, headers map[string]string, kind string, visit func(string, []byte) error,
-	wantFile func(name string) bool, visitFile func(name string, media request.UploadedMedia) error) error {
+	wantFile func(name string) bool, visitFile func(name string, media request.UploadedMedia) error) (request.MultipartPayload, error) {
+	payload := request.MultipartPayload{Body: body}
 	contentTypeValue, _ := request.HeaderValue(headers, reqcommon.HeaderContentType)
 	mediaType, params, err := mime.ParseMediaType(contentTypeValue)
 	if err != nil || mediaType != "multipart/form-data" {
-		return fmt.Errorf("%s request must have a multipart/form-data content-type", kind)
+		return payload, fmt.Errorf("%s request must have a multipart/form-data content-type", kind)
 	}
 	boundary := params["boundary"]
 	if boundary == "" {
-		return fmt.Errorf("%s request: content-type is missing the multipart boundary", kind)
+		return payload, fmt.Errorf("%s request: content-type is missing the multipart boundary", kind)
 	}
+	delimiter := []byte("--" + boundary)
 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
 	var field bytes.Buffer
+	hasModel := false
+	offset := 0
 	for {
-		part, err := reader.NextPart()
+		// NextPart would decode a quoted-printable part, which the model servers do
+		// not, and the decoded length would not locate the next part in body.
+		part, err := reader.NextRawPart()
 		if errors.Is(err, io.EOF) {
-			return nil
+			if !hasModel {
+				payload.ModelStart, payload.ModelEnd = offset, offset
+				payload.ModelPartHeader = "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + reqcommon.FieldModel + "\"\r\n\r\n"
+			}
+			return payload, nil
 		}
 		if err != nil {
-			return fmt.Errorf("error reading %s multipart body: %w", kind, err)
+			return payload, fmt.Errorf("error reading %s multipart body: %w", kind, err)
 		}
+		offset = partContentStart(body, offset, delimiter)
 		if part.FileName() != "" {
 			if visitFile == nil || wantFile == nil || !wantFile(part.FormName()) {
-				if _, err := io.Copy(io.Discard, part); err != nil {
-					return fmt.Errorf("error reading %s file part %q: %w", kind, part.FormName(), err)
+				n, err := io.Copy(io.Discard, part)
+				if err != nil {
+					return payload, fmt.Errorf("error reading %s file part %q: %w", kind, part.FormName(), err)
 				}
+				offset += int(n)
 				continue
 			}
 			media, err := readUploadedMedia(part)
 			if err != nil {
-				return fmt.Errorf("error reading %s file part %q: %w", kind, part.FormName(), err)
+				return payload, fmt.Errorf("error reading %s file part %q: %w", kind, part.FormName(), err)
 			}
+			offset += int(media.SizeBytes)
 			if err := visitFile(part.FormName(), media); err != nil {
-				return err
+				return payload, err
 			}
 			continue
 		}
 		field.Reset()
-		if _, err := field.ReadFrom(part); err != nil {
-			return fmt.Errorf("error reading %s form field %q: %w", kind, part.FormName(), err)
+		n, err := field.ReadFrom(part)
+		if err != nil {
+			return payload, fmt.Errorf("error reading %s form field %q: %w", kind, part.FormName(), err)
 		}
+		if part.FormName() == reqcommon.FieldModel {
+			hasModel = true
+			payload.ModelStart, payload.ModelEnd = offset, offset+int(n)
+		}
+		offset += int(n)
 		if err := visit(part.FormName(), field.Bytes()); err != nil {
-			return err
+			return payload, err
 		}
 	}
+}
+
+// partContentStart returns the offset in body of the content of the first part
+// that starts at or after offset: past its delimiter line and the blank line
+// that ends its headers. The multipart reader has already accepted both.
+func partContentStart(body []byte, offset int, delimiter []byte) int {
+	isLineBreak := func(b []byte) bool { return string(b) == "\r\n" || string(b) == "\n" }
+	inHeaders := false
+	for line := range bytes.Lines(body[offset:]) {
+		offset += len(line)
+		if inHeaders {
+			if isLineBreak(line) {
+				break
+			}
+			continue
+		}
+		rest, ok := bytes.CutPrefix(line, delimiter)
+		inHeaders = ok && isLineBreak(bytes.TrimLeft(rest, " \t"))
+	}
+	return offset
 }
 
 // readUploadedMedia streams a file part into its routing-relevant properties
@@ -1040,14 +1085,11 @@ func readUploadedMedia(part *multipart.Part) (request.UploadedMedia, error) {
 // parseImagesEditsRequest parses a multipart/form-data /v1/images/edits request.
 // Each uploaded image part, under the "image" or "image[]" form name, is an
 // image-to-image conditioning input, so it is captured as UploadedMedia for
-// input-cost estimation; the original body is forwarded unchanged.
+// input-cost estimation; the uploaded bytes are forwarded unchanged.
 func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	images := &request.ImagesGenerationsRequest{}
-	extractedBody := &request.InferenceRequestBody{
-		Images:  images,
-		Payload: request.RawPayload(body),
-	}
-	err := parseMultipartForm(body, headers, "images edits", func(name string, value []byte) error {
+	extractedBody := &request.InferenceRequestBody{Images: images}
+	payload, err := parseMultipartForm(body, headers, "images edits", func(name string, value []byte) error {
 		switch name {
 		case reqcommon.FieldModel:
 			extractedBody.Model = string(value)
@@ -1097,19 +1139,17 @@ func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.Par
 	if images.Prompt == "" {
 		return nil, errors.New("invalid images edits request: must have prompt field")
 	}
+	extractedBody.Payload = payload
 	return &fwkrh.ParseResult{Body: extractedBody, SkipResponseProcessing: false}, nil
 }
 
 // parseVideosRequest parses a multipart/form-data /v1/videos or /v1/videos/sync
-// request. Scheduler-relevant scalar fields are read while the original body is
-// forwarded unchanged.
+// request. Only the scheduler-relevant scalar fields are read; the uploaded
+// bytes are forwarded unchanged.
 func parseVideosRequest(body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	videos := &request.VideoGenerationRequest{NumOutputsPerPrompt: ptr.To[int64](1)}
-	extractedBody := &request.InferenceRequestBody{
-		Videos:  videos,
-		Payload: request.RawPayload(body),
-	}
-	err := parseMultipartFields(body, headers, "videos", func(name string, value []byte) error {
+	extractedBody := &request.InferenceRequestBody{Videos: videos}
+	payload, err := parseMultipartFields(body, headers, "videos", func(name string, value []byte) error {
 		switch name {
 		case reqcommon.FieldModel:
 			extractedBody.Model = string(value)
@@ -1158,6 +1198,7 @@ func parseVideosRequest(body []byte, headers map[string]string) (*fwkrh.ParseRes
 	if videos.Prompt == "" {
 		return nil, errors.New("invalid videos request: must have prompt field")
 	}
+	extractedBody.Payload = payload
 	return &fwkrh.ParseResult{Body: extractedBody, SkipResponseProcessing: false}, nil
 }
 
@@ -1188,15 +1229,12 @@ func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.Pa
 // parseTranscriptionsRequest parses a multipart/form-data /v1/audio/transcriptions
 // or /v1/audio/translations request. The audio file part drives the engine's
 // cost, so it is captured as UploadedMedia for input-cost estimation; the
-// engine is authoritative for the required file field, and the original body is
-// forwarded unchanged.
+// engine is authoritative for the required file field, and the uploaded bytes
+// are forwarded unchanged.
 func parseTranscriptionsRequest(apiType string, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	transcriptions := &request.TranscriptionRequest{}
-	extractedBody := &request.InferenceRequestBody{
-		Transcriptions: transcriptions,
-		Payload:        request.RawPayload(body),
-	}
-	err := parseMultipartForm(body, headers, apiType, func(name string, value []byte) error {
+	extractedBody := &request.InferenceRequestBody{Transcriptions: transcriptions}
+	payload, err := parseMultipartForm(body, headers, apiType, func(name string, value []byte) error {
 		switch name {
 		case reqcommon.FieldModel:
 			extractedBody.Model = string(value)
@@ -1227,6 +1265,7 @@ func parseTranscriptionsRequest(apiType string, body []byte, headers map[string]
 	if err != nil {
 		return nil, err
 	}
+	extractedBody.Payload = payload
 	return &fwkrh.ParseResult{Body: extractedBody, SkipResponseProcessing: false}, nil
 }
 

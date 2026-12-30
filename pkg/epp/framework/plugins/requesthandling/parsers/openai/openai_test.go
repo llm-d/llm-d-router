@@ -1980,9 +1980,13 @@ func TestOpenAIParser_ParseRequest_ImagesEdits(t *testing.T) {
 				return
 			}
 
+			payload, ok := got.Body.Payload.(request.MultipartPayload)
+			if !ok || !bytes.Equal(payload.Body, body) {
+				t.Errorf("Payload = %T, want the unchanged form in a MultipartPayload", got.Body.Payload)
+			}
 			want := &request.InferenceRequestBody{
 				Images:  tt.wantImages,
-				Payload: request.RawPayload(body),
+				Payload: payload,
 				Model:   tt.wantModel,
 				Stream:  tt.wantStream,
 			}
@@ -3651,11 +3655,11 @@ func TestOpenAIParser_ParseRequestVideos(t *testing.T) {
 			if diff := cmp.Diff(want, result.Body.Videos); diff != "" {
 				t.Errorf("Videos mismatch (-want +got):\n%s", diff)
 			}
-			raw, ok := result.Body.Payload.(request.RawPayload)
+			payload, ok := result.Body.Payload.(request.MultipartPayload)
 			if !ok {
-				t.Fatalf("Payload = %T, want RawPayload", result.Body.Payload)
+				t.Fatalf("Payload = %T, want MultipartPayload", result.Body.Payload)
 			}
-			if !bytes.Equal(raw, body) {
+			if !bytes.Equal(payload.Body, body) {
 				t.Error("forwarded multipart body differs from the received body")
 			}
 			if result.SkipResponseProcessing {
@@ -3831,9 +3835,9 @@ func TestOpenAIParser_ParseRequestVideosForwardsFieldBounds(t *testing.T) {
 				if diff := cmp.Diff(tc.want, result.Body.Videos); diff != "" {
 					t.Errorf("Videos mismatch (-want +got):\n%s", diff)
 				}
-				raw, ok := result.Body.Payload.(request.RawPayload)
-				if !ok || !bytes.Equal(raw, body) {
-					t.Errorf("Payload = %T, want unchanged RawPayload", result.Body.Payload)
+				payload, ok := result.Body.Payload.(request.MultipartPayload)
+				if !ok || !bytes.Equal(payload.Body, body) {
+					t.Errorf("Payload = %T, want the unchanged form in a MultipartPayload", result.Body.Payload)
 				}
 			})
 		}
@@ -3865,9 +3869,9 @@ func TestOpenAIParser_ImagesEditsSharesMultipartReader(t *testing.T) {
 	if diff := cmp.Diff(want, result.Body.Images); diff != "" {
 		t.Errorf("Images mismatch (-want +got):\n%s", diff)
 	}
-	raw, ok := result.Body.Payload.(request.RawPayload)
-	if !ok || !bytes.Equal(raw, body) {
-		t.Errorf("Payload = %T, want unchanged RawPayload", result.Body.Payload)
+	payload, ok := result.Body.Payload.(request.MultipartPayload)
+	if !ok || !bytes.Equal(payload.Body, body) {
+		t.Errorf("Payload = %T, want the unchanged form in a MultipartPayload", result.Body.Payload)
 	}
 }
 
@@ -3992,11 +3996,11 @@ func TestOpenAIParser_ParseRequestTranscriptions(t *testing.T) {
 			if audio.ContentType != "audio/mpeg" {
 				t.Errorf("Audio.ContentType = %q, want audio/mpeg", audio.ContentType)
 			}
-			raw, ok := result.Body.Payload.(request.RawPayload)
+			payload, ok := result.Body.Payload.(request.MultipartPayload)
 			if !ok {
-				t.Fatalf("Payload = %T, want RawPayload", result.Body.Payload)
+				t.Fatalf("Payload = %T, want MultipartPayload", result.Body.Payload)
 			}
-			if !bytes.Equal(raw, body) {
+			if !bytes.Equal(payload.Body, body) {
 				t.Error("forwarded multipart body differs from the received body")
 			}
 			if result.SkipResponseProcessing {
