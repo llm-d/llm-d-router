@@ -45,3 +45,10 @@ func P2PPeerParams(kvRequestID, host string, port int) map[string]any {
 		FieldRemotePort:  port,
 	}
 }
+
+// NIXLHasRemoteBlockIDs reports whether kv_transfer_params carries a non-empty
+// remote_block_ids, the truthiness vLLM's NIXL scheduler applies to the field.
+func NIXLHasRemoteBlockIDs(params map[string]any) bool {
+	ids, ok := params[FieldRemoteBlockIDs].([]any)
+	return ok && len(ids) > 0
+}

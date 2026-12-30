@@ -247,6 +247,69 @@ func TestServer_chatCompletionsHandler(t *testing.T) {
 	testPrefillHeaderRouting(t, reqcommon.APITypeChatCompletions)
 }
 
+func TestServer_completionsPromptListSkipsPrefill(t *testing.T) {
+	const (
+		list           = `{"model":"m","prompt":["a","b"]}`
+		tokenIDLists   = `{"model":"m","prompt":[[1,2],[3,4]]}`
+		onePrompt      = `{"model":"m","prompt":"a"}`
+		oneTokenIDList = `{"model":"m","prompt":[[1,2,3]]}`
+		listWithSource = `{"kv_transfer_params":{"remote_kv_source":{"kv_request_id":"k","remote_host":"10.0.0.9","remote_port":7777}},"model":"m","prompt":["a","b"]}`
+	)
+	tests := []struct {
+		name        string
+		connector   string
+		body        string
+		source      string
+		wantPrefill bool
+		wantBody    string
+	}{
+		{name: "nixlv2_strings", connector: constants.KVConnectorNIXLV2, body: list},
+		{name: "nixlv2_token_id_lists", connector: constants.KVConnectorNIXLV2, body: tokenIDLists},
+		{name: "nixlv2_strings_with_pull_source", connector: constants.KVConnectorNIXLV2, body: listWithSource, source: "10.0.0.9:7777", wantBody: list},
+		{name: "nixlv2_one_prompt", connector: constants.KVConnectorNIXLV2, body: onePrompt, wantPrefill: true},
+		{name: "nixlv2_one_token_id_list", connector: constants.KVConnectorNIXLV2, body: oneTokenIDList, wantPrefill: true},
+		{name: "mooncake_strings", connector: constants.KVConnectorMooncake, body: list},
+		{name: "mooncake_one_prompt", connector: constants.KVConnectorMooncake, body: onePrompt, wantPrefill: true},
+		{name: "offloading_strings", connector: constants.KVConnectorOffloading, body: list, wantPrefill: true},
+		{name: "shared_storage_strings", connector: constants.KVConnectorSharedStorage, body: list, wantPrefill: true},
+		{name: "sglang_strings", connector: constants.KVConnectorSGLang, body: list, wantPrefill: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewProxy(Config{Port: "8000", KVConnector: tt.connector, EnableP2PPull: tt.source != ""})
+			s.allowlistValidator = &AllowlistValidator{}
+			var prefillBody, decodeBody string
+			s.handlePDConnector = func(_ http.ResponseWriter, r *http.Request, _ string, _ p2pRouting, _ reqcommon.APIType) {
+				raw, _ := io.ReadAll(r.Body)
+				prefillBody = string(raw)
+			}
+			s.decoderProxy = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				decodeBody = string(raw)
+			})
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathCompletions, strings.NewReader(tt.body))
+			req.Header.Set(routing.PrefillEndpointHeader, "10.0.0.5:8000")
+			if tt.source != "" {
+				req.Header.Set(routing.KVCacheSourceHeader, tt.source)
+			}
+
+			s.disaggregatedPrefillHandler(reqcommon.APITypeCompletions)(httptest.NewRecorder(), req)
+
+			wantBody := tt.wantBody
+			if wantBody == "" {
+				wantBody = tt.body
+			}
+			if tt.wantPrefill {
+				assert.Equal(t, wantBody, prefillBody, "body handed to the P/D connector")
+				assert.Empty(t, decodeBody, "request forwarded to the decoder alone")
+			} else {
+				assert.Equal(t, wantBody, decodeBody, "body forwarded to the decoder alone")
+				assert.Empty(t, prefillBody, "request handed to the P/D connector")
+			}
+		})
+	}
+}
+
 func TestServer_responsesHandler(t *testing.T) {
 	testPrefillHeaderRouting(t, reqcommon.APITypeResponses)
 }

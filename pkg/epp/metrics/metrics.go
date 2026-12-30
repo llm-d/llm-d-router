@@ -131,6 +131,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdSchedulerFailuresTotal)
 		metrics.Registry.MustRegister(llmdPluginProcessingLatencies)
 		metrics.Registry.MustRegister(llmdPluginDataScopeViolations)
+		metrics.Registry.MustRegister(llmdPluginPanics)
 		metrics.Registry.MustRegister(llmdRequestProcessingLatency)
 		metrics.Registry.MustRegister(llmdResponseProcessingLatency)
 		metrics.Registry.MustRegister(llmdInferenceExtensionInfo)
@@ -231,6 +232,7 @@ func Reset() {
 	llmdSchedulerFailuresTotal.Reset()
 	llmdPluginProcessingLatencies.Reset()
 	llmdPluginDataScopeViolations.Reset()
+	llmdPluginPanics.Reset()
 	llmdRequestProcessingLatency.Reset()
 	llmdResponseProcessingLatency.Reset()
 	llmdInferenceExtensionInfo.Reset()
@@ -665,6 +667,7 @@ const (
 	SchedulerFailureReasonAllFiltered         = "all_filtered"
 	SchedulerFailureReasonNoProfileSelected   = "no_profile_selected"
 	SchedulerFailureReasonProfileHandlerError = "profile_handler_error"
+	SchedulerFailureReasonPluginPanic         = "plugin_panic"
 )
 
 // RecordSchedulerFailure records a failed scheduling attempt with its reason.
@@ -694,6 +697,11 @@ const (
 // because the plugin did not declare the DataKey.
 func RecordPluginDataScopeViolation(extensionPoint, pluginType, pluginName, access string) {
 	llmdPluginDataScopeViolations.WithLabelValues(extensionPoint, pluginType, pluginName, access).Inc()
+}
+
+// RecordPluginPanic records a recovered panic of a plugin at an extension point.
+func RecordPluginPanic(extensionPoint, pluginType, pluginName string) {
+	llmdPluginPanics.WithLabelValues(extensionPoint, pluginType, pluginName).Inc()
 }
 
 func RecordInferenceExtensionInfo(commitSha, buildRef string) {

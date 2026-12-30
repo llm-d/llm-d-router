@@ -554,6 +554,16 @@ flowControl:
 		require.ErrorContains(t, err, "dataLayer.discovery.peers")
 	})
 
+	t.Run("new_requires_peers_for_flow_control_only_consumer", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		_, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithoutPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithLogger(logr.Discard()))
+		require.ErrorContains(t, err, "dataLayer.discovery.peers")
+	})
+
 	t.Run("k8s_setup_connects_peers_starts_syncer_and_publishes", func(t *testing.T) {
 		curSyncer, curPeers = newPair(nil)
 		gknn := common.GKNN{
@@ -756,6 +766,55 @@ func TestCloseCrossReplicaSyncers(t *testing.T) {
 		CloseCrossReplicaSyncers(handle)
 		assert.True(t, syncer.closed.Load())
 	})
+}
+
+func TestNewAndValidateConfigRejectSameErrors(t *testing.T) {
+	const alphaType = "test-startup-checks-alpha"
+	fwkplugin.Register(alphaType, fwkplugin.StabilityAlpha,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &stubDiscovery{name: fwkplugin.TypedName{Type: alphaType, Name: name}}, nil
+		})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, alphaType)
+		delete(fwkplugin.RegistryMetadata, alphaType)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		plugins   string
+		dataLayer string
+		wantErr   string
+	}{
+		{
+			name:      "endpoint_discovery_wrong_plugin_type",
+			dataLayer: "dataLayer:\n  discovery:\n    endpoints:\n      pluginRef: random-picker\n",
+			wantErr:   `plugin "random-picker" does not implement EndpointDiscovery`,
+		},
+		{
+			name:    "plugin_stability",
+			plugins: "  - name: alpha\n    type: " + alphaType + "\n",
+			wantErr: "plugin stability validation failed",
+		},
+		{
+			name: "data_layer",
+			plugins: "  - name: endpoint-source\n    type: endpoint-notification-source\n" +
+				"  - name: metrics-extractor\n    type: core-metrics-extractor\n",
+			dataLayer: "dataLayer:\n  sources:\n    - pluginRef: endpoint-source\n" +
+				"      extractors:\n        - pluginRef: metrics-extractor\n",
+			wantErr: "failed to configure datalayer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(func(c *Config) {
+				c.ConfigText = strings.Replace(minimalConfigYAML, "plugins:\n", "plugins:\n"+tc.plugins, 1) + tc.dataLayer
+				c.PoolName = "epp"
+				c.PoolNamespace = "default"
+			})
+			_, err := New(t.Context(), cfg, WithLogger(logr.Discard()))
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, ValidateConfig(t.Context(), cfg, WithLogger(logr.Discard())), tc.wantErr)
+		})
+	}
 }
 
 func TestValidateConfig(t *testing.T) {

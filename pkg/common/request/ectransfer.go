@@ -1,5 +1,4 @@
 /*
-Copyright 2025 The Kubernetes Authors.
 Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,9 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package v1alpha1 contains API Schema definitions for the
-// llm-d.ai API group.
-//
-// +kubebuilder:object:generate=true
-// +groupName=llm-d.ai
-package v1alpha1
+package request
+
+// ECDescriptor returns the descriptor for key in ec_transfer_params. ok is
+// false when key is empty or params[key] is missing, not an object, or empty.
+func ECDescriptor(params map[string]any, key string) (desc map[string]any, ok bool) {
+	if key == "" {
+		return nil, false
+	}
+	desc, _ = params[key].(map[string]any)
+	if len(desc) == 0 {
+		return nil, false
+	}
+	return desc, true
+}

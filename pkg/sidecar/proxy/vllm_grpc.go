@@ -110,7 +110,6 @@ func (s *Server) decoderOnlyVLLMGRPCRequest(w http.ResponseWriter, r *http.Reque
 		return r, false
 	}
 	segs, ok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
-		Media:            vllmwire.MediaAll,
 		KVTransferParams: params,
 	})
 	if !ok {
@@ -167,9 +166,7 @@ func (s *Server) prepareVLLMGRPCP2PSource(
 // rebuildSanitizedVLLMGRPCRequest clones r over a clean frame without client
 // transfer params when a decoder-only request bypasses P2P source pull.
 func (s *Server) rebuildSanitizedVLLMGRPCRequest(w http.ResponseWriter, r *http.Request, req *vllmwire.Request) (*http.Request, bool) {
-	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{
-		Media: vllmwire.MediaAll,
-	})
+	segs, ok := s.buildLegSegmentsOrWriteError(w, r, req, vllmwire.LegOptions{})
 	if !ok {
 		return r, false
 	}
@@ -467,7 +464,6 @@ func (l *vllmNIXLSerialLeg) preparePrefill(
 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
 		RequestID:        uuidStr,
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   l.p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: l.p2p.ecParams,
@@ -546,11 +542,10 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	// In pull mode we assume a non-empty block list covers the whole prompt.
 	// Decode still recomputes the last token, which may need the client media.
 	prepared := l.p2p.preparedPrompt
-	ids, _ := kvParams[reqcommon.FieldRemoteBlockIDs].([]any)
 	switch {
 	case prepared == nil, l.s.config.MoRIIOWriteMode:
 		prepared = nil
-	case len(ids) == 0:
+	case !reqcommon.NIXLHasRemoteBlockIDs(kvParams):
 		log.FromContext(r.Context()).V(logging.DEFAULT).Info(
 			"KV-NIXL prefill returned no remote blocks, falling back to full media", "requestID", uuidStr)
 		prepared = nil
@@ -562,7 +557,6 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 	segs, ok := l.s.buildLegSegmentsOrWriteError(w, r, l.scanned, vllmwire.LegOptions{
 		RequestID:        uuidStr,
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   prepared,
 		KVTransferParams: kvParams,
 	})
@@ -659,7 +653,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   true,
-			Media:            vllmwire.MediaAll,
 			PreparedPrompt:   p2p.preparedPrompt,
 			KVTransferParams: prefillKV,
 			ECTransferParams: p2p.ecParams,
@@ -670,7 +663,6 @@ func (s *Server) handleNIXLV2VLLMGRPC(w http.ResponseWriter, r *http.Request, pr
 		dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 			RequestID:        uuidStr,
 			CapSingleToken:   false,
-			Media:            vllmwire.MediaAll,
 			KVTransferParams: decodeKV,
 		})
 		if !dok {
@@ -709,7 +701,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: p2p.ecParams,
@@ -719,7 +710,6 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 	}
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -827,7 +817,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: p2p.ecParams,
@@ -838,7 +827,6 @@ func (s *Server) handleP2PVLLMGRPC(w http.ResponseWriter, r *http.Request, prefi
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		KVTransferParams: decodeKV,
 	})
 	if !dok {
@@ -870,7 +858,6 @@ func (s *Server) decodeWithP2PSourceVLLMGRPC(w http.ResponseWriter, r *http.Requ
 
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: decodeKV,
 		ECTransferParams: p2p.ecParams,
@@ -899,7 +886,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:        reqIDOverride,
 		CapSingleToken:   true,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		ECTransferParams: p2p.ecParams,
 	})
@@ -909,7 +895,6 @@ func (s *Server) handleSharedStorageVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		RequestID:      reqIDOverride,
 		CapSingleToken: false,
-		Media:          vllmwire.MediaAll,
 	})
 	if !dok {
 		return
@@ -1016,7 +1001,6 @@ func (s *Server) fanoutVLLMEncoder(
 			CapSingleToken:        true,
 			RequestPromptTokenIDs: true,
 			RequestPromptMedia:    true,
-			Media:                 vllmwire.MediaAll,
 			ECTransferParams:      ecParams,
 		})
 		if err != nil {
@@ -1173,24 +1157,6 @@ func (s *Server) handleECSharedStorageVLLMGRPC(
 	s.runVLLMGRPCPDPipeline(w, r, scanned, prefillEndPoint, requestID, p2p)
 }
 
-// vllmECNIXLCoversPrompt reports whether params carries a descriptor for every
-// media item in prompt under features.identifier, the key the consumer reads.
-func vllmECNIXLCoversPrompt(params map[string]any, prompt *vllmwire.PreparedPrompt) bool {
-	if len(params) == 0 {
-		return false
-	}
-	items, err := prompt.MediaItems()
-	if err != nil {
-		return false
-	}
-	for _, item := range items {
-		if !hasNonEmptyMapEntry(params, string(item.Identifier)) {
-			return false
-		}
-	}
-	return true
-}
-
 // alignVLLMMooncakePrompt checks each item's descriptor and returns
 // transfers in the order of prompt.MediaBodies.
 func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPrompt, items []ecMooncakeItem) ([]map[string]any, bool) {
@@ -1211,7 +1177,7 @@ func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPro
 	for _, item := range promptItems {
 		// The consumer resolves ec_items[].mm_hash against features.identifier.
 		key := string(item.Identifier)
-		if !hasNonEmptyMapEntry(params, key) || len(queues[key]) == 0 {
+		if _, ok := reqcommon.ECDescriptor(params, key); !ok || len(queues[key]) == 0 {
 			return nil, false
 		}
 		matched := queues[key][0]
@@ -1219,14 +1185,6 @@ func alignVLLMMooncakePrompt(params map[string]any, prompt *vllmwire.PreparedPro
 		ordered = append(ordered, matched.transferItem())
 	}
 	return ordered, true
-}
-
-func hasNonEmptyMapEntry(m map[string]any, key string) bool {
-	if key == "" {
-		return false
-	}
-	desc, _ := m[key].(map[string]any)
-	return len(desc) > 0
 }
 
 // handleECNIXLVLLMGRPC dispatches encoder requests over vllm.Inference, merges
@@ -1294,7 +1252,7 @@ func (s *Server) handleECNIXLVLLMGRPC(
 		}
 		observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 		switch {
-		case p2p.preparedPrompt != nil && !vllmECNIXLCoversPrompt(params, p2p.preparedPrompt):
+		case p2p.preparedPrompt != nil && !p2p.preparedPrompt.CoveredByECDescriptors(params):
 			logger.V(logging.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media",
 				"requestID", requestID, "items", len(plan.items))
 			// The consumer loads the covered items and encodes the rest.
@@ -1563,7 +1521,6 @@ func (s *Server) runVLLMGRPCPDPipeline(
 
 	dsegs, dok := s.buildLegSegmentsOrWriteError(w, pdRequest, scanned, vllmwire.LegOptions{
 		CapSingleToken:   false,
-		Media:            vllmwire.MediaAll,
 		PreparedPrompt:   p2p.preparedPrompt,
 		ECTransferParams: p2p.ecParams,
 	})

@@ -41,6 +41,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
@@ -80,6 +81,9 @@ func loadDefaultConfig() *configapiv1.EndpointPickerConfig {
 		FeatureGates: []string{}, // Data layer is now enabled by default (no feature gate needed)
 		Plugins: []configapiv1.PluginSpec{
 			{
+				Type: endpointhealth.EndpointHealthFilterType,
+			},
+			{
 				Name:       defaultQueueScorerName,
 				Type:       endpointattribute.EndpointAttributeScorerType,
 				Parameters: json.RawMessage(defaultQueueScorerParameters),
@@ -103,6 +107,9 @@ func loadDefaultConfig() *configapiv1.EndpointPickerConfig {
 			{
 				Name: "default",
 				Plugins: []configapiv1.SchedulingPlugin{
+					{
+						PluginRef: endpointhealth.EndpointHealthFilterType,
+					},
 					{
 						PluginRef: defaultQueueScorerName,
 						Weight:    &queueScorerWeight,

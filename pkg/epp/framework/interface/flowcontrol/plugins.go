@@ -125,6 +125,9 @@ type SaturationDetector interface {
 	// The FlowController consumes this signal to make dispatch decisions:
 	//   - If Saturation() >= 1.0: Stop dispatching and apply backpressure (buffer requests).
 	//   - If Saturation() < 1.0: Continue dispatching traffic to the pool.
+	//
+	// The endpoints slice is owned by the framework: read-only, and it MUST NOT be retained after the
+	// call returns.
 	Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64
 }
 
@@ -223,6 +226,19 @@ type RequiredStagesDetector interface {
 	// RequiredStages returns the required stages, each SaturationStagePrefill or
 	// SaturationStageDecode.
 	RequiredStages() []string
+}
+
+// MetricsStalenessReporter is an optional interface for a SaturationDetector that treats endpoint
+// metrics older than a threshold as stale.
+//
+// The wait between a confirmed eviction and the next eviction decision covers the reported
+// threshold, to give Saturation time to reflect the freed capacity. A metrics source with a longer
+// scrape interval can still be stale when the wait ends. The threshold is read at startup, so it
+// must not change afterwards.
+type MetricsStalenessReporter interface {
+	// MetricsStalenessThreshold returns how old an endpoint's metrics can be before the detector
+	// treats them as stale, or zero when no threshold is known.
+	MetricsStalenessThreshold() time.Duration
 }
 
 // UsageLimitPolicy computes the usage limit of a priority band dynamically.

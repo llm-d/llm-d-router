@@ -71,6 +71,10 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if gwClient == nil {
 		return nil, errors.New("prefill: gateway client is required")
 	}
+	if err := rejectUnknownParams(PrefillStepName, params, ParamForwardPromptTokenIDs, ParamKVConnector,
+		ParamKVConnectorParams, ParamECConnector, config.ParamWorkerFormat, config.ParamUseOpenAIFormat); err != nil {
+		return nil, err
+	}
 	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
@@ -105,6 +109,9 @@ func (s *PrefillStep) Name() string { return PrefillStepName }
 // KVConnectorName returns the resolved KV connector name.
 func (s *PrefillStep) KVConnectorName() string { return s.kv.Name() }
 
+// ECConnectorName returns the resolved EC connector name.
+func (s *PrefillStep) ECConnectorName() string { return s.ec.Name() }
+
 func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.SGLangGRPCRequest:
@@ -127,7 +134,7 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		return s.executeSGLangHTTP(ctx, logger, reqCtx, body)
 	}
 	format := resolveFormat(s.workerFormat, reqCtx.OriginalPath)
-	body, err := s.buildPrefillBody(ctx, reqCtx, format)
+	body, spans, err := s.buildPrefillBody(ctx, reqCtx, format)
 	if err != nil {
 		return fmt.Errorf("prefill: %w", err)
 	}
@@ -140,15 +147,25 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	path := format.Path()
 	logger.V(logutil.DEFAULT).Info("sending request", "path", path)
 
+	headers := gatewayHeaders(reqCtx, gateway.PhasePrefill)
+	if len(spans) > 0 {
+		setMMPlaceholderSpans(logger, s.gwClient, headers, spans)
+	}
 	resp, err := postToGateway(withPrefillPreTokenizedPrompt(ctx, s.gwClient, reqCtx, body), logger, s.gwClient, gatewayRequest{
 		logMsg:   "request body",
 		step:     PrefillStepName,
 		upstream: coordmetrics.UpstreamPrefill,
 		path:     path,
 		body:     bodySegments,
-		headers:  gatewayHeaders(reqCtx, gateway.PhasePrefill),
+		headers:  headers,
 	})
 	if err != nil {
+		var upstream *pipeline.UpstreamError
+		if errors.As(err, &upstream) && upstream.StatusCode == http.StatusServiceUnavailable {
+			// No re-run: a Gateway that sheds load answers 503 too, and the
+			// coordinator cannot tell that from a worker's 503.
+			return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -156,6 +173,11 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 	var prefillResp prefillResponse
 	if err := decodeWorkerMetadata(resp.Body, &prefillResp); err != nil {
 		return fmt.Errorf("prefill: decode response: %w", err)
+	}
+	if s.kv.Name() == kv.NIXL && prefillResp.abortedWithoutHandoff() {
+		logger.Info("worker finished prefill as abort without a KV handoff",
+			"endpoint", routing.TakeRoutingHeaderValue(resp.Header, routing.PrefillEndpointHeader))
+		return prefillAborted(reqCtx)
 	}
 
 	reqCtx.PeerTopology = resp.Header.Get(reqcommon.PeerTopologyHeaderKey)
@@ -381,7 +403,7 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 	// engines (< v0.29.0) silently drop top-level transfer params on this route,
 	// which is the most common cause. Empty params are not a failure for the
 	// other connectors: kv-shared-storage carries no wire fields at all.
-	decodeRecomputesPrompt := kvName == kv.NIXL && !kv.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
+	decodeRecomputesPrompt := kvName == kv.NIXL && !reqcommon.NIXLHasRemoteBlockIDs(reqCtx.KVTransferParams)
 	if decodeRecomputesPrompt {
 		logger.Info("prefill returned no kv_transfer_params.remote_block_ids; decode will recompute the prompt",
 			"kvConnector", kvName, "path", path)
@@ -397,10 +419,10 @@ func recordPrefillOutcome(logger logr.Logger, reqCtx *pipeline.RequestContext, k
 	}
 }
 
-func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.RequestContext, format reqcommon.APIType) (map[string]any, error) {
+func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.RequestContext, format reqcommon.APIType) (map[string]any, []reqcommon.MMPlaceholderSpan, error) {
 	ecParams, err := s.ec.PreparePrefillECParams(ctx, reqCtx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	kvParams := s.kv.PreparePrefillKVParams(ctx, reqCtx)
 
@@ -415,7 +437,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		if len(ecParams) > 0 {
 			body[reqcommon.FieldECTransferParams] = ecParams
 		}
-		return body, nil
+		return body, nil, nil
 
 	case reqcommon.APITypeCompletions:
 		prompt := reqCtx.Body["prompt"]
@@ -435,7 +457,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		if len(ecParams) > 0 {
 			body[reqcommon.FieldECTransferParams] = ecParams
 		}
-		return body, nil
+		return body, nil, nil
 
 	case reqcommon.APITypeVLLMGenerate:
 		body := map[string]any{
@@ -449,28 +471,29 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
 		reqcommon.CapSingleToken(body, format)
-		if err := s.applyGenerateMMInputs(ctx, reqCtx, ecParams, body); err != nil {
-			return nil, err
+		spans, err := s.applyGenerateMMInputs(ctx, reqCtx, ecParams, body)
+		if err != nil {
+			return nil, nil, err
 		}
 		if len(ecParams) > 0 {
 			body[reqcommon.FieldECTransferParams] = ecParams
 		}
-		return body, nil
+		return body, spans, nil
 
 	default:
 		// resolveFormat above never returns anything but the formats handled
 		// here, so this case is unreachable unless resolveFormat's contract
 		// changes.
-		return nil, unreachableFormatError(format)
+		return nil, nil, unreachableFormatError(format)
 	}
 }
 
 // applyGenerateMMInputs sets the multimodal input on a generate prefill body:
 // features when the entries carry tensors, or when the tensors were omitted but
 // every entry has mm_metadata and EC coverage; otherwise the client's media as
-// content_parts with the collapsed token_ids. The two forms are exclusive on
-// the wire; see docs/communication.md stage 5.
-func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipeline.RequestContext, ecParams map[string]any, body map[string]any) error {
+// content_parts with the collapsed token_ids, whose spans it returns. The two
+// forms are exclusive on the wire; see docs/communication.md stage 5.
+func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipeline.RequestContext, ecParams map[string]any, body map[string]any) ([]reqcommon.MMPlaceholderSpan, error) {
 	entries := reqCtx.MultimodalEntries
 	if reqCtx.MMPayload == "" {
 		// The only consumer of the per-entry mm_metadata/kwargs_data choice;
@@ -479,26 +502,26 @@ func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipelin
 		if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
 			body["features"] = features
 		}
-		return nil
+		return nil, nil
 	}
 	withMetadata, err := entriesWithECMetadata(entries, ecParams)
 	if err == nil {
 		body["features"] = buildPrefillMMFeatures(withMetadata, ecParams)
-		return nil
+		return nil, nil
 	}
 	log.FromContext(ctx).WithName(PrefillStepName).V(logutil.DEFAULT).Info(
 		"cannot send features with mm_metadata; sending media as content_parts", "reason", err.Error())
-	tokenIDs, err := collapsePlaceholders(reqCtx.TokenIDs, entries)
+	tokenIDs, spans, err := collapsePlaceholders(reqCtx.TokenIDs, entries)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	parts, err := generateContentParts(reqCtx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	body["token_ids"] = tokenIDs
 	body["content_parts"] = parts
-	return nil
+	return spans, nil
 }
 
 type prefillResponse struct {
@@ -508,6 +531,42 @@ type prefillResponse struct {
 	// Usage is decoded as any for the same reason, and is read by
 	// usage.CachedTokens.
 	Usage any `json:"usage"`
+	// Choices is decoded as any for the same reason, and is read by
+	// abortedWithoutHandoff.
+	Choices any `json:"choices"`
+}
+
+// abortedWithoutHandoff reports whether a choice finished as abort and the
+// response has no kv_transfer_params.remote_block_ids. vLLM answers HTTP 200
+// for a request it finished as abort, such as one still running at its shutdown
+// deadline. Responses and Messages bodies do not report the abort.
+func (r prefillResponse) abortedWithoutHandoff() bool {
+	if params, _ := r.KVTransferParams.(map[string]any); reqcommon.NIXLHasRemoteBlockIDs(params) {
+		return false
+	}
+	choices, _ := r.Choices.([]any)
+	for _, c := range choices {
+		if choice, ok := c.(map[string]any); ok && choice[reqcommon.FieldFinishReason] == finishReasonAbort {
+			return true
+		}
+	}
+	return false
+}
+
+// prefillAborted returns the error for a prefill that the worker finished as
+// abort without a KV handoff. While the request has a re-run left, the pipeline
+// starts again from encode, or from prefill when encode did not run: the worker
+// may have loaded the encoder output, and an encoder is free to drop it after
+// that. Without a re-run left, the client gets 503. The cause carries 503, not
+// the worker's 200, so the error metrics count an upstream failure.
+func prefillAborted(reqCtx *pipeline.RequestContext) error {
+	cause := fmt.Errorf("request finished as abort: %w",
+		&pipeline.UpstreamError{Step: PrefillStepName, StatusCode: http.StatusServiceUnavailable})
+	if reqCtx.CanRerunStep() {
+		from, _ := rerunFrom(PrefillStepName, reqCtx.PrefillRan, reqCtx.EncodeFanout > 0)
+		return &pipeline.StepRerunError{Step: PrefillStepName, From: from, Cause: cause}
+	}
+	return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, cause)
 }
 
 // copyPrefillCacheFields copies the client fields a fresh prefill body needs:

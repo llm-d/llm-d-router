@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,9 +29,13 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
@@ -40,6 +45,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 var (
@@ -125,6 +131,98 @@ func (p *lateAttributePlugin) Produce(_ context.Context, request *fwksched.Infer
 
 func (p *lateAttributePlugin) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{p.key: 0}
+}
+
+// panickingPlugin panics in Produce, as a producer that reads the body of a
+// bodyless request (a WebSocket upgrade, #4990) would.
+type panickingPlugin struct{}
+
+func (*panickingPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "mock", Name: "panicking"}
+}
+
+func (*panickingPlugin) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	panic("runtime error: invalid memory address or nil pointer dereference")
+}
+
+func (*panickingPlugin) Produces() map[fwkplugin.DataKey]any { return nil }
+
+// producerPanics returns plugin_panics_total by its labels.
+func producerPanics(t *testing.T) map[string]float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	got := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_plugin_panics_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var labels []string
+			for _, label := range metric.GetLabel() {
+				labels = append(labels, label.GetName()+"="+label.GetValue())
+			}
+			got[strings.Join(labels, ",")] = metric.GetCounter().GetValue()
+		}
+	}
+	return got
+}
+
+// TestDataProducerPluginsWithTimeout_RecoversProducerPanic runs a producer that
+// panics, on the producer goroutine and on the caller's (executePluginsAsDAG).
+// Expects a typed error without the panic value, one count in
+// plugin_panics_total and one log line with the stack, not a crashed process.
+func TestDataProducerPluginsWithTimeout_RecoversProducerPanic(t *testing.T) {
+	metrics.Register()
+	t.Cleanup(metrics.Reset)
+	producers := []fwkrh.DataProducer{&panickingPlugin{}}
+	for _, tt := range []struct {
+		name           string
+		extensionPoint string
+		run            func(ctx context.Context) error
+	}{
+		{
+			name:           "producer_goroutine",
+			extensionPoint: fwkrh.RequestHandlingDataProducerExtensionPoint,
+			run: func(ctx context.Context) error {
+				return dataProducerPluginsWithTimeout(ctx, log.FromContext(ctx), fwkrh.RequestHandlingDataProducerExtensionPoint,
+					time.Second, &datalayer.ScopeBuffer{}, producers, &fwksched.InferenceRequest{}, nil)
+			},
+		},
+		{
+			name:           "caller_goroutine",
+			extensionPoint: fwkrh.DataProducerExtensionPoint,
+			run: func(ctx context.Context) error {
+				return executePluginsAsDAG(ctx, producers, &fwksched.InferenceRequest{}, nil)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			metrics.Reset()
+			var logs []string
+			logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
+
+			err := tt.run(log.IntoContext(t.Context(), logger))
+
+			var panicked *producerPanicError
+			require.ErrorAs(t, err, &panicked)
+			assert.Equal(t, errcommon.Error{
+				Code: errcommon.Internal,
+				Msg:  tt.extensionPoint + " plugin panicking/mock panicked",
+			}, panicked.err)
+			assert.ErrorContains(t, err, `DataProducer "panicking/mock" failed`)
+			assert.NotContains(t, err.Error(), "nil pointer")
+
+			assert.Equal(t, map[string]float64{
+				"extension_point=" + tt.extensionPoint + ",plugin_name=panicking,plugin_type=mock": 1,
+			}, producerPanics(t))
+
+			require.Len(t, logs, 1)
+			assert.Contains(t, logs[0], `"extensionPoint"="`+tt.extensionPoint+`"`)
+			assert.Contains(t, logs[0], "nil pointer")
+			assert.Contains(t, logs[0], "(*panickingPlugin).Produce", "stack")
+		})
+	}
 }
 
 // TestDataProducerPluginsWithTimeout_CancelsPluginContext verifies that the

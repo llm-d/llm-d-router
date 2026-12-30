@@ -95,8 +95,8 @@ func (s blockScope) podScope() podScope {
 // matched by a remove when the engine evicts the block (vLLM's offload tracker
 // pops on eviction and emits BlockRemoved), so the map tracks the engine's
 // offload-pool capacity and drains in steady state; an entry is also reclaimed
-// the moment its count returns to zero, and clear() drops a whole pod on
-// AllBlocksCleared. The only growth paths are lost ZMQ removes or an
+// the moment its count returns to zero, and AllBlocksCleared drops a whole pod
+// or one tier of it. The only growth paths are lost ZMQ removes or an
 // index-internal eviction with no matching wire remove, both of which leave a
 // harmless over-estimate (see above) rather than a correctness error. This
 // mirrors the bounded-by-the-wire behavior of Dynamo's EventDedupFilter.
@@ -238,6 +238,41 @@ func (f *eventDedupFilter) clear(podIdentifier string) {
 	}
 	delete(f.refs, podIdentifier)
 	addHeldEntries(-held)
+}
+
+// clearTier drops a pod's reference counts on one device tier, in lockstep with
+// the index's clear of that tier. With podWide, it returns the hashes that no
+// other scope of the pod references.
+func (f *eventDedupFilter) clearTier(podIdentifier, deviceTier string, podWide bool) (released []uint64) {
+	if f == nil {
+		return nil
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	pod := f.refs[podIdentifier]
+	var cleared []map[uint64]int
+	for ps, counts := range pod {
+		if ps.deviceTier == deviceTier {
+			cleared = append(cleared, counts)
+			delete(pod, ps)
+		}
+	}
+	if len(pod) == 0 {
+		delete(f.refs, podIdentifier)
+	}
+	for _, counts := range cleared {
+		addHeldEntries(-len(counts))
+		if !podWide {
+			continue
+		}
+		for h := range counts {
+			if !referenced(pod, h) {
+				released = append(released, h)
+			}
+		}
+	}
+	return released
 }
 
 // addHeldEntries adds a filter's change in held counts to the gauge. Each

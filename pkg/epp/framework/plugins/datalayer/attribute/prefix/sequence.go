@@ -19,6 +19,7 @@ package prefix
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"slices"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -94,18 +95,18 @@ func (s *PrefixHashSet) AppendContent(prompt []uint64) {
 	if s.drops != nil {
 		s.drops = append(s.drops, dropSlot{})
 	}
-	s.digestCached = false
+	s.invalidateDigest()
 }
 
 // AppendRetract appends a retraction of gen. Mutates the receiver; call only
 // while building a set before publication.
 func (s *PrefixHashSet) AppendRetract(gen uint64) {
 	if s.drops == nil {
-		s.drops = make([]dropSlot, len(s.Prompts), len(s.Prompts)+1)
+		s.drops = make([]dropSlot, len(s.Prompts), max(cap(s.Prompts), len(s.Prompts)+1))
 	}
 	s.Prompts = append(s.Prompts, nil)
 	s.drops = append(s.drops, dropSlot{on: true, gen: gen})
-	s.digestCached = false
+	s.invalidateDigest()
 }
 
 // Advance shares the retained prompt slices with s; prompts are not modified
@@ -145,6 +146,9 @@ func (s *PrefixHashSet) cloneFrom(start uint64, extra int) *PrefixHashSet {
 }
 
 func (s *PrefixHashSet) appendEncoded(elems [][]byte) error {
+	if tip := s.SequenceTip(); uint64(len(elems)) > math.MaxUint64-tip {
+		return fmt.Errorf("prefix: sequence tip overflows uint64: %d + %d", tip, len(elems))
+	}
 	s.Prompts = slices.Grow(s.Prompts, len(elems))
 	for _, elem := range elems {
 		if len(elem) == 9 && elem[0] == retractMarker {
@@ -178,5 +182,11 @@ func (s *PrefixHashSet) clear(gen uint64) {
 		return
 	}
 	s.Prompts[i] = []uint64{}
-	s.digestCached = false
+	s.invalidateDigest()
+}
+
+func (s *PrefixHashSet) invalidateDigest() {
+	if s.digestCached.Load() {
+		s.digestCached.Store(false)
+	}
 }

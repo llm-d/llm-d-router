@@ -71,6 +71,7 @@ func main() {
 	certPath := pflag.String("cert-path", "", "Directory with tls.crt and tls.key for secure serving. Empty generates a self-signed certificate, which is only suitable for testing. Overrides server.cert_path.")
 	tlsMinVersion := pflag.String("tls-min-version", "", "Minimum TLS version for secure serving (e.g., VersionTLS12, VersionTLS13). Empty uses VersionTLS12. Overrides server.tls_min_version.")
 	tlsCipherSuites := pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suites for secure serving (Go crypto/tls names, e.g., TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). Empty uses the crypto/tls default. Only effective for TLS 1.2 and below; TLS 1.3 cipher suites are not configurable. Overrides server.tls_cipher_suites.")
+	validateConfig := pflag.Bool("validate-config", false, "Validate the configuration and exit, without starting any server.")
 	tracingEnabled := pflag.Bool("tracing", false, "Export OpenTelemetry spans. Exporter, sampler, and endpoint come from the standard OTEL_* environment variables. Overrides tracing.")
 
 	logOpts := logutil.NewOptions()
@@ -151,6 +152,10 @@ func main() {
 	}
 	coordmetrics.RecordBuildInfo(version.CommitSHA, version.BuildRef)
 
+	if *validateConfig {
+		// The secret comes from the pod, so a check elsewhere can't read it.
+		cfg.Gateway.AuthSecretEnv, cfg.Gateway.AuthSecretFile = "", ""
+	}
 	gwClient, err := newGatewayClient(cfg.Gateway, log)
 	if err != nil {
 		log.Error(err, "failed to create gateway client")
@@ -166,6 +171,11 @@ func main() {
 	if err != nil {
 		log.Error(err, "failed to create server")
 		os.Exit(1)
+	}
+
+	if *validateConfig {
+		log.Info("configuration is valid")
+		return
 	}
 
 	log.Info("starting coordinator",
