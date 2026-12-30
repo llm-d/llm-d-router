@@ -328,9 +328,87 @@ func TestTextBytes_CoversTextFields(t *testing.T) {
 		}}},
 		{Role: "assistant", Content: fwkrequest.AnthropicContent{Raw: text}},
 	}
-	// role + text + thinking + tool_use ID/Name/Input of msg 1; role + raw of msg 2.
-	wantMessages := len("user") + len(text) + len(text) + len("toolu_1") + len("get_weather") + len(args) + len("assistant") + len(text)
+	// role + text + tool_use ID/Name/Input of msg 1; role + raw of msg 2.
+	wantMessages := len("user") + len(text) + len("toolu_1") + len("get_weather") + len(args) + len("assistant") + len(text)
 	assert.Equal(t, wantMessages, messagesTextBytes(anthropic))
+}
+
+// Compare the full token stream so equal-length substitutions cannot hide a prefix change.
+func checkEstimatedText(t *testing.T, body *fwkrequest.InferenceRequestBody, want string) {
+	t.Helper()
+	got, err := estimateBackend{}.produce(t.Context(), body)
+	require.NoError(t, err)
+	require.Len(t, got.Prompts, 1)
+	assert.Equal(t, referencePack([]byte(want)), got.Prompts[0].TokenIDs)
+}
+
+func TestEstimateBackend_ChatTextParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		part string
+	}{
+		{"text", `{"type":"text","text":"hello world"}`},
+		{"refusal", `{"type":"refusal","refusal":"hello world"}`},
+		{"thinking", `{"type":"thinking","thinking":"hello world"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chat fwkrequest.ChatCompletionsRequest
+			raw := `{"messages":[{"role":"user","content":[` + tc.part + `]}]}`
+			require.NoError(t, json.Unmarshal([]byte(raw), &chat))
+			want := "userhello world"
+			checkEstimatedText(t, &fwkrequest.InferenceRequestBody{ChatCompletions: &chat}, want)
+			assert.Equal(t, len(want), chatTextBytes(chat.Messages()))
+		})
+	}
+}
+
+func TestEstimateBackend_MessagesThinkingByRole(t *testing.T) {
+	for _, tc := range []struct {
+		role string
+		want string
+	}{
+		{"user", "userhi"},
+		{roleAssistant, "assistantdeep thoughthi"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			var req fwkrequest.MessagesRequest
+			raw := `{"messages":[{"role":"` + tc.role + `","content":[
+				{"type":"thinking","thinking":"deep thought"},{"type":"text","text":"hi"}
+			]}]}`
+			require.NoError(t, json.Unmarshal([]byte(raw), &req))
+			checkEstimatedText(t, &fwkrequest.InferenceRequestBody{Messages: &req}, tc.want)
+			assert.Equal(t, len(tc.want), messagesTextBytes(req.Messages))
+		})
+	}
+}
+
+func TestEstimateBackend_ResponsesMessageParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			"assistant_first_output_text",
+			`{"input":[{"type":"message","role":"assistant","content":[
+				{"type":"output_text","text":"first"},{"type":"output_text","text":"second"}
+			]}]}`,
+			"assistantfirst",
+		},
+		{
+			"user_all_input_text",
+			`{"input":[{"role":"user","content":[
+				{"type":"input_text","text":"first"},{"type":"input_text","text":"second"}
+			]}]}`,
+			"userfirstsecond",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req fwkrequest.ResponsesRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &req))
+			checkEstimatedText(t, &fwkrequest.InferenceRequestBody{Responses: &req}, tc.want)
+		})
+	}
 }
 
 // TestChatCompletions_UnalignedToolsBeforeImage pins the offset an image lands

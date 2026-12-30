@@ -591,8 +591,13 @@ func chatTextBytes(msgs []fwkrequest.Message) int {
 			n += len(msg.Content.Raw)
 		} else {
 			for _, block := range msg.Content.Structured {
-				if block.Type == reqcommon.PartTypeText {
+				switch block.Type {
+				case reqcommon.PartTypeText:
 					n += len(block.Text)
+				case reqcommon.PartTypeRefusal:
+					n += len(block.Refusal)
+				case blockTypeThinking:
+					n += len(block.Thinking)
 				}
 			}
 		}
@@ -648,6 +653,10 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 		switch block.Type {
 		case reqcommon.PartTypeText:
 			p.WriteString(block.Text)
+		case reqcommon.PartTypeRefusal:
+			p.WriteString(block.Refusal)
+		case blockTypeThinking:
+			p.WriteString(block.Thinking)
 		case "image_url":
 			features = appendMMAsset(p, features, reqcommon.ModalityImage, block.ImageURL.URL, b.img.placeholderCount(block.ImageURL.URL))
 		case "video_url":
@@ -777,7 +786,10 @@ func messagesTextBytes(msgs []fwkrequest.AnthropicMessage) int {
 			case reqcommon.PartTypeText:
 				n += len(block.Text)
 			case blockTypeThinking:
-				n += len(block.Thinking)
+				// vLLM drops thinking blocks from Anthropic user messages.
+				if msg.Role == roleAssistant {
+					n += len(block.Thinking)
+				}
 			case blockTypeToolUse:
 				n += len(block.ID) + len(block.Name) + len(block.Input)
 			}
@@ -806,7 +818,9 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 					features = appendMMAsset(p, features, reqcommon.ModalityImage, content, count)
 				}
 			case blockTypeThinking:
-				p.WriteString(block.Thinking)
+				if msg.Role == roleAssistant {
+					p.WriteString(block.Thinking)
+				}
 			case blockTypeToolUse:
 				p.WriteString(block.ID)
 				p.WriteString(block.Name)
@@ -901,10 +915,29 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 	}
 	switch t {
 	case "", reqcommon.ResponsesItemTypeMessage:
-		if role, ok := m["role"].(string); ok {
-			p.WriteString(role)
+		role, _ := m["role"].(string)
+		p.WriteString(role)
+
+		parts, ok := m["content"].([]any)
+		if role != roleAssistant || !ok {
+			return b.appendResponsesContent(p, features, m["content"])
 		}
-		return b.appendResponsesContent(p, features, m["content"])
+
+		// vLLM uses only the first output_text part of an assistant message.
+		seenOutputText := false
+		for _, part := range parts {
+			block, _ := part.(map[string]any)
+			if block["type"] == reqcommon.PartTypeOutputText {
+				if seenOutputText {
+					continue
+				}
+				seenOutputText = true
+			}
+
+			features = b.appendResponsesContentPart(p, features, part)
+		}
+		return features
+
 	case responsesItemTypeFunctionCall:
 		if name, ok := m["name"].(string); ok {
 			p.WriteString(name)
