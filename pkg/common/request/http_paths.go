@@ -53,12 +53,14 @@ func IsLiteralHTTPPath(path string) bool {
 		!strings.HasSuffix(path, "/.") && !strings.HasSuffix(path, "/..")
 }
 
-// Keep resource IDs to a single segment. The suffixes name the supported
-// operations for each resource, not arbitrary paths below a prefix.
+// Keep resource IDs to a single segment, except model IDs, which can contain
+// slashes (Qwen/Qwen3-0.6B). The suffixes name the supported operations for
+// each resource, not arbitrary paths below a prefix.
 const resourceID = `[A-Za-z0-9_~-][A-Za-z0-9._~-]*`
 
 var clientResource = regexp.MustCompile(`^/v1/(` + strings.Join([]string{
-	`(models|requests)/` + resourceID,
+	`models/` + resourceID + `(/` + resourceID + `)*`,
+	`requests/` + resourceID,
 	`(videos|files)/` + resourceID + `(/content)?`,
 	`responses/` + resourceID + `(/(input_items|cancel))?`,
 	`conversations/` + resourceID + `(/items(/` + resourceID + `)?)?`,

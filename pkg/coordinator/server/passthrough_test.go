@@ -626,6 +626,7 @@ func TestPassthrough_ForwardsHTTPRequestsWithTETrailers(t *testing.T) {
 	}{
 		{name: "get_models", method: http.MethodGet, path: reqcommon.PathModels},
 		{name: "get_model_by_id_with_dot", method: http.MethodGet, path: "/v1/models/gpt-4.1"},
+		{name: "get_model_by_id_with_slash", method: http.MethodGet, path: "/v1/models/Qwen/Qwen3-0.6B"},
 		{name: "post_embeddings", method: http.MethodPost, path: reqcommon.PathEmbeddings, contentType: reqcommon.ContentTypeJSON, body: `{"model":"m","input":"hi"}`},
 	}
 	for _, tt := range tests {

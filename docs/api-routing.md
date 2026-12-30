@@ -71,8 +71,9 @@ for 500, and `UNAVAILABLE` for 503.
 
 The Coordinator passthrough and EPP accept the [built-in HTTP paths](../pkg/common/request/http_paths.go).
 Resource IDs occupy one path segment, including in `/v1/videos/{id}` and
-`/v1/videos/{id}/content`. The EPP also accepts literal paths claimed by its
-active parsers. A passthrough parser does not claim paths.
+`/v1/videos/{id}/content`. The model ID in `/v1/models/{model}` can contain
+slashes, as in `/v1/models/Qwen/Qwen3-0.6B`. The EPP also accepts literal paths
+claimed by its active parsers. A passthrough parser does not claim paths.
 
 A request outside this list gets HTTP 403 before either component forwards
 it. This applies to bodyless requests and WebSocket upgrades too. Standalone
@@ -156,6 +157,7 @@ table.
 | POST | `/v1/messages/count_tokens` | passthrough | passthrough | forwards |
 | POST | `/v1/conversations` | passthrough | passthrough | forwards |
 | GET | `/v1/models` | passthrough [4] | passthrough [4] | forwards |
+| GET | `/v1/models/{model}` | passthrough | passthrough | no route |
 | POST | `/v1/responses/compact` | passthrough | passthrough | terminates |
 | GET | `/v1/responses/{response_id}` | passthrough [2] | passthrough [2] | terminates |
 | GET, POST, DELETE | `/v1/conversations/{id}`, `/v1/conversations/{id}/items`, `/v1/conversations/{id}/items/{item_id}` | passthrough [2] | passthrough [2] | terminates |

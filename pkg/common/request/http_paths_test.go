@@ -52,6 +52,13 @@ func TestHTTPPathAllowlist(t *testing.T) {
 		{name: "nested_extension", path: "/v1/example/other"},
 		{name: "dot_segment", path: "/v1/videos/../content"},
 		{name: "escaped_id", path: "/v1/videos/a%2Fb"},
+		{name: "model_id", path: "/v1/models/gpt-4.1", want: true},
+		{name: "model_id_with_slash", path: "/v1/models/Qwen/Qwen3-0.6B", want: true},
+		{name: "model_id_with_two_slashes", path: "/v1/models/org/name/adapter", want: true},
+		{name: "model_id_dot_segment", path: "/v1/models/Qwen/../Qwen3-0.6B"},
+		{name: "model_id_empty_segment", path: "/v1/models/Qwen//Qwen3-0.6B"},
+		{name: "model_id_escaped_slash", path: "/v1/models/Qwen%2FQwen3-0.6B"},
+		{name: "request_id_with_slash", path: "/v1/requests/a/b"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, list.Allows(tt.path))
