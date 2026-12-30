@@ -29,6 +29,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-zeromq/zmq4"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
@@ -40,6 +41,7 @@ import (
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -55,15 +57,20 @@ type poolFixture struct {
 
 func newPoolFixture(t *testing.T, minimum, gpu, prompt int) *poolFixture {
 	t.Helper()
+	return newPoolFixtureWithSnapshot(t, minimum, gpu, prompt, 0)
+}
+
+func newPoolFixtureWithSnapshot(t *testing.T, minimum, gpu, prompt, snapshotPort int) *poolFixture {
+	t.Helper()
 	handle, engines := newHandle(t)
 	ctx := handle.Context()
 	pub := zmq4.NewPub(ctx)
 	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
 	t.Cleanup(func() { _ = pub.Close() })
 	cfg := fmt.Sprintf(`{
- "podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":%d},
+ "podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":%d,"snapshotSocketPort":%d},
  "modelName":"model","chunkSizeTokens":256,"minLoadTokens":%d
- }`, pub.Addr().(*net.TCPAddr).Port, minimum)
+ }`, pub.Addr().(*net.TCPAddr).Port, snapshotPort, minimum)
 	source, err := srckvevents.SharedCPUFactory("pools", json.NewDecoder(strings.NewReader(cfg)), handle)
 	require.NoError(t, err)
 	handle.AddPlugin("pools", source)
@@ -185,6 +192,98 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 			require.Equal(t, tt.wantA, max(tt.gpu, end))
 		})
 	}
+}
+
+func TestSharedCPUSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	rep := zmq4.NewRep(ctx, zmq4.WithTimeout(5*time.Second))
+	require.NoError(t, rep.Listen("tcp://127.0.0.1:0"))
+	defer rep.Close()
+	defer context.AfterFunc(ctx, func() { _ = rep.Close() })()
+	h := newPoolFixtureWithSnapshot(t, 256, 16, 513, rep.Addr().(*net.TCPAddr).Port)
+	tokens := h.req.Body.TokenizedRequest.Prompts[0].TokenIDs
+	publisher := make([]byte, 16)
+	encode := func(values ...any) []byte {
+		data, err := msgpack.Marshal(values)
+		require.NoError(t, err)
+		return data
+	}
+	send := func(seq uint64, events ...any) {
+		require.NoError(t, h.pub.Send(zmq4.NewMsgFrom([]byte("kv@node-a@model"),
+			binary.BigEndian.AppendUint64(nil, seq), encode(1.0, append([]any{}, events...), nil, publisher))))
+	}
+	reply := func(cut uint64, batches ...[]byte) {
+		msg, err := rep.Recv()
+		require.NoError(t, err)
+		require.Equal(t, "snapshot", string(msg.Frames[0]))
+		frames := make([][]byte, 0, 2+len(batches))
+		frames = append(frames, binary.BigEndian.AppendUint64(nil, cut), slices.Clone(publisher))
+		require.NoError(t, rep.Send(zmq4.NewMsgFrom(append(frames, batches...)...)))
+	}
+	store := func(medium string, start int, parent any) any {
+		return map[string]any{"type": "BlockStored", "medium": medium, "block_size": 256,
+			"token_ids": tokens[start : start+256], "block_hashes": []int{101 + start/256}, "parent_block_hash": parent}
+	}
+	remove := func(medium string) any {
+		return map[string]any{"type": "BlockRemoved", "medium": medium, "block_hashes": []int{101}}
+	}
+	// A cold subscriber needs the temporary GPU ancestor for the hash chain.
+	// The cut already covers the queued store of the evicted first chunk.
+	send(7)
+	send(8, store("CPU", 0, nil))
+	// A snapshot can split a single CPU chunk across batches.
+	part := func(start, hash, parent int) any {
+		return map[string]any{"type": "BlockStored", "medium": "CPU", "block_size": 128,
+			"token_ids": tokens[start : start+128], "block_hashes": []int{hash}, "parent_block_hash": parent}
+	}
+	reply(8, encode(1.0, []any{store("GPU", 0, nil), part(256, 102, 101)}, nil),
+		encode(1.0, []any{part(384, 103, 102), remove("GPU")}, nil))
+	h.check(t, 32, 0, 16)
+
+	full := encode(1.0, []any{store("CPU", 0, nil), store("CPU", 256, 101)}, nil)
+	send(10)
+	reply(10, full)
+	h.check(t, 32, 32, 16)
+	send(11, remove("CPU"))
+	h.check(t, 32, 0, 16)
+	publisher[0]++
+	send(12)
+	reply(12, full)
+	h.check(t, 32, 32, 16)
+	send(14)
+	reply(14)
+	h.check(t, 16, 0, 16)
+	// Reject a stale cut and a corrupt multipart reply, even if a later
+	// batch would be sufficient for a hit. A new publisher can retry.
+	failures := metrics.ZMQErrors.WithLabelValues("shared-cpu/pools/127.0.0.1", "snapshot")
+	for _, invalid := range []func(){
+		func() { reply(15, full) },
+		func() { reply(16, []byte{0xc1}, full) },
+	} {
+		before := testutil.ToFloat64(failures)
+		publisher[0]++
+		send(16)
+		invalid()
+		require.Eventually(t, func() bool { return testutil.ToFloat64(failures) > before }, time.Second, 10*time.Millisecond)
+		h.check(t, 16, 0, 16)
+	}
+	publisher[0]++
+	send(17)
+	reply(17, full)
+	h.check(t, 32, 32, 16)
+	// A corrupt live body can still carry a valid publisher ID. The
+	// worker detects it after the subscriber has advanced its cursor.
+	bad := encode(1.0, []any{}, nil, publisher)
+	bad[1] = 0xc1
+	require.NoError(t, h.pub.Send(zmq4.NewMsgFrom([]byte("kv@node-a@model"),
+		binary.BigEndian.AppendUint64(nil, 18), bad)))
+	h.check(t, 16, 0, 16)
+	send(19)
+	reply(19, full)
+	h.check(t, 32, 32, 16)
+	require.NoError(t, h.pub.Close())
+	h.check(t, 16, 0, 16)
 }
 
 func TestSharedCPUTierClear(t *testing.T) {

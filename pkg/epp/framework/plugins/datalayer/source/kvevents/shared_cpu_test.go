@@ -41,7 +41,8 @@ func TestSharedCPUConfiguration(t *testing.T) {
 		{"engine_rank_lookup", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557,"grpcBasePort":50051},"modelName":"model","chunkSizeTokens":16}`, "grpcBasePort"},
 		{"missing_model", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"chunkSizeTokens":256}`, "modelName"},
 		{"invalid_minimum", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"modelName":"model","chunkSizeTokens":16,"minLoadTokens":17}`, "minLoadTokens"},
-		{"replay_is_not_snapshot", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557,"snapshotSocketPort":5558},"modelName":"model","chunkSizeTokens":16}`, "socketPort"},
+		{"same_port", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":5557,"snapshotSocketPort":5557},"modelName":"model","chunkSizeTokens":16}`, "snapshotSocketPort"},
+		{"invalid_snapshot_port", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557,"snapshotSocketPort":65536},"modelName":"model","chunkSizeTokens":16}`, "snapshotSocketPort"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := SharedCPUFactory("pool", plugin.StrictDecoder(json.RawMessage(tc.raw)), plugin.NewEppHandle(t.Context(), nil))

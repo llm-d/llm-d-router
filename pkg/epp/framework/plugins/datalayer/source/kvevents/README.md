@@ -164,8 +164,9 @@ port stays on the pod IP. The local IPC socket is for engine data access.
 multiple of the producer's `blockSizeTokens`. `minLoadTokens` defaults to
 one chunk. Set it to 1 for a reader that can load any
 positive suffix, rounded up to a router block. Only unsalted text requests
-with matching block geometry use the shared matcher. The event source
-requires complete CPU stores with token IDs. It ignores hash-only stores.
+with matching block geometry use the shared matcher. Live CPU stores
+must cover complete chunks. Snapshot batches may split a chunk across
+stores. Both require token IDs. The matcher credits only complete chunks.
 A CPU event with a nonzero cache group or unsupported attention kind disables
 the affected pool until its last reader detaches. A stream that omits group
 metadata still requires a single-group deployment.
@@ -195,21 +196,35 @@ hit can hide the reusable pool suffix from the load policy.
 When configuring `indexerConfig.kvCacheBackendConfigs`, include a positive
 `node_cpu` weight. The configured list replaces the defaults.
 
+### Pool inventory recovery
+
 Use one publisher per socket with contiguous sequence numbers. The source
 requires the default `topicFilter` of `kv@` so it receives every numbered batch.
-Model filtering happens after sequence checking. A gap, repeat, backwards
-sequence, detected disconnect, malformed frame or undecodable payload
-clears that pool's entries. A full queue dropping a nonempty batch also
-clears the pool. Private engine entries and other pools survive.
-A missing last event can go undetected until another message or a disconnect.
+Model filtering happens after sequence checking. A gap, backwards sequence,
+detected disconnect, malformed frame or undecodable payload clears that
+pool's entries. Private engine entries and other pools survive.
 
 When the last reader detaches from a node, the router retires the subscription
-and drops its index for that pool, even during a rolling update. The pool can
-still hold KV, but a new subscription learns only live stores.
-A store whose parent is unavailable increments
-`llm_d_epp_kv_cache_events_stores_skipped_total` with
-`reason="unresolved_parent"`. It needs replay after the parent arrives.
-The daemon's replay endpoint cannot serve the router's snapshot protocol.
-The factory rejects a nonzero `snapshotSocketPort`. Compare router predictions
-with engine loads in a test deployment before using these scores for
-production routing.
+and drops its index for that pool, even during a rolling update.
+Without `snapshotSocketPort`, each subscriber learns live stores only.
+Repeated sequences also clear the pool. A missing last event can go
+undetected until another message or a disconnect. A store whose parent is
+unavailable increments `llm_d_epp_kv_cache_events_stores_skipped_total` with
+`reason="unresolved_parent"`.
+
+For a publisher that implements the vLLM snapshot protocol, set
+`podDiscoveryConfig.snapshotSocketPort` on `shared-cpu-events-source` to
+the node's snapshot port, distinct from `socketPort`. Neither port has a
+rank offset. A replay socket or a daemon persistence file cannot serve
+this protocol. The publisher must identify every live batch and send
+heartbeats while idle.
+
+Each EPP requests the pool inventory when it joins mid-stream, detects a
+gap or sees a publisher restart. After a disconnect or decode failure, the
+next identified batch can trigger recovery, including an idle heartbeat.
+The EPP checks the publisher identity and sequence cut, rebuilds the pool
+index and skips live batches through the cut.
+Temporary GPU ancestors restore the hash chain without granting pool hits.
+After a failed mid-stream load, the source waits for a successful snapshot
+before crediting that pool. A new stream starting at sequence zero can
+rebuild directly from live events.

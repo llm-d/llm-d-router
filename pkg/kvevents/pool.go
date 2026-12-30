@@ -293,9 +293,9 @@ type PodDiscoveryConfig struct {
 	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
 	// snapshot served at SnapshotSocketPort.
 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
-	// SnapshotSocketPort is the port where vLLM or SGLang pods serve KV cache
-	// snapshots, offset by rank like SocketPort. Disabled when not set (0 or
-	// negative).
+	// SnapshotSocketPort serves KV cache snapshots. Engine subscribers
+	// offset both ports by rank. Shared CPU subscribers use the node ports
+	// directly. Zero disables snapshots.
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
 	// GrpcBasePort is the base port of the engine's per-rank GetServerInfo
 	// gRPC servers, offset by rank index like SocketPort. When set, the
@@ -825,7 +825,8 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 			span.SetStatus(codes.Error, err.Error())
 		}
 		logger.Error(err, "Failed to parse message")
-		if msg.resetOnDecodeError {
+		if msg.decodeFailure != nil {
+			msg.decodeFailure.Store(true)
 			p.resetSource(ctx, msg)
 		}
 		return

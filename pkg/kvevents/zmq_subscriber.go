@@ -88,6 +88,7 @@ type zmqSubscriber struct {
 	queueMu           sync.Mutex
 	retired           bool
 	resetOnLoss       bool
+	decodeFailure     atomic.Bool
 	subscriberMetrics *metrics.SubscriberMetrics
 
 	// Stream state persists across reconnections within subscriber lifetime.
@@ -210,7 +211,7 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
 			if z.resetOnLoss && z.hasLastLiveSeq && ctx.Err() == nil {
 				// A replacement publisher can resume at the expected sequence.
 				z.resetForSource("")
-				z.hasLastLiveSeq = false
+				z.hasLastLiveSeq, z.hasLastSeq = false, false
 			}
 			// wait before retrying, unless the context has been canceled.
 			select {
@@ -330,11 +331,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		z.lastFrameAt = time.Now()
 		metrics.MessagesReceived.WithLabelValues(z.podIdentifier).Inc()
 		topic, seq, payload, ok := parseEventFrame(msg.Frames)
-		if !ok {
+		if !ok || (z.resetOnLoss && z.snapshotEndpoint != "" && batchPublisherID(payload) == nil) {
 			metrics.EventsDropped.WithLabelValues(z.podIdentifier, "malformed_frame").Inc()
 			if z.resetOnLoss {
 				z.resetForSource("")
-				z.hasLastLiveSeq = false
+				z.hasLastLiveSeq, z.hasLastSeq = false, false
 			}
 			debugLogger.Error(nil, "Malformed event frame",
 				"frameCount", len(msg.Frames), "endpoint", z.endpoint)
@@ -374,6 +375,10 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			continue
 		}
 
+		if z.resetOnLoss && z.decodeFailure.Swap(false) {
+			// The worker cleared this source after the cursor advanced.
+			z.hasLastSeq = false
+		}
 		restarted := z.hasLastLiveSeq && seq < z.lastLiveSeq
 		if id := batchPublisherID(payload); id != nil && !bytes.Equal(id, z.publisherID) {
 			restarted = restarted || z.publisherID != nil
@@ -388,7 +393,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			z.resetForSource(topic)
 			z.lastSeq = 0
 			z.hasLastSeq = false
-			z.hasLastLiveSeq = false
+			z.lastLiveSeq, z.hasLastLiveSeq = seq, false
 			z.lastReplayFailure = time.Time{}
 			snapshotAttempted = true
 			z.rebuild(ctx, topic, rebuildRestarted)
@@ -425,7 +430,10 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
 				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - countedThrough - 1))
 			}
-			if z.snapshotsFailed() {
+			if z.resetOnLoss {
+				z.resetForSource(topic)
+				z.hasLastSeq = false
+			} else if z.snapshotsFailed() {
 				// No snapshot can fill the gap, so the pod follows live events alone.
 				z.hasLastSeq = false
 				z.setLiveOnly(true)
@@ -454,6 +462,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				_, rebuilt = z.rebuild(ctx, topic, rebuildJoined)
 			}
 			if !rebuilt {
+				if z.resetOnLoss {
+					// A missed eviction cannot be reconstructed from later stores.
+					metrics.EventsDropped.WithLabelValues(z.podIdentifier, "replay_cooldown").Inc()
+					continue
+				}
 				// Without a base the pod is indexed from live events alone,
 				// as it is without a snapshot endpoint.
 				if !snapshotAttempted && z.snapshotsFailed() && known && seq > seen+1 {
@@ -564,14 +577,16 @@ func (z *zmqSubscriber) newTask(
 	}
 
 	msg := &RawMessage{
-		Topic:              topic,
-		Sequence:           seq,
-		Payload:            payload,
-		SourceEndpoint:     z.sourceEndpoint,
-		PodIdentifier:      z.podIdentifier,
-		resync:             z.resyncing,
-		replayed:           replayed,
-		resetOnDecodeError: z.resetOnLoss,
+		Topic:          topic,
+		Sequence:       seq,
+		Payload:        payload,
+		SourceEndpoint: z.sourceEndpoint,
+		PodIdentifier:  z.podIdentifier,
+		resync:         z.resyncing,
+		replayed:       replayed,
+	}
+	if z.resetOnLoss {
+		msg.decodeFailure = &z.decodeFailure
 	}
 	// carried is bound inside the branch on purpose. Taking &sc directly makes
 	// sc escape, so it heap-allocates on every message including the ones the
@@ -852,6 +867,20 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 	}
 	if err == nil && z.resyncing && cut < int64(z.resyncThrough) { //nolint:gosec // wire sequences fit int64
 		err = fmt.Errorf("snapshot cut %d is behind the stream at %d", cut, z.resyncThrough)
+	}
+	if err == nil && z.resetOnLoss {
+		// vLLM records a batch before publishing it. A snapshot taken in
+		// response to a live batch must already include that sequence.
+		if cut < 0 || uint64(cut) < z.lastLiveSeq {
+			err = fmt.Errorf("snapshot cut %d is behind live sequence %d", cut, z.lastLiveSeq)
+		} else {
+			// Validate the whole reply before queuing any part of a rebuild.
+			for _, batch := range batches {
+				if _, _, _, err = z.pool.adapter.ParseMessage(&RawMessage{Topic: topic, Payload: batch}); err != nil {
+					break
+				}
+			}
+		}
 	}
 	if errors.Is(err, errSnapshotFailed) && len(publisherID) > 0 &&
 		(z.publisherID == nil || bytes.Equal(publisherID, z.publisherID)) {

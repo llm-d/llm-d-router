@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,8 +91,11 @@ func SharedCPUFactory(name string, parameters *json.Decoder, handle plugin.Handl
 	if pd == nil || strings.TrimSpace(pd.PodLabelSelector) == "" {
 		return nil, errors.New(SharedCPUPluginType + " requires a podLabelSelector for attached readers")
 	}
-	if pd.SocketPort < 1 || pd.SocketPort > 65535 || pd.SnapshotSocketPort != 0 {
-		return nil, errors.New(SharedCPUPluginType + " requires an explicit socketPort in [1, 65535] and live events only")
+	if pd.SocketPort < 1 || pd.SocketPort > 65535 {
+		return nil, errors.New(SharedCPUPluginType + " requires an explicit socketPort in [1, 65535]")
+	}
+	if pd.SnapshotSocketPort < 0 || pd.SnapshotSocketPort > 65535 || pd.SnapshotSocketPort == pd.SocketPort {
+		return nil, errors.New(SharedCPUPluginType + " requires a valid snapshotSocketPort distinct from socketPort")
 	}
 	if transport.TopicFilter != "kv@" {
 		return nil, errors.New(SharedCPUPluginType + " requires topicFilter kv@ to receive every sequence number")
@@ -190,8 +192,9 @@ func (d *SharedCPU) Extract(ctx context.Context, event fwkdl.EndpointEvent) erro
 	if pool == nil {
 		location := "shared-cpu/" + s.typedName.Name + "/" + next.node
 		generation := "shared-cpu/" + uuid.NewString()
-		address := "tcp://" + net.JoinHostPort(next.node, strconv.Itoa(s.config.PodDiscoveryConfig.SocketPort))
-		if err := s.subscribers.EnsureSubscriber(s.ctx, location, generation, address, "", s.config.TopicFilter, true); err != nil {
+		// Both ports belong to the node publisher, without a rank offset.
+		address, snapshot := SubscriberEndpoints(&fwkdl.EndpointMetadata{Address: next.node}, s.config.PodDiscoveryConfig)
+		if err := s.subscribers.EnsureSubscriber(s.ctx, location, generation, address, snapshot, s.config.TopicFilter, true); err != nil {
 			return err
 		}
 		pool = &nodePool{location: location, generation: generation}
@@ -256,7 +259,8 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 	for _, event := range batch.Events {
 		switch e := event.(type) {
 		case *events.BlockStoredEvent:
-			if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) {
+			tier := poolTier(e.DeviceTier, source.Replayed)
+			if tier == "" {
 				d.recordDrop(source.Endpoint, "pool_store_medium_mismatch")
 				continue
 			}
@@ -264,7 +268,7 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 				(e.KVCacheSpecKind != "" && e.KVCacheSpecKind != events.KVCacheSpecKindFullAttention) {
 				return d.disable(ctx, source, e, e.GroupIdx, e.KVCacheSpecKind)
 			}
-			if reason := d.skipReason(e); reason != "" {
+			if reason := d.skipReason(e, source.Replayed); reason != "" {
 				kind := e.KVCacheSpecKind
 				if kind == "" {
 					kind = events.KVCacheSpecKindUnknown
@@ -273,10 +277,11 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 				continue
 			}
 			store := *e
-			store.DeviceTier = kvcache.NodeCPUTier
+			store.DeviceTier = tier
 			event = &store
 		case *events.BlockRemovedEvent:
-			if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) {
+			tier := poolTier(e.DeviceTier, source.Replayed)
+			if tier == "" {
 				d.recordDrop(source.Endpoint, "pool_removal_medium_mismatch")
 				continue
 			}
@@ -284,7 +289,7 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 				return d.disable(ctx, source, e, e.GroupIdx, "")
 			}
 			removal := *e
-			removal.DeviceTier = kvcache.NodeCPUTier
+			removal.DeviceTier = tier
 			event = &removal
 		case *events.AllBlocksClearedEvent:
 			if e.DeviceTier != "" {
@@ -319,11 +324,25 @@ func (d *SharedCPU) recordDrop(generation, reason string) {
 	}
 }
 
-func (d *SharedCPU) skipReason(e *events.BlockStoredEvent) string {
+// vLLM snapshots use temporary GPU entries for evicted ancestors. Keep
+// their hash chain under the pool owner, outside the readable node_cpu tier.
+func poolTier(medium string, replayed bool) string {
+	switch {
+	case strings.EqualFold(medium, kvcache.CPUTier):
+		return kvcache.NodeCPUTier
+	case replayed && strings.EqualFold(medium, kvcache.GPUTier):
+		return kvcache.GPUTier
+	default:
+		return ""
+	}
+}
+
+func (d *SharedCPU) skipReason(e *events.BlockStoredEvent, replayed bool) string {
 	switch {
 	case len(e.Tokens) == 0:
 		return "hash_only"
-	case len(e.Tokens)%d.config.ChunkSizeTokens != 0:
+	// Snapshots split runs at branches. The matcher requires complete chunks.
+	case !replayed && len(e.Tokens)%d.config.ChunkSizeTokens != 0:
 		return "partial_chunk"
 	case e.BlockSize <= 0 || len(e.Tokens)%e.BlockSize != 0 || len(e.Tokens)/e.BlockSize != len(e.BlockHashes):
 		return "invalid_block_layout"

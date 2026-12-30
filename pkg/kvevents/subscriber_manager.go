@@ -51,12 +51,12 @@ type subscriberEntry struct {
 type SubscriberOption func(*zmqSubscriber)
 
 // WithResetOnLoss requires a single publisher with contiguous sequence
-// numbers. It resets the source's consumers on a sequence gap or repeat,
-// disconnect, malformed frame, undecodable payload or queue rejection
-// of a nonempty batch. It has no effect with a snapshot endpoint or
-// without a source endpoint.
+// numbers. Reset on gaps, disconnects, malformed messages and queue
+// rejections of nonempty batches. Live-only streams also reset on repeats.
+// With snapshots, require an identified publisher and wait for a successful
+// rebuild after a gap.
 func WithResetOnLoss() SubscriberOption {
-	return func(z *zmqSubscriber) { z.resetOnLoss = z.sourceEndpoint != "" && z.snapshotEndpoint == "" }
+	return func(z *zmqSubscriber) { z.resetOnLoss = z.sourceEndpoint != "" }
 }
 
 // NewSubscriberManager creates a new subscriber manager.
