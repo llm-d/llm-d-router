@@ -177,6 +177,8 @@ func TestResponseBody_OversizedBufferReachesCaller(t *testing.T) {
 			rest, err := io.Copy(io.Discard, resp.Body)
 			require.ErrorIs(t, err, errUnfinished)
 			assert.Equal(t, int64(2*engine.DefaultMaxRequestBodySize-1), rest)
+			require.IsType(t, &eppResponseBody{}, resp.Body)
+			assert.Nil(t, resp.Body.(*eppResponseBody).pending, "the bytes held for the caller are released once it has read them")
 			require.NoError(t, resp.Body.Close())
 			ends, cause := d.ended()
 			assert.Equal(t, 1, ends)

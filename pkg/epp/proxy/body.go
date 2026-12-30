@@ -199,7 +199,9 @@ func (b *eppResponseBody) Read(p []byte) (int, error) {
 	for {
 		if len(b.pending) > 0 {
 			n := copy(p, b.pending)
-			b.pending = b.pending[n:]
+			if b.pending = b.pending[n:]; len(b.pending) == 0 {
+				b.pending = nil // an empty slice would keep the array of an oversized body
+			}
 			return n, nil
 		}
 		if b.err != nil {
