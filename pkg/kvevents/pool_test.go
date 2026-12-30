@@ -3295,6 +3295,7 @@ func TestPool_IndexReadFailureIsNotUnresolved(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		kind       KVCacheSpecKind
+		stored     *BlockStoredEvent
 		event      *BlockStoredEvent
 		unresolved string
 	}{
@@ -3315,6 +3316,13 @@ func TestPool_IndexReadFailureIsNotUnresolved(t *testing.T) {
 		},
 		{
 			name:       "offload_without_tokens",
+			event:      &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), DeviceTier: "CPU"},
+			unresolved: "unresolved_blocks",
+		},
+		{
+			// 102 to 104 are anchored inside the canonical block, 105 maps to it.
+			name:       "offload_without_tokens_of_a_known_block",
+			stored:     &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), Tokens: makeTokens(64), BlockSize: 16},
 			event:      &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), DeviceTier: "CPU"},
 			unresolved: "unresolved_blocks",
 		},
@@ -3341,13 +3349,18 @@ func TestPool_IndexReadFailureIsNotUnresolved(t *testing.T) {
 			unresolvedBefore, readFailedBefore := counterValue(t, unresolved), counterValue(t, readFailed)
 			source, batch := EventSource{Endpoint: "pod-a", ModelName: "test-model"}, EventBatch{Events: []GenericEvent{tc.event}}
 
+			wantUnresolved := 1.0
+			if tc.stored != nil {
+				require.NoError(t, pool.ProcessEvents(ctx, source, EventBatch{Events: []GenericEvent{tc.stored}}))
+				wantUnresolved = 0
+			}
 			require.NoError(t, pool.ProcessEvents(ctx, source, batch))
-			assert.Equal(t, 1.0, counterValue(t, unresolved)-unresolvedBefore)
+			assert.Equal(t, wantUnresolved, counterValue(t, unresolved)-unresolvedBefore)
 			assert.Zero(t, counterValue(t, readFailed)-readFailedBefore)
 
 			server.SetError("ERR unavailable")
 			require.NoError(t, pool.ProcessEvents(ctx, source, batch))
-			assert.Equal(t, 1.0, counterValue(t, unresolved)-unresolvedBefore)
+			assert.Equal(t, wantUnresolved, counterValue(t, unresolved)-unresolvedBefore)
 			assert.Equal(t, 1.0, counterValue(t, readFailed)-readFailedBefore)
 		})
 	}

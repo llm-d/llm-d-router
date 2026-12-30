@@ -1252,8 +1252,9 @@ func (p *Pool) handleDeviceTierUpdate(
 	}
 
 	if len(resolvedKeys) == 0 {
-		// An anchored block is known, although no request key maps to it.
-		if !p.anchors.hasAny(podIdentifier, engineKeys) {
+		// An anchored block is known, although no request key maps to it. If a read
+		// failed, a later block of the same store may have one.
+		if readErr != nil || !p.anchors.hasAny(podIdentifier, engineKeys) {
 			metrics.KVEventStoresSkipped.WithLabelValues(
 				cacheKindLabel(specKind), skipReason(readErr, reasonUnresolvedBlocks)).Inc()
 		}
