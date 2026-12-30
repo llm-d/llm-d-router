@@ -120,6 +120,12 @@ func servedFairnessID(req *fwksched.InferenceRequest) string {
 	return tenant
 }
 
+// servedClass returns the service class name the plugin published for the request.
+func servedClass(req *fwksched.InferenceRequest) string {
+	class, _ := fwksched.ReadRequestAttribute[string](req, fwkrh.QoSClassKey)
+	return class
+}
+
 func complete(p *Plugin, req *fwksched.InferenceRequest, prompt, completion int) {
 	resp := &fwkrh.Response{EndOfStream: true}
 	resp.Usage.PromptTokens = prompt
@@ -238,9 +244,35 @@ func TestRequestHeader_ExplicitFairnessIDIsKept(t *testing.T) {
 	assert.False(t, produced, "a request with a fairness ID gets no tenant")
 }
 
-func TestProducesPriorityAndTenant(t *testing.T) {
+func TestProducesPriorityTenantAndClass(t *testing.T) {
 	p, _ := newTestPlugin(t, nil)
-	assert.Equal(t, map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}, p.Produces())
+	assert.Equal(t, map[fwkplugin.DataKey]any{
+		fwkrh.PriorityKey: 0,
+		fwkrh.TenantKey:   "",
+		fwkrh.QoSClassKey: "",
+	}, p.Produces())
+}
+
+// TestRequestHeader_PublishesClassName verifies that the class name is published in both modes, so
+// a scheduling plugin reads the same class name whichever mode the plugin runs in.
+func TestRequestHeader_PublishesClassName(t *testing.T) {
+	for _, mode := range []string{ModeEnforceLimits, ModeReportOnly} {
+		t.Run(mode, func(t *testing.T) {
+			p, _ := newTestPlugin(t, func(params *Parameters) { params.Mode = mode })
+
+			within := newRequest("team-a", 10, 10)
+			require.NoError(t, p.RequestHeader(t.Context(), within))
+			assert.Equal(t, "critical", servedClass(within), "the committed class")
+
+			over := newRequest("team-a", 5000, 10)
+			require.NoError(t, p.RequestHeader(t.Context(), over))
+			assert.Equal(t, "standard", servedClass(over), "the class below the committed one")
+
+			unknown := newRequest("stranger", 10, 10)
+			require.NoError(t, p.RequestHeader(t.Context(), unknown))
+			assert.Equal(t, "standard", servedClass(unknown), "the default team's class")
+		})
+	}
 }
 
 func TestDeclaredPriorities(t *testing.T) {

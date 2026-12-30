@@ -396,6 +396,11 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	// request, completed or not.
 	p.holds.Store(request.RequestID, rec)
 
+	// The class name is published in both modes: it names the class the request is served at,
+	// which in report-only mode is the class enforcement would serve, so the name keeps one
+	// meaning across the mode switch.
+	request.PutAttribute(requesthandling.QoSClassKey, served.Name)
+
 	// Report-only mode only records the decision: the request keeps the priority its
 	// InferenceObjective set and the fairness ID it arrived with.
 	if !p.reportOnly {
@@ -404,12 +409,14 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	return nil
 }
 
-// Produces declares the priority and tenant the plugin sets. The Director applies them to the
-// request after the plugin runs.
+// Produces declares the priority, tenant and class name the plugin sets. The Director applies
+// the priority and the tenant to the request after the plugin runs; the class name is read from
+// the attribute store.
 func (p *Plugin) Produces() map[plugin.DataKey]any {
 	return map[plugin.DataKey]any{
 		requesthandling.PriorityKey: 0,
 		requesthandling.TenantKey:   "",
+		requesthandling.QoSClassKey: "",
 	}
 }
 

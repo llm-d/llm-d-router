@@ -19,10 +19,13 @@ package requesthandling
 import "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 
 // The keys below let a RequestHeaderProcessor change the request priority and
-// tenant that flow control uses. A processor declares the key in Produces() and
-// writes it with PutAttribute. After each processor the Director copies the
-// value onto the request, so later processors and flow control see it. Writing
-// the request fields directly has no effect: each processor works on a copy.
+// tenant that flow control uses, and publish the service class the request is
+// served at. A processor declares the key in Produces() and writes it with
+// PutAttribute. After each processor the Director copies the priority and the
+// tenant value onto the request, so later processors and flow control see it.
+// Writing the request fields directly has no effect: each processor works on a
+// copy. The class name has no request field: a scheduling plugin reads it from
+// the attribute store.
 // The keys carry no producer name, so any plugin may produce them. At most one
 // RequestHeaderProcessor may declare each key in Produces(): the EPP rejects a
 // configuration with two producers at startup, since the last one to run would
@@ -36,4 +39,7 @@ var (
 	// TenantKey holds the string tenant used as the FairnessID of a request
 	// that arrived without a fairness-ID header. The header takes precedence.
 	TenantKey = plugin.NewDataKey("request-tenant", "")
+	// QoSClassKey holds the string name of the service class the request is
+	// served at.
+	QoSClassKey = plugin.NewDataKey("request-qos-class", "")
 )
