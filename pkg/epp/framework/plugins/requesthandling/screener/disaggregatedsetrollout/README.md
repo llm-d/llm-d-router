@@ -413,10 +413,10 @@ request. Do not add it to a scheduling profile.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
+| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role that is not waived has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
 | `revisionGating` | object | Yes | | Revision screening configuration. |
 | `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
-| `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
+| `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic, unless [waived](#roles-scaled-to-zero). List order breaks a `max-role` tie. |
 | `revisionGating.shareRole` | string | No | | With `max-role`, the role in `requiredRoles` whose Ready Pod counts weight every revision. Omit to weight by the role with the most Ready Pods across covered revisions. |
 | `revisionGating.waiveScaledToZero` | boolean | No | `false` | With `sum` or `max-role`, lets a required role stop blocking revisions while no revision covers every required role, based on the DisaggregatedSet's desired replica counts; see [Roles Scaled to Zero](#roles-scaled-to-zero). Rejected with `disabled`. |
 | `revisionGating.revisionHeaderName` | string | No | `x-llm-d-disagg-revision` | Request and response header carrying the rollout revision. A supplied value is a strict constraint. |
@@ -760,15 +760,15 @@ values depend on the other configured scorers and their runtime scores.
 ## Fail-Closed Behavior
 
 With `sum` or `max-role`, a revision is ineligible until every required role
-has at least one Ready Pod. If no revision survives, request control returns
-HTTP 503.
+that is not [waived](#roles-scaled-to-zero) has at least one Ready Pod. If no
+revision survives, request control returns HTTP 503.
 
 When revision gating is enabled, EPP does not report ready until the data layer
 has processed every Pod notification from the initial Kubernetes list.
 Kubernetes therefore does not send traffic during cache initialization. After
-EPP is ready, a revision that loses a required role still returns HTTP 503 until
-the role is Ready again. [Roles Scaled to Zero](#roles-scaled-to-zero) lists the
-exceptions.
+EPP is ready, a revision that loses a required role that is not waived still
+returns HTTP 503 until the role is Ready again.
+[Roles Scaled to Zero](#roles-scaled-to-zero) lists when a role is waived.
 
 A strict header with no matching endpoint also returns HTTP 503. The plugin
 never silently substitutes another revision or crosses revisions.
@@ -778,10 +778,11 @@ never silently substitutes another revision or crosses revisions.
 A required role can sit at zero replicas while the others serve, for example
 a prefill role under External scaling whose DisaggregatedSetRoleScaler targets
 `0`. Once its Pods are gone, the role has no Ready Pod, so by default every
-revision fails closed. With `revisionGating.waiveScaledToZero: true` the Screener also watches
-DisaggregatedSet objects (`disaggregatedset.x-k8s.io/v1`) and reads
+revision fails closed. With `revisionGating.waiveScaledToZero: true` the
+Screener also watches DisaggregatedSet objects
+(`disaggregatedset.x-k8s.io/v1`) and reads
 `status.roleStatuses[].desiredReplicas`, which LWS reports from v1.0.0. On an
-older LWS no role is ever waived.
+older LWS that serves this API version, no role is ever waived.
 
 Roles are waived only while no revision has a Ready Pod for every required
 role, so a complete revision keeps serving and keeps the others gated. The
@@ -795,27 +796,33 @@ Screener then applies, in order:
    role find no endpoint.
 
 An unknown count keeps the role required: no DisaggregatedSet object seen, no
-status entry for the role, `desiredReplicas` unset, an unreadable
+status entry for the role, `desiredReplicas` unset or negative, an unreadable
 `status.roleStatuses`, or an in-scope Pod without the
 `disaggregatedset.x-k8s.io/name` label. A role that a DisaggregatedSet does not
 declare has no status entry, so list only declared roles in `requiredRoles`.
-When the in-scope Pods name several
-DisaggregatedSets, each must report `0` for rule 1, or any known count for
-rule 2.
+When the in-scope Pods name several DisaggregatedSets, each must report `0` for
+rule 1, or any known count for rule 2.
+
+Waiving is decided for all DisaggregatedSets in scope together. A complete
+revision in one set makes every role required in the others. With
+`trafficSplit`, a stable set with a role at zero can therefore lose its share
+when a canary completes, and unrouted requests get HTTP 503 unless `takeOver`
+is true. When the first Pod of a warming role is Ready, its revision takes all
+traffic until another revision is complete.
 
 While a role is waived, revision weights come from the other required roles
 only. If the waived role is `revisionGating.shareRole`, `max-role` weights
 revisions by the role with the most Ready Pods. Overflow moves a request only
-to a complete revision with room, so when none has a Ready Pod of
-`overflow.role` the request keeps the drawn revision. Each change to the waived
-roles is logged as `Changed the required roles waived from revision coverage`.
+to a complete revision with an in-scope endpoint of `overflow.role` that the
+guard admits; when there is none, the request keeps the drawn revision. Each
+change to the waived roles is logged as `Changed the required roles waived from
+revision coverage`. A waived role does not mean that a revision is covered.
 
 The watch covers the namespace in the `NAMESPACE` environment variable, which
 the Helm chart sets to the release namespace. It must be the pool namespace, or
 no role is waived. If it is unset, the watch is cluster-wide and needs a
-ClusterRole instead.
-The CRD must be installed and the EPP service account needs this access, which
-the Helm chart does not add:
+ClusterRole and a ClusterRoleBinding instead. The CRD must be installed and the
+EPP service account needs this access, which the Helm chart does not add:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1

@@ -34,9 +34,6 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
-// roleScope tracks every Pod carrying a role label, whatever its set.
-const roleScope = testRoleLabel
-
 // dsStatus is one DisaggregatedSet notification. A nil value in desired leaves
 // that role's desiredReplicas unset.
 type dsStatus struct {
@@ -112,11 +109,10 @@ func decodeCandidates(pods []*corev1.Pod) []fwksched.Endpoint {
 	return out
 }
 
-var threeRoles = []string{"encode", "prefill", "decode"}
-
 func TestScreenerWaiverServes(t *testing.T) {
+	// A testRoleLabel scope tracks every Pod with a role label, whatever its set.
+	threeRoles := []string{"encode", "prefill", "decode"}
 	decodeOnly := []*corev1.Pod{readyPod("v1-decode", "v1", "decode")}
-	bothDecode := []*corev1.Pod{readyPod("v1-decode", "v1", "decode"), readyPod("v2-decode", "v2", "decode")}
 	twoSets := []*corev1.Pod{readyPod("v1-decode", "v1", "decode"), inSet(readyPod("b-decode", "v1", "decode"), "set-b")}
 	oldAndNew := []*corev1.Pod{
 		readyPod("v1-prefill", "v1", "prefill"),
@@ -153,13 +149,25 @@ func TestScreenerWaiverServes(t *testing.T) {
 			name:      "waived_share_role_weights_by_dominant_role",
 			mode:      GatingModeMaxRole,
 			shareRole: "prefill",
-			statuses:  []dsStatus{desired(0, 2)},
-			pods:      bothDecode,
-			want:      map[string]float64{"v1": 0.5, "v2": 0.5},
+			roles:     threeRoles,
+			statuses:  []dsStatus{{desired: map[string]any{"encode": 1, "prefill": 0, "decode": 4}}},
+			// Dominant role decode gives 3:1; sum gives 4:2.
+			pods: []*corev1.Pod{
+				readyPod("v1-encode", "v1", "encode"),
+				readyPod("a", "v1", "decode"), readyPod("b", "v1", "decode"), readyPod("c", "v1", "decode"),
+				readyPod("v2-encode", "v2", "encode"), readyPod("d", "v2", "decode"),
+			},
+			want: map[string]float64{"v1": 0.75, "v2": 0.25},
+		},
+		{
+			name:     "desired_zero_with_ready_pod_in_incomplete_revision",
+			statuses: []dsStatus{desired(0, 1)},
+			pods:     []*corev1.Pod{readyPod("v1-prefill", "v1", "prefill"), readyPod("v2-decode", "v2", "decode")},
+			want:     map[string]float64{"v2": 1},
 		},
 		{
 			name:  "two_sets_both_at_zero",
-			scope: roleScope,
+			scope: testRoleLabel,
 			statuses: []dsStatus{
 				desired(0, 1),
 				{set: "set-b", desired: map[string]any{"prefill": 0, "decode": 1}},
@@ -168,14 +176,8 @@ func TestScreenerWaiverServes(t *testing.T) {
 			want: map[string]float64{"v1": 1},
 		},
 		{
-			name:     "zero_to_one_with_no_other_revision_stays_optional",
-			statuses: []dsStatus{desired(0, 1), desired(1, 1)},
-			pods:     []*corev1.Pod{notReadyPod("v1-prefill", "v1", "prefill"), readyPod("v1-decode", "v1", "decode")},
-			want:     map[string]float64{"v1": 1},
-		},
-		{
 			name:  "warming_set_next_to_zero_set",
-			scope: roleScope,
+			scope: testRoleLabel,
 			statuses: []dsStatus{
 				desired(0, 1),
 				{set: "set-b", desired: map[string]any{"prefill": 1, "decode": 1}},
@@ -188,12 +190,6 @@ func TestScreenerWaiverServes(t *testing.T) {
 			roles:    threeRoles,
 			statuses: []dsStatus{{desired: map[string]any{"encode": 1, "prefill": 0, "decode": 1}}},
 			pods:     decodeOnly,
-			want:     map[string]float64{"v1": 1},
-		},
-		{
-			name:     "zero_to_one_during_rollout_stays_on_old_revision",
-			statuses: []dsStatus{desired(0, 2), desired(1, 2)},
-			pods:     oldAndNew,
 			want:     map[string]float64{"v1": 1},
 		},
 		{
@@ -224,6 +220,78 @@ func TestScreenerWaiverServes(t *testing.T) {
 			got := screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, decodeCandidates(test.pods))
 			if len(got) != 1 || test.want[got[0].GetMetadata().Labels[testRevLabel]] == 0 {
 				t.Fatalf("want one endpoint of %v, got %v", test.want, got)
+			}
+		})
+	}
+}
+
+// Shares are asserted after each step of a prefill scale from 0 to 1.
+func TestScreenerWaiverZeroToOne(t *testing.T) {
+	tests := []struct {
+		name    string
+		pods    []*corev1.Pod
+		atZero  map[string]float64
+		warming map[string]float64
+		arrives *corev1.Pod
+		ready   map[string]float64
+	}{
+		{
+			name:    "no_other_revision_stays_optional",
+			pods:    []*corev1.Pod{notReadyPod("v1-prefill", "v1", "prefill"), readyPod("v1-decode", "v1", "decode")},
+			atZero:  map[string]float64{"v1": 1},
+			warming: map[string]float64{"v1": 1},
+			arrives: readyPod("v1-prefill", "v1", "prefill"),
+			ready:   map[string]float64{"v1": 1},
+		},
+		{
+			name: "first_ready_pod_takes_all_traffic",
+			pods: []*corev1.Pod{
+				readyPod("a", "v1", "decode"), readyPod("b", "v1", "decode"), readyPod("c", "v1", "decode"),
+				readyPod("d", "v2", "decode"),
+			},
+			atZero:  map[string]float64{"v1": 0.75, "v2": 0.25},
+			warming: map[string]float64{"v1": 0.75, "v2": 0.25},
+			arrives: readyPod("v2-prefill", "v2", "prefill"),
+			ready:   map[string]float64{"v2": 1},
+		},
+		{
+			name: "during_rollout_stays_on_old_revision",
+			pods: []*corev1.Pod{
+				readyPod("v1-prefill", "v1", "prefill"),
+				readyPod("v1-decode", "v1", "decode"),
+				readyPod("v2-decode", "v2", "decode"),
+				notReadyPod("v2-prefill", "v2", "prefill"),
+			},
+			atZero:  map[string]float64{"v1": 1},
+			warming: map[string]float64{"v1": 1},
+			arrives: readyPod("v2-prefill", "v2", "prefill"),
+			ready:   map[string]float64{"v1": 0.5, "v2": 0.5},
+		},
+		{
+			name:    "stale_zero_would_serve_an_incomplete_revision",
+			pods:    []*corev1.Pod{readyPod("v1-prefill", "v1", "prefill"), readyPod("v2-decode", "v2", "decode")},
+			atZero:  map[string]float64{"v2": 1},
+			warming: map[string]float64{},
+			arrives: readyPod("v2-prefill", "v2", "prefill"),
+			ready:   map[string]float64{"v2": 1},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			screener := newTestScreener(waiverConfig("", "", nil))
+			seedPods(t, screener, test.pods...)
+
+			applyStatuses(t, screener, desired(0, 1))
+			if got := screener.distributionSnapshot().shares; !maps.Equal(got, test.atZero) {
+				t.Fatalf("at 0: shares = %v, want %v", got, test.atZero)
+			}
+			applyStatuses(t, screener, desired(1, 1))
+			if got := screener.distributionSnapshot().shares; !maps.Equal(got, test.warming) {
+				t.Fatalf("warming: shares = %v, want %v", got, test.warming)
+			}
+			seedPods(t, screener, test.arrives)
+			if got := screener.distributionSnapshot().shares; !maps.Equal(got, test.ready) {
+				t.Fatalf("ready: shares = %v, want %v", got, test.ready)
 			}
 		})
 	}
@@ -263,15 +331,29 @@ func TestScreenerWaiverFailsClosed(t *testing.T) {
 		},
 		{
 			name:     "pod_without_set_label",
-			scope:    roleScope,
+			scope:    testRoleLabel,
 			statuses: []dsStatus{desired(0, 1)},
 			pods:     []*corev1.Pod{readyPod("v1-decode", "v1", "decode"), inSet(readyPod("v2-decode", "v2", "decode"), "")},
 		},
 		{
 			name:     "second_set_unknown",
-			scope:    roleScope,
+			scope:    testRoleLabel,
 			statuses: []dsStatus{desired(1, 1)},
 			pods:     twoSets,
+		},
+		{
+			name:     "other_set_has_only_not_ready_pods",
+			scope:    testRoleLabel,
+			statuses: []dsStatus{desired(0, 1)},
+			pods: []*corev1.Pod{
+				readyPod("v1-decode", "v1", "decode"),
+				inSet(notReadyPod("b-decode", "v2", "decode"), "set-b"),
+			},
+		},
+		{
+			name:     "negative_count_after_zero",
+			statuses: []dsStatus{desired(0, 1), desired(-1, 1)},
+			pods:     decodeOnly,
 		},
 		{
 			name:     "warming_roles_are_ready_in_different_revisions",
@@ -319,7 +401,7 @@ func TestScreenerWaiverRestoresRole(t *testing.T) {
 	unreadable := desired(0, 1).event()
 	unreadable.Object.Object["status"] = map[string]any{"roleStatuses": "not-a-list"}
 	handler := &disaggregatedSetNotificationHandler{screener: screener}
-	if err := handler.Extract(t.Context(), unreadable); err != nil {
+	if err := handler.Extract(ctx, unreadable); err != nil {
 		t.Fatalf("an unreadable status must not be retried: %v", err)
 	}
 	if err := handler.Extract(t.Context(), fwkdl.NotificationEvent{}); err != nil {
@@ -331,6 +413,7 @@ func TestScreenerWaiverRestoresRole(t *testing.T) {
 
 	want := []string{
 		`"level"=0 "msg"="Changed the required roles waived from revision coverage" "plugin"="test-screener" "waivedRoles"=["prefill"] "requiredRoles"=["prefill" "decode"]`,
+		`"msg"="Unreadable status.roleStatuses; keeping every role required" "error"=".status.roleStatuses accessor error: not-a-list is of the type string, expected []interface{}" "disaggregatedSet"={"name"="my-set" "namespace"="default"}`,
 		`"level"=0 "msg"="Changed the required roles waived from revision coverage" "plugin"="test-screener" "waivedRoles"=[] "requiredRoles"=["prefill" "decode"]`,
 	}
 	if !slices.Equal(logged, want) {
@@ -344,8 +427,11 @@ func TestScreenerWaiverRegistersSources(t *testing.T) {
 		waive bool
 		want  []schema.GroupVersionKind
 	}{
-		{name: "off", want: []schema.GroupVersionKind{podGVK}},
-		{name: "on", waive: true, want: []schema.GroupVersionKind{podGVK, disaggregatedSetGVK}},
+		{name: "off", want: []schema.GroupVersionKind{{Version: "v1", Kind: "Pod"}}},
+		{name: "on", waive: true, want: []schema.GroupVersionKind{
+			{Version: "v1", Kind: "Pod"},
+			{Group: "disaggregatedset.x-k8s.io", Version: "v1", Kind: "DisaggregatedSet"},
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

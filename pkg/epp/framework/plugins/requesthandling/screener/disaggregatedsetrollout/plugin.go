@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -381,20 +382,24 @@ func (h *disaggregatedSetNotificationHandler) Extract(ctx context.Context, event
 		for _, item := range statuses {
 			status, _ := item.(map[string]any)
 			role, _, _ := unstructured.NestedString(status, "name")
-			if replicas, found, _ := unstructured.NestedInt64(status, "desiredReplicas"); found {
+			if replicas, found, _ := unstructured.NestedInt64(status, "desiredReplicas"); found && replicas >= 0 {
 				desired[role] = replicas
 			}
 		}
 	}
 
 	h.screener.mu.Lock()
+	defer h.screener.mu.Unlock()
+	// Status changes often for reasons other than the counts.
+	if maps.Equal(h.screener.desiredReplicas[key], desired) {
+		return nil
+	}
 	if len(desired) == 0 {
 		delete(h.screener.desiredReplicas, key)
 	} else {
 		h.screener.desiredReplicas[key] = desired
 	}
 	h.screener.rebuildDistributionLocked()
-	h.screener.mu.Unlock()
 	return nil
 }
 

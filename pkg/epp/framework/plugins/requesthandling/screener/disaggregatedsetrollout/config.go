@@ -62,7 +62,7 @@ type Scope struct {
 // when Active:
 //
 //  1. Coverage check: drop candidates whose revision has zero Ready pods
-//     for any role listed in RequiredRoles.
+//     for any role in RequiredRoles that is not waived (WaiveScaledToZero).
 //  2. Load shaping: when no revision header is present, weighted-random-pick
 //     one surviving revision and keep only its pods. Affinity can key that
 //     draw so related requests pick the same revision.
