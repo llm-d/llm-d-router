@@ -19,7 +19,6 @@ limitations under the License.
 package file
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -288,15 +287,11 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 	if len(data) > maxEndpointsFileSize {
 		return false, fmt.Errorf("endpoints file %s exceeds 1 MiB limit", f.path)
 	}
-	// A writer that truncates the file and then takes time to produce the content leaves it
-	// empty for a while. An explicit "endpoints: []" removes all endpoints.
-	if len(f.endpoints) > 0 && len(bytes.TrimSpace(data)) == 0 {
-		return false, fmt.Errorf("endpoints file %s is empty, keeping the loaded endpoints", f.path)
-	}
 	hash := sha256.Sum256(data)
 	if hash == f.lastHash {
 		return false, nil
 	}
+	previousHash := f.lastHash
 	f.lastHash = hash
 
 	jsonData, err := yaml.YAMLToJSON(data)
@@ -307,6 +302,13 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 	var ef EndpointsFile
 	if err := json.Unmarshal(jsonData, &ef); err != nil {
 		return true, fmt.Errorf("unmarshalling %s: %w", f.path, err)
+	}
+	// A writer that truncates the file and then takes time to produce the content leaves it
+	// empty, or with only a comment or "---", for a while. An explicit "endpoints: []" removes
+	// all endpoints.
+	if ef.Endpoints == nil && len(f.endpoints) > 0 {
+		f.lastHash = previousHash
+		return false, fmt.Errorf("endpoints file %s has no endpoints list, keeping the loaded endpoints", f.path)
 	}
 
 	type rankKey struct {

@@ -31,8 +31,9 @@ datastore on each change.
   the file being moved aside or deleted and recreated. Reload semantics match the
   initial load: invalid entries are logged and skipped, valid entries are
   applied. Endpoints present in the previous load but absent from the new
-  one are deleted via `notifier.Delete`. An empty file is logged as an error
-  and keeps the current endpoints; use `endpoints: []` to remove all of them.
+  one are deleted via `notifier.Delete`. A file without an `endpoints`
+  list, such as an empty one, is logged as an error and keeps the current
+  endpoints; use `endpoints: []` to remove all of them.
 - **Readiness.** The plugin closes its `Ready()` channel after the first
   successful load so callers can gate request-serving components on the
   datastore being populated.

@@ -699,7 +699,7 @@ func TestStart_WatchFileReloadsAfterDeleteAndCreate(t *testing.T) {
 	assert.NoError(t, <-done)
 }
 
-func TestStart_EmptyFileKeepsEndpoints(t *testing.T) {
+func TestStart_FileWithoutListKeepsEndpoints(t *testing.T) {
 	path := writeTemp(t, validYAML)
 	fd := newFD(path, true)
 	ticks := make(chan time.Time)
@@ -712,11 +712,13 @@ func TestStart_EmptyFileKeepsEndpoints(t *testing.T) {
 	go func() { done <- fd.Start(ctx, notifier) }()
 	<-fd.Ready()
 
-	require.NoError(t, os.WriteFile(path, nil, 0o600))
-	// The second tick is received only after the reload of the first one has finished.
-	ticks <- time.Now()
-	ticks <- time.Now()
-	assert.Empty(t, notifier.deletedNames(), "an empty file must not remove the endpoints")
+	for _, content := range []string{"", "# generated\n", "---\n", "endpoints:\n"} {
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		// The second tick is received only after the reload of the first one has finished.
+		ticks <- time.Now()
+		ticks <- time.Now()
+		assert.Emptyf(t, notifier.deletedNames(), "a file with %q must not remove the endpoints", content)
+	}
 
 	require.NoError(t, os.WriteFile(path, []byte("endpoints: []\n"), 0o600))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
