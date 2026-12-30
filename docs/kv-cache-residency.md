@@ -1,26 +1,30 @@
 # Precise routing for shared KV caches
 
-**Design proposal** | 15 December 2026 | llm-d-router EPP
+**Design proposal** | llm-d-router EPP
 
 ## Summary
 
-In the proposed design, the Endpoint Picker (EPP) records each cached copy
-once at the location that holds it. When a request arrives, the precise prefix matcher
-credits each candidate with the contiguous prefix its engine can reuse.
-A pod that did not write the KV can use it if the pod has access to that
-location and can load the cached format.
+The Endpoint Picker (EPP) records each cached copy once at the location
+that holds it. The precise prefix matcher credits each candidate with the
+contiguous prefix its engine can reuse. A pod can reuse KV written by
+another pod if it can read the location and load the cached format.
 
-This gives [kvpoold](https://github.com/llm-d/llm-d/issues/3047) and
-[LMCache MP](https://github.com/llm-d/llm-d-router/issues/4775) one routing
-implementation. Each integration owns its keys and residency feed. The router
-owns reader resolution, prefix matching and the result that scheduling plugins
-consume. A deployment can use either backend.
+[kvpoold](https://github.com/llm-d/llm-d/issues/3047) and
+[LMCache MP](https://github.com/llm-d/llm-d-router/issues/4775) can share the
+[precise matcher in #5624](https://github.com/llm-d/llm-d-router/pull/5624).
+Each backend supplies chunk residency. Reader bindings identify the
+engines that can load those chunks. The matcher combines this information
+with each reader's GPU prefix, chunk size and minimum load. Scheduling
+plugins consume one result per candidate.
 
-The design adopts the location and reader model from
+[The alpha integration in #5638](https://github.com/llm-d/llm-d-router/pull/5638)
+uses a node-local event stream and one shared backend per scoring profile.
+A directory adapter could supply the same information through the
+[`TierSource` proposal in #5108](https://github.com/llm-d/llm-d-router/pull/5108).
+Both approaches use the location and reader model from
 [the placement framework in #5206](https://github.com/llm-d/llm-d-router/pull/5206).
-It extends the `TierSource` contract proposed in [#5108](https://github.com/llm-d/llm-d-router/pull/5108)
-to supply readable token ranges per location. The routing work can ship
-independently of placement policies and the executor.
+Routing uses observed residency and can operate independently of a placement
+policy or executor.
 
 ## A routing example
 
@@ -38,8 +42,8 @@ Assume one full-attention group, 16-token GPU blocks and 256-token CPU chunks.
 With both chunks present, B can take work when A is busy. After the first
 chunk is evicted, A can still start its CPU lookup at token 256. B must start
 at zero and misses. Measuring each tier from token zero gives a CPU prefix
-of zero in both cases where the first chunk is missing. That loses 256 tokens
-of reuse for A when the second chunk is available.
+of zero when only the second chunk is available. That loses 256 tokens of
+reuse for A.
 
 ### When the GPU prefix ends inside a CPU chunk
 
@@ -57,26 +61,23 @@ checking the next chunk would miss a valid 496-token load.
 
 ## Design
 
-The [precise producer](https://github.com/llm-d/llm-d-router/blob/f7dde69d4925c1f4386122c912ac5c6088358822/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go#L620-L649)
-filters the index by candidate endpoint ID. A daemon ID fails that filter.
-The directory path in #5108 stores placements in the same index but looks up
-each tier separately. Both paths need to tell the matcher which parts of the
-prompt each candidate can load, before the matcher stops at a missing block.
+A pool can hold a useful chunk even though its publisher is absent from
+the candidate list. The matcher includes the pool in the index lookup and
+credits only eligible serving endpoints. Both an event stream and a directory
+must preserve a suffix when an earlier chunk is missing.
 
 ```text
-Engine and pool events                  LMCache directory
-          |                                     |
-    Canonical request keys               Native chunk keys
-          |                                     |
-          +--------- KV block index ------------+
-                              |
-                  Placements for this prompt
-                              |
-Location readers ------> Precise matcher <------ Candidate endpoints
-                              |
-                     PrefixCacheMatchInfo
-                              |
-                 Affinity and load decisions
+Private engine events     Pool events           Directory (proposed)
+         |                     |                        |
+   Engine entries        Pool entries            Sparse placements
+         |                     |                        |
+         +---------------------+------------------------+
+                               |
+Reader bindings ------> Precise matcher <------ Candidate endpoints
+                               |
+                      PrefixCacheMatchInfo
+                               |
+                  Affinity and load decisions
 ```
 
 ### Locations and readers
@@ -107,13 +108,15 @@ omit shared credit for that reader and keep its private matches.
 
 Each reader binding specifies the chunk size and the minimum number of
 additional tokens its connector can load. For a single full-attention group
-with complete chunks, [vLLM OffloadingConnector](https://github.com/vllm-project/vllm/blob/ac2c98d3fed66b43ecef61fc31af376784c7b15b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py#L683-L750)
+with complete chunks, [vLLM OffloadingConnector](https://github.com/vllm-project/vllm/blob/cf0b43a3c2d5a4602d8c89bc8e4fd12e21526a1c/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py#L598-L606)
 requires one chunk's worth of additional tokens. [LMCache MP v0.5.9](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/integration/vllm/lmcache_mp_connector.py#L1455-L1592)
 accepts a positive extension within the engine's servable limit. The
 [matcher](https://github.com/llm-d/llm-d-router/pull/5624) expresses these
 lengths as `BlocksPerChunk` and `MinLoadBlocks`, rounding the minimum up to a
-whole router block. In the example, the minimum is 16 blocks for vLLM and
-one block for LMCache MP.
+whole router block. With 16-token blocks, a 256-token chunk requires
+16 additional blocks for vLLM offloading. For the tested LMCache MP L1
+configuration, `minLoadTokens: 1` rounds up to one block. Disabling
+`lmcache.mp.eager_prefetch` lets lookup start from the GPU prefix.
 
 The [vLLM event fields](https://github.com/vllm-project/vllm/blob/858bd62adbedf1ce935fd0f4907163f210b67773/vllm/distributed/kv_events.py#L84-L95)
 `locality` and `ownership` describe locality relative to the publisher and the
@@ -137,10 +140,10 @@ type Placement struct {
 }
 ```
 
-The location supplies the tier and reader set. The source supplies a unit only
-when all required ranks and groups are readable. A 256-token chunk represented
-by sixteen router keys remains one retrieval unit. A match on fifteen keys
-earns no credit for that chunk. Preserve smaller GPU hits independently.
+The location supplies the tier and reader set. The source reports a chunk
+only when all required ranks and groups are readable. A 256-token chunk
+spans sixteen 16-token router keys. Matching fifteen keys earns no credit
+for that chunk. Preserve smaller GPU hits independently.
 [Issue #2889](https://github.com/llm-d/llm-d-router/issues/2889) and
 [PR #2899](https://github.com/llm-d/llm-d-router/pull/2899) cover this boundary.
 
@@ -165,68 +168,91 @@ canonical request keys even when both use the same `kvblock.Index`.
    candidate identities before eliminating a candidate or ending a chain.
    Apply the same rules to `KeyWalker` and materialized `Lookup`. A directory
    hit can supply the first usable unit even when the engine index is empty.
-3. For each endpoint, let `G` be the confirmed GPU prefix length and `C` the
-   reader's chunk size in the same units. Start the CPU lookup at
-   `floor(G / C) * C`. Require the entire first chunk, including any overlap
-   with the GPU prefix. Follow consecutive complete chunks up to the first
-   gap or the servable limit. Let `E` be the exclusive end of that run.
-   Extend the prefix to `E` only if `E - G` meets the reader's minimum.
-   Otherwise keep `G`. Speculative hints cannot advance `G`. For additional
-   tiers, follow the connector's supported read order.
-4. Count overlapping tokens once. Score the selected units with the configured
-   weights and `tailOnly` rules. Preserve independent from-zero tier prefixes.
-   Recheck the location generation before publishing. Discard affected shared
-   matches if the location changed during the request.
-5. Aggregate across prompts only after matching each prompt. Publish once per
-   candidate through the configured precise producer instance.
+3. Let `G` be the confirmed GPU prefix and `C` the chunk size in router
+   blocks. Start at `floor(G / C) * C`. Require the entire overlapping
+   chunk, including the blocks on GPU. Follow consecutive complete chunks
+   in the full prompt until the first gap. Let `E` be the exclusive end
+   of that run. A speculative hint cannot advance `G`.
+4. Test `E - G` against `MinLoadBlocks` **before** limiting credit to
+   servable blocks. If the load qualifies, compare `min(E, servable)`
+   with the confirmed private prefix. Choose the pool only for a strictly
+   longer prefix. Keep the private path on a tie or an insufficient load.
+   A pool load cannot resume a later private GPU or CPU run.
+5. Count overlapping blocks once. Apply tier weights and `tailOnly` to
+   the selected path. A longer confirmed prefix can have a lower weighted
+   score when a pool load replaces later GPU hits in the private estimate.
+6. Aggregate across prompts after matching each prompt. If a reset or detach
+   invalidates the reader bindings during matching, recompute private matches
+   for the entire format group. Publish one result per candidate.
+
+For example, A has 256 tokens on GPU and the pool holds `[256, 512)`.
+With a 512-token prompt, the matcher can verify all 16 blocks of the second
+chunk. The load meets a 16-block minimum. Reserving the final token for
+computation leaves 31 complete blocks of credit across both tiers. Applying
+the limit first would leave only 15 additional blocks and reject the load.
+With a 513-token prompt, the same load earns 32 blocks of total credit.
 
 This follows [#2670](https://github.com/llm-d/llm-d-router/issues/2670).
 `kvblock` stores entries, `kvcache` owns matching, and
-`precise-prefix-cache-producer` prepares inputs and publishes results. Keep
-the existing path when shared sources are disabled. No coordinator or daemon
-RPC is required during scheduling.
+`precise-prefix-cache-producer` prepares inputs and publishes results. With sharing
+disabled, the producer matches only private entries. Scheduling requires no
+coordinator or daemon RPC.
 
 ### What consumers see
 
 | Output | Meaning |
 | --- | --- |
-| `MatchBlocks()` | Weighted affinity for the reusable prefix, with existing rounding |
+| `MatchBlocks()` | Weighted affinity rounded down to whole blocks |
 | `CachedBlockCount()` | Contiguous matched blocks including eligible speculative hints |
 | `ConfirmedCachedBlockCount()` | Consecutive reusable blocks supported by residency observations |
-| `CachedBlocksByTier()` | Independent prefix from token zero for each tier |
+| `CachedBlocksByTier()` | Private prefixes measured from zero and, for a selected pool load, its credited end under `node_cpu` |
 
-With 256 tokens on A's GPU and only the second chunk in the pool, A has 32
-confirmed blocks of 16 tokens each. With weights of 1.0 for GPU and 0.8 for
-shared CPU, the weighted sum is 28.8
-and the [published match](https://github.com/llm-d/llm-d-router/blob/f7dde69d4925c1f4386122c912ac5c6088358822/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go#L675-L701)
-is 28. The GPU prefix is 16 blocks and the CPU-only prefix is zero. The engine
-can load 256 tokens from CPU.
+For A's 513-token prompt with only the second chunk in the pool, the
+[producer](https://github.com/llm-d/llm-d-router/blob/8640529986275b93126b6e5eefab86b656f4a9f3/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go#L801-L817)
+reports `gpu: 16` and `node_cpu: 32`. The latter includes the GPU prefix.
+The default weights give `16 * 1.0 + 16 * 0.8 = 28.8`, so `MatchBlocks()`
+returns 28 and `ConfirmedCachedBlockCount()` returns 32.
 
-Use `node_cpu` for shared CPU in the first rollout, with a configurable
-weight of 0.8. The [P2P source producer](https://github.com/llm-d/llm-d-router/blob/f7dde69d4925c1f4386122c912ac5c6088358822/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/producer.go#L715-L738)
-interprets `cpu` as a prefix available from an endpoint's P2P port. Reading a
-pool grants no permission or capability to serve a peer. A future explicit
-transfer capability could replace this naming convention.
+[Selective KV](https://github.com/llm-d/llm-d-router/blob/8640529986275b93126b6e5eefab86b656f4a9f3/pkg/epp/framework/plugins/requesthandling/selectivekv/plugin.go#L411-L433)
+subtracts the GPU prefix from the largest external tier end, floors the
+difference at zero and multiplies by block size. For A it counts
+`(32 - 16) * 16 = 256` external tokens. This calculation assumes a single
+prompt. The connector must also honor the resulting load decision.
 
-Keep the existing affinity and load policies for the first comparison. Verify
-the effect of literal counts on in-flight load and prefill/decode selection.
-[Selective KV](https://github.com/llm-d/llm-d-router/blob/f7dde69d4925c1f4386122c912ac5c6088358822/pkg/epp/framework/plugins/requesthandling/selectivekv/plugin.go#L411-L433)
-derives external reuse from independent tier prefixes. Before enabling that
-policy with shared caches, expose the selected external token counts per tier
-so it can recognize a CPU suffix. The same counts can support a transfer cost
-experiment alongside [#4298](https://github.com/llm-d/llm-d-router/pull/4298).
-Charge restore time once.
+The [P2P source producer](https://github.com/llm-d/llm-d-router/blob/f7dde69d4925c1f4386122c912ac5c6088358822/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/producer.go#L715-L738)
+uses `cpu` for a prefix available from an endpoint's P2P port. Keeping
+`node_cpu` separate prevents a reader from advertising pooled KV to peers.
 
 ## Integrating the sources
 
-### kvpoold
+### Node-local pool events
 
-Extend [`kv-events-source`](https://github.com/llm-d/llm-d-router/blob/f7dde69d4925c1f4386122c912ac5c6088358822/pkg/epp/framework/plugins/datalayer/source/kvevents/README.md)
-with an optional subscription per configured pool on a node. When the daemon
-exposes node ports, use `NodeAddress` and the configured ports. Deduplicate
-across endpoints and ranks. On removal of the last eligible endpoint, retire
-the subscription and invalidate its local observations. A new subscriber
-must recover inventory before assuming the pool is empty or warm.
+The [`shared-cpu-events-source` plugin](https://github.com/llm-d/llm-d-router/blob/8640529986275b93126b6e5eefab86b656f4a9f3/pkg/epp/framework/plugins/datalayer/source/kvevents/README.md#shared-cpu-event-publishers)
+subscribes once per node at `NodeAddress:socketPort`. The precise producer
+references it with `sharedCPUEventsSourceRef`. The engine `kv-events-source`
+continues to supply private entries. Each subscription gets a distinct
+index owner. Removing the last reader retires that owner, so queued events
+cannot grant credit to a later subscription.
+
+The alpha source has the following requirements.
+
+- `podDiscoveryConfig.podLabelSelector` selects engine pods. The deployment
+  must verify successful attachment. A label alone cannot detect a failed
+  attach. All selected ranks on a node share the same pool.
+- Each source configures one model, one full-attention group and a compatible
+  layout. Only unsalted text with matching block geometry uses shared hits.
+  `chunkSizeTokens` must be a multiple of the router block size.
+  `minLoadTokens` defaults to a chunk. `speculativeIndexing` requires a
+  minimum of at most one router block.
+- The producer requires an in-memory index and a positive `node_cpu` weight.
+  A custom backend list replaces the defaults. Redis remains available for
+  private indexing.
+- One publisher must supply a contiguous sequence per socket. The subscriber
+  checks sequence numbers before filtering by model. A gap, repeat, backwards
+  sequence, undecodable batch or detected disconnect clears the affected pool.
+  A lost final eviction can remain invisible until another batch or disconnect.
+
+### kvpoold
 
 [Prototype #764](https://github.com/llm-d/llm-d-kv-cache/blob/e2ce54c676304af74d0f9bf49b6b134ca58a3622/kvpoold/docs/architecture.md#L49-L62)
 publishes readable stores and evictions on one topic. Use one compatibility
@@ -234,23 +260,27 @@ namespace per stream until the publisher identifies the namespace on both
 events and defines reset scope. Require self-describing events and a known
 retrieval unit. Skip unresolved metadata.
 
-The daemon's restart snapshot restores its own records. Its buffered replay
-cannot rebuild every warm pool for a new EPP. For full recovery, the daemon
-needs to expose a readable inventory with a publisher generation and sequence
-cut compatible with the router's snapshot protocol. A live-only trial can
-measure coverage while relearning from observed stores.
+The daemon's restart snapshot restores its own records. A new EPP needs a
+readable inventory with a publisher generation and sequence number to recover
+stores outside the replay buffer. The alpha source accepts live events only
+and relearns inventory from fresh stores. [Phase 2 of kvpoold](https://github.com/llm-d/llm-d-kv-cache/blob/ad07723bc2b79506aada72e14f9920cdc5f0fa1c/kvpoold/README.md#limits)
+supports engine access to the pool but does not publish its KV events.
 
 ### LMCache MP
 
-Keep the coordinator mirror, native hashing and rank checks from
-[#5108](https://github.com/llm-d/llm-d-router/pull/5108). Replace the
-[post-match maximum](https://github.com/llm-d/llm-d-router/blob/9f49c1a4b7df9a732773233e9c759df9532c678a/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/tier_source.go#L115-L145)
-with placement input to the common matcher. Use server identity for L1 and
-backend plus namespace for shared L2. A deployment with L1 only can also
-evaluate [LMCache CPU events](https://github.com/LMCache/LMCache/blob/v0.5.9/docs/design/v1/multiprocess/modules/kv_events.md).
-The v0.5.9 event format limits the supported routing profile to uniform,
-unsalted, full-attention deployments. [LMCache #5932](https://github.com/LMCache/LMCache/issues/5932)
-tracks native identities and recovery.
+LMCache MP L1 needs an event adapter to preserve parent hashes, report
+upstream loss and distinguish eviction from a relay withdrawing its
+observations. Multiple engines can relay the same events. Use the server
+identity, incarnation and event sequence to reject late duplicates. See
+[the event discussion](https://github.com/llm-d/llm-d-router/pull/5358#issuecomment-8050136207)
+and [LMCache #5932](https://github.com/LMCache/LMCache/issues/5932).
+
+For a directory adapter, use the [native chunk hasher and coordinator client
+in #5946](https://github.com/llm-d/llm-d-router/pull/5946) to supply sparse
+placements to the matcher. Use the server's identity and incarnation for L1.
+Shared L2 needs a backend identity, cache namespace and generation independent
+of individual server restarts. Credit a range only when every required rank
+and object group can read it through that reader's configured tier order.
 
 Choose one authoritative feed per location. If vLLM relays the same L1
 events as a directory source, exclude those relayed CPU records from shared
@@ -260,6 +290,8 @@ contain an evicted chunk, so taking the larger of two estimates cannot
 reconcile conflicting observations.
 
 ### Loss and recovery
+
+Sources with inventory support should handle each failure independently.
 
 | Event | Required behavior |
 | --- | --- |
@@ -297,27 +329,42 @@ EPP latency and allocations, recovery time, throughput and TTFT percentiles.
 Use bounded labels for source kind, tier and outcome. Avoid request IDs,
 block hashes and location IDs in metric labels.
 
-### Evidence and limits
+### CoreWeave results and limits
 
-Local Go probes on [router f7dde69d](https://github.com/llm-d/llm-d-router/commit/f7dde69d4925c1f4386122c912ac5c6088358822)
-indexed both synthetic event shapes under a pool ID. With only real endpoints
-in the candidate filter, A, B and C received 16, 0 and 16 confirmed blocks in
-both nonempty cases. The desired counts are 32, 32 and 16 with both chunks,
-and 32, 0 and 16 with only the suffix. Clearing the pool preserved both GPU
-prefixes.
+The H100 trials used Qwen3-0.6B, 16-token GPU blocks and 256-token CPU
+chunks. The routing trials called EPP through `ext_proc` and forwarded
+the selected request directly to vLLM.
 
-Separate probes on [#5108 at 9f49c1a4](https://github.com/llm-d/llm-d-router/blob/9f49c1a4b7df9a732773233e9c759df9532c678a/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/index/shared_store.go#L274-L302)
-found the second chunk when querying from token 256 and missed it from zero.
-Supplying a full 512-token CPU prefix to the merge raised the confirmed count
-from 16 to 32 and left the weighted count at 16.
+| Routing trial | Router revision | Result |
+| --- | --- | --- |
+| [kvpoold prototype #764](https://github.com/llm-d/llm-d-kv-cache/pull/764) at `e2ce54c67`, three H100s | `2a49f493f` | All eight forwarded predictions matched vLLM, including a fresh store and an evicted prefix after reconnect. |
+| LMCache MP 0.5.9 L1, test adapter, two H100s | `efde22589` | All 12 forwarded predictions matched vLLM. Two additional requests tested the Selective KV threshold after eviction of the first chunk. |
 
-In a two-H100 test with [kvpoold](https://github.com/llm-d/llm-d-kv-cache/pull/764)
-and Qwen3-0.6B, the reader had 272 GPU tokens and the pool held the first
-512 tokens of a 513-token prompt. vLLM reported 272 cached tokens and zero
-offload bytes loaded. A [local producer replay](https://github.com/llm-d/llm-d-router/pull/5638)
-of the captured pool events with the same GPU prefix predicted 272 tokens.
-The test used direct engine requests. Live EPP routing and LMCache MP loads
-remain unverified.
+The kvpoold trial also exposed a missed hit. During a gap in reader
+membership, a writer stored a 512-token prefix. EPP missed that store
+and gave no pool credit after reattachment. A direct request confirmed
+the reader could load all 512 tokens.
+
+With a 513-token prompt and only the second L1 chunk present, the policy
+allowed 240 external tokens after 272 GPU tokens. With 288 GPU tokens it
+predicted 224 external tokens, below the 240-token threshold, and set
+`max_load_tokens: 0`. LMCache still loaded all 224 tokens.
+
+A separate one-H100 test sent requests directly to two vLLM processes
+sharing a pool. Each case used a fresh 513-token prompt with 256 tokens
+on the reader's GPU. The table shows additional tokens loaded with each
+`kv_transfer_params` setting.
+
+| Backend | No limit | `max_load_tokens: 0` | `"lmcache.skip_load": true` |
+| --- | ---: | ---: | ---: |
+| kvpoold [#784](https://github.com/llm-d/llm-d-kv-cache/pull/784) at `ad07723bc`, vLLM `cf0b43a3c` | 256 | 0 | 256 |
+| LMCache MP 0.5.9 L1, vLLM 0.35.0, eager prefetch off | 256 | 256 | 0 |
+
+The [LMCache default load policy](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/v1/multiprocess/kv_load_policy.py#L86-L102)
+uses its own boolean flag. The router's threshold policy sets the vLLM
+limit. Verify enforcement separately from the predicted reusable prefix.
+These trials exclude Envoy, a production LMCache event adapter, shared L2
+and recovery of a warm pool from a subscriber snapshot.
 
 ## Alternatives and scope
 
@@ -329,8 +376,7 @@ remain unverified.
 | [Query a directory per request](https://github.com/llm-d/llm-d-router/issues/4817) | Avoids a mirror, adds an RPC to scheduling and still requires composition with GPU hits. |
 | Separate producer and TTFT scorer per backend | Allows independent experiments. Other consumers can see different amounts of reusable work. |
 
-The router does not choose a CPU cache implementation or define a universal
-hash format. Placement, prefetch, pinning and migration belong to
+Placement, prefetch, pinning and migration belong to
 [#5206](https://github.com/llm-d/llm-d-router/pull/5206) and
 [llm-d #3286](https://github.com/llm-d/llm-d/issues/3286). They can reuse the
 location IDs and reader sets without making routing depend on an executor.
@@ -343,5 +389,5 @@ location IDs and reader sets without making routing depend on an executor.
    after a GPU hit? Which feed is authoritative for each tier?
 3. Which engine signal confirms an active pool attachment and its compatibility
    namespace? Should deployments with only static membership run in shadow mode?
-4. Should shared CPU reads use a distinct `node_cpu` tier, or should the
-   initial implementation expose P2P eligibility as a separate capability?
+4. How should a shared L2 backend signal replacement under the same name
+   when its clients stay connected?
