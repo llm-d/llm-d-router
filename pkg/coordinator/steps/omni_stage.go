@@ -80,6 +80,9 @@ func NewOmniStageStep(gwClient *gateway.Client, params map[string]any) (pipeline
 	if gwClient == nil {
 		return nil, errors.New("omni-stage: gateway client is required")
 	}
+	if err := rejectUnknownParams(OmniStageStepName, params, "stage_id", "profile", "terminal"); err != nil {
+		return nil, err
+	}
 	stageID, ok, err := paramInt(params, "stage_id")
 	if err != nil {
 		return nil, fmt.Errorf("omni-stage: %w", err)

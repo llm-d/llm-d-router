@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/httplog"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
@@ -568,8 +569,14 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		v.Info("force-stream request body", "method", "POST", "path", reqCtx.OriginalPath, "bodyLen", sizes.bodyLen, "headers", httplog.RedactedHeaders(headers))
 	}
 
+	postCtx := ctx
+	var sseObs *usage.SSEResponseObserver
+	if gwClient.IsInProcess() {
+		sseObs = usage.NewSSEResponseObserver()
+		postCtx = usage.WithSSEResponseObserver(postCtx, sseObs)
+	}
 	call := coordmetrics.StartUpstreamCall(leg.upstream)
-	resp, err := reqcommon.SendWithHeaderTimeout(ctx, leg.headerTimeout, errDecodeHeaderTimeout, func(ctx context.Context) (*http.Response, error) {
+	resp, err := reqcommon.SendWithHeaderTimeout(postCtx, leg.headerTimeout, errDecodeHeaderTimeout, func(ctx context.Context) (*http.Response, error) {
 		return gwClient.PostStreaming(ctx, reqCtx.OriginalPath, bodySegments, headers)
 	})
 	call.Done(ctx)
@@ -622,7 +629,15 @@ func executeForceStream(ctx context.Context, logger logr.Logger, gwClient *gatew
 		reply = newIncrementalReply(reqCtx.ResponseWriter, upstreamHeader, reassembler)
 		onFrame = reply.flush
 	}
-	err = scanForcedResponse(resp.Body, reassembler, sizes, onFrame)
+	err = scanForcedResponse(resp.Body, reassembler, sizes, onFrame, sseObs)
+	// A scan that stops before the end of the stream leaves frames unrecorded
+	// in sseObs. A truncated stream was read to its end.
+	if err != nil && !errors.Is(err, errForceStreamTruncated) {
+		sseObs.MarkAborted()
+	}
+	// Closing before the reply is encoded and written ends the upstream call,
+	// and with it the in-process EPP request, when the scan ends.
+	_ = resp.Body.Close()
 	if reply != nil && reply.committed {
 		return finishCommitted(ctx, logger, leg.step, reqCtx, parity, reply, err)
 	}
@@ -878,8 +893,9 @@ func initialScanBuf(frameCap int) int {
 // each frame that passes the error, lossy and ceiling checks, so a reply never
 // writes a piece from a frame that then falls back: the ceiling is checked first
 // and counts relayed content, so a flush could not lower it anyway. onFrame's
-// error ends the scan.
-func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStreamSizes, onFrame func() error) error {
+// error ends the scan. obs, when set, records each data event, an error
+// frame's status, and the usage of each frame before any rewrite.
+func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStreamSizes, onFrame func() error, obs *usage.SSEResponseObserver) error {
 	scanner := bufio.NewScanner(r)
 	// The frame cap follows the relayed-content ceiling, not the smaller one-frame
 	// reservation: an incremental reply must accept every upstream line buffered
@@ -909,6 +925,9 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 			sawDone = true
 			break
 		}
+		if obs != nil {
+			obs.RecordDataEvent()
+		}
 		var frame map[string]any
 		if err := json.Unmarshal(payload, &frame); err != nil {
 			return fmt.Errorf("force-stream: parse frame: %w", err)
@@ -917,7 +936,13 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 		// so it is caught here, before the marker could pass the partial reply off
 		// as complete.
 		if status := reqcommon.SSEPayloadErrorStatus(payload); status != 0 {
+			if obs != nil {
+				obs.RecordStreamError(status)
+			}
 			return &forceStreamUpstreamError{status: status, payload: bytes.Clone(payload)}
+		}
+		if obs != nil {
+			observeForcedFrameUsage(obs, frame)
 		}
 		reassembler.add(frame)
 		if reassembler.lossyFrame {
@@ -967,6 +992,18 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 		return errForceStreamTruncated
 	}
 	return nil
+}
+
+// observeForcedFrameUsage records the usage block already decoded in frame
+// (top-level usage, response.usage, or message.usage) on obs prior to any
+// cached-token rewrite.
+func observeForcedFrameUsage(obs *usage.SSEResponseObserver, frame map[string]any) {
+	block, wrapper, ok := usage.UsageBlockWithWrapper(frame)
+	if !ok {
+		return
+	}
+	eventType, _ := frame[reqcommon.FieldType].(string)
+	obs.RecordUsageBlock(block, wrapper, eventType)
 }
 
 // writeForcedResponse encodes the reassembled reply and writes it to the client as

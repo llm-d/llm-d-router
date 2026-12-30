@@ -106,10 +106,13 @@ const (
 type routingMode string
 
 const (
-	modePassthrough routingMode = "passthrough"
-	modeDecode      routingMode = "decode"
-	modeDisaggPD    routingMode = "disagg_pd"
+	modePassthrough  routingMode = "passthrough"
+	modeDecode       routingMode = "decode"
+	modeDisaggPD     routingMode = "disagg_pd"
+	modeRenderDecode routingMode = "render_decode"
 )
+
+var allModes = []routingMode{modePassthrough, modeDecode, modeDisaggPD, modeRenderDecode}
 
 // buildMultimodalChatBody returns a valid OpenAI /v1/chat/completions JSON body
 // with an inline base64 image_url padded to targetBytes.
@@ -167,12 +170,14 @@ func (d *benchDirector) GetRandomEndpoint() *fwkdl.EndpointMetadata {
 	return d.pod
 }
 
-// mockWorkerStats tracks request counts and body bytes received by the worker.
-// When onBody is set, the worker calls it after it reads a request body and
-// before it answers, while the rest of the path still holds the request.
+// mockWorkerStats tracks request counts and body bytes received by the worker
+// and the mock render service.
+// When onBody is set, both call it after they read a request body and before
+// they answer, while the rest of the path still holds the request.
 // When contentChunks is set, the worker streams that many content chunks at
 // contentChunkInterval instead of one.
 type mockWorkerStats struct {
+	renderHits  atomic.Int64
 	prefillHits atomic.Int64
 	decodeHits  atomic.Int64
 	lastBytes   atomic.Int64
@@ -236,6 +241,28 @@ func startMockWorker(tb testing.TB) (*httptest.Server, *fwkdl.EndpointMetadata, 
 		Port:    port,
 	}
 	return srv, pod, stats
+}
+
+// startMockRenderer serves the render endpoint for a chat request with one
+// image: 1024 prompt tokens, the image hash and its placeholder range.
+func startMockRenderer(tb testing.TB, stats *mockWorkerStats) (url string) {
+	tb.Helper()
+	tokens := strings.TrimSuffix(strings.Repeat("7,", 1024), ",")
+	resp := `{"token_ids":[` + tokens + `],"features":{"mm_hashes":{"image":["h"]},"mm_placeholders":{"image":[{"offset":1,"length":576}]}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if onBody := stats.onBody.Load(); onBody != nil {
+			(*onBody)()
+		}
+		stats.renderHits.Add(1)
+		w.Header().Set("Content-Type", reqcommon.ContentTypeJSON)
+		_, _ = io.WriteString(w, resp)
+	}))
+	tb.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engine.Engine {
@@ -600,6 +627,15 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 			KVConnector: kv.NIXL,
 			Steps: []config.StepConfig{
 				{Type: "prefill"},
+				{Type: "decode"},
+			},
+		}
+	case modeRenderDecode:
+		cfg.Pipeline = config.PipelineConfig{
+			KVConnector: kv.None,
+			Steps: []config.StepConfig{
+				{Type: "replace-media-urls"},
+				{Type: "render", Params: map[string]any{"address": startMockRenderer(tb, stats), "mm_payload": "none"}},
 				{Type: "decode"},
 			},
 		}
