@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
@@ -73,6 +74,11 @@ func (nixlEC) PreparePrefillECParams(ctx context.Context, reqCtx *pipeline.Reque
 			if !ok || len(desc) == 0 {
 				logger.Info("dropping ec_transfer_params entry with unusable descriptor",
 					"mmHash", k, "type", fmt.Sprintf("%T", v))
+				continue
+			}
+			if reqcommon.ECDescriptorUnavailable(desc) {
+				// The encoder cannot serve this item, so the consumer encodes it.
+				logger.V(logutil.DEBUG).Info("dropping ec_transfer_params entry the encoder marked unavailable", "mmHash", k)
 				continue
 			}
 			copied := copyDescriptor(desc)
