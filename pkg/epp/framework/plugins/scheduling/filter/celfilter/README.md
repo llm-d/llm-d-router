@@ -56,6 +56,8 @@ attributes:
 
 The attribute above is read as `request.qosClass`. Its type is one of `string`, `int`, `double` and `bool`, and its key is the data-type component of a request-store DataKey with an empty producer name, following `request-priority` and `request-tenant`. The `qos-contract` plugin publishes the service class the request is served at under `request-qos-class`, in report-only mode as well as in enforce-limits mode.
 
+The endpoint attributes of the metrics extraction layer and the producer-scoped request attributes are not in this set. A follow-up adds them, either as a scope and a producer on each attribute entry, or as a registry in which each attribute's owner declares its CEL name and type in the key it produces.
+
 An attribute the producer did not write resolves to the zero value of its declared type. Each declared attribute joins the plugin's consumed dependencies with the type witness of its declared type, so a producer that declares a different type fails the EPP at startup. A consumed key needs a producer, so an attribute declared in one scheduling profile requires its producer in every replica.
 
 ## Errors
@@ -93,6 +95,19 @@ The expression text is never a metric label or a log field.
 **Configuration example:**
 ```yaml
 plugins:
+  # The qos-contract plugin publishes the served class name under
+  # request-qos-class, in report-only mode as well as in enforce-limits mode.
+  - name: qos
+    type: qos-contract
+    parameters:
+      mode: enforce-limits
+      classes:
+        - { name: standard, priority: 10 }
+        - { name: batch, priority: -10 }
+      defaultTeam:
+        class: standard
+      teams:
+        - { id: team-a, class: batch }
   - name: shed-batch-from-hot-kv
     type: cel-filter
     parameters:
@@ -101,7 +116,7 @@ plugins:
       onError: fail
       fallbackOnEmpty: true
       attributes:
-      - { name: qosClass, key: request-qos-class, type: string }
+        - { name: qosClass, key: request-qos-class, type: string }
 schedulingProfiles:
   - name: default
     plugins:
