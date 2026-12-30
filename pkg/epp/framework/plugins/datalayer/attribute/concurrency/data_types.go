@@ -53,6 +53,12 @@ type InFlightLoad struct {
 	// estimated output tokens are added.
 	PendingRequests int64
 
+	// HeavyPrefills is the number of requests on this endpoint whose uncached
+	// prompt tokens reached the producer's heavyPrefillTokenThreshold, counted
+	// until their prefill completes. Zero unless the producer sets that
+	// threshold.
+	HeavyPrefills int64
+
 	// CompletionsPerSecond is the rate at which requests sent to this endpoint
 	// finished there, averaged over the producer's completion window.
 	// Provisional: it may move to its own attribute, so new consumers should

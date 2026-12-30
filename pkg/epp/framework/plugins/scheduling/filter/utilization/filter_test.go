@@ -82,6 +82,12 @@ func newTestEndpointWithLoad(name string, requests int64) scheduling.Endpoint {
 	return ep
 }
 
+func newTestEndpointWithHeavyPrefills(name string, heavyPrefills int64) scheduling.Endpoint {
+	ep := newStubEndpoint(name)
+	ep.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{HeavyPrefills: heavyPrefills})
+	return ep
+}
+
 func newTestEndpointWithMetrics(name string, metrics datalayer.Metrics) scheduling.Endpoint {
 	ep := newStubEndpoint(name)
 	ep.metrics = &metrics
@@ -143,6 +149,43 @@ func TestUtilizationFilter_Filter(t *testing.T) {
 				}
 			},
 			want: []string{"pod-a"},
+		},
+		{
+			name:   "heavy-prefills keeps endpoints at or below maxValue",
+			params: parameters{Conditions: []condition{condCap(MetricHeavyPrefills, 1)}},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{
+					newTestEndpointWithHeavyPrefills("pod-a", 0),
+					newTestEndpointWithHeavyPrefills("pod-b", 1),
+					newTestEndpointWithHeavyPrefills("pod-c", 2),
+				}
+			},
+			want: []string{"pod-a", "pod-b"},
+		},
+		{
+			name:   "heavy-prefills endpoints without load attribute are kept",
+			params: parameters{Conditions: []condition{condCap(MetricHeavyPrefills, 0)}},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{
+					newTestEndpoint("pod-a"),
+					newTestEndpointWithHeavyPrefills("pod-b", 1),
+				}
+			},
+			want: []string{"pod-a"},
+		},
+		{
+			name: "heavy-prefills cap falls back when every endpoint is busy",
+			params: parameters{
+				Conditions:      []condition{condCap(MetricHeavyPrefills, 0)},
+				FallbackOnEmpty: true,
+			},
+			endpoints: func() []scheduling.Endpoint {
+				return []scheduling.Endpoint{
+					newTestEndpointWithHeavyPrefills("pod-a", 1),
+					newTestEndpointWithHeavyPrefills("pod-b", 2),
+				}
+			},
+			want: []string{"pod-a", "pod-b"},
 		},
 		{
 			name:   "running-requests keeps endpoints at or below maxValue",
@@ -518,6 +561,18 @@ func TestUtilizationFilter_Consumes(t *testing.T) {
 		require.Len(t, consumes.Required, 1)
 		assert.Equal(t, attrconcurrency.InFlightLoad{}, consumes.Required[attrconcurrency.InFlightLoadDataKey])
 		assert.Contains(t, consumes.Optional, attrmetrics.ScalarMetricDataKey("DeferredQueueSize"))
+	})
+
+	t.Run("heavy-prefills requires the in-flight load attribute", func(t *testing.T) {
+		filter, err := NewUtilizationFilter("", parameters{Conditions: []condition{
+			condCap(MetricHeavyPrefills, 1),
+		}})
+		require.NoError(t, err)
+
+		consumes := filter.Consumes()
+
+		require.Len(t, consumes.Required, 1)
+		assert.Equal(t, attrconcurrency.InFlightLoad{}, consumes.Required[attrconcurrency.InFlightLoadDataKey])
 	})
 
 	t.Run("waiting-queue reads the deferred count as optional", func(t *testing.T) {

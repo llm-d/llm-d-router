@@ -106,6 +106,11 @@ type Config struct {
 	// output length per sequence assumed for a request that sets no smaller
 	// limit of its own. Must be non-negative. Unset or zero disables it.
 	KVGrowthMaxOutputTokens int64 `json:"kvGrowthMaxOutputTokens,omitempty"`
+	// HeavyPrefillTokenThreshold enables InFlightLoad.HeavyPrefills. A request
+	// whose uncached prompt tokens on the endpoint that executes its prefill
+	// reach this value counts as a heavy prefill on that endpoint until the
+	// prefill completes. Must be non-negative. Zero disables it.
+	HeavyPrefillTokenThreshold int64 `json:"heavyPrefillTokenThreshold,omitempty"`
 	// TTFTPredictionMetrics, when set, records how the observed time to first
 	// token of each streamed request compares with the TTFT predicted at
 	// dispatch, and compares predicted vs engine-reported cached prefix tokens.
@@ -161,6 +166,9 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	}
 	if cfg.KVGrowthMaxOutputTokens < 0 {
 		return nil, fmt.Errorf("kvGrowthMaxOutputTokens must be non-negative, got %v", cfg.KVGrowthMaxOutputTokens)
+	}
+	if cfg.HeavyPrefillTokenThreshold < 0 {
+		return nil, fmt.Errorf("heavyPrefillTokenThreshold must be non-negative, got %v", cfg.HeavyPrefillTokenThreshold)
 	}
 	var kvGrowth *kvGrowthTracker
 	if cfg.KVGrowthMaxOutputTokens > 0 {
@@ -218,6 +226,8 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		requestTracker:            newConcurrencyTracker(),
 		tokenTracker:              newConcurrencyTracker(),
 		pendingTracker:            newConcurrencyTracker(),
+		heavyPrefillTracker:       newConcurrencyTracker(),
+		heavyPrefillThreshold:     cfg.HeavyPrefillTokenThreshold,
 		completionTracker:         newCompletionTracker(),
 		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
@@ -266,6 +276,8 @@ type InFlightLoadProducer struct {
 	requestTracker           *concurrencyTracker
 	tokenTracker             *concurrencyTracker
 	pendingTracker           *concurrencyTracker
+	heavyPrefillTracker      *concurrencyTracker
+	heavyPrefillThreshold    int64
 	completionTracker        *completionTracker
 	tokenEstimator           TokenEstimator
 	addEstimatedOutputTokens bool
@@ -318,7 +330,12 @@ type addedTokensEntry struct {
 	tokenCounter   *atomic.Int64
 	requestCounter *atomic.Int64
 	pendingCounter *atomic.Int64
-	requests       atomic.Int32
+	// heavyPrefillCounter points at the exact tracker counter this request
+	// incremented as a heavy prefill, and heavyPrefill is 1 until the prefill
+	// completes or the entry is evicted.
+	heavyPrefillCounter *atomic.Int64
+	requests            atomic.Int32
+	heavyPrefill        atomic.Int32
 	// Retain the original gauges so late releases cannot recreate deleted series
 	// or decrement a replacement endpoint's series with the same labels.
 	tokenGauge   prometheus.Gauge
@@ -344,28 +361,39 @@ func (e *addedTokensEntry) Clone() fwkplugin.StateData {
 		return nil
 	}
 	clone := &addedTokensEntry{
-		tokenCounter:   e.tokenCounter,
-		requestCounter: e.requestCounter,
-		pendingCounter: e.pendingCounter,
-		tokenGauge:     e.tokenGauge,
-		requestGauge:   e.requestGauge,
-		onRelease:      e.onRelease,
-		postScrape:     e.postScrape,
+		tokenCounter:        e.tokenCounter,
+		requestCounter:      e.requestCounter,
+		pendingCounter:      e.pendingCounter,
+		heavyPrefillCounter: e.heavyPrefillCounter,
+		tokenGauge:          e.tokenGauge,
+		requestGauge:        e.requestGauge,
+		onRelease:           e.onRelease,
+		postScrape:          e.postScrape,
 	}
 	clone.tokens.Store(e.tokens.Load())
 	clone.requests.Store(e.requests.Load())
 	clone.pending.Store(e.pending.Load())
+	clone.heavyPrefill.Store(e.heavyPrefill.Load())
 	return clone
 }
 
 func (e *addedTokensEntry) OnEvicted(_ string, _ fwkplugin.StateKey) {
 	e.releaseTokens()
+	e.releaseHeavyPrefill()
 	if e.requests.Swap(0) != 0 {
 		decrementClamped(e.requestCounter, 1)
 		e.requestGauge.Dec()
 	}
 	if e.onRelease != nil {
 		e.onRelease()
+	}
+}
+
+// releaseHeavyPrefill rolls back the entry's heavy-prefill contribution exactly
+// once, whether it runs at prefill completion or later eviction.
+func (e *addedTokensEntry) releaseHeavyPrefill() {
+	if e.heavyPrefill.Swap(0) != 0 {
+		decrementClamped(e.heavyPrefillCounter, 1)
 	}
 }
 
@@ -393,6 +421,7 @@ type endpointInFlightLoadState struct {
 	Endpoint       string `json:"endpoint"`
 	Requests       int64  `json:"requests"`
 	Tokens         int64  `json:"tokens"`
+	HeavyPrefills  int64  `json:"heavyPrefills,omitempty"`
 	KVGrowthTokens int64  `json:"kvGrowthTokens,omitempty"`
 }
 
@@ -428,11 +457,19 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 		tokenCounts = p.tokenTracker.snapshot()
 	}
 
+	heavyPrefillCounts := map[string]int64{}
+	if p.heavyPrefillTracker != nil {
+		heavyPrefillCounts = p.heavyPrefillTracker.snapshot()
+	}
+
 	endpointSet := make(map[string]struct{}, len(requestCounts)+len(tokenCounts))
 	for endpointID := range requestCounts {
 		endpointSet[endpointID] = struct{}{}
 	}
 	for endpointID := range tokenCounts {
+		endpointSet[endpointID] = struct{}{}
+	}
+	for endpointID := range heavyPrefillCounts {
 		endpointSet[endpointID] = struct{}{}
 	}
 
@@ -453,6 +490,7 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 			Endpoint:       endpointID,
 			Requests:       requestCounts[endpointID],
 			Tokens:         tokenCounts[endpointID],
+			HeavyPrefills:  heavyPrefillCounts[endpointID],
 			KVGrowthTokens: p.kvGrowthTokens(endpointID, now),
 		})
 	}
@@ -495,6 +533,7 @@ func (p *InFlightLoadProducer) aggregateInFlightLoad(values []any) any {
 			total.Requests += ifl.Requests
 			total.Tokens += ifl.Tokens
 			total.PendingRequests += ifl.PendingRequests
+			total.HeavyPrefills += ifl.HeavyPrefills
 			total.CompletionsPerSecond += ifl.CompletionsPerSecond
 			// Without kvGrowthMaxOutputTokens the value stays zero on this replica,
 			// whatever its peers report.
@@ -536,6 +575,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 				Requests:             p.requestTracker.get(endpointID),
 				Tokens:               p.tokenTracker.get(endpointID),
 				PendingRequests:      p.pendingTracker.get(endpointID),
+				HeavyPrefills:        p.heavyPrefillTracker.get(endpointID),
 				CompletionsPerSecond: p.completionTracker.rate(endpointID, time.Now()),
 				KVGrowthTokens:       p.kvGrowthTokens(endpointID, time.Now()),
 			}
@@ -614,6 +654,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 					Tokens:               tokens,
 					Requests:             p.GetRequests(id),
 					PendingRequests:      p.pendingTracker.get(id),
+					HeavyPrefills:        p.heavyPrefillTracker.get(id),
 					CompletionsPerSecond: window.rate(now),
 					KVGrowthTokens:       p.kvGrowthTokens(id, now),
 				}
@@ -723,13 +764,14 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 	}
 
-	// Record TTFT prediction on the endpoint that actually executes prefill:
-	// the prefill profile target in disaggregated P/D, otherwise the primary
-	// (monolithic) profile target.
-	ttftProfileName := result.PrimaryProfileName
-	if result.PrefillProfileName != "" {
+	// The endpoint that actually executes prefill is the prefill profile target
+	// in disaggregated P/D when prefill is not declined, otherwise the primary
+	// (monolithic or declined-prefill) profile target. TTFT prediction and
+	// heavy-prefill classification use it.
+	prefillProfileName := result.PrimaryProfileName
+	if !result.PrefillDeclined && result.PrefillProfileName != "" {
 		if pr := result.ProfileResults[result.PrefillProfileName]; pr != nil && len(pr.TargetEndpoints) > 0 {
-			ttftProfileName = result.PrefillProfileName
+			prefillProfileName = result.PrefillProfileName
 		}
 	}
 
@@ -753,7 +795,13 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// match-length and the input length are in the same units; fall back to
 		// the (estimated) input tokens otherwise.
 		// Only the primary profile's endpoint receives the client's request.
-		tokens := p.estimateRequestTokens(endpoint, request, inputTokens, skipsCache && profileName == result.PrimaryProfileName, result.PrefillDeclined)
+		skipsCacheForProfile := skipsCache && profileName == result.PrimaryProfileName
+		tokens := p.estimateRequestTokens(endpoint, request, inputTokens, skipsCacheForProfile, result.PrefillDeclined)
+		var heavyPrefillCounter *atomic.Int64
+		if p.heavyPrefillThreshold > 0 && profileName == prefillProfileName &&
+			p.uncachedPromptTokens(endpoint, request, inputTokens, skipsCacheForProfile) >= p.heavyPrefillThreshold {
+			heavyPrefillCounter = p.heavyPrefillTracker.inc(eid)
+		}
 
 		tokenCounter, localPreAdd := p.tokenTracker.add(eid, tokens)
 		pendingCounter := p.pendingTracker.inc(eid)
@@ -763,7 +811,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		requestGauge.Inc()
 		tokenGauge.Add(float64(tokens))
 
-		trackTTFT := p.ttftPredictionEnabled() && profileName == ttftProfileName
+		trackTTFT := p.ttftPredictionEnabled() && profileName == prefillProfileName
 		var postScrape *dispatchNode
 		var enginePreAdd int64
 		var engineAnchored bool
@@ -790,15 +838,19 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		}
 
 		entry := &addedTokensEntry{
-			tokenCounter:   tokenCounter,
-			requestCounter: requestCounter,
-			pendingCounter: pendingCounter,
-			tokenGauge:     tokenGauge,
-			requestGauge:   requestGauge,
-			postScrape:     postScrape,
+			tokenCounter:        tokenCounter,
+			requestCounter:      requestCounter,
+			pendingCounter:      pendingCounter,
+			heavyPrefillCounter: heavyPrefillCounter,
+			tokenGauge:          tokenGauge,
+			requestGauge:        requestGauge,
+			postScrape:          postScrape,
 		}
 		entry.tokens.Store(tokens)
 		entry.requests.Store(1)
+		if heavyPrefillCounter != nil {
+			entry.heavyPrefill.Store(1)
+		}
 		key := fwkplugin.StateKey(addedTokensKey(eid, profileName))
 		entry.pending.Store(1)
 		if stamp != "" {
@@ -841,19 +893,27 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 	return scalePromptTokens(uncachedInputTokens(endpoint, inputTokens, p.prefixMatchInfoDK), requestPromptTokenScale(request))
 }
 
+// uncachedPromptTokens returns the uncached prompt tokens the endpoint must
+// compute. Encode and prefill-only workers keep the prefix cache discount even
+// when the client's request skips cache reads.
+func (p *InFlightLoadProducer) uncachedPromptTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) int64 {
+	if recomputesPrompt(endpoint, skipsCache) {
+		return scalePromptTokens(nonNeg(inputTokens), requestPromptTokenScale(request))
+	}
+	return p.scaledUncachedInputTokens(endpoint, request, inputTokens)
+}
+
+func recomputesPrompt(endpoint fwksched.Endpoint, skipsCache bool) bool {
+	return skipsCache && !endpointHasPrefillOnlyRole(endpoint) && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
+}
+
 // estimateRequestTokens returns the tokens the request adds to endpoint.
 // Encode and prefill-only workers keep the prefix cache discount even when
 // the client's request skips cache reads. prefillDeclined means that no prefill
 // worker computes the prompt.
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache, prefillDeclined bool) int64 {
 	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
-	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
-	var adjustedInput int64
-	if recomputesPrompt {
-		adjustedInput = scalePromptTokens(nonNeg(inputTokens), requestPromptTokenScale(request))
-	} else {
-		adjustedInput = p.scaledUncachedInputTokens(endpoint, request, inputTokens)
-	}
+	adjustedInput := p.uncachedPromptTokens(endpoint, request, inputTokens, skipsCache)
 
 	// Embeddings bypass separate prefill, so even a decode pod processes the input.
 	if request != nil && request.Body != nil && request.Body.Embeddings != nil {
@@ -877,7 +937,7 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 		// plugin published; an absent bucket is estimated as UNKNOWN (see PreRequest,
 		// which warns once when that happens with this option enabled).
 		output := p.tokenEstimator.EstimateOutputFromRequest(request)
-		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt && !prefillDeclined {
+		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt(endpoint, skipsCache) && !prefillDeclined {
 			return output
 		}
 		return adjustedInput + output
@@ -1204,6 +1264,23 @@ func (p *InFlightLoadProducer) releaseTokensEarly(endpoint fwksched.Endpoint, re
 	}
 }
 
+// releaseHeavyPrefill frees the heavy-prefill count of a profile's entry while
+// the entry itself remains until its normal release. Prefill completion runs
+// before EndOfStream, when a streaming request is still decoding.
+func (p *InFlightLoadProducer) releaseHeavyPrefill(endpoint fwksched.Endpoint, requestID string, profileName string) {
+	if endpoint == nil || requestID == "" || p.PluginState == nil {
+		return
+	}
+	meta := endpoint.GetMetadata()
+	if meta == nil {
+		return
+	}
+	key := fwkplugin.StateKey(addedTokensKey(meta.ID.String(), profileName))
+	if entry, err := fwkplugin.ReadPluginStateKey[*addedTokensEntry](p.PluginState, requestID, key); err == nil {
+		entry.releaseHeavyPrefill()
+	}
+}
+
 func addedTokensKey(endpointID, profileName string) string {
 	return endpointID + "|" + profileName + "|added"
 }
@@ -1337,6 +1414,7 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	p.requestTracker.delete(endpointID)
 	p.tokenTracker.delete(endpointID)
 	p.pendingTracker.delete(endpointID)
+	p.heavyPrefillTracker.delete(endpointID)
 	p.completionTracker.delete(endpointID)
 	if p.engineLedger != nil {
 		p.engineLedger.delete(endpointID)
