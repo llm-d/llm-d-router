@@ -147,7 +147,8 @@ var errTooDeep = errors.New("value is nested too deep")
 // encodeItems returns the encoded value in parts. A long string that needs no
 // escape is a part without its quotes, and a view of the string.
 func encodeItems(value any) ([][]byte, error) {
-	var e itemsEncoder
+	// A small field, such as kv_transfer_params, fits without growing.
+	e := itemsEncoder{buf: make([]byte, 0, 256)}
 	err := e.encode(value, 0)
 	if errors.Is(err, errTooDeep) {
 		// json.Marshal reports a cycle.
