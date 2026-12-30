@@ -108,8 +108,11 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 		n = blockSize
 	}
 	// Under a shared stamp, an event reaching back past the prompt's start
-	// stores a longer prompt that ends in the same tokens.
-	if (p.ownStamp || len(tokens) <= end) && eventTokensMatch(p.prompt[end-n:end], tokens[len(tokens)-n:]) &&
+	// stores a longer prompt that ends in the same tokens. The final block
+	// must itself contain an unmasked token: an intermediate all-image block
+	// can follow matching text without ending the other request's prompt.
+	if (p.ownStamp || (len(tokens) <= end && eventTokensMatch(p.prompt[end-blockSize:end], tokens[len(tokens)-blockSize:]))) &&
+		eventTokensMatch(p.prompt[end-n:end], tokens[len(tokens)-n:]) &&
 		(lookahead == nil || *lookahead == p.prompt[end] || *lookahead == kvblock.CanonicalMMToken) {
 		return true
 	}

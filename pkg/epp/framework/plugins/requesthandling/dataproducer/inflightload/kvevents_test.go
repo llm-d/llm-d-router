@@ -1051,6 +1051,57 @@ func TestKVEventPrefillCompletion_SharedClientSessionAllMultimodalBlockMatchesNo
 	require.Zero(t, pendingWatch(name))
 }
 
+// A run that starts with text and ends in an all-image block must not complete
+// another request under a shared client session.
+func TestKVEventPrefillCompletion_SharedClientSessionTextThenMultimodalBlock(t *testing.T) {
+	t.Parallel()
+	const (
+		name               = "kv-shared-text-then-mm"
+		placeholder uint32 = 151655
+	)
+	producer := newKVEventsProducer(t, name)
+	ctx := t.Context()
+	prefillText := newEventEndpoint("prefill-text", bylabel.RolePrefill, prefillAddress)
+	prefillMM := newEventEndpoint("prefill-mm", bylabel.RolePrefill, "10.0.0.3")
+	decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+	prefillTextID, prefillMMID := fullEndpointName("prefill-text"), fullEndpointName("prefill-mm")
+
+	a := seq(100, blockSize)
+	b := seq(300, blockSize)
+	promptText := slices.Concat(a, b)
+	promptMM := slices.Concat(a, slices.Repeat([]uint32{placeholder}, blockSize), seq(500, blockSize))
+	for _, r := range []struct {
+		id      string
+		prompt  []uint32
+		prefill fwksched.Endpoint
+	}{{"req-text", promptText, prefillText}, {"req-mm", promptMM, prefillMM}} {
+		req := newStampedRequest(r.id, r.prompt)
+		req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+		require.NoError(t, producer.PreRequest(ctx, req, pdResult(r.prefill, decode)))
+	}
+	source := kvevents.EventSource{Endpoint: decodeSource}
+
+	imageRun := slices.Concat(a, slices.Repeat([]uint32{kvblock.CanonicalMMToken}, blockSize))
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", imageRun)))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillTextID), "an earlier matching text block does not identify the final block")
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillMMID))
+	require.Equal(t, float64(2), pendingWatch(name))
+	require.Zero(t, completions(name, signalKVEvent))
+
+	// A final block with one unmasked token still completes the request.
+	final := slices.Clone(promptText)
+	for i := blockSize; i < 2*blockSize-1; i++ {
+		final[i] = kvblock.CanonicalMMToken
+	}
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", final)))
+	require.Zero(t, producer.requestTracker.get(prefillTextID))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillMMID))
+
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptMM)))
+	require.Zero(t, producer.requestTracker.get(prefillMMID))
+	require.Zero(t, pendingWatch(name))
+}
+
 // Unlabeled SGLang media sentinels that fit in uint32 stay literal in the
 // event. A private stamp still completes when the final block matches.
 func TestKVEventPrefillCompletion_PrivateStampLiteralMediaBeforeFinalBlock(t *testing.T) {
