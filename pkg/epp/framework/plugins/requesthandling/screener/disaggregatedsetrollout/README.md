@@ -807,11 +807,12 @@ When the in-scope Pods name several DisaggregatedSets, each must report any
 known count for rule 1, or `0` for rule 2.
 
 Waiving is decided for all DisaggregatedSets in scope together. A complete
-revision in one set makes every role required in the others. With
-`trafficSplit`, a stable set with a role at zero can therefore lose its share
-when a canary completes, and unrouted requests get HTTP 503 unless `takeOver`
-is true. When the first Pod of a warming role is Ready, its revision takes all
-traffic until another revision is complete.
+revision in one set makes every role required in the others. When a canary
+becomes complete, a stable set with a role at zero can therefore lose coverage.
+If only listed classes remain covered and their percentages total less than
+100, unrouted requests get HTTP 503 unless `takeOver` is true. Without
+`trafficSplit`, a revision that becomes the only complete revision receives all
+unpinned traffic.
 
 While a role is waived, revision weights come from the other required roles
 only. If the waived role is `revisionGating.shareRole`, `max-role` weights

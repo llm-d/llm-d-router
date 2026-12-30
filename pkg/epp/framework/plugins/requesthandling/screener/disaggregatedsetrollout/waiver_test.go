@@ -307,6 +307,9 @@ func TestScreenerWaiverZeroToOne(t *testing.T) {
 			if got := screener.distributionSnapshot().shares; !maps.Equal(got, test.ready) {
 				t.Fatalf("ready: shares = %v, want %v", got, test.ready)
 			}
+			if got := screener.distributionSnapshot().waivedRoles; len(got) != 0 {
+				t.Fatalf("ready: waived roles = %v, want none", got)
+			}
 		})
 	}
 }
