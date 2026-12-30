@@ -6,7 +6,7 @@ Rejects sheddable requests when no endpoint can meet latency SLO constraints.
 
 ## Interface
 
-AdmissionPlugin
+Admitter
 
 ## Behavior
 
@@ -31,8 +31,12 @@ sheds a request.
 
 ## Config
 
-None. The plugin reads prediction validity directly from `LatencyPredictionInfo` endpoint
-attributes set by the `predicted-latency-producer` plugin. No `StreamingMode` config needed
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `latencyPredictionInfoProducerName` | `predicted-latency-producer` | Instance name of the `predicted-latency-producer` plugin to read `LatencyPredictionInfo` from. |
+
+The plugin reads prediction validity directly from `LatencyPredictionInfo` endpoint
+attributes set by the producer named in `latencyPredictionInfoProducerName`. No `StreamingMode` config needed
 because the predictor already neutralizes TPOT for non-streaming mode and prefill endpoints.
 
 ## Dependencies
@@ -48,8 +52,8 @@ because the predictor already neutralizes TPOT for non-streaming mode and prefil
 plugins:
   - type: latency-slo-admitter
     name: latency-admitter
-schedulingProfiles:
-  - name: default
-    plugins:
-      - pluginRef: latency-admitter
 ```
+
+List the plugin under `plugins` only, next to the `predicted-latency-producer` it reads from (see
+Dependencies). The EPP registers every configured `Admitter` on its own. Referencing the plugin from
+a scheduling profile fails configuration loading with "must implement Filter, Scorer, or Picker".

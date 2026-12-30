@@ -4,17 +4,25 @@
 
 DataProducer that owns the precise KV-block index and publishes
 per-endpoint `PrefixCacheMatchInfo`. Pairs with the generic
-[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/); the scorer
-must reference this producer by name:
+[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/) and the other
+consumers of that data.
+
+When it is the only plugin in `plugins:` that produces `PrefixCacheMatchInfo`
+and a consumer reads the default name, `approx-prefix-cache-producer`, it also
+publishes under that name. Consumers then read it without naming it, and the EPP
+does not create an approximate producer. A consumer that names
+`approx-prefix-cache-producer` explicitly reads it too. A startup log line
+reports the second name.
+
+To run the approximate producer beside it, list `approx-prefix-cache-producer`
+in `plugins:`. With a second producer of `PrefixCacheMatchInfo` in the
+configuration, consumers must reference this one by name:
 
 ```yaml
 - type: prefix-cache-scorer
   parameters:
     prefixMatchInfoProducerName: precise-prefix-cache-producer
 ```
-
-Without the `prefixMatchInfoProducerName` field, the scorer falls back
-to the auto-spawned approx producer.
 
 Pipeline per request:
 - Consume `TokenizedPrompt` from `token-producer`.
@@ -39,11 +47,16 @@ no `TokenizedPrompt` is a no-op.
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
 | `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. |
 | `speculativeTTL` | duration | `2s` | Lifetime of a hint. A request routed to the same endpoint with the same blocks renews it. |
+| `speculativeLifecycleRelease` | bool | `false` | Release a request's speculative hints immediately when the request is abandoned, returns an HTTP 4xx/5xx or non-zero gRPC error status, terminates abnormally before the first token, or is answered by the EPP without forwarding (a conditional-decode cache miss), while keeping `speculativeTTL` on successful natural completions and mid-decode aborts after the first token so engine KV-event flushes are not raced. Registers no response-body hook unless both `speculativeIndexing` and `speculativeLifecycleRelease` are `true`. |
 | `seedDecodeWhenDisaggregated` | bool | `false` | Also hint a disaggregated request's decode endpoint. By default only the prefill endpoint is hinted: the decode endpoint holds no KV until the P/D transfer lands, so a same-prefix request inside the TTL would see a full hit there, `prefix-based-pd-decider` would skip prefill, and the decode endpoint would recompute the whole prompt. Decode-side affinity for those requests comes from confirmed KV events. |
 
 Set `kvEventsConfig.engineType` to `sglang` for SGLang KV-events. It defaults
 to `vllm` when omitted. SGLang publishes the configured `topic` verbatim without
-a model suffix. In SGLang's `--kv-events-config`, set `topic` to
+a model suffix, except that a storage backend publishing under a cache owner
+appends `/owner/<sha256 hex>`, which the SGLang adapter removes from the model
+name. SGLang publishes under a cache owner only with `"format": "dynamo"` and a
+publisher bound to a reachable TCP endpoint, so use pod discovery for these
+publishers. In SGLang's `--kv-events-config`, set `topic` to
 `kv@<model-name>` for pod discovery, or `kv@<pod-id>@<model-name>` for
 `zmqEndpoint`. Keep `kvEventsConfig.topicFilter` at `kv@`. Without
 `@<model-name>`, the adapter records an empty model name and lookups miss
@@ -68,16 +81,36 @@ This preserves cache-tier weights and exact cached-token counts across page size
 Plain-token workers use `tokenProcessorConfig.blockSizeTokens`.
 
 Set `kvEventsConfig.tracing` to `true` to emit OpenTelemetry spans for the
-KV-event pipeline (`events_receive`, `events_process`, `events_decode`). It
-defaults to `false`: KV events arrive at many times the inference request rate,
+KV-event pipeline (`events_receive`, `events_process`, `events_decode`) and for
+the index writes the events cause (`index_add`, `index_evict`). It defaults to
+`false`: KV events arrive at many times the inference request rate,
 so with a shared head sampler always-on event spans crowd request traces out of
-the exported volume. The EPP `--tracing` flag gates tracing as a whole, so this
-field has no effect while that is off.
+the exported volume. With `kvEventsSourceRef`, the `tracing` field of that
+`kv-events-source` decides instead. The EPP `--tracing` flag gates tracing as a
+whole, so this field has no effect while that is off.
+
+Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
+sliding-window KV cache groups of hybrid models (for example gpt-oss) once a
+group's events report its window size, and the Mamba groups of models with
+recurrent layers. Their stores and removals go to a separate in-memory window
+index, keyed by group, which scoring does not read. A Mamba group has an entry
+only at the blocks where the engine saved a state, the positions it can resume
+from. The option defaults to `false`, and these stores are then skipped. With it on,
+a store whose engine blocks are larger than `blockSizeTokens` is skipped too,
+since the prefix index resolves such a block to only its last canonical block.
+`kvEventsConfig.windowIndexConfig` sizes the window index (`size` and
+`podCacheSize`, as in `inMemoryConfig`); it defaults to
+`indexerConfig.kvBlockIndexConfig.inMemoryConfig`. The residency
+gauges (`llm_d_epp_kv_cache_index_resident_keys` and
+`llm_d_epp_kv_cache_index_resident_bytes`) keep describing the prefix index;
+the memory backend's counters include the window index.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
-vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
-to warm a pod's index from its current cache state. This is experimental: it
-requires a vLLM build with
+the engine serves KV-event snapshots (offset by data-parallel rank like
+`socketPort`) to warm a pod's index from its current cache state. This is
+experimental: it requires an SGLang build that includes
+[sgl-project/sglang#54706](https://github.com/sgl-project/sglang/pull/54706) or
+a vLLM build with
 [vllm-project/vllm#57789](https://github.com/vllm-project/vllm/pull/57789),
 whose wire format can still change.
 
@@ -89,21 +122,47 @@ ranks of one pod are scored separately. Without pod discovery, the index learns
 a pod's identity from the event topic, and all ranks of a pod share one score.
 
 A rank endpoint's subscriber dials `socketPort` plus the endpoint's
-data-parallel rank, as vLLM offsets each engine's publisher, replay and snapshot
-ports.
+data-parallel rank, as vLLM and SGLang offset each engine's publisher and
+snapshot ports.
 
-A subscriber that joins mid-stream, or sees the engine restart, loads the
-snapshot instead of replaying buffered events, then follows live events after
-the snapshot's sequence number. A restart shows as a sequence that moves
-backwards or as a new publisher identity, which vLLM sends with every batch
-and snapshot. Without `replaySocketPort`, a gap in the event sequence reloads
-the snapshot as well. While the snapshot fails, is unavailable or comes from
-another publisher identity, the pod is indexed from live events alone, as it
-is with neither port set, and the load is retried after the replay cooldown.
-A snapshot that loads replaces that state.
+For SGLang global rank discovery, set `kvEventsConfig.podDiscoveryConfig.grpcBasePort`.
+When using `kvEventsSourceRef`, configure it on the referenced source instead.
+See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-events).
+
+A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
+the event sequence loads the snapshot, then follows live events after the
+snapshot's sequence number. A restart shows as a sequence that moves backwards
+or as a new publisher identity, which a vLLM or SGLang publisher that serves
+snapshots sends with every batch and snapshot. While the snapshot fails, is
+unavailable or comes from another publisher identity, the pod is indexed from
+live events alone and the load is retried after a 30-second cooldown. An SGLang
+publisher that reports a failed state is asked again only after it restarts
+with a new identity, and one that reports it is busy is asked again within the
+same load. A gap in the live stream clears the pod's indexed state before the
+load, so a failed load after a gap leaves the pod to rebuild from live events.
+Once an SGLang publisher has reported a failed state, no load follows a gap, and
+the pod keeps its indexed state. A snapshot that loads replaces that state.
+`replaySocketPort` is deprecated and ignored.
+
+An SGLang subscriber loads the snapshot as soon as it connects. Once the live
+stream has been silent for 5 seconds, the subscriber also asks the snapshot
+port every 5 seconds for the engine's last sequence number and publisher
+identity, so it sees a restart or a gap while the engine is idle. Unlike a gap
+in the live stream, a gap found this way keeps the pod's indexed state until a
+snapshot loads. A sequence number that keeps moving while no live frame arrives
+means the connection delivers nothing, so the subscriber reconnects and loads
+the snapshot on connect. The pod keeps its indexed state through the reconnect.
+If that load fails and its reply does not show a restart, the state stays, with
+live events added to it, until a later load replaces it.
+
+Every SGLang reply names the engine's topic. When the topic does not start with
+`topicFilter`, which drops all of that engine's live events, the subscriber logs
+an error with both values and does not load the snapshot. It keeps asking for
+the sequence number, and loads a snapshot once the engine restarts with a
+matching topic.
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
-the snapshot loads and replays in flight across all pods. Pods beyond it wait
+the snapshot loads in flight across all pods. Pods beyond it wait
 for a slot, and a snapshot's timeout starts once it holds one.
 
 See [llm-d-kv-cache/docs/configuration.md](https://github.com/llm-d/llm-d-kv-cache/blob/main/docs/configuration.md)
@@ -126,10 +185,72 @@ correlate.
 | Engine | `extra_keys` in KV-events | `cache_salt` |
 |--------|---------------------------|--------------|
 | vLLM | emitted | in block-0 `extra_keys`; salted prefixes isolated and precise-routed |
-| SGLang | not emitted | baked into engine block hashes but not surfaced; salted requests are precise-cache misses until SGLang emits `extra_keys` |
+| SGLang | `mm_routing_spans` with `"format": "dynamo"` | emitted as `cache_salt` and `request_cache_salt`. Salted text prefixes and media-scoped multimodal prefixes are isolated and precise-routed |
 
-Salt isolation is enforced by the engine regardless; the above affects only
-routing accuracy for salted requests.
+Salt isolation is enforced by the engine regardless. The table above covers
+routing accuracy.
+
+A prompt that ends on a block boundary is matched without its last block:
+vLLM caps a prefix hit at `prompt_len - 1` tokens because it computes the last
+prompt token's logits, so it never serves that block from cache. SGLang caps the
+match at `prompt_len - 1` raw tokens before taking the bigram view, so with
+bigram keys (EAGLE) the last key is also left out whenever `prompt_len - 1` is a
+whole number of blocks. The prediction matches the engine when the router and
+engine block sizes are equal; with a smaller router block size the engine's
+coarser block granularity still shows up as a gap, which retrieval spans handle
+(see [#2899](https://github.com/llm-d/llm-d-router/pull/2899)).
+
+### SGLang multimodal routing
+
+Configure `"format": "dynamo"` in SGLang `--kv-events-config` so `BlockStored`
+events carry `mm_routing_spans` and `request_cache_salt`. SGLang builds from
+`main` at or after `d41c86fbca` emit `request_cache_salt`. Earlier builds,
+including `v1.0.0`, omit `request_cache_salt`. On those builds, events carrying
+`sglang-mm-v1:<digest>` keep the opaque engine salt and multimodal lookups miss.
+
+SGLang uses two salt modes for multimodal requests. With the default radix cache
+and causal media (no disaggregation, no session, and no `input_embeds`), SGLang
+keeps the caller's plain `cache_salt`, so a plain salt matches without a scoped
+salt. Under disaggregation, sessions, `input_embeds`, or caches without media
+prefix support, SGLang namespaces the full request under `sglang-mm-v1:<digest>`.
+
+When an event carries `sglang-mm-v1:<digest>`, the adapter swaps to
+`request_cache_salt` only when the caller sends a media-scoped salt with prefix
+`llm-d-mm-v1:` and a 64-character lowercase hexadecimal SHA-256 digest:
+
+```text
+cache_salt = "llm-d-mm-v1:" + lowercase_hex(SHA-256(
+    "llm-d-mm-v1:" || u64le(len(salt)) || salt ||
+    u64le(len(labels)) || for each label: u64le(len(label)) || label))
+```
+
+`kvblock.ComposeSGLangMMCacheSalt` implements this layout. No llm-d component
+computes or rewrites this salt on incoming requests, so callers that expect
+prefix hits under `sglang-mm-v1:<digest>` must send it directly. Without it, the
+adapter keeps the opaque engine salt so leading text cannot alias text-only or
+different-media branches on lookup or eviction.
+
+SGLang replaces multimodal placeholder tokens with 62-bit pad sentinels in
+`BlockStored.token_ids`. The adapter replaces tokens inside labeled
+`mm_routing_spans` with `kvblock.CanonicalMMToken` and sets
+`CacheFormat.MaskMMTokens` on non-bigram events. Request hashing masks labeled
+`mm_placeholders` to the same canonical value for those pods without altering
+vLLM pods.
+
+Both `input_ids` and `mm_placeholders` must use SGLang's expanded engine token
+positions. `mm_placeholders` is an llm-d `/generate` routing field that SGLang
+ignores. SGLang keeps caller `input_ids` only for preprocessed media. For raw
+media, SGLang decodes `input_ids` to text and runs the model processor again,
+which changes token positions and causes cache misses from the first media block.
+
+Known SGLang limits:
+
+- **Speculative decoding (EAGLE/MTP):** Bigram events omit `mm_routing_spans`,
+  so the adapter leaves `MaskMMTokens` off and multimodal blocks do not match.
+- **Adjacent identical labels:** SGLang collapses two copies of one item with no
+  separating token into one span run, so lookups miss from that block.
+- **Content-based labels:** SGLang keeps the first label for a repeated pad
+  value, so callers must derive deterministic labels from media content.
 
 ### Cache tiers
 
@@ -158,3 +279,25 @@ Set `kvEventsSourceRef` to the name of a
 decoded batches it shares with other consumers. The source owns the subscriptions
 and their recovery. Startup fails when the name matches no plugin, when the named
 plugin is of another type, or when `kvEventsConfig` is set alongside the reference.
+
+### SGLang disaggregated decode
+
+An SGLang decode worker (`--disaggregation-mode decode`) disables its radix
+cache by default and publishes no KV events. Start decode workers with
+`--disaggregation-decode-enable-radix-cache` and
+`--kv-events-config '{"publisher":"zmq","endpoint":"tcp://*:<socketPort>","topic":"kv@<model-name>"}'`
+(using `kv@<pod-id>@<model-name>` for `zmqEndpoint`) so transferred prefixes
+enter the decode radix tree and emit `BlockStored` and `BlockRemoved` events,
+and set `engineType: sglang` on the `kv-events-source` (or
+`kvEventsConfig.engineType: sglang` when the producer manages its own
+subscriptions). See the
+[SGLang server arguments reference](https://docs.sglang.io/docs/advanced_features/server_arguments)
+for current `--disaggregation-decode-enable-radix-cache` compatibility limits
+and `--kv-events-config` options.
+
+Decode radix caching lets a matched decode worker skip re-transferring cached
+prefix pages from prefill, while SGLang decode workers reject requests that
+carry no bootstrap room id with HTTP 400. Keep `always-disagg-pd-decider` for
+SGLang P/D pools (see
+[disaggregation.md](../../../../../../../docs/disaggregation.md#prefix-based-pd-decider))
+and leave `seedDecodeWhenDisaggregated` at `false`.

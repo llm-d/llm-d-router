@@ -352,3 +352,101 @@ func TestConfig_OrderPlugins_WithResponders(t *testing.T) {
 
 	assert.Equal(t, []string{"A/mock", "B/mock"}, names(cfg.Responders()))
 }
+
+// TestConfig_Validate_RequestOverrideProducers covers the startup check that at
+// most one RequestHeaderProcessor declares PriorityKey or TenantKey in Produces().
+// Two producers would mean the last one in execution order silently wins.
+func TestConfig_Validate_RequestOverrideProducers(t *testing.T) {
+	priority := func(name string) *hookPlugin {
+		return &hookPlugin{name: name, produces: map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0}}
+	}
+	tenant := func(name string) *hookPlugin {
+		return &hookPlugin{name: name, produces: map[fwkplugin.DataKey]any{fwkrh.TenantKey: ""}}
+	}
+	both := func(name string) *hookPlugin {
+		return &hookPlugin{name: name, produces: map[fwkplugin.DataKey]any{
+			fwkrh.PriorityKey: 0,
+			fwkrh.TenantKey:   "",
+		}}
+	}
+	// declares an unrelated key: must not count as a request-override producer.
+	unrelated := func(name string) *hookPlugin {
+		return &hookPlugin{name: name, produces: map[fwkplugin.DataKey]any{
+			fwkplugin.NewDataKey("unrelated", "mock"): struct{}{},
+		}}
+	}
+	// A RequestHeaderProcessor that produces nothing.
+	nonProducer := &hookPlugin{name: "no-op"}
+
+	rejected := []struct {
+		name     string
+		plugins  []fwkplugin.Plugin
+		wantErrs []string
+	}{
+		{
+			name:    "two_priority_key_producers",
+			plugins: []fwkplugin.Plugin{priority("aaa"), priority("bbb")},
+			wantErrs: []string{
+				"requesthandling.PriorityKey is declared in Produces() by more than one RequestHeaderProcessor (aaa/mock, bbb/mock)",
+			},
+		},
+		{
+			name:    "two_tenant_key_producers",
+			plugins: []fwkplugin.Plugin{tenant("aaa"), tenant("bbb")},
+			wantErrs: []string{
+				"requesthandling.TenantKey is declared in Produces() by more than one RequestHeaderProcessor (aaa/mock, bbb/mock)",
+			},
+		},
+		{
+			name:    "duplicate_of_both_keys_reports_both",
+			plugins: []fwkplugin.Plugin{both("aaa"), both("bbb")},
+			wantErrs: []string{
+				"requesthandling.PriorityKey",
+				"requesthandling.TenantKey",
+			},
+		},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			cfg.AddPlugins(tc.plugins...)
+
+			err := cfg.Validate()
+
+			require.Error(t, err)
+			for _, want := range tc.wantErrs {
+				assert.Contains(t, err.Error(), want)
+			}
+		})
+	}
+
+	accepted := []struct {
+		name    string
+		plugins []fwkplugin.Plugin
+	}{
+		{
+			name:    "one_producer_of_each_key",
+			plugins: []fwkplugin.Plugin{priority("aaa"), tenant("bbb")},
+		},
+		{
+			name:    "one_plugin_producing_both_keys",
+			plugins: []fwkplugin.Plugin{both("aaa"), nonProducer},
+		},
+		{
+			name:    "producer_of_an_unrelated_key_is_ignored",
+			plugins: []fwkplugin.Plugin{priority("aaa"), unrelated("bbb")},
+		},
+		{
+			name:    "no_producers",
+			plugins: []fwkplugin.Plugin{nonProducer},
+		},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			cfg.AddPlugins(tc.plugins...)
+
+			require.NoError(t, cfg.Validate())
+		})
+	}
+}

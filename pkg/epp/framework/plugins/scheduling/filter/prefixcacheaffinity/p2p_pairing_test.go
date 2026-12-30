@@ -38,7 +38,7 @@ import (
 func loadOverrideInput() (Config, []fwksched.Endpoint) {
 	return Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourcePrefillThroughput,
 			PeakPrefillThroughput: 1000, P2PSourceProducerName: "p2p"},
-		[]fwksched.Endpoint{makeEndpoint("a", 90, 10, 500, -1), makeEndpoint("b", 10, 10, 50, -1)}
+		[]fwksched.Endpoint{makeEndpoint("a", 90, 10, 500, 0), makeEndpoint("b", 10, 10, 50, 0)}
 }
 
 func newTestPairedPlugin(config Config) *pairedPlugin {
@@ -74,7 +74,7 @@ func TestPreRequestPairsAffinityOutcomeWithP2PDecision(t *testing.T) {
 				p.Filter(context.Background(), request, endpoints)
 				publishP2PDecision(request, "pulled", "prefill")
 			},
-			want: &series{"prefill", outcomeLoadOverride, "pulled"},
+			want: &series{"prefill", OutcomeLoadOverride, "pulled"},
 		},
 		{
 			// An aggregated request: the P2P decision carries endpoint_role decode.
@@ -84,7 +84,7 @@ func TestPreRequestPairsAffinityOutcomeWithP2PDecision(t *testing.T) {
 				p.Filter(context.Background(), request, endpoints)
 				publishP2PDecision(request, "self", "decode")
 			},
-			want: &series{"decode", outcomeLoadOverride, "self"},
+			want: &series{"decode", OutcomeLoadOverride, "self"},
 		},
 		{
 			name: "no P2P decision published",
@@ -92,7 +92,7 @@ func TestPreRequestPairsAffinityOutcomeWithP2PDecision(t *testing.T) {
 				_, endpoints := loadOverrideInput()
 				p.Filter(context.Background(), request, endpoints)
 			},
-			want: &series{"", outcomeLoadOverride, p2pOutcomeUnreported},
+			want: &series{"", OutcomeLoadOverride, p2pOutcomeUnreported},
 		},
 		{
 			name: "request this instance did not filter",
@@ -145,9 +145,10 @@ func TestConsumesDeferredQueueSize(t *testing.T) {
 		wantDeferred bool
 		wantPairing  bool
 	}{
+		{name: "unpaired, defaults", params: `{}`, wantDeferred: true},
 		{name: "unpaired, KV threshold default", params: `{` + fullGate + `}`, wantDeferred: true},
 		{name: "paired, KV threshold default", params: `{` + fullGate + `, "p2pSourceProducerName": "p2p"}`, wantDeferred: true, wantPairing: true},
-		{name: "paired, backlog estimate", params: `{"maxTTFTPenaltyMs": 2000, "ttftSource": "prefillThroughput", "peakPrefillThroughput": 1000, "p2pSourceProducerName": "p2p"}`, wantPairing: true},
+		{name: "paired, backlog estimate", params: `{"maxTTFTPenaltyMs": 2000, "ttftSource": "prefillThroughput", "peakPrefillThroughput": 1000, "ttftEstimate": "backlog", "p2pSourceProducerName": "p2p"}`, wantPairing: true},
 		{name: "unpaired, gate off", params: `{"maxTTFTPenaltyMs": 0, "ttftEstimate": "full"}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -160,8 +161,7 @@ func TestConsumesDeferredQueueSize(t *testing.T) {
 	}
 }
 
-// Only a paired filter has a PreRequest hook and declares the pairing data; an
-// unpaired filter is the plain Filter and stores nothing on the request.
+// Both filters publish their decision. Only the paired filter needs PreRequest.
 func TestFactoryAddsPreRequestOnlyWhenPaired(t *testing.T) {
 	paired := factoryPlugin(t, "affinity", `{"p2pSourceProducerName": "p2p"}`)
 	require.Implements(t, (*fwkrh.PreRequest)(nil), paired)
@@ -169,16 +169,18 @@ func TestFactoryAddsPreRequestOnlyWhenPaired(t *testing.T) {
 	assert.Contains(t, paired.(fwkplugin.ConsumerPlugin).Consumes().Optional,
 		attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName("p2p"))
 
-	unpaired := factoryPlugin(t, "affinity", `{}`)
+	unpaired := factoryPlugin(t, "affinity", `{"maxTTFTPenaltyMs":0}`)
 	assert.NotImplements(t, (*fwkrh.PreRequest)(nil), unpaired)
-	assert.NotImplements(t, (*fwkplugin.ProducerPlugin)(nil), unpaired)
-	assert.Empty(t, unpaired.(fwkplugin.ConsumerPlugin).Consumes().Optional)
+	require.Implements(t, (*fwkplugin.ProducerPlugin)(nil), unpaired)
+	assert.NotContains(t, unpaired.(fwkplugin.ConsumerPlugin).Consumes().Optional,
+		attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName("p2p"))
 
 	_, endpoints := loadOverrideInput()
 	request := &fwksched.InferenceRequest{RequestID: "req", Headers: map[string]string{}}
 	unpaired.(fwksched.Filter).Filter(context.Background(), request, endpoints)
-	_, stored := fwksched.ReadRequestAttribute[affinityOutcome](request, unpaired.(*Plugin).outcomeDataKey)
-	assert.False(t, stored, "an unpaired filter stores no outcome on the request")
+	decision, stored := fwksched.ReadRequestAttribute[affinityOutcome](request, unpaired.(*Plugin).outcomeDataKey)
+	require.True(t, stored)
+	assert.Equal(t, affinityOutcome(OutcomeSticky), decision)
 }
 
 // Two paired instances filtering the same request, as a prefill and a decode
@@ -195,7 +197,7 @@ func TestPairedInstancesKeepTheirOwnOutcome(t *testing.T) {
 	_, overloaded := loadOverrideInput()
 	prefill.(fwksched.Filter).Filter(context.Background(), request, overloaded)
 	decode.(fwksched.Filter).Filter(context.Background(), request,
-		[]fwksched.Endpoint{makeEndpoint("c", 90, 10, 50, -1), makeEndpoint("d", 10, 10, 50, -1)})
+		[]fwksched.Endpoint{makeEndpoint("c", 90, 10, 50, 0), makeEndpoint("d", 10, 10, 50, 0)})
 	publishP2PDecision(request, "pulled", "prefill")
 	for _, p := range []fwkplugin.Plugin{prefill, decode} {
 		require.NoError(t, p.(fwkrh.PreRequest).PreRequest(context.Background(), request, nil))
@@ -203,7 +205,7 @@ func TestPairedInstancesKeepTheirOwnOutcome(t *testing.T) {
 
 	require.Equal(t, 2, testutil.CollectAndCount(p2pDecisions), "one series per instance")
 	assert.Equal(t, float64(1), testutil.ToFloat64(
-		p2pDecisions.WithLabelValues("affinity-prefill", "prefill", outcomeLoadOverride, "pulled")))
+		p2pDecisions.WithLabelValues("affinity-prefill", "prefill", OutcomeLoadOverride, "pulled")))
 	assert.Equal(t, float64(1), testutil.ToFloat64(
-		p2pDecisions.WithLabelValues("affinity-decode", "prefill", outcomeSticky, "pulled")))
+		p2pDecisions.WithLabelValues("affinity-decode", "prefill", OutcomeSticky, "pulled")))
 }

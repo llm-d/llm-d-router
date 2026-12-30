@@ -61,11 +61,6 @@ const (
 
 	// Bound draining while allowing connection reuse for small error responses.
 	maxErrorResponseDrainBytes = 1024
-
-	// vllmAPIKeyEnvVar names the environment variable holding the render
-	// endpoint's API key, sent by the warmup probe as a Bearer token. Request
-	// paths forward the inbound client's Authorization header instead.
-	vllmAPIKeyEnvVar = "VLLM_API_KEY" //#nosec G101 -- environment variable name, not a credential value
 )
 
 // authHeaderCtxKey carries the inbound request's Authorization header from
@@ -103,15 +98,6 @@ func withAuthHeader(ctx context.Context, value string) context.Context {
 func authHeaderFromContext(ctx context.Context) string {
 	value, _ := ctx.Value(authHeaderCtxKey{}).(string)
 	return value
-}
-
-// vllmWarmupAuthHeader returns the Authorization header value for the warmup
-// probe, from VLLM_API_KEY; empty when the variable is unset.
-func vllmWarmupAuthHeader() string {
-	if key := os.Getenv(vllmAPIKeyEnvVar); key != "" {
-		return "Bearer " + key
-	}
-	return ""
 }
 
 // renderStatusError is a non-2xx response from the render endpoint.
@@ -184,6 +170,10 @@ type vllmConfig struct {
 	// server certificate. Use for self-signed certificates in development
 	// or when the cluster manages its own PKI.
 	InsecureSkipVerify bool `json:"insecureSkipVerify,omitempty"`
+	// CircuitBreaker skips rendering after consecutive render timeouts, so
+	// requests route without tokens instead of waiting for the render budget.
+	// Unset disables it.
+	CircuitBreaker *circuitBreakerConfig `json:"circuitBreaker,omitempty"`
 }
 
 // vllmHTTPRenderer implements the tokenizer interface by calling vLLM's
@@ -202,6 +192,9 @@ type vllmHTTPRenderer struct {
 	// failuresSinceLog counts failures since the last failure log line,
 	// including the one being logged.
 	failuresSinceLog atomic.Int64
+	// breakers holds one circuit breaker per render path and is nil unless
+	// circuitBreaker is configured.
+	breakers map[string]*renderCircuitBreaker
 }
 
 func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
@@ -233,11 +226,11 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 		}
 		endpointPicker = fixedEndpointPicker(url)
 	}
-	timeout, err := parseHTTPDuration(cfg.Timeout, defaultHTTPRenderTimeout)
+	timeout, err := parsePositiveDuration(cfg.Timeout, defaultHTTPRenderTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("invalid 'timeout': %w", err)
 	}
-	mmTimeout, err := parseHTTPDuration(cfg.MMTimeout, defaultHTTPRenderMMTimeout)
+	mmTimeout, err := parsePositiveDuration(cfg.MMTimeout, defaultHTTPRenderMMTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("invalid 'mmTimeout': %w", err)
 	}
@@ -245,14 +238,23 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 	if err != nil {
 		return nil, err
 	}
+	var breakers map[string]*renderCircuitBreaker
+	if cfg.CircuitBreaker != nil {
+		if breakers, err = newRenderCircuitBreakers(cfg.CircuitBreaker); err != nil {
+			return nil, err
+		}
+	}
 	return &vllmHTTPRenderer{
-		client: &http.Client{Transport: otelhttp.NewTransport(&renderTraceTransport{base: transport}, otelhttp.WithSpanNameFormatter(
-			// Name the outbound span after the render route instead of the
-			// transport's default "HTTP POST" so traces identify render calls.
-			func(_ string, r *http.Request) string { return "tokenize_render " + r.URL.Path },
-		), otelhttp.WithFilter(func(r *http.Request) bool {
-			return r.Context().Value(unobservedRenderCtxKey{}) == nil
-		}))},
+		client: &http.Client{
+			CheckRedirect: reqcommon.RejectRedirect,
+			Transport: otelhttp.NewTransport(&renderTraceTransport{base: transport}, otelhttp.WithSpanNameFormatter(
+				// Name the outbound span after the render route instead of the
+				// transport's default "HTTP POST" so traces identify render calls.
+				func(_ string, r *http.Request) string { return "tokenize_render " + r.URL.Path },
+			), otelhttp.WithFilter(func(r *http.Request) bool {
+				return r.Context().Value(unobservedRenderCtxKey{}) == nil
+			})),
+		},
 		endpointPicker: endpointPicker,
 		timeout:        timeout,
 		mmTimeout:      mmTimeout,
@@ -260,8 +262,14 @@ func newVLLMHTTPRenderer(cfg *vllmConfig) (*vllmHTTPRenderer, error) {
 		prefillOnly:    cfg.PrefillOnly,
 		omitMMKwargs:   cfg.OmitMMKwargs,
 		failureLog:     rate.Sometimes{Interval: renderFailureLogInterval},
+		breakers:       breakers,
 	}, nil
 }
+
+// renderIdleConnTimeout is below vLLM's default HTTP keep-alive timeout
+// (VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5s), so a pooled connection is closed by the
+// client before the server closes it under a request.
+const renderIdleConnTimeout = 4 * time.Second
 
 // newRenderTransport returns an http.Transport tuned for the render endpoint:
 // HTTP/2 is disabled (vLLM doesn't support it) and the idle-connection pool
@@ -273,7 +281,7 @@ func newRenderTransport(cfg *vllmConfig) (*http.Transport, error) {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.MaxIdleConns = 0
 	t.MaxIdleConnsPerHost = 16
-	t.IdleConnTimeout = 90 * time.Second
+	t.IdleConnTimeout = renderIdleConnTimeout
 	// Disable HTTP/2: vLLM doesn't support it. ForceAttemptHTTP2 alone is
 	// not enough — clearing TLSNextProto prevents ALPN-negotiated h2 too.
 	t.ForceAttemptHTTP2 = false
@@ -464,6 +472,15 @@ func (r *vllmHTTPRenderer) postJSON(ctx context.Context, path string, body fwkre
 		}
 	}
 
+	// Probes for warmup and render-mode discovery bypass the circuit breaker.
+	if b := r.breakers[path]; b != nil && ctx.Value(unobservedRenderCtxKey{}) == nil {
+		allowed, generation := r.admitRender(ctx, path, b)
+		if !allowed {
+			return errRenderCircuitOpen
+		}
+		defer func() { r.recordRender(ctx, path, b, generation, err) }()
+	}
+
 	start := time.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -595,6 +612,10 @@ func (r *vllmHTTPRenderer) postJSONAttempt(reqCtx context.Context, baseURL, path
 		return false, fmt.Errorf("build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	// Render has no side effects. Marking the POST idempotent lets the transport
+	// resend it on a new connection when the server closed a reused one; a nil
+	// value sends no header.
+	httpReq.Header["Idempotency-Key"] = nil
 	// The render endpoint may require the same credential as inference;
 	// forward the inbound Authorization when present.
 	if auth := authHeaderFromContext(reqCtx); auth != "" {

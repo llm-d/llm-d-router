@@ -93,6 +93,14 @@ func TestStringers(t *testing.T) {
 			want: "{Parsers: [{PluginRef: test-parser}]}",
 		},
 		{
+			name: "RequestHandlerConfig with GRPCAllowedMethods",
+			obj: &RequestHandlerConfig{
+				Parsers:            []ParserConfig{{PluginRef: "test-parser"}},
+				GRPCAllowedMethods: []string{"/vllm.Control/GetModelInfo", "/vllm.Control/ListLoras"},
+			},
+			want: "{Parsers: [{PluginRef: test-parser}], GRPCAllowedMethods: [/vllm.Control/GetModelInfo, /vllm.Control/ListLoras]}",
+		},
+		{
 			name: "CrossReplicaConfig",
 			obj: &CrossReplicaConfig{
 				SyncerPluginRef: "syncer1",

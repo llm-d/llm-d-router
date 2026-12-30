@@ -19,11 +19,14 @@ package inflightload
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
 )
 
@@ -33,7 +36,7 @@ type TokenEstimator interface {
 	EstimateInput(request *fwksched.InferenceRequest) int64
 	// EstimateOutputFromRequest returns the estimated output work for a request.
 	EstimateOutputFromRequest(request *fwksched.InferenceRequest) int64
-	// ObserveOutput records the completion tokens a finished request produced.
+	// ObserveOutput records the mean output length per choice of a finished request.
 	ObserveOutput(bucket outlenbucket.Bucket, completionTokens int64)
 }
 
@@ -54,6 +57,10 @@ const (
 	// observation weighs at least 1/unknownOutputWindow and the estimate follows
 	// workload shifts.
 	unknownOutputWindow = 100
+
+	// Bound untrusted n before multiplication and accumulation. This matches
+	// vLLM's default VLLM_MAX_N_SEQUENCES.
+	maxEstimatedChoices = 16_384
 
 	// TTS output is codec frames at 12.5 frames/s. At a typical speaking rate
 	// that is about one frame per spoken character; using request bytes also
@@ -81,12 +88,30 @@ const (
 	// pixel-steps per unit, so a 1024x1024, 50-step image is about the size of
 	// a LONG text request.
 	imageWorkScale = 10_000.0
+
+	// ASR output is text, but its length follows the audio duration rather than
+	// a text prompt. Four tokens per second covers typical speech and
+	// punctuation; model-specific rates belong in per-pool configuration.
+	asrOutputTokensPerSecond       = 4.0
+	asrMaxOutputTokens       int64 = 16_384
+	// vLLM chunks long audio at 30s with a 1s split search window and applies
+	// max_completion_tokens per chunk. These are its defaults; model-specific
+	// values belong in per-pool configuration.
+	asrDefaultClipSeconds    = 30.0
+	asrDefaultOverlapSeconds = 1.0
+
+	// chatAudioWorkFactor scales a chat-completions text estimate for audio
+	// output, whose codec frames track the generated tokens one for one. Caps
+	// apply to the token count before the scale.
+	chatAudioWorkFactor = 2.0
 )
 
 // SimpleTokenEstimator reads input tokens from the tokenized prompt and maps the
-// output-length bucket published by the outlen-bucket plugin, or the request's
-// diffusion work for images, to an output estimate. Text estimates are bounded
-// by the client-requested cap and an optional operator cap; image work is not.
+// output-length bucket published by the outlen-bucket plugin, the request's
+// diffusion work for images, an audio duration for transcriptions and
+// translations, or a chat-completions audio-output scale to an output estimate.
+// Text estimates are bounded by the client-requested cap and an optional
+// operator cap; image work is not.
 type SimpleTokenEstimator struct {
 	// MaxEstimatedOutputTokens optionally caps the text output estimate
 	// regardless of the client-requested cap. nil means no cap. Image work is
@@ -117,13 +142,13 @@ func (e *SimpleTokenEstimator) EstimateInput(request *fwksched.InferenceRequest)
 }
 
 // EstimateOutputFromRequest returns the estimated output work for a request:
-// diffusion work for images, otherwise a text estimate from the output-length
-// bucket published by the outlen-bucket plugin. The text estimate maps LONG
-// (reasoning) to a flat 4096-token estimate, SHORT (tool-call) to 100, and
-// UNKNOWN to the running average of observed UNKNOWN completion tokens (1000
-// before the first one), kept within [SHORT, LONG] to preserve the ranking
-// SHORT <= UNKNOWN <= LONG. Text estimates are bounded by the client-requested
-// cap and the estimator's operator cap; image work is not.
+// diffusion work for images, audio-duration work for transcriptions and
+// translations, otherwise a text estimate from the output-length bucket
+// published by the outlen-bucket plugin. LONG (reasoning) maps to 4096 tokens,
+// SHORT (tool-call) to 100, and UNKNOWN to the running average of tokens per
+// choice for UNKNOWN requests (1000 before the first one), kept within
+// [SHORT, LONG]. The client cap applies per choice and the operator cap to
+// the combined text estimate. Chat audio output scales the capped estimate.
 //
 // Ordering dependency: the bucket comes from an attribute that the outlen-bucket
 // plugin publishes in its RequestHeader hook, which this method reads. The read is
@@ -142,13 +167,19 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 	// output-length bucket (which the outlen-bucket plugin leaves UNKNOWN for
 	// speech).
 	if tts := request.Body.TextToSpeech; tts != nil {
-		return e.clampOutput(ttsOutputFrames(tts, request.Body.MaxOutputTokens), request.Body.MaxOutputTokens)
+		return e.clampOutput(ttsOutputFrames(tts, request.Body.MaxOutputTokens))
 	}
 
 	// Image output is diffusion work expressed in token-equivalent units, not a
 	// text output length, so the text-token client and operator caps do not apply.
 	if images := request.Body.Images; images != nil {
 		return imageOutputWork(images)
+	}
+
+	// Transcription and translation output length follows the uploaded audio,
+	// not a text prompt.
+	if tr := request.Body.Transcriptions; tr != nil {
+		return e.clampOutput(transcriptionOutputTokens(tr, request.Body.MaxOutputTokens, request.Headers))
 	}
 
 	// An absent attribute reads as the zero value (Unknown) and is handled by the
@@ -167,7 +198,18 @@ func (e *SimpleTokenEstimator) EstimateOutputFromRequest(request *fwksched.Infer
 			est = UnknownOutputTokens
 		}
 	}
-	return e.clampOutput(est, request.Body.MaxOutputTokens)
+	// The client limits each completion. The operator limits the entire request.
+	if limit := request.Body.MaxOutputTokens; limit != nil && *limit > 0 {
+		est = min(est, *limit)
+	}
+	if n := request.Body.OutputChoiceCount; n > 1 {
+		est *= int64(min(n, maxEstimatedChoices))
+	}
+	est = e.clampOutput(est)
+	if chat := request.Body.ChatCompletions; chat != nil && slices.Contains(chat.Modalities, string(reqcommon.ModalityAudio)) {
+		est = int64(math.Ceil(float64(est) * chatAudioWorkFactor))
+	}
+	return est
 }
 
 // ObserveOutput folds the completion tokens of a finished UNKNOWN request into the
@@ -248,16 +290,43 @@ func imageOutputWork(images *fwkrequest.ImagesGenerationsRequest) int64 {
 	return max(work, 1)
 }
 
-// clampOutput bounds est by the client-requested cap and the operator cap.
-// Client cap applies only when positive (> 0): MaxOutputTokens=0 is treated as
-// "no cap", matching the outlen-bucket classifier's convention. This intentionally
-// diverges from the prior ratio-based estimator (which used >= 0 and clamped to 0)
-// and from InferenceRequestBody.MaxOutputTokens's contract elsewhere. Operator cap
-// uses >= 0, so MaxEstimatedOutputTokens=0 still clamps to 0.
-func (e *SimpleTokenEstimator) clampOutput(est int64, clientCap *int64) int64 {
-	if clientCap != nil && *clientCap > 0 && *clientCap < est {
-		est = *clientCap
+// transcriptionOutputTokens estimates transcript or translation output length
+// from the uploaded audio duration. vLLM applies max_completion_tokens per
+// audio chunk, so the client cap scales with the estimated chunk count.
+func transcriptionOutputTokens(tr *fwkrequest.TranscriptionRequest, maxCompletionTokens *int64, headers map[string]string) int64 {
+	duration := tokenproducer.AudioDurationSeconds(tr.Audio.Head, tr.Audio.SizeBytes, headers)
+
+	expected := asrMaxOutputTokens
+	if duration <= float64(asrMaxOutputTokens)/asrOutputTokensPerSecond {
+		expected = int64(math.Ceil(duration * asrOutputTokensPerSecond))
 	}
+	if maxCompletionTokens == nil || *maxCompletionTokens <= 0 {
+		return max(expected, 1)
+	}
+
+	chunks := int64(1)
+	if duration > asrDefaultClipSeconds {
+		estimatedChunks := math.Ceil(duration / (asrDefaultClipSeconds - asrDefaultOverlapSeconds))
+		if estimatedChunks > float64(asrMaxOutputTokens) {
+			chunks = asrMaxOutputTokens
+		} else {
+			chunks = int64(estimatedChunks)
+		}
+	}
+	cap := *maxCompletionTokens
+	if chunks > 1 {
+		if cap > asrMaxOutputTokens/chunks {
+			cap = asrMaxOutputTokens
+		} else {
+			cap *= chunks
+		}
+	}
+	expected = min(expected, cap)
+	return max(expected, 1)
+}
+
+// clampOutput applies the operator's per-request cap, including zero.
+func (e *SimpleTokenEstimator) clampOutput(est int64) int64 {
 	if e.MaxEstimatedOutputTokens != nil && *e.MaxEstimatedOutputTokens >= 0 && *e.MaxEstimatedOutputTokens < est {
 		est = *e.MaxEstimatedOutputTokens
 	}

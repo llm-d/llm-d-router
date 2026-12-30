@@ -1164,3 +1164,41 @@ func BenchmarkTokensToKVBlockKeysCBORFNV(b *testing.B) {
 func BenchmarkTokensToKVBlockKeysXXH64(b *testing.B) {
 	benchmarkTokensToKVBlockKeys(b, kvblock.HashAlgorithmXXH64)
 }
+
+func TestTokensToKVBlockKeysAllocations(t *testing.T) {
+	const (
+		blockSize = 16
+		numTokens = 10000
+	)
+
+	// A nonempty parent skips the cbor-fnv model-name hash, which uses
+	// a CBOR buffer that sync.Pool randomly drops under -race.
+	for _, tc := range []struct {
+		algorithm string
+		parent    kvblock.BlockHash
+	}{
+		{kvblock.HashAlgorithmCBORFNV, kvblock.BlockHash(1)},
+		{kvblock.HashAlgorithmXXH64, kvblock.EmptyBlockHash},
+	} {
+		t.Run(tc.algorithm, func(t *testing.T) {
+			processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+				BlockSizeTokens: blockSize,
+				HashAlgorithm:   tc.algorithm,
+			})
+			require.NoError(t, err)
+
+			tokens := make([]uint32, numTokens)
+			for i := range tokens {
+				tokens[i] = uint32(i) //#nosec G115 -- test data, i is small
+			}
+
+			got := testing.AllocsPerRun(10, func() {
+				if _, err := processor.TokensToKVBlockKeys(tc.parent, tokens, "alloc-model", nil); err != nil {
+					t.Fatal(err)
+				}
+			})
+			t.Logf("allocs/op: %.1f", got)
+			assert.LessOrEqual(t, got, 1.0, "only the result slice should allocate")
+		})
+	}
+}

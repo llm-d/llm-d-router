@@ -33,6 +33,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # actions/checkout fetches this repository, so under pull_request_target a
+      # head commit that lives only in a fork is absent from the clone and the
+      # range in the verify step cannot resolve. refs/pull/<number>/head exists
+      # in this repository for every pull request, whichever repository it
+      # comes from.
+      - name: Fetch pull request head
+        if: github.event_name == 'pull_request_target'
+        run: git fetch --no-tags origin "refs/pull/${{ github.event.pull_request.number }}/head"
       - name: Verify Signed-off-by trailer matches commit author email (DCO)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,7 +67,18 @@ jobs:
           bot_allowlist="dependabot[bot]"
 
           fail=0
-          for c in $(git rev-list "$base..$head"); do
+          # An unresolvable range must fail the job: the loop over an empty
+          # list would report success without inspecting a commit.
+          commits=$(git rev-list --no-merges "$base..$head") || {
+            echo "::error::cannot resolve commit range $base..$head"
+            exit 1
+          }
+          # DCO covers the commits a contributor authored. A commit brought in by
+          # a branch update is a merge commit, written by git rather than by hand
+          # and carrying no trailer, so it is not checked.
+          n_commits=$(printf '%s' "$commits" | wc -w | tr -d ' ')
+          echo "checking $n_commits commit(s) in $base..$head"
+          for c in $commits; do
             author_name=$(git show -s --format='%an' "$c")
             author_email=$(git show -s --format='%ae' "$c")
             trailers=$(git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$c")

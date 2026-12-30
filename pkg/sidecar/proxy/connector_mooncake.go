@@ -38,13 +38,19 @@ import (
 const (
 	mooncakeBootstrapTimeout         = 5 * time.Second // set to same value as the other timeout on vllm
 	mooncakeBootstrapRefreshCooldown = 5 * time.Second // minimum interval between miss-triggered bootstrap refreshes
+
+	// The reply lists one address per prefill worker, about 147 KiB for 1024
+	// single-worker ranks with full-length IPv6 addresses.
+	maxMooncakeBootstrapResponseSize = 1 << 20 // 1 MiB
 )
 
-func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, apiType reqcommon.APIType) {
+var mooncakeBootstrapClient = &http.Client{CheckRedirect: reqcommon.RejectRedirect}
+
+func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, p2p p2pRouting, apiType reqcommon.APIType) {
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running Mooncake protocol", "url", prefillPodHostPort)
 
-	original, requestData, ok := s.readJSONBody(r, w)
+	original, requestData, ok := s.requestBody(r, w, p2p)
 	if !ok {
 		return
 	}
@@ -52,10 +58,7 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 
 	dpRank, prefillKV, decodeKV, err := s.prepareMooncakeKVParams(r.Context(), prefillPodHostPort)
 	if err != nil {
-		logger.Error(jsonErrorForLog(err), "failed to query mooncake engine ID", "prefill", prefillPodHostPort)
-		if err := errorBadGateway(w, r); err != nil {
-			logger.Error(err, "failed to send error response to client")
-		}
+		failMooncakeBootstrap(w, r, prefillPodHostPort, err)
 		return
 	}
 
@@ -85,6 +88,8 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 
 	// Build decode request body
 	decodeData := maps.Clone(requestData)
+	// Only prefill reads the encoder cache; decode gets KV from prefill and a decoder without an ECConnector warns on the field.
+	delete(decodeData, reqcommon.FieldECTransferParams)
 	decodeData[reqcommon.FieldKVTransferParams] = decodeKV
 	setPromptTokenIDs(decodeKV, promptTokenIDs)
 
@@ -100,12 +105,57 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 		trace.Info("Decode request", logBodyBytesKey, len(decodeBody))
 	}
 
+	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
+	defer evictIfFailed()
 	streaming, _ := requestData[reqcommon.FieldStream].(bool)
-	s.runConcurrentPD(w, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, streaming, func(prefillReq, _ *http.Request) {
+	s.runConcurrentPD(writer, r, prefillBody, decodeBody, prefillPodHostPort, constants.KVConnectorMooncake, streaming, func(prefillReq, _ *http.Request) {
 		// Route prefill to the same DP rank whose engine_id was given to decode, so the
 		// KV it produces lands on the engine decode pulls from. No-op for a single rank.
 		prefillReq.Header.Set(routing.DataParallelRankHeader, dpRank)
-	}, toolFields)
+	}, toolFields, true)
+}
+
+// failMooncakeBootstrap answers a request whose engine_id lookup on the prefill
+// bootstrap server failed. The bootstrap server runs inside the prefill engine,
+// so the failure is marked as a prefill failure before the 502 is written,
+// unless the client disconnected and cancelled the lookup itself.
+func failMooncakeBootstrap(w http.ResponseWriter, r *http.Request, prefillPodHostPort string, err error) {
+	logger := log.FromContext(r.Context())
+	if r.Context().Err() != nil {
+		logger.V(logging.DEFAULT).Info("client disconnected during mooncake bootstrap query", "prefill", prefillPodHostPort)
+	} else {
+		observeStageError(r.Context(), routing.StagePrefill)
+		logger.Error(jsonErrorForLog(err), "failed to query mooncake engine ID", "prefill", prefillPodHostPort)
+	}
+	if err := errorBadGateway(w, r); err != nil {
+		logger.Error(err, "failed to send error response to client")
+	}
+}
+
+// trackMooncakeEngineMap wraps w so a response that shows the prefill backend
+// failed drops the cached dp_rank -> engine_id map for prefillPodHostPort. vLLM
+// mints a new engine_id at every start, so a prefill that restarts on the same
+// address leaves the cache naming a dead engine. A failed prefill and a failed
+// decode both reach the client through the writer runConcurrentPD is given, in
+// either wire form (an HTTP status or a grpc-status on a 200), so the returned
+// wrapper covers both legs and both Mooncake handlers.
+//
+// The eviction is deferred, without recover, because the reverse proxy aborts a
+// broken stream with http.ErrAbortHandler, which unwinds past a straight-line
+// check once the response has started. Only an upstream failure counts: a 4xx
+// leaves the map valid, and evicting on a load-shedding 429 would make every
+// rejected request pay a bootstrap /query during overload. A stream that the
+// caller abandoned without receiving a byte also counts: its headers are already
+// a 200, so a stalled transfer leaves no failure in the response.
+func (s *Server) trackMooncakeEngineMap(ctx context.Context, w http.ResponseWriter, prefillPodHostPort string) (http.ResponseWriter, func()) {
+	writer, status := captureResponseStatus(w)
+	return writer, func() {
+		if !status.upstreamFailed() && !status.abandoned(ctx) {
+			return
+		}
+		s.mooncakeEngineIDs.Remove(prefillPodHostPort)
+		log.FromContext(ctx).V(logging.TRACE).Info("dropped cached mooncake engine map after failed response", "prefill", prefillPodHostPort)
+	}
 }
 
 func (s *Server) prepareMooncakeKVParams(ctx context.Context, prefillPodHostPort string) (dpRank string, prefillKV, decodeKV map[string]any, err error) {
@@ -239,7 +289,7 @@ func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bo
 	if err != nil {
 		return nil, fmt.Errorf("failed to get mooncake bootstrap request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := mooncakeBootstrapClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query bootstrap endpoint: %w", err)
 	}
@@ -249,9 +299,12 @@ func (s *Server) fetchMooncakeEngineMap(ctx context.Context, prefillHostPort, bo
 		return nil, fmt.Errorf("bootstrap endpoint returned status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMooncakeBootstrapResponseSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read bootstrap response: %w", err)
+	}
+	if len(body) > maxMooncakeBootstrapResponseSize {
+		return nil, errors.New("bootstrap response exceeds 1 MiB limit")
 	}
 
 	// response format: {"0": {"engine_id": "...", ...}, "1": {...}}

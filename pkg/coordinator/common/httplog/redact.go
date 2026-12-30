@@ -21,6 +21,8 @@ package httplog
 import (
 	"net/http"
 	"strings"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 const redactedValue = "[REDACTED]"
@@ -36,6 +38,10 @@ var sensitiveHeaders = map[string]struct{}{
 	"Set-Cookie":          {},
 	"X-Api-Key":           {},
 	"X-Auth-Token":        {},
+	http.CanonicalHeaderKey(reqcommon.TrustedCallerAuthHeaderKey):  {},
+	http.CanonicalHeaderKey(reqcommon.TrustedRoutingAuthHeaderKey): {},
+	// A media hash can be a client's uuid.
+	http.CanonicalHeaderKey(reqcommon.MMPlaceholderSpansHeaderKey): {},
 }
 
 func isSensitiveHeader(name string) bool {

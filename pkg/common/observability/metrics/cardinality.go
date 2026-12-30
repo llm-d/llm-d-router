@@ -79,34 +79,57 @@ func (b *BoundedLabel) Bound(v string) string {
 // BoundWithOverflow is Bound that also reports whether the cap folded v. A
 // caller-supplied OverflowValue that fits under the cap is not an overflow.
 func (b *BoundedLabel) BoundWithOverflow(v string) (string, bool) {
+	bounded, overflow, _ := b.bound(v)
+	return bounded, overflow
+}
+
+// BoundWithPinned returns the bounded value and whether it is pinned.
+func (b *BoundedLabel) BoundWithPinned(v string) (string, bool) {
+	bounded, _, pinned := b.bound(v)
+	return bounded, pinned
+}
+
+func (b *BoundedLabel) bound(v string) (value string, overflow, pinned bool) {
 	if v == "" {
-		return v, false
+		return v, false, false
 	}
 	if !validLabelValue(v) {
-		return OverflowValue, true
+		return OverflowValue, true, false
 	}
 	b.mu.RLock()
-	_, pin := b.pinned[v]
+	_, pinned = b.pinned[v]
 	_, ok := b.seen[v]
 	full := len(b.seen) >= b.limit
 	b.mu.RUnlock()
-	if pin || ok {
-		return v, false
+	if pinned || ok {
+		return v, false, pinned
 	}
 	if full {
-		return OverflowValue, true
+		return OverflowValue, true, false
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if _, pinned = b.pinned[v]; pinned {
+		return v, false, true
+	}
 	if _, ok := b.seen[v]; ok {
-		return v, false
+		return v, false, false
 	}
 	if len(b.seen) >= b.limit {
-		return OverflowValue, true
+		return OverflowValue, true, false
 	}
 	b.seen[v] = struct{}{}
-	return v, false
+	return v, false, false
+}
+
+// admitted reports whether v is pinned or holds a cap slot. It admits nothing.
+func (b *BoundedLabel) admitted(v string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	_, pin := b.pinned[v]
+	_, ok := b.seen[v]
+	return pin || ok
 }
 
 // validLabelValue reports whether v fits Prometheus and the length cap.
@@ -177,6 +200,17 @@ func BoundFairnessID(fairnessID string) string {
 // cap folded the ID.
 func BoundFairnessIDWithOverflow(fairnessID string) (string, bool) {
 	return fairnessLimiter.Load().BoundWithOverflow(fairnessID)
+}
+
+// BoundFairnessIDWithPinned returns the bounded fairness ID and whether it is pinned.
+func BoundFairnessIDWithPinned(fairnessID string) (string, bool) {
+	return fairnessLimiter.Load().BoundWithPinned(fairnessID)
+}
+
+// FairnessIDAdmitted reports whether fairnessID is pinned or already holds a cap slot. Unlike
+// BoundFairnessID, it never admits the ID.
+func FairnessIDAdmitted(fairnessID string) bool {
+	return fairnessLimiter.Load().admitted(fairnessID)
 }
 
 // PinFairnessID keeps an operator-configured fairness ID on its own label value

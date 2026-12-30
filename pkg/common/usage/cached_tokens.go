@@ -30,10 +30,8 @@ import (
 )
 
 type cachedTokensUsageRewriter struct {
-	header        http.Header
-	cachedTokens  *int
-	onUsage       func(block map[string]any)
-	dropUsageOnly bool
+	header http.Header
+	opts   Options
 	// passthrough is set when no option can change a byte: the writer then
 	// forwards every write as it arrives, keeps Content-Length, and only reads
 	// the body on the side to report usage to the observer.
@@ -43,6 +41,7 @@ type cachedTokensUsageRewriter struct {
 	observeOverflow bool
 	wroteHeader     bool
 	streaming       bool
+	tailObserved    bool
 	streamBuffer    []byte
 	jsonBuffer      []byte
 }
@@ -58,13 +57,25 @@ type Options struct {
 	// CachedTokens, when set, is written into every usage block as its
 	// cached-token count (see NewCachedTokensResponseWriter).
 	CachedTokens *int
+	// CreatedCacheTokens, when set, is written into every usage block as its
+	// cache-write count: the tokens a prefill worker wrote to the KV/prefix
+	// cache (see CreatedCacheTokens for where vLLM reports them). A decode
+	// worker never runs the prefill, so the coordinator or sidecar sets this
+	// option with the prefiller's measurement so the client sees the writes;
+	// left unset when the prefiller measured none.
+	CreatedCacheTokens *int
 	// OnUsage is called with each usage block the response carries, decoded,
 	// before any rewrite. Streamed responses can carry more than one.
 	OnUsage func(block map[string]any)
-	// DropUsageOnlyFrame drops a streamed chat or completions chunk that
-	// carries usage and no choices, for a stream whose include_usage the
-	// coordinator added itself so the client never asked for that frame.
+	// DropUsageOnlyFrame drops a streamed chat, completions or vLLM generate
+	// chunk that carries usage and no choices, for a stream whose include_usage
+	// the coordinator added itself so the client never asked for that frame.
 	DropUsageOnlyFrame bool
+	// SSEObserver, when set on a streaming response writer, receives observed
+	// data-event counts, mid-stream SSE error statuses, and decoded usage blocks
+	// (prior to any cached-token rewrite) so an in-process EPP session can reuse
+	// this scan instead of rescanning the SSE body.
+	SSEObserver *SSEResponseObserver
 }
 
 // usageKey is the JSON key that must be present before a frame can carry usage.
@@ -95,12 +106,13 @@ func NewResponseWriter(
 	w http.ResponseWriter, opts Options, streaming bool,
 ) (http.ResponseWriter, func() error) {
 	rewriter := &cachedTokensUsageRewriter{
-		header:        w.Header(),
-		cachedTokens:  opts.CachedTokens,
-		onUsage:       opts.OnUsage,
-		dropUsageOnly: opts.DropUsageOnlyFrame,
-		passthrough:   opts.CachedTokens == nil && !opts.DropUsageOnlyFrame,
-		streaming:     streaming,
+		header:      w.Header(),
+		opts:        opts,
+		passthrough: opts.CachedTokens == nil && opts.CreatedCacheTokens == nil && !opts.DropUsageOnlyFrame,
+		streaming:   streaming,
+	}
+	if streaming && opts.SSEObserver != nil {
+		opts.SSEObserver.SetFlush(rewriter.observeStreamTail)
 	}
 	// httpsnoop preserves optional ResponseWriter interfaces such as
 	// http.Flusher, http.Hijacker, http.Pusher, and io.ReaderFrom.
@@ -226,6 +238,9 @@ func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
 		return
 	}
 	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
+		if r.opts.SSEObserver != nil {
+			r.opts.SSEObserver.ObserveNonUsageChunk(body)
+		}
 		return
 	}
 	r.streamBuffer = append(r.streamBuffer, body...)
@@ -247,6 +262,9 @@ func (r *cachedTokensUsageRewriter) rewriteSSEChunk(body []byte) []byte {
 		return body
 	}
 	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
+		if r.opts.SSEObserver != nil {
+			r.opts.SSEObserver.ObserveNonUsageChunk(body)
+		}
 		return body
 	}
 	r.streamBuffer = append(r.streamBuffer, body...)
@@ -288,6 +306,55 @@ func sseChunkPassThrough(body []byte) bool {
 		body = body[lineEnd+1:]
 	}
 	return true
+}
+
+// observeStreamTail inspects any buffered unterminated SSE line into
+// opts.SSEObserver without mutating or writing it. Called when the upstream
+// response body closes before flushSSEBuffer runs, so the observer captures the
+// final frame before EPP finalizes response metrics.
+func (r *cachedTokensUsageRewriter) observeStreamTail() {
+	if r.tailObserved || r.opts.SSEObserver == nil || len(r.streamBuffer) == 0 {
+		return
+	}
+	r.tailObserved = true
+	trimmedLine := bytes.TrimRight(r.streamBuffer, "\r\n")
+	data, ok := reqcommon.SSEDataPayload(trimmedLine)
+	if !ok || reqcommon.SSEIsDone(data) {
+		return
+	}
+	r.decodeAndObserveSSEData(data, true)
+}
+
+// decodeAndObserveSSEData decodes the usage block of one data payload other
+// than [DONE]. It returns a nil response when the payload carries no usage
+// key or is not a JSON object. When observe is set, it records the payload in
+// opts.SSEObserver: the event, its error status unless an earlier frame
+// carried one, and its usage block with the frame's event type.
+func (r *cachedTokensUsageRewriter) decodeAndObserveSSEData(data []byte, observe bool) (response map[string]json.RawMessage, block map[string]any, wrapper string) {
+	obs := r.opts.SSEObserver
+	if observe {
+		obs.RecordDataEvent()
+		if !obs.HasStreamError() {
+			if status := reqcommon.SSEPayloadErrorStatus(data); status != 0 {
+				obs.RecordStreamError(status)
+			}
+		}
+	}
+	if !bytes.Contains(data, usageKey) {
+		return nil, nil, ""
+	}
+	if err := json.Unmarshal(data, &response); err != nil || response == nil {
+		return nil, nil, ""
+	}
+	block, wrapper = decodeUsage(response)
+	if observe && block != nil {
+		var eventType string
+		if rawType, ok := response[reqcommon.FieldType]; ok {
+			_ = json.Unmarshal(rawType, &eventType)
+		}
+		obs.RecordUsageBlock(block, wrapper, eventType)
+	}
+	return response, block, wrapper
 }
 
 func (r *cachedTokensUsageRewriter) flushSSEBuffer(next httpsnoop.WriteFunc) error {
@@ -340,15 +407,51 @@ func (r *cachedTokensUsageRewriter) flushJSONBuffer(next httpsnoop.WriteFunc) er
 // were cached, so a P/D response whose prefill leg reported none must relay
 // the decode worker's usage unchanged rather than substitute zero.
 func CachedTokens(block any) (int, bool) {
-	fields, ok := block.(map[string]any)
+	return tokenCount(block, reqcommon.FieldCachedTokens)
+}
+
+// CreatedCacheTokens reads the cache-write count out of a response's usage
+// block: the tokens a prefill worker wrote to the KV/prefix cache, which vLLM
+// reports at prompt_tokens_details.created_cache_tokens on the chat,
+// completions, and generate routes and at input_tokens_details.cache_write_tokens
+// on the Responses routes. It follows CachedTokens' conventions: a false
+// result means no measurement applies, so a P/D response whose prefill leg
+// reported none relays the decode worker's usage unchanged rather than
+// substitute zero.
+func CreatedCacheTokens(block any) (int, bool) {
+	return tokenCount(block, reqcommon.FieldCreatedCacheTokens, reqcommon.FieldCacheWriteTokens)
+}
+
+// CacheCounts reads both counts a usage block measured, either nil when the
+// block reports no measurement for it (see CachedTokens and
+// CreatedCacheTokens for what each state means).
+func CacheCounts(block any) (cachedTokens, createdCacheTokens *int) {
+	if n, ok := CachedTokens(block); ok {
+		cachedTokens = &n
+	}
+	if n, ok := CreatedCacheTokens(block); ok {
+		createdCacheTokens = &n
+	}
+	return cachedTokens, createdCacheTokens
+}
+
+// tokenCount reads a count out of the details object a usage block carries,
+// under the first of fields that holds a number.
+func tokenCount(block any, fields ...string) (int, bool) {
+	usage, ok := block.(map[string]any)
 	if !ok {
 		return 0, false
 	}
-	details, ok := tokenDetails(fields)
+	details, ok := tokenDetails(usage)
 	if !ok {
 		return 0, false
 	}
-	return Count(details[reqcommon.FieldCachedTokens])
+	for _, field := range fields {
+		if n, ok := Count(details[field]); ok {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 // tokenDetails returns the object a usage block carries its cached-token count
@@ -370,11 +473,11 @@ func tokenDetails(block map[string]any) (map[string]any, bool) {
 // The replaceCachedTokens* functions are the cached-token rewrite alone, with
 // no observer and no frame dropping.
 func replaceCachedTokens(body []byte, cachedTokens int) []byte {
-	return (&cachedTokensUsageRewriter{cachedTokens: &cachedTokens}).process(body)
+	return (&cachedTokensUsageRewriter{opts: Options{CachedTokens: &cachedTokens}}).process(body)
 }
 
 func replaceCachedTokensSSELine(line []byte, cachedTokens int) ([]byte, bool) {
-	updated, isData, _ := (&cachedTokensUsageRewriter{cachedTokens: &cachedTokens}).processSSELine(line)
+	updated, isData, _ := (&cachedTokensUsageRewriter{opts: Options{CachedTokens: &cachedTokens}}).processSSELine(line)
 	return updated, isData
 }
 
@@ -395,16 +498,15 @@ func (r *cachedTokensUsageRewriter) process(body []byte) []byte {
 
 // processJSON handles one JSON document. Only the usage block is decoded: the
 // rest of the document is passed through as raw JSON, so values outside usage
-// keep the key order and number formatting the worker sent. The block is
-// reported to the observer, then rewritten if a cached-token count is set.
-// ok is false when body is not a JSON object.
+// keep the key order and number formatting the worker sent. The options apply
+// to the block (see Options.apply). ok is false when body is not a JSON object.
 func (r *cachedTokensUsageRewriter) processJSON(body []byte) ([]byte, bool) {
 	var response map[string]json.RawMessage
 	if err := json.Unmarshal(body, &response); err != nil || response == nil {
 		return nil, false
 	}
-	block, wrapper := r.observe(response)
-	if r.cachedTokens == nil || !rewritable(wrapper) || !SetCachedTokens(block, *r.cachedTokens) {
+	block, wrapper := decodeUsage(response)
+	if !r.opts.apply(block, rewritable(wrapper)) {
 		return body, true
 	}
 	return marshalWithUsage(response, wrapper, block, body), true
@@ -459,20 +561,17 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	if reqcommon.SSEIsDone(data) {
 		return line, true, false
 	}
-	if !bytes.Contains(data, usageKey) {
-		// No usage in this frame, so unmarshalling it could not change anything.
+	response, block, wrapper := r.decodeAndObserveSSEData(data, r.opts.SSEObserver != nil && !r.tailObserved)
+	if response == nil {
+		// Only JSON data frames with a usage key can carry usage; other SSE
+		// frames pass through.
 		return line, true, false
 	}
-	// Only JSON data frames can carry usage; other SSE frames pass through.
-	var response map[string]json.RawMessage
-	if err := json.Unmarshal(data, &response); err != nil || response == nil {
-		return line, true, false
-	}
-	block, wrapper := r.observe(response)
-	if r.dropUsageOnly && block != nil && wrapper == "" && hasEmptyChoices(response) {
+	changed := r.opts.apply(block, rewritable(wrapper))
+	if r.opts.DropUsageOnlyFrame && block != nil && wrapper == "" && hasEmptyChoices(response) {
 		return nil, true, true
 	}
-	if r.cachedTokens == nil || !rewritable(wrapper) || !SetCachedTokens(block, *r.cachedTokens) {
+	if !changed {
 		return line, true, false
 	}
 	updated := make([]byte, 0, len(line))
@@ -482,20 +581,20 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	return updated, true, false
 }
 
-// observe decodes the usage block a response carries and reports it to the
-// observer. It is the top-level "usage" for chat, completions, generate and
+// decodeUsage decodes the usage block a response carries. It is the top-level
+// "usage" for chat, completions, generate and
 // the final Responses and Messages objects; "response.usage" for Responses
 // stream events; "message.usage" for the Messages message_start event. wrapper
 // names the object that holds a nested block and is empty for a top-level one.
 // A null usage, which Responses sends on its early events, counts as absent.
-func (r *cachedTokensUsageRewriter) observe(response map[string]json.RawMessage) (block map[string]any, wrapper string) {
+func decodeUsage(response map[string]json.RawMessage) (block map[string]any, wrapper string) {
 	if raw, ok := response[reqcommon.FieldUsage]; ok {
 		if err := json.Unmarshal(raw, &block); err != nil {
 			block = nil
 		}
 	}
 	if block == nil {
-		for _, key := range []string{reqcommon.FieldResponse, reqcommon.FieldMessage} {
+		for _, key := range WrapperFields {
 			raw, ok := response[key]
 			if !ok {
 				continue
@@ -511,10 +610,40 @@ func (r *cachedTokensUsageRewriter) observe(response map[string]json.RawMessage)
 			}
 		}
 	}
-	if block != nil && r.onUsage != nil {
-		r.onUsage(block)
-	}
 	return block, wrapper
+}
+
+// Apply applies the options to the usage block a reply carries at its top
+// level: it reports the block to OnUsage, then writes CachedTokens into it, and
+// reports whether the block changed. The response writer applies the same rules
+// to every usage block it reads, so a caller that encodes a reply from decoded
+// fields gets the writer's result by calling Apply on the reply's block.
+func (o Options) Apply(block map[string]any) bool {
+	return o.apply(block, true)
+}
+
+// apply reports block to OnUsage and, when rewrite is set, writes the cache
+// counts the options carry into it, reporting whether the block changed. It
+// holds every rule the options apply to one usage block, for both the response
+// writer and Apply.
+func (o Options) apply(block map[string]any, rewrite bool) bool {
+	if block == nil {
+		return false
+	}
+	if o.OnUsage != nil {
+		o.OnUsage(block)
+	}
+	if !rewrite {
+		return false
+	}
+	changed := false
+	if o.CachedTokens != nil {
+		changed = SetCachedTokens(block, *o.CachedTokens) || changed
+	}
+	if o.CreatedCacheTokens != nil {
+		changed = SetCreatedCacheTokens(block, *o.CreatedCacheTokens) || changed
+	}
+	return changed
 }
 
 // rewritable reports whether the cached-token rewrite applies to a usage block
@@ -553,9 +682,9 @@ func marshalWithUsage(response map[string]json.RawMessage, wrapper string, block
 	return updated
 }
 
-// hasEmptyChoices reports whether a streamed chat or completions chunk is the
-// trailing usage frame vLLM sends for stream_options.include_usage: an empty
-// choices list beside the usage block.
+// hasEmptyChoices reports whether a streamed chat, completions or vLLM generate
+// chunk is the trailing usage frame vLLM sends for stream_options.include_usage:
+// an empty choices list beside the usage block.
 func hasEmptyChoices(response map[string]json.RawMessage) bool {
 	raw, ok := response[reqcommon.FieldChoices]
 	if !ok {
@@ -566,10 +695,10 @@ func hasEmptyChoices(response map[string]json.RawMessage) bool {
 }
 
 // UsageOnlyFrame reports whether an SSE line is the trailing usage frame of a
-// chat or completions stream: a data line with a top-level usage block beside
-// an empty choices list. A trailing line ending is ignored.
+// chat, completions or vLLM generate stream: a data line with a top-level usage
+// block beside an empty choices list. A trailing line ending is ignored.
 func UsageOnlyFrame(line []byte) bool {
-	data, ok := bytes.CutPrefix(bytes.TrimRight(line, "\r\n"), []byte(reqcommon.SSEDataPrefix))
+	data, ok := reqcommon.SSEDataPayload(bytes.TrimRight(line, "\r\n"))
 	if !ok || !bytes.Contains(data, usageKey) {
 		return false
 	}
@@ -588,24 +717,75 @@ func UsageOnlyFrame(line []byte) bool {
 // cached-token count, in the details object the block's own schema documents
 // (see tokenDetails), and reports whether the block changed.
 func SetCachedTokens(block map[string]any, cachedTokens int) bool {
+	return setTokenCount(block, reqcommon.FieldCachedTokens, reqcommon.FieldCachedTokens, cachedTokens)
+}
+
+// SetCreatedCacheTokens writes createdCacheTokens into a decoded usage block
+// as its cache-write count, under the field the block's own schema documents:
+// cache_write_tokens inside input_tokens_details on the Responses routes,
+// created_cache_tokens inside prompt_tokens_details on the chat, completions,
+// and generate routes. It reports whether the block changed.
+func SetCreatedCacheTokens(block map[string]any, createdCacheTokens int) bool {
+	return setTokenCount(block, reqcommon.FieldCacheWriteTokens, reqcommon.FieldCreatedCacheTokens, createdCacheTokens)
+}
+
+// setTokenCount writes count into the details object block carries, under the
+// field the block's schema documents: inputField inside input_tokens_details
+// on the Responses and Conversations routes, promptField inside
+// prompt_tokens_details on the chat, completions, and generate routes. Some
+// decoder chunks report the prompt token count with the details object
+// omitted or null; the object is created then, but only on a block that
+// documents one: input_tokens and total_tokens for Responses and
+// Conversations, prompt_tokens for the chat routes. A block carrying neither
+// details object nor a documented prompt count follows another schema (the
+// Messages API reports cache_read_input_tokens or
+// cache_creation_input_tokens beside input_tokens, and never total_tokens)
+// and is left alone rather than given a field it does not define.
+func setTokenCount(block map[string]any, inputField, promptField string, count int) bool {
 	if block == nil {
 		return false
 	}
-	details, ok := tokenDetails(block)
-	if !ok {
-		// Some decoder chunks report prompt_tokens with the details object
-		// omitted or null; create the field those routes document. A block
-		// carrying neither details object nor prompt_tokens follows another
-		// schema (the Messages API reports cache_read_input_tokens) and is left
-		// alone rather than given a field it does not define.
-		if _, documented := block[reqcommon.FieldPromptTokens]; !documented {
-			return false
-		}
-		block[reqcommon.FieldPromptTokensDetails] = map[string]any{reqcommon.FieldCachedTokens: cachedTokens}
+	if details, ok := block[reqcommon.FieldInputTokensDetails].(map[string]any); ok {
+		return setDetail(details, inputField, count)
+	}
+	if details, ok := block[reqcommon.FieldPromptTokensDetails].(map[string]any); ok {
+		return setDetail(details, promptField, count)
+	}
+	if documentsInputTokensDetails(block) {
+		block[reqcommon.FieldInputTokensDetails] = map[string]any{inputField: count}
 		return true
 	}
-	if current, ok := Count(details[reqcommon.FieldCachedTokens]); !ok || current != cachedTokens {
-		details[reqcommon.FieldCachedTokens] = cachedTokens
+	if _, documented := block[reqcommon.FieldPromptTokens]; documented {
+		block[reqcommon.FieldPromptTokensDetails] = map[string]any{promptField: count}
+		return true
+	}
+	return false
+}
+
+// documentsInputTokensDetails reports whether block's schema carries
+// input_tokens_details: Responses and Conversations report it beside
+// input_tokens and total_tokens, while the Messages API reports
+// cache_read_input_tokens or cache_creation_input_tokens beside input_tokens
+// and never total_tokens.
+func documentsInputTokensDetails(block map[string]any) bool {
+	if _, ok := block[reqcommon.FieldInputTokens]; !ok {
+		return false
+	}
+	if _, ok := block[reqcommon.FieldTotalTokens]; !ok {
+		return false
+	}
+	if _, ok := block[reqcommon.FieldCacheReadInputTokens]; ok {
+		return false
+	}
+	_, hasCacheCreation := block[reqcommon.FieldCacheCreationInputTokens]
+	return !hasCacheCreation
+}
+
+// setDetail writes count into details under field and reports whether it
+// changed.
+func setDetail(details map[string]any, field string, count int) bool {
+	if current, ok := Count(details[field]); !ok || current != count {
+		details[field] = count
 		return true
 	}
 	return false

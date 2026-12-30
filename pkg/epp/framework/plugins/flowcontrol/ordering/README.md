@@ -4,7 +4,7 @@ Ordering policies determine which request from a specific flow's queue is select
 
 This corresponds to **Tier 3** of the strict 3-Tier Dispatch Hierarchy in the Flow Control system:
 
-1.  **Priority (Band Selection)**: Selects the highest-priority Band that has pending work.
+1.  **Priority (Band Selection)**: Orders active priority bands via `BandSelectionPolicy` (defaulting to strict highest-to-lowest priority via `strict-band-selection-policy`) after `UsageLimitPolicy` gates bands by saturation ceiling.
 2.  **Fairness (Flow Selection)**: Determines which Flow within that band gets the next dispatch opportunity.
 3.  **Ordering (Item Selection)**: **[Implemented by this package]** Determines which Request from that specific flow's queue is dispatched.
 

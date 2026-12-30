@@ -34,6 +34,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 	systemHeaders := []string{
 		metadata.FlowFairnessIDKey,
 		metadata.OldFlowFairnessIDKey,
+		metadata.FlowUserIDKey,
 		metadata.InferenceTTLHeaderKey,
 		metadata.ObjectiveKey,
 		metadata.OldObjectiveKey,
@@ -51,6 +52,8 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 		metadata.AudioBytesPerSecondHeaderKey,
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
+		reqcommon.TrustedCallerAuthHeaderKey,
+		reqcommon.TrustedRoutingAuthHeaderKey,
 		routing.EndpointPinHeader,
 		metadata.DestinationEndpointKey,
 		metadata.DestinationEndpointServedKey,
@@ -73,4 +76,10 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 	// Upstream model servers legitimately emit Retry-After on 429s; keeping it out of
 	// OutputInjectionHeaders preserves those headers in HandleResponseHeaders.
 	assert.False(t, IsSystemOwnedHeader(errcommon.RetryAfterHeaderKey))
+	// CallerAuthHeaders must not live in InputControlHeaders so a multi-cluster
+	// hub with forwardInputControlHeaders never forwards the per-hop signature.
+	assert.True(t, CallerAuthHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
+	assert.False(t, InputControlHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
+	// The coordinator's placeholder spans describe the prompt for the EPP only.
+	assert.True(t, InputControlHeaders.Has(reqcommon.MMPlaceholderSpansHeaderKey))
 }

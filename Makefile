@@ -15,12 +15,12 @@ include Makefile.kind.mk
 include Makefile.gen.mk
 
 # Defaults
-TARGETOS ?= $(shell command -v go >/dev/null 2>&1 && go env GOOS || uname -s | tr '[:upper:]' '[:lower:]')
-TARGETARCH ?= $(shell command -v go >/dev/null 2>&1 && go env GOARCH || uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/; s/armv7l/arm/')
+TARGETOS ?= $(shell uname -s | tr '[:upper:]' '[:lower:]')
+TARGETARCH ?= $(shell uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/; s/armv7l/arm/')
 PROJECT_NAME ?= llm-d-router
 EPP_IMAGE_NAME ?= llm-d-router-endpoint-picker
 SIDECAR_IMAGE_NAME ?= llm-d-router-disagg-sidecar
-VLLM_SIMULATOR_IMAGE_NAME ?= llm-d-inference-sim
+ROUTER_IMAGE_NAME ?= llm-d-router
 SIDECAR_NAME ?= pd-sidecar
 BUILDER_IMAGE_NAME ?= llm-d-builder
 IMAGE_REGISTRY ?= ghcr.io/llm-d
@@ -33,9 +33,14 @@ SIDECAR_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(SIDECAR_IMAGE_NAME)
 SIDECAR_TAG ?= dev
 export SIDECAR_IMAGE ?= $(SIDECAR_IMAGE_TAG_BASE):$(SIDECAR_TAG)
 
-VLLM_SIMULATOR_TAG ?= v1.2.0
-VLLM_SIMULATOR_TAG_BASE ?= $(IMAGE_REGISTRY)/$(VLLM_SIMULATOR_IMAGE_NAME)
-export VLLM_IMAGE ?= $(VLLM_SIMULATOR_TAG_BASE):$(VLLM_SIMULATOR_TAG)
+ROUTER_IMAGE_TAG_BASE ?= $(IMAGE_REGISTRY)/$(ROUTER_IMAGE_NAME)
+ROUTER_TAG ?= dev
+export ROUTER_IMAGE ?= $(ROUTER_IMAGE_TAG_BASE):$(ROUTER_TAG)
+
+# Simulator image for the e2e suites and their CI jobs. Set it only here:
+# other makefiles, scripts and workflows read it through print-vllm-image.
+# Release branches pin a simulator release.
+export VLLM_IMAGE ?= $(IMAGE_REGISTRY)/llm-d-inference-sim-dev:latest
 
 # CPU-only vLLM image that exposes `vllm launch render` for the token-producer
 # plugin's HTTP backend. The dev renderer manifest overrides the image's command
@@ -176,7 +181,7 @@ LDFLAGS ?= -s -w
 BASE_IMAGE ?=
 
 # test packages
-epp_TEST_PACKAGES = $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | grep -v ./pkg/coordinator/ | grep -v ./cmd/coordinator | tr '\n' ' ')
+epp_TEST_PACKAGES = $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | grep -v ./pkg/coordinator/ | grep -v ./cmd/coordinator | tr "\n" " ")
 sidecar_TEST_PACKAGES = ./pkg/sidecar/...
 # framework is intentionally absent from the worktree coverage-compare baseline
 # block (epp+sidecar only); CI's baseline cache unions all coverage/*.out, so
@@ -184,7 +189,7 @@ sidecar_TEST_PACKAGES = ./pkg/sidecar/...
 # coverage/framework.out as a new component.
 # The EPP harness is excluded: it is envtest-driven and exercised (though not
 # measured) by make test-integration-hermetic, so unit coverage would report 0%.
-framework_TEST_PACKAGES = $$(go list ./test/framework/... | grep -vE '/test/framework/epp/harness($$|/)' | tr '\n' ' ')
+framework_TEST_PACKAGES = $$(go list ./test/framework/... | grep -vE "/test/framework/epp/harness(\$$|/)" | tr "\n" " ")
 # Separate from framework so the mostly Ginkgo-driven package does not move
 # that component's coverage.
 testutils_TEST_PACKAGES = ./test/utils/...
@@ -192,8 +197,10 @@ testutils_TEST_PACKAGES = ./test/utils/...
 # Internal variables for generic targets
 epp_IMAGE = $(EPP_IMAGE)
 sidecar_IMAGE = $(SIDECAR_IMAGE)
+router_IMAGE = $(ROUTER_IMAGE)
 epp_NAME = epp
 sidecar_NAME = $(SIDECAR_NAME)
+router_NAME = router
 
 
 .PHONY: help
@@ -312,7 +319,7 @@ test-unit: test-unit-epp test-unit-sidecar test-unit-framework test-unit-testuti
 test-unit-%: image-build-builder
 	@mkdir -p $(COVERAGE_DIR)
 	@printf "\033[33;1m==== Running $* Unit Tests ====\033[0m\n"
-	$(BUILDER_RUN) "go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES) && sed -i -E '/(\\.pb\\.go|\\/zz_generated[^/]*\\.go):/d' $(COVERAGE_DIR)/$*.out"
+	$(BUILDER_RUN) 'go test -v -race -coverprofile=$(COVERAGE_DIR)/$*.out -covermode=atomic $($*_TEST_PACKAGES) && sed -i -E "/(\.pb\.go|\/zz_generated[^/]*\.go):/d" $(COVERAGE_DIR)/$*.out'
 	$(BUILDER_RUN) 'go tool cover -func=$(COVERAGE_DIR)/$*.out | tail -1'
 
 .PHONY: test-filter
@@ -324,9 +331,9 @@ test-filter: image-build-builder ## Run filtered unit tests (usage: make test-fi
 	@TEST_TYPE="$(if $(TYPE),$(TYPE),epp)"; \
 	printf "\033[33;1m==== Running Filtered Tests (pattern: $(PATTERN), type: $$TEST_TYPE) ====\033[0m\n"; \
 	if [ "$$TEST_TYPE" = "epp" ]; then \
-		$(BUILDER_RUN) "go test -v -run \"$(PATTERN)\" $(epp_TEST_PACKAGES)"; \
+		$(BUILDER_RUN) 'go test -v -run "$(PATTERN)" $(epp_TEST_PACKAGES)'; \
 	else \
-		$(BUILDER_RUN) "go test -v -run \"$(PATTERN)\" $(sidecar_TEST_PACKAGES)"; \
+		$(BUILDER_RUN) 'go test -v -run "$(PATTERN)" $(sidecar_TEST_PACKAGES)'; \
 	fi
 
 .PHONY: test-integration
@@ -366,10 +373,17 @@ bench-tokenizer: image-build-builder ## Run tokenizer + scorer benchmark (requir
 	@printf "Run 'KV_CACHE_ENABLED=true VLLM_EXTRA_ARGS_D=\"--max-model-len=131072 --kv-cache-size=8192\" make env-dev-kind' first.\n\n"
 	$(BUILDER_RUN_CLUSTER) 'go test -bench=. -benchmem -count=5 -timeout=5m ./test/profiling/tokenizerbench/'
 
+.PHONY: bench-multimodal
+bench-multimodal: image-build-builder ## Run the hermetic ext_proc vs linked proxy multimodal payload benchmarks (1, 16, and 64 MiB, one request and 8 at a time)
+	@printf "\033[33;1m==== Running Multimodal Payload Benchmark ====\033[0m\n"
+	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalRequest -benchmem -benchtime=5x -timeout=15m ./test/profiling/multimodalbench/'
+	$(BUILDER_RUN) 'go test -run=^$$ -bench=BenchmarkMultimodalConcurrent -benchmem -benchtime=64x -timeout=30m ./test/profiling/multimodalbench/'
+
 .PHONY: bench-smoke
-bench-smoke: image-build-builder ## Smoke-run the flowcontrol benchmarks once (-race -short -benchtime=1x) to catch runtime rot
-	@printf "\033[33;1m==== Running Flow Control Benchmark Smoke ====\033[0m\n"
-	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/flowcontrol/benchmark/...'
+bench-smoke: image-build-builder ## Smoke-run the engine, flowcontrol, handlers, scheduling, requestcontrol, and multimodal benchmarks once (-race -short -benchtime=1x) to catch runtime rot, then run the multimodal benchmark package tests
+	@printf "\033[33;1m==== Running Benchmark Smoke ====\033[0m\n"
+	$(BUILDER_RUN) 'go test -race -short -run=^$$ -bench=. -benchtime=1x -timeout=5m ./pkg/epp/engine/... ./pkg/epp/flowcontrol/benchmark/... ./pkg/epp/handlers/... ./pkg/epp/scheduling/... ./pkg/epp/requestcontrol/... ./test/profiling/multimodalbench/...'
+	$(BUILDER_RUN) 'go test -race -short -timeout=5m ./test/profiling/multimodalbench/...'
 
 .PHONY: post-deploy-test
 post-deploy-test: ## Run post deployment tests
@@ -406,6 +420,10 @@ helm-push-gateway: ## Package and push the llm-d-router-gateway Helm chart.
 .PHONY: helm-push-standalone
 helm-push-standalone: ## Package and push the llm-d-router-standalone Helm chart.
 	$(MAKE) helm-push CHART=llm-d-router-standalone
+
+.PHONY: helm-push-linked
+helm-push-linked: ## Package and push the llm-d-router-linked Helm chart.
+	$(MAKE) helm-push CHART=llm-d-router-linked
 
 
 ##@ Release
@@ -463,12 +481,12 @@ coverage-compare: image-build-builder ## Compare coverage vs baseline (BASELINE_
 	    mkdir -p "$(COVERAGE_DIR)/baseline"; \
 	    $(CONTAINER_RUNTIME) run $(BUILDER_RUN_FLAGS) \
 	        -v "$$WORKTREE":/baseline:Z \
-	        $(BUILDER_IMAGE) sh -c " \
+	        $(BUILDER_IMAGE) sh -c ' \
 	            cd /baseline && \
 	            go test -race -coverprofile=/app/$(COVERAGE_DIR)/baseline/epp.out -covermode=atomic \
-	                $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | tr '\n' ' ') && \
+	                $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | tr "\n" " ") && \
 	            go test -race -coverprofile=/app/$(COVERAGE_DIR)/baseline/sidecar.out -covermode=atomic \
-	                ./pkg/sidecar/..."; \
+	                ./pkg/sidecar/...'; \
 	    [ "$$CLEANUP" -eq 1 ] && git worktree remove --force "$$WORKTREE"; \
 	    ./scripts/compare-coverage.sh "$(COVERAGE_DIR)/baseline" "$(COVERAGE_DIR)" "$(COVERAGE_THRESHOLD)" "$(COVERAGE_LABEL)"; \
 	fi
@@ -477,12 +495,12 @@ coverage-compare: image-build-builder ## Compare coverage vs baseline (BASELINE_
 ##@ Build
 
 .PHONY: build
-build: build-epp build-sidecar ## Build the project for both epp and sidecar
+build: build-epp build-sidecar build-router ## Build the epp, sidecar, and router binaries
 
 .PHONY: build-%
 build-%: image-build-builder ## Build the project
 	@printf "\033[33;1m==== Building $* ====\033[0m\n"
-	$(BUILDER_RUN) 'go build -o bin/$($*_NAME) cmd/$($*_NAME)/main.go'
+	$(BUILDER_RUN) 'go build -buildvcs=false -o bin/$($*_NAME) ./cmd/$($*_NAME)'
 
 ##@ Container image Build/Push/Pull
 
@@ -553,7 +571,7 @@ env: ## Print environment variables
 	@echo "EPP_IMAGE=$(EPP_IMAGE)"
 	@echo "SIDECAR_TAG=$(SIDECAR_TAG)"
 	@echo "SIDECAR_IMAGE=$(SIDECAR_IMAGE)"
-	@echo "VLLM_SIMULATOR_TAG=$(VLLM_SIMULATOR_TAG)"
+	@echo "ROUTER_IMAGE=$(ROUTER_IMAGE)"
 	@echo "VLLM_IMAGE=$(VLLM_IMAGE)"
 	@echo "VLLM_RENDER_IMAGE=$(VLLM_RENDER_IMAGE)"
 	@echo "BUILDER_IMAGE=$(BUILDER_IMAGE)"
@@ -569,6 +587,10 @@ print-project-name: ## Print the current project name
 .PHONY: print-builder-tag
 print-builder-tag: ## Print the builder image tag (content hash of Dockerfile.builder)
 	@echo "$(BUILDER_TAG)"
+
+.PHONY: print-vllm-image
+print-vllm-image: ## Print the simulator image the e2e suites run
+	@echo "$(VLLM_IMAGE)"
 
 ##@ Deprecated aliases for backwards compatibility
 .PHONY: install-docker

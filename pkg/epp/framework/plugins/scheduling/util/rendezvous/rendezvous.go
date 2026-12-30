@@ -122,7 +122,7 @@ func ResolveGuard(handle plugin.Handle, name, field string) (fwksched.Filter, er
 		return nil, fmt.Errorf("%s: plugin %q is not a scheduling filter", field, name)
 	}
 	if failOpen, ok := p.(interface{ FailsOpen() bool }); ok && failOpen.FailsOpen() {
-		return nil, fmt.Errorf("%s: plugin %q fails open; set failOpen: false", field, name)
+		return nil, fmt.Errorf("%s: plugin %q fails open; use a filter that fails closed, such as a concurrency-detector with failOpen: false", field, name)
 	}
 	return guard, nil
 }

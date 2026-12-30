@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package benchmark load-tests the Flow Control layer. It contains two families of benchmarks that
-// trade off isolation against realism.
+// Package benchmark load-tests the Flow Control layer. Its throughput microbenchmarks and full-path
+// benchmark trade off isolation against realism.
 //
 // # Throughput microbenchmarks (mock detector)
 //
@@ -41,6 +41,13 @@ limitations under the License.
 // microbenchmarks: they isolate flow-control CPU; it prices realistic saturation detection.
 // Producer-level leak correctness is covered by the inflightload producer's own unit tests, not
 // here.
+//
+// # Burst drain recovery
+//
+// BurstDrainRecovery times how long the FlowController takes to dispatch a queued backlog once a
+// real requests-mode concurrency detector frees capacity for all of it, with burst draining enabled
+// and with the same detector paced to one dispatch per tick. It runs on the real clock, so the
+// results include the wall-clock cost of the 1ms dispatch ticker.
 //
 // # Interpreting Metrics in b.RunParallel
 //

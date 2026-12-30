@@ -30,8 +30,10 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -56,6 +58,9 @@ func testParams() Parameters {
 		{ID: "team-a", Class: "critical", MaxConcurrency: 2, MaxPromptTokens: 1000, MaxOutputTokens: 100},
 		{ID: "team-b", Class: "batch", MaxConcurrency: 1, MaxPromptTokens: 1000, MaxOutputTokens: 100},
 		{ID: "team-d", Class: "batch", DailyTokens: 500},
+		{ID: "team-r", Class: "batch", MaxReqsPerSec: 1},
+		{ID: "team-i", Class: "batch", MaxInputTokensPerSec: 100},
+		{ID: "team-u", Class: "batch", MaxUncachedTokensPerSec: 100},
 	}
 	return p
 }
@@ -133,13 +138,26 @@ func requireCode(t *testing.T, err error, code string) errcommon.Error {
 func TestFactory(t *testing.T) {
 	raw := `{"classes":[{"name":"critical","priority":100},{"name":"batch","priority":-1}],
 		"defaultTeam":{"class":"batch"},
-		"teams":[{"id":"a","class":"critical","maxConcurrency":3,"dailyTokens":1000}]}`
+		"rateWindow":"2s",
+		"teams":[{"id":"a","class":"critical","maxConcurrency":3,"dailyTokens":1000,"maxReqsPerSec":5,"rateWindow":"10s",
+				"maxInputTokensPerSec":100,"maxUncachedTokensPerSec":50},
+			{"id":"b","class":"batch","maxReqsPerSec":5,"maxInputTokensPerSec":100}]}`
 	got, err := PluginFactory("qos", fwkplugin.StrictDecoder(json.RawMessage(raw)), nil)
 	require.NoError(t, err)
 	p := got.(*Plugin)
 	assert.Equal(t, "qos", p.TypedName().Name)
 	assert.Equal(t, 3, p.teams["a"].cfg.MaxConcurrency)
 	assert.InDelta(t, 1000, p.teams["a"].cfg.DailyTokens, 1e-9)
+	assert.Equal(t, 10*time.Second, p.teams["a"].rate.window, "a team rateWindow overrides the plugin's")
+	assert.Len(t, p.teams["a"].rate.times, 50)
+	assert.Equal(t, 2*time.Second, p.teams["b"].rate.window, "a team without rateWindow uses the plugin's")
+	assert.Len(t, p.teams["b"].rate.times, 10)
+	assert.Nil(t, p.defaultTeam.rate, "no rate commit, no window")
+	assert.InDelta(t, 1000, p.teams["a"].inputRate.capacity, 1e-9, "the burst is the rate over the team's rateWindow")
+	assert.InDelta(t, 500, p.teams["a"].uncachedRate.capacity, 1e-9)
+	assert.InDelta(t, 200, p.teams["b"].inputRate.capacity, 1e-9, "the burst is the rate over the plugin's rateWindow")
+	assert.Nil(t, p.teams["b"].uncachedRate, "no token-rate commit, no bucket")
+	assert.Nil(t, p.defaultTeam.inputRate)
 	assert.True(t, p.reportOnly, "decisions are recorded, not applied, unless mode is enforce-limits")
 }
 
@@ -158,6 +176,18 @@ func TestFactory_InvalidConfig(t *testing.T) {
 		"removed rate commit":       `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","commitTokensPerMinute":1000}]}`,
 		"team named default":        `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"default","class":"a"}]}`,
 		"team named as defaultTeam": `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"id":"anon","class":"a"},"teams":[{"id":"anon","class":"a"}]}`,
+		"negative rate":             `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxReqsPerSec":-1}]}`,
+		"rate allows no request":    `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxReqsPerSec":0.5}]}`,
+		"rate above window cap":     `{"rateWindow":"1h","classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxReqsPerSec":1000}]}`,
+		"zero plugin rate window":   `{"rateWindow":"0s","classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"}}`,
+		"zero team rate window":     `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxReqsPerSec":1,"rateWindow":"0s"}]}`,
+		"rate window without rate":  `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","rateWindow":"60s"}]}`,
+		"bad rate window":           `{"rateWindow":"soon","classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"}}`,
+		"default team rate":         `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a","maxReqsPerSec":0.5}}`,
+		"negative input rate":       `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxInputTokensPerSec":-1}]}`,
+		"negative uncached rate":    `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxUncachedTokensPerSec":-1}]}`,
+		"input rate allows none":    `{"classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a"},"teams":[{"id":"t","class":"a","maxInputTokensPerSec":0.5}]}`,
+		"uncached rate allows none": `{"rateWindow":"100ms","classes":[{"name":"a","priority":1}],"defaultTeam":{"class":"a","maxUncachedTokensPerSec":5}}`,
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -211,6 +241,23 @@ func TestRequestHeader_ExplicitFairnessIDIsKept(t *testing.T) {
 func TestProducesPriorityAndTenant(t *testing.T) {
 	p, _ := newTestPlugin(t, nil)
 	assert.Equal(t, map[fwkplugin.DataKey]any{fwkrh.PriorityKey: 0, fwkrh.TenantKey: ""}, p.Produces())
+}
+
+func TestDeclaredPriorities(t *testing.T) {
+	tests := []struct {
+		name string
+		mode string
+		want []int
+	}{
+		{name: "enforce-limits declares the class priorities", mode: ModeEnforceLimits, want: []int{100, 10, -10}},
+		{name: "report-only declares none", mode: ModeReportOnly, want: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newTestPlugin(t, func(params *Parameters) { params.Mode = tc.mode })
+			assert.Equal(t, tc.want, p.DeclaredPriorities())
+		})
+	}
 }
 
 func TestRequestHeader_OverSizeLimitDowngradesOneClass(t *testing.T) {
@@ -375,9 +422,39 @@ func TestSettlementAcrossMidnight(t *testing.T) {
 	})
 }
 
-// TestDayNeverMovesBack verifies that a request whose clock was read before midnight, but that
-// takes the team lock after a request read after it, is charged to the current day instead of
-// moving the day back and zeroing the new day's charges. Each request reserves 100 + 2*100 = 300.
+// TestClockReadUnderTeamLock verifies that RequestHeader and the settlement at end of stream read
+// the clock while they hold the team lock. A time read before the lock could be older than
+// admissions added by requests that took the lock first, putting the rate window out of order.
+func TestClockReadUnderTeamLock(t *testing.T) {
+	var p *Plugin // nil while newPlugin reads the clock to fill the token buckets
+	reads := 0
+	now := func() time.Time {
+		if p != nil {
+			reads++
+			mu := &p.teams["team-r"].mu
+			if mu.TryLock() {
+				mu.Unlock()
+				t.Error("the clock was read without the team lock")
+			}
+		}
+		return time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	}
+	params := testParams()
+	params.Teams[3].MaxInputTokensPerSec = 1000 // team-r: a token bucket, settled at end of stream
+	var err error
+	p, err = newPlugin("qos", params, now)
+	require.NoError(t, err)
+
+	served := newRequest("team-r", 10, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), served))
+	_ = requireCode(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), errcommon.ResourceExhausted)
+	complete(p, served, 10, 5)
+	assert.Equal(t, 3, reads, "two RequestHeader calls and one settlement")
+}
+
+// TestDayNeverMovesBack verifies that a request read after the wall clock stepped back across
+// midnight is charged to the current day instead of moving the day back and zeroing the new
+// day's charges. Each request reserves 100 + 2*100 = 300.
 func TestDayNeverMovesBack(t *testing.T) {
 	p, clock := newTestPlugin(t, func(params *Parameters) { params.Teams[2].DailyTokens = 1000 })
 	clock.t = time.Date(2026, 10, 23, 0, 1, 0, 0, time.UTC)
@@ -395,6 +472,252 @@ func TestDayNeverMovesBack(t *testing.T) {
 	inflight, daily := usage(p, "team-d")
 	assert.Equal(t, 0, inflight)
 	assert.InDelta(t, 280, daily, 1e-9, "both settle against the current day: 140 + 140")
+}
+
+func TestRequestHeader_OverRateCommitDowngradesOneClass(t *testing.T) {
+	p, clock := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].MaxReqsPerSec = 2 // 2 requests per 1s window
+	})
+	start := clock.t
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-a", 10, 10)))
+	clock.t = start.Add(600 * time.Millisecond)
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-a", 10, 10)))
+
+	over := newRequest("team-a", 10, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), over))
+	assert.Equal(t, 10, servedPriority(over), "a third request within 1s moves to the next class")
+
+	clock.t = start.Add(1100 * time.Millisecond)
+	next := newRequest("team-a", 10, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), next))
+	assert.Equal(t, 100, servedPriority(next), "the request at 0s left the window, the one at 0.6s did not")
+
+	again := newRequest("team-a", 10, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), again))
+	assert.Equal(t, 10, servedPriority(again), "the requests at 0.6s and 1.1s fill the window")
+}
+
+func TestRequestHeader_LowestClassOverRateRejects(t *testing.T) {
+	p, clock := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[3].MaxReqsPerSec = 0.2
+		params.Teams[3].RateWindow = &metav1.Duration{Duration: 10 * time.Second} // 2 requests per 10s
+	})
+	start := clock.t
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)))
+	clock.t = start.Add(3 * time.Second)
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)))
+
+	clock.t = start.Add(4 * time.Second)
+	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), errcommon.ResourceExhausted)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonOverQuota), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
+	assert.Equal(t, "batch", e.Headers[ClassHeader])
+	assert.Equal(t, "6", e.Headers[errcommon.RetryAfterHeaderKey], "the request at 0s leaves the 10s window at 10s")
+
+	clock.t = start.Add(10 * time.Second)
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), "the request at 0s left the window")
+}
+
+func TestRequestHeader_TeamRateWindowOverridesDefault(t *testing.T) {
+	p, clock := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[3].RateWindow = &metav1.Duration{Duration: 10 * time.Second} // 1 rps: 10 per 10s
+	})
+	for i := range 10 {
+		require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), "request %d", i)
+	}
+	_ = requireCode(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), errcommon.ResourceExhausted)
+	clock.t = clock.t.Add(5 * time.Second)
+	_ = requireCode(t, p.RequestHeader(t.Context(), newRequest("team-r", 10, 10)), errcommon.ResourceExhausted)
+}
+
+// TestRequestHeader_OutsideContractTakesNoRate verifies that a downgraded or rejected request does
+// not take a place in the rate window, and that settlement does not give one back.
+func TestRequestHeader_OutsideContractTakesNoRate(t *testing.T) {
+	p, _ := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].MaxReqsPerSec = 1
+	})
+	for range 3 {
+		oversized := newRequest("team-a", 5000, 10)
+		require.NoError(t, p.RequestHeader(t.Context(), oversized))
+		require.Equal(t, 10, servedPriority(oversized))
+	}
+	within := newRequest("team-a", 10, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), within))
+	assert.Equal(t, 100, servedPriority(within), "downgraded requests left the window empty")
+
+	complete(p, within, 10, 10)
+	over := newRequest("team-a", 10, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), over))
+	assert.Equal(t, 10, servedPriority(over), "a completed request keeps its place in the window")
+}
+
+// inputLevel and uncachedLevel return the level of a team's token-rate bucket, as of its last refill.
+func inputLevel(p *Plugin, team string) float64 {
+	st := p.teams[team]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.inputRate.level
+}
+
+func uncachedLevel(p *Plugin, team string) float64 {
+	st := p.teams[team]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.uncachedRate.level
+}
+
+// cacheHit returns a team's running cache-hit ratio.
+func cacheHit(p *Plugin, team string) float64 {
+	st := p.teams[team]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.cacheHit
+}
+
+// completeCached completes req with usage that reports cached of its prompt tokens as cached.
+func completeCached(p *Plugin, req *fwksched.InferenceRequest, prompt, completion, cached int) {
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = prompt
+	resp.Usage.CompletionTokens = completion
+	resp.Usage.PromptTokenDetails = &fwkrequest.PromptTokenDetails{CachedTokens: cached}
+	p.ResponseBody(context.Background(), req, resp, nil)
+}
+
+func TestRequestHeader_OverInputRateDowngradesOneClass(t *testing.T) {
+	p, clock := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].MaxInputTokensPerSec = 1000 // a burst of 1000 over the 1s window
+	})
+	for i := range 2 {
+		req := newRequest("team-a", 400, 10)
+		require.NoError(t, p.RequestHeader(t.Context(), req))
+		require.Equal(t, 100, servedPriority(req), "request %d", i)
+	}
+	over := newRequest("team-a", 400, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), over))
+	assert.Equal(t, 10, servedPriority(over), "200 tokens are left and the request needs 400")
+	assert.InDelta(t, 200, inputLevel(p, "team-a"), 1e-9, "a downgraded request takes no tokens")
+
+	clock.t = clock.t.Add(200 * time.Millisecond)
+	next := newRequest("team-a", 400, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), next))
+	assert.Equal(t, 100, servedPriority(next), "0.2s refills 200 tokens")
+}
+
+func TestRequestHeader_LowestClassOverInputRateRejects(t *testing.T) {
+	p, clock := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[4].RateWindow = &metav1.Duration{Duration: 10 * time.Second} // 100/s, a burst of 1000
+	})
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-i", 500, 10)))
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-i", 400, 10)), "the team rateWindow sets a burst of 1000")
+
+	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-i", 400, 10)), errcommon.ResourceExhausted)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonOverQuota), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
+	assert.Equal(t, "batch", e.Headers[ClassHeader])
+	assert.Equal(t, "3", e.Headers[errcommon.RetryAfterHeaderKey], "100 tokens are left, the other 300 refill in 3s")
+
+	clock.t = clock.t.Add(3 * time.Second)
+	require.NoError(t, p.RequestHeader(t.Context(), newRequest("team-i", 400, 10)), "the rejection took no tokens")
+}
+
+func TestInputRateSettlesToReportedPromptTokens(t *testing.T) {
+	p, _ := newTestPlugin(t, nil)
+	refunded := newRequest("team-i", 80, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), refunded))
+	assert.InDelta(t, 20, inputLevel(p, "team-i"), 1e-9)
+	complete(p, refunded, 30, 10)
+	assert.InDelta(t, 70, inputLevel(p, "team-i"), 1e-9, "the 50 tokens the estimate overstated come back")
+
+	overrun := newRequest("team-i", 50, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), overrun))
+	complete(p, overrun, 200, 10)
+	assert.InDelta(t, -130, inputLevel(p, "team-i"), 1e-9, "the 150 tokens the estimate understated are a debt")
+
+	e := requireCode(t, p.RequestHeader(t.Context(), newRequest("team-i", 10, 10)), errcommon.ResourceExhausted)
+	assert.Equal(t, "2", e.Headers[errcommon.RetryAfterHeaderKey], "the debt and the request refill in 1.4s")
+}
+
+func TestTokenRatesRefundAbandonedRequestsInFull(t *testing.T) {
+	p, _ := newTestPlugin(t, nil)
+	input, uncached := newRequest("team-i", 80, 10), newRequest("team-u", 80, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), input))
+	require.NoError(t, p.RequestHeader(t.Context(), uncached))
+	require.InDelta(t, 20, inputLevel(p, "team-i"), 1e-9)
+	require.InDelta(t, 20, uncachedLevel(p, "team-u"), 1e-9)
+
+	p.RequestAbandoned(t.Context(), input)
+	p.RequestAbandoned(t.Context(), uncached)
+	assert.InDelta(t, 100, inputLevel(p, "team-i"), 1e-9)
+	assert.InDelta(t, 100, uncachedLevel(p, "team-u"), 1e-9)
+}
+
+func TestRequestHeader_OutsideContractTakesNoTokens(t *testing.T) {
+	p, _ := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].MaxInputTokensPerSec = 1000
+	})
+	oversized := newRequest("team-a", 5000, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), oversized))
+	require.Equal(t, 10, servedPriority(oversized))
+	complete(p, oversized, 5000, 10)
+	assert.InDelta(t, 1000, inputLevel(p, "team-a"), 1e-9, "a downgraded request is neither charged nor settled")
+}
+
+func TestUncachedRateLearnsTheCacheHitRatio(t *testing.T) {
+	p, _ := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[5].RateWindow = &metav1.Duration{Duration: 10 * time.Second} // 100/s, a burst of 1000
+	})
+	first := newRequest("team-u", 500, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), first))
+	assert.InDelta(t, 500, uncachedLevel(p, "team-u"), 1e-9, "no ratio is observed yet: the whole prompt is reserved")
+
+	completeCached(p, first, 500, 10, 450)
+	assert.InDelta(t, 950, uncachedLevel(p, "team-u"), 1e-9, "settled to the 50 uncached tokens")
+	assert.InDelta(t, 0.09, cacheHit(p, "team-u"), 1e-9, "a response with 90% cached moves the ratio a tenth of the way")
+
+	next := newRequest("team-u", 500, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), next))
+	assert.InDelta(t, 950-455, uncachedLevel(p, "team-u"), 1e-9, "500 * (1 - 0.09) is reserved")
+}
+
+func TestUncachedRateWithoutCachedTokensChargesThePrompt(t *testing.T) {
+	p, _ := newTestPlugin(t, nil)
+	req := newRequest("team-u", 50, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), req))
+	complete(p, req, 80, 10)
+	assert.InDelta(t, 20, uncachedLevel(p, "team-u"), 1e-9, "the whole reported prompt of 80 is uncached")
+	assert.Zero(t, cacheHit(p, "team-u"), "a response without cached tokens leaves the ratio unchanged")
+}
+
+func TestBothTokenRatesChargeAndSettleTheirOwnTokens(t *testing.T) {
+	p, _ := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].MaxInputTokensPerSec = 1000
+		params.Teams[0].MaxUncachedTokensPerSec = 500
+	})
+	req := newRequest("team-a", 400, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), req))
+	require.Equal(t, 100, servedPriority(req))
+	assert.InDelta(t, 600, inputLevel(p, "team-a"), 1e-9, "the 400-token prompt estimate is reserved")
+	assert.InDelta(t, 100, uncachedLevel(p, "team-a"), 1e-9, "no ratio is observed yet: the whole prompt is reserved")
+
+	completeCached(p, req, 600, 10, 450)
+	assert.InDelta(t, 400, inputLevel(p, "team-a"), 1e-9, "settled to the 600 reported prompt tokens")
+	assert.InDelta(t, 350, uncachedLevel(p, "team-a"), 1e-9, "settled to the 150 uncached tokens")
+}
+
+func TestCacheHitRatioLearnsFromTrafficOutsideTheContract(t *testing.T) {
+	p, _ := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].MaxUncachedTokensPerSec = 1000
+	})
+	oversized := newRequest("team-a", 5000, 10)
+	require.NoError(t, p.RequestHeader(t.Context(), oversized))
+	require.Equal(t, 10, servedPriority(oversized))
+	completeCached(p, oversized, 5000, 10, 5000)
+	assert.InDelta(t, 0.1, cacheHit(p, "team-a"), 1e-9, "the cache behaviour of downgraded traffic is the team's too")
+	assert.InDelta(t, 1000, uncachedLevel(p, "team-a"), 1e-9, "a downgraded request is neither charged nor settled")
 }
 
 func TestRequestHeader_LowestClassOverConcurrencyRejects(t *testing.T) {
@@ -491,6 +814,7 @@ func TestSettlementByTerminationCause(t *testing.T) {
 		{name: "error before output", cause: fwkrh.TerminationCauseError, want: 0, wantNote: "nothing when nothing was streamed"},
 		{name: "error mid-stream", status: "200", cause: fwkrh.TerminationCauseError, events: 5, want: 110, wantNote: "the prompt plus the streamed events"},
 		{name: "response not observed", cause: fwkrh.TerminationCauseNotObserved, want: 300, wantNote: "the reservation"},
+		{name: "answered_without_dispatch", cause: fwkrh.TerminationCauseAnswered, want: 0, wantNote: "nothing for a request no model server received"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -510,6 +834,90 @@ func TestSettlementByTerminationCause(t *testing.T) {
 			assert.InDelta(t, tc.want, daily, 1e-9, "charged %s", tc.wantNote)
 		})
 	}
+}
+
+func TestSettlementByStreamInterval(t *testing.T) {
+	cases := []struct {
+		name     string
+		stream   bool
+		generate bool
+		payload  fwkrequest.RequestPayload
+		status   string
+		cause    fwkrh.TerminationCause
+		prompt   int
+		output   int
+		events   int
+		want     float64
+		wantNote string
+	}{
+		{name: "interval_absent_charges_events", stream: true, payload: fwkrequest.PayloadMap{}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "interval_zero_charges_events", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(0)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "interval_one_charges_events", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(1)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "interval_four_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_json_number_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: json.Number("4")}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_huge_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(1000000)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_with_usage_charges_usage", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 100, output: 96, events: 3, want: 292, wantNote: "the reported usage"},
+		{name: "interval_prompt_only_usage_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 100, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_error_status_charges_nothing", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "503", cause: fwkrh.TerminationCauseNatural, events: 3, want: 0, wantNote: "nothing for an error that reports no usage"},
+		{name: "interval_disconnect_with_events_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseClientDisconnect, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_disconnect_without_events_charges_nothing", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseClientDisconnect, want: 0, wantNote: "nothing when nothing was streamed"},
+		{name: "interval_natural_without_events_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, want: 300, wantNote: "the reservation"},
+		{name: "interval_unreadable_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: "4"}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_negative_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(-1)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_fractional_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: 1.5}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "interval_massive_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: 1e300}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "non_stream_request_charges_events", payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "non_map_payload_charges_events", stream: true, payload: fwkrequest.RawPayload([]byte(`{}`)), status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_map_json_number_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{streamIntervalField: json.Number("4")}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_raw_message_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"stream_interval":4}`)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_raw_message_interval_one_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"stream_interval":1}`)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_raw_message_malformed_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage("{")}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_interval_one_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{streamIntervalField: json.Number("1")}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_absent_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_without_interval_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{"temperature": 0.5}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "generate_sampling_params_string_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: "batch"}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_slice_charges_reservation", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: []any{4}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 3, want: 300, wantNote: "the reservation"},
+		{name: "generate_sampling_params_null_charges_events", stream: true, generate: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: nil}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+		{name: "non_generate_ignores_nested_sampling_params", stream: true, payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: map[string]any{streamIntervalField: json.Number("4")}}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newTestPlugin(t, nil)
+			req := newRequest("team-d", 100, 100)
+			req.Body.Stream = tc.stream
+			if tc.generate {
+				req.Body.Generate = &fwkrequest.GenerateRequest{}
+			}
+			req.Body.Payload = tc.payload
+			require.NoError(t, p.RequestHeader(t.Context(), req))
+			if tc.status != "" {
+				p.ResponseHeader(t.Context(), req, &fwkrh.Response{Headers: map[string]string{":status": tc.status}}, nil)
+			}
+			resp := &fwkrh.Response{EndOfStream: true, TerminationCause: tc.cause, StreamedEvents: tc.events}
+			resp.Usage.PromptTokens = tc.prompt
+			resp.Usage.CompletionTokens = tc.output
+			p.ResponseBody(t.Context(), req, resp, nil)
+
+			inflight, daily := usage(p, "team-d")
+			assert.Equal(t, 0, inflight, "the slot is released")
+			assert.InDelta(t, tc.want, daily, 1e-9, "charged %s", tc.wantNote)
+		})
+	}
+}
+
+func TestSettlementBatchedStreamChargesReservation(t *testing.T) {
+	p, _ := newTestPlugin(t, nil)
+	req := newRequest("team-d", 56, 96)
+	req.Body.Stream = true
+	req.Body.Payload = fwkrequest.PayloadMap{streamIntervalField: float64(1000000)}
+	require.NoError(t, p.RequestHeader(t.Context(), req))
+
+	resp := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural, StreamedEvents: 3}
+	p.ResponseBody(t.Context(), req, resp, nil)
+
+	_, daily := usage(p, "team-d")
+	assert.InDelta(t, 248, daily, 1e-9, "the reservation")
+	assert.NotEqual(t, 62.0, daily, "not the event count")
 }
 
 func TestIsErrorStatus(t *testing.T) {
@@ -691,7 +1099,7 @@ func TestOnlyEnforceLimitsSetsTheClassPriority(t *testing.T) {
 func TestReportOnlyDecisionsMatchEnforceLimits(t *testing.T) {
 	for _, mode := range []string{ModeEnforceLimits, ModeReportOnly} {
 		t.Run(mode, func(t *testing.T) {
-			p, _ := newTestPlugin(t, func(params *Parameters) { params.Mode = mode })
+			p, clock := newTestPlugin(t, func(params *Parameters) { params.Mode = mode })
 			decide := func(req *fwksched.InferenceRequest, class, servedClass, decision, reason string) {
 				t.Helper()
 				team := req.Headers[metadata.FlowFairnessIDKey]
@@ -715,6 +1123,20 @@ func TestReportOnlyDecisionsMatchEnforceLimits(t *testing.T) {
 
 			decide(newRequest("team-d", 100, 100), "batch", "batch", decisionWithinContract, "")
 			decide(newRequest("team-d", 100, 100), "batch", "", decisionRejectedDaily, reasonDaily)
+
+			// team-r has a rate commit of 1 per second. A would-be rejection must take no place in
+			// the window, so a second later the next request is within the contract again.
+			decide(newRequest("team-r", 10, 10), "batch", "batch", decisionWithinContract, "")
+			decide(newRequest("team-r", 10, 10), "batch", "", decisionRejectedRate, reasonRate)
+			clock.t = clock.t.Add(time.Second)
+			decide(newRequest("team-r", 10, 10), "batch", "batch", decisionWithinContract, "")
+
+			// team-i has an input-token rate of 100 per second. A would-be rejection must take no
+			// tokens: 0.4s later the bucket holds 20 + 40, enough for the next 50.
+			decide(newRequest("team-i", 80, 10), "batch", "batch", decisionWithinContract, "")
+			decide(newRequest("team-i", 50, 10), "batch", "", decisionRejectedInputRate, reasonInputRate)
+			clock.t = clock.t.Add(400 * time.Millisecond)
+			decide(newRequest("team-i", 50, 10), "batch", "batch", decisionWithinContract, "")
 		})
 	}
 }
@@ -786,6 +1208,70 @@ func TestDecisionReason(t *testing.T) {
 			setup:       []*fwksched.InferenceRequest{newRequest("team-b", 10, 10)},
 			req:         newRequest("team-b", 10, 10),
 			servedClass: "", decision: decisionRejectedConcurrency, reason: reasonConcurrency,
+		},
+		{
+			name:   "downgraded over request rate",
+			mutate: func(p *Parameters) { p.Teams[0].MaxConcurrency = 0; p.Teams[0].MaxReqsPerSec = 1 },
+			team:   "team-a", setup: []*fwksched.InferenceRequest{newRequest("team-a", 10, 10)},
+			req:         newRequest("team-a", 10, 10),
+			servedClass: "standard", decision: decisionDowngraded, reason: reasonRate,
+		},
+		{
+			name:   "concurrency is reported before request rate",
+			mutate: func(p *Parameters) { p.Teams[0].MaxConcurrency = 1; p.Teams[0].MaxReqsPerSec = 1 },
+			team:   "team-a", setup: []*fwksched.InferenceRequest{newRequest("team-a", 10, 10)},
+			req:         newRequest("team-a", 10, 10),
+			servedClass: "standard", decision: decisionDowngraded, reason: reasonConcurrency,
+		},
+		{
+			name: "rejected over request rate", team: "team-r",
+			setup:       []*fwksched.InferenceRequest{newRequest("team-r", 10, 10)},
+			req:         newRequest("team-r", 10, 10),
+			servedClass: "", decision: decisionRejectedRate, reason: reasonRate,
+		},
+		{
+			name:   "downgraded over input-token rate",
+			mutate: func(p *Parameters) { p.Teams[0].MaxConcurrency = 0; p.Teams[0].MaxInputTokensPerSec = 100 },
+			team:   "team-a", setup: []*fwksched.InferenceRequest{newRequest("team-a", 80, 10)},
+			req:         newRequest("team-a", 50, 10),
+			servedClass: "standard", decision: decisionDowngraded, reason: reasonInputRate,
+		},
+		{
+			name:   "downgraded over uncached-token rate",
+			mutate: func(p *Parameters) { p.Teams[0].MaxConcurrency = 0; p.Teams[0].MaxUncachedTokensPerSec = 100 },
+			team:   "team-a", setup: []*fwksched.InferenceRequest{newRequest("team-a", 80, 10)},
+			req:         newRequest("team-a", 50, 10),
+			servedClass: "standard", decision: decisionDowngraded, reason: reasonUncachedRate,
+		},
+		{
+			name: "request rate is reported before input-token rate",
+			mutate: func(p *Parameters) {
+				p.Teams[0].MaxConcurrency, p.Teams[0].MaxReqsPerSec, p.Teams[0].MaxInputTokensPerSec = 0, 1, 100
+			},
+			team: "team-a", setup: []*fwksched.InferenceRequest{newRequest("team-a", 80, 10)},
+			req:         newRequest("team-a", 50, 10),
+			servedClass: "standard", decision: decisionDowngraded, reason: reasonRate,
+		},
+		{
+			name: "input-token rate is reported before uncached-token rate",
+			mutate: func(p *Parameters) {
+				p.Teams[0].MaxConcurrency, p.Teams[0].MaxInputTokensPerSec, p.Teams[0].MaxUncachedTokensPerSec = 0, 100, 100
+			},
+			team: "team-a", setup: []*fwksched.InferenceRequest{newRequest("team-a", 80, 10)},
+			req:         newRequest("team-a", 50, 10),
+			servedClass: "standard", decision: decisionDowngraded, reason: reasonInputRate,
+		},
+		{
+			name: "rejected over input-token rate", team: "team-i",
+			setup:       []*fwksched.InferenceRequest{newRequest("team-i", 80, 10)},
+			req:         newRequest("team-i", 50, 10),
+			servedClass: "", decision: decisionRejectedInputRate, reason: reasonInputRate,
+		},
+		{
+			name: "rejected over uncached-token rate", team: "team-u",
+			setup:       []*fwksched.InferenceRequest{newRequest("team-u", 80, 10)},
+			req:         newRequest("team-u", 50, 10),
+			servedClass: "", decision: decisionRejectedUncachedRate, reason: reasonUncachedRate,
 		},
 		{
 			name: "rejected over daily budget", team: "team-d",

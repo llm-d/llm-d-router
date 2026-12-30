@@ -54,8 +54,12 @@ var (
 type FlowControlBand struct {
 	// Held is the number of requests the band holds.
 	Held float64
-	// RecentWait is the mean wait (s) of the band's requests dispatched in the last 30 s; 0 if none.
+	// RecentWait is the mean wait (s) of the band's requests dispatched, expired or cancelled while queued in the last 30 s; 0 if none.
 	RecentWait float64
+	// PredictedWait is the wait (s) of a request arriving now: Held divided by the band's dispatch rate while
+	// holding in the last 30 s; 0 if it holds none, held under 2 s, or dispatched none. Assumes FIFO draining;
+	// expired and cancelled requests are not counted as drained, so with many of them it runs high.
+	PredictedWait float64
 	// LastProgress is the Unix time (s) of the last scrape at which a request of the band was dispatched,
 	// or at which the band started holding requests.
 	LastProgress float64
@@ -67,4 +71,12 @@ type MultiClusterFlowControl map[int]FlowControlBand
 // Clone returns an independent copy.
 func (m MultiClusterFlowControl) Clone() fwkdl.Cloneable {
 	return MultiClusterFlowControl(maps.Clone(map[int]FlowControlBand(m)))
+}
+
+// MultiClusterNoReadyEndpoints reports whether a cluster endpoint's pool reports zero ready pods.
+// Its pool aggregates then read 0 and say nothing about load, so the multicluster scorers leave it
+// unscored. An unset or unreported (-1) count is not zero.
+func MultiClusterNoReadyEndpoints(attrs fwkdl.AttributeMap) bool {
+	ready, ok := ReadScalarMetricValue(attrs, MultiClusterReadyEndpointsDataKey)
+	return ok && ready == 0
 }

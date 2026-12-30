@@ -192,6 +192,7 @@ func calibration(m *attrlatency.TTFTPercentiles) (floor float64, hasFloor, hasBa
 func (s *Scorer) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	evals := make([]eval, len(endpoints))
 	minPred, maxPred := math.MaxFloat64, 0.0
+	minTrusted, maxTrusted := math.MaxFloat64, 0.0
 	anyObserved, anyTrusted := false, false
 
 	for i, endpoint := range endpoints {
@@ -223,7 +224,15 @@ func (s *Scorer) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoi
 		}
 		if hasBaseline {
 			anyTrusted = true
+			minTrusted = min(minTrusted, pred)
+			maxTrusted = max(maxTrusted, pred)
 		}
+	}
+
+	// Exploration replaces every untrusted score when a trusted endpoint
+	// exists, so only trusted predictions set the range.
+	if s.explorationRate > 0 && anyTrusted {
+		minPred, maxPred = minTrusted, maxTrusted
 	}
 
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))

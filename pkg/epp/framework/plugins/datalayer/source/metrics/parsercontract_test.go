@@ -17,7 +17,12 @@ limitations under the License.
 package metrics
 
 import (
+	"bufio"
+	"io"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http/httptest"
 )
@@ -31,7 +36,12 @@ func TestParseMetrics_Contract(t *testing.T) {
 }
 
 func TestFamilyFilter_Contract(t *testing.T) {
-	httptest.ParserContract(t, newFamilyFilter([]string{"queue", "foo_total"}).parse,
+	f := newFamilyFilter([]string{"queue", "foo_total"})
+	parse := func(data io.Reader) (PrometheusMetricMap, error) {
+		m, _, err := f.parse(data, false)
+		return m, err
+	}
+	httptest.ParserContract(t, parse,
 		[]byte(""),
 		[]byte("# HELP foo_total counts foo\n# TYPE foo_total counter\nfoo_total 1\n"),
 		[]byte("# HELP queue depth gauge\n# TYPE queue gauge\nqueue 1\n# HELP active running gauge\n# TYPE active gauge\nactive 2\n"),
@@ -47,4 +57,23 @@ func TestMetricsParser_Contract(t *testing.T) {
 		[]byte(cacheConfigLines("1")),
 		[]byte(cacheConfigLines("1")),
 	)
+}
+
+func TestParseMetricsIsolatesScrapes(t *testing.T) {
+	reader := bufio.NewReader(strings.NewReader("# TYPE queue gauge\nqueue 1\n"))
+	first, err := parseMetrics(reader)
+	require.NoError(t, err)
+	reader.Reset(strings.NewReader("next input\n"))
+	_, err = parseMetrics(strings.NewReader("broken invalid\n"))
+	require.Error(t, err)
+	second, err := parseMetrics(strings.NewReader("# TYPE queue gauge\nqueue 2\n"))
+	require.NoError(t, err)
+	line, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "next input\n", line)
+	require.Len(t, second, 1)
+	require.Len(t, first["queue"].GetMetric(), 1)
+	require.Len(t, second["queue"].GetMetric(), 1)
+	require.Equal(t, 2.0, second["queue"].GetMetric()[0].GetGauge().GetValue())
+	require.Equal(t, 1.0, first["queue"].GetMetric()[0].GetGauge().GetValue())
 }

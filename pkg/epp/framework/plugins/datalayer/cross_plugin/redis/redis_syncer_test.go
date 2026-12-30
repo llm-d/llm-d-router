@@ -243,7 +243,7 @@ func TestGetAggregatesLiveLocalWithoutPeers(t *testing.T) {
 	hashKey := syncer.hashKey(testStateKey, testEndpointID)
 	syncer.cache.Store(hashKey, &aggregateCacheEntry{value: 7, peers: 1})
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	cached, ok := syncer.cache.Load(hashKey)
 	require.True(t, ok)
 	require.Zero(t, cached.(*aggregateCacheEntry).peers)
@@ -286,7 +286,7 @@ func TestSetSupportsUnregisteredConcreteValue(t *testing.T) {
 	seedReplica(t, server, testStateKey, "epp-b", &customValue{Count: 7})
 
 	require.NoError(t, syncer.set(
-		context.Background(), testStateKey, testEndpointID, &customValue{Count: 4}, sumCustomValues,
+		context.Background(), testStateKey, testEndpointID, &customValue{Count: 4}, sumCustomValues, testStateTTL,
 	))
 	value := syncer.get(
 		context.Background(), testStateKey, testEndpointID,
@@ -320,13 +320,13 @@ func TestSetRefreshesPreparedAggregate(t *testing.T) {
 	server := miniredis.RunT(t)
 	syncer, counter := newTestSyncer(t, server, testReplicaID)
 	seedReplica(t, server, testStateKey, "epp-b", 7)
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 
 	seedReplica(t, server, testStateKey, "epp-b", 9)
 	total := getSum(t, syncer, testStateKey, testEndpointID, 4)
 	require.Equal(t, 11, total)
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	total = getSum(t, syncer, testStateKey, testEndpointID, 4)
 	require.Equal(t, 13, total)
 	require.Equal(t, int64(2), counter.count.Load())
@@ -347,20 +347,20 @@ func TestSetSkipsDecodeWhenPeersUnchanged(t *testing.T) {
 		return sumInts(values)
 	}
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, aggregate))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, aggregate, testStateTTL))
 	first, firstVersion, ok := peerSnapshot(t, syncer)
 	require.True(t, ok)
 	require.Equal(t, 7, first)
 	require.Equal(t, int64(1), aggregateCalls.Load())
 
 	// A change to this replica's own field does not change the peer version.
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 5, aggregate))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 5, aggregate, testStateTTL))
 	_, version, _ := peerSnapshot(t, syncer)
 	require.Equal(t, firstVersion, version)
 	require.Equal(t, int64(1), aggregateCalls.Load())
 
 	seedReplica(t, server, testStateKey, "epp-b", 9)
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 5, aggregate))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 5, aggregate, testStateTTL))
 	peer, version, _ := peerSnapshot(t, syncer)
 	require.Equal(t, 9, peer)
 	require.NotEqual(t, firstVersion, version)
@@ -374,25 +374,25 @@ func TestPeerSnapshotVersionTracksPeerSet(t *testing.T) {
 	seedReplica(t, server, testStateKey, "epp-b", 7)
 	seedReplica(t, server, testStateKey, "epp-c", 9)
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	peer, both, _ := peerSnapshot(t, syncer)
 	require.Equal(t, 16, peer)
 
 	server.HDel(hashKey, "epp-c")
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	peer, onlyB, _ := peerSnapshot(t, syncer)
 	require.Equal(t, 7, peer)
 	require.NotEqual(t, both, onlyB)
 
 	seedReplica(t, server, testStateKey, "epp-c", 9)
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	peer, rejoined, _ := peerSnapshot(t, syncer)
 	require.Equal(t, 16, peer)
 	require.Equal(t, both, rejoined)
 
 	server.HDel(hashKey, "epp-b")
 	server.HDel(hashKey, "epp-c")
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	peer, none, ok := peerSnapshot(t, syncer)
 	require.True(t, ok)
 	require.Equal(t, 0, peer)
@@ -409,7 +409,7 @@ func TestPeerSnapshotBeforeSetAndAfterDelete(t *testing.T) {
 	_, _, ok := peerSnapshot(t, syncer)
 	require.False(t, ok)
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	_, _, ok = peerSnapshot(t, syncer)
 	require.True(t, ok)
 
@@ -433,7 +433,7 @@ func TestSetAggregatesPeersInReplicaIDOrder(t *testing.T) {
 	}
 
 	for range 20 {
-		require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, "local", aggregate))
+		require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, "local", aggregate, testStateTTL))
 		cached, ok := syncer.cache.Load(syncer.hashKey(testStateKey, testEndpointID))
 		require.True(t, ok)
 		require.Equal(t, "first,second,third", cached.(*aggregateCacheEntry).value)
@@ -449,7 +449,7 @@ func TestConcurrentSet(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range callers {
 		wg.Go(func() {
-			errs <- syncer.set(context.Background(), testStateKey, fmt.Sprintf("endpoint-%d", i), i, sumInts)
+			errs <- syncer.set(context.Background(), testStateKey, fmt.Sprintf("endpoint-%d", i), i, sumInts, testStateTTL)
 		})
 	}
 	wg.Wait()
@@ -480,7 +480,7 @@ func TestSetSkipsUndecodableFields(t *testing.T) {
 	seedReplica(t, server, testStateKey, "fresh", 7)
 	server.HSet(syncer.hashKey(testStateKey, testEndpointID), "corrupt", "not-gob")
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 
 	total := getSum(t, syncer, testStateKey, testEndpointID, 4)
 	require.Equal(t, 11, total)
@@ -490,7 +490,7 @@ func TestDeleteInvalidatesAggregateAndReplicaField(t *testing.T) {
 	server := miniredis.RunT(t)
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
 	seedReplica(t, server, testStateKey, "epp-b", 7)
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 
 	require.NoError(t, syncer.Delete(context.Background(), testStateKey, testEndpointID))
 
@@ -525,16 +525,16 @@ func TestSetWritesAndReadsAggregateInOneTransaction(t *testing.T) {
 	syncer := &RedisSyncer{replicaID: testReplicaID, client: client, stateTTL: testStateTTL}
 	hashKey := syncer.hashKey(testStateKey, testEndpointID)
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 
-	require.Len(t, recorder.commands, 6)
+	require.Len(t, recorder.commands, 7)
 	require.Equal(t, "multi", recorder.commands[0].Name())
 	require.Equal(t, "hset", recorder.commands[1].Name())
 	require.Equal(t, []any{"HPEXPIRE", hashKey, int64(60000), "FIELDS", 1, testReplicaID}, recorder.commands[2].Args())
-	require.Equal(t, "pexpire", recorder.commands[3].Name())
-	require.Equal(t, []any{"pexpire", hashKey, int64(60000)}, recorder.commands[3].Args())
-	require.Equal(t, "hgetall", recorder.commands[4].Name())
-	require.Equal(t, "exec", recorder.commands[5].Name())
+	require.Equal(t, []any{"pexpire", hashKey, int64(60000), "nx"}, recorder.commands[3].Args())
+	require.Equal(t, []any{"pexpire", hashKey, int64(60000), "gt"}, recorder.commands[4].Args())
+	require.Equal(t, "hgetall", recorder.commands[5].Name())
+	require.Equal(t, "exec", recorder.commands[6].Name())
 }
 
 func TestSetAppliesFieldTTL(t *testing.T) {
@@ -542,7 +542,7 @@ func TestSetAppliesFieldTTL(t *testing.T) {
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
 	hashKey := syncer.hashKey(testStateKey, testEndpointID)
 
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	server.HSet(hashKey, "peer", "value")
 	server.SetTTL(hashKey, 2*testStateTTL)
 	server.FastForward(testStateTTL + time.Second)
@@ -553,6 +553,74 @@ func TestSetAppliesFieldTTL(t *testing.T) {
 	exists, err = syncer.client.HExists(context.Background(), hashKey, "peer").Result()
 	require.NoError(t, err)
 	require.True(t, exists)
+}
+
+func ttlSpec(stateTTL time.Duration) fwkdl.CrossReplicaSpec {
+	return fwkdl.CrossReplicaSpec{
+		StateKey:  testStateKey,
+		Read:      func(string) fwkdl.Cloneable { return cloneableInt(4) },
+		Aggregate: sumCloneableInts,
+		StateTTL:  stateTTL,
+	}
+}
+
+func TestSetUsesLargerOfSpecAndSyncerTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stateTTL time.Duration
+		want     time.Duration
+	}{
+		{name: "zero keeps syncer TTL", want: testStateTTL},
+		{name: "shorter keeps syncer TTL", stateTTL: time.Second, want: testStateTTL},
+		{name: "longer extends", stateTTL: 2 * testStateTTL, want: 2 * testStateTTL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := miniredis.RunT(t)
+			syncer, _ := newTestSyncer(t, server, testReplicaID)
+			hashKey := syncer.hashKey(testStateKey, testEndpointID)
+
+			for range 3 {
+				require.NoError(t, syncer.Set(context.Background(), ttlSpec(tc.stateTTL), testEndpointID))
+				server.FastForward(time.Second)
+			}
+			require.NoError(t, syncer.Set(context.Background(), ttlSpec(tc.stateTTL), testEndpointID))
+			require.Equal(t, tc.want, server.HTTL(hashKey, testReplicaID))
+			require.Equal(t, tc.want, server.TTL(hashKey))
+
+			batchKey := syncer.hashKey(testStateKey, "ns/other")
+			require.Empty(t, syncer.SetBatch(context.Background(), ttlSpec(tc.stateTTL), []string{"ns/other"}, time.Second))
+			require.Equal(t, tc.want, server.HTTL(batchKey, testReplicaID))
+			require.Equal(t, tc.want, server.TTL(batchKey))
+		})
+	}
+}
+
+func TestKeyExpiryIsOnlyExtended(t *testing.T) {
+	server := miniredis.RunT(t)
+	long, _ := newTestSyncer(t, server, "epp-long")
+	short, _ := newTestSyncer(t, server, "epp-short")
+	hashKey := long.hashKey(testStateKey, testEndpointID)
+
+	require.NoError(t, long.Set(context.Background(), ttlSpec(2*testStateTTL), testEndpointID))
+	require.NoError(t, short.Set(context.Background(), ttlSpec(0), testEndpointID))
+	require.Equal(t, 2*testStateTTL, server.TTL(hashKey), "a shorter TTL must not shorten the key")
+	require.Equal(t, 2*testStateTTL, server.HTTL(hashKey, "epp-long"))
+	require.Equal(t, testStateTTL, server.HTTL(hashKey, "epp-short"))
+
+	// Simulate a replica without per-spec TTLs, which resets the key expiry
+	// with a plain PEXPIRE; the next upgraded Set extends it again.
+	server.SetTTL(hashKey, 2*time.Second)
+	require.NoError(t, short.Set(context.Background(), ttlSpec(0), testEndpointID))
+	require.Equal(t, testStateTTL, server.TTL(hashKey))
+
+	// SetBatch follows the same rules on a key that already has an expiry.
+	require.Empty(t, long.SetBatch(context.Background(), ttlSpec(2*testStateTTL), []string{testEndpointID}, time.Second))
+	require.Empty(t, short.SetBatch(context.Background(), ttlSpec(0), []string{testEndpointID}, time.Second))
+	require.Equal(t, 2*testStateTTL, server.TTL(hashKey), "a shorter TTL must not shorten the key")
+	require.Equal(t, testStateTTL, server.HTTL(hashKey, "epp-short"))
+	server.SetTTL(hashKey, 2*time.Second)
+	require.Empty(t, short.SetBatch(context.Background(), ttlSpec(0), []string{testEndpointID}, time.Second))
+	require.Equal(t, testStateTTL, server.TTL(hashKey))
 }
 
 func TestGetOrSetReturnsFirstValueAcrossStores(t *testing.T) {
@@ -637,7 +705,7 @@ func TestGetOrSetDoesNotCollideWithEndpointHashes(t *testing.T) {
 	peer, err := crossreplica.EncodeValue(7)
 	require.NoError(t, err)
 	server.HSet(syncer.hashKey("request", "request-id"), "epp-b", string(peer))
-	require.NoError(t, syncer.set(ctx, "request", "request-id", 4, sumInts))
+	require.NoError(t, syncer.set(ctx, "request", "request-id", 4, sumInts, testStateTTL))
 	actual, existed, err := syncer.GetOrSet(ctx, "request", "request-id", "decision")
 	require.NoError(t, err)
 	require.False(t, existed)
@@ -695,7 +763,7 @@ func TestSetRecoversAfterRedisBecomesAvailable(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	syncer := &RedisSyncer{replicaID: testReplicaID, client: client, stateTTL: testStateTTL}
 
-	require.Error(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.Error(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 
 	server := miniredis.NewMiniRedis()
 	require.NoError(t, server.StartAddr(address))
@@ -703,7 +771,7 @@ func TestSetRecoversAfterRedisBecomesAvailable(t *testing.T) {
 	seedReplica(t, server, testStateKey, "epp-b", 7)
 
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		assert.NoError(collect, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+		assert.NoError(collect, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	}, time.Second, 10*time.Millisecond)
 	total := getSum(t, syncer, testStateKey, testEndpointID, 4)
 	require.Equal(t, 11, total)
@@ -885,14 +953,14 @@ func TestPeerAggregateHeldWhileRedisIsUnreachable(t *testing.T) {
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
 	syncer.stateTTL = 20 * time.Millisecond
 	seedReplica(t, server, testStateKey, "epp-b", 7)
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, syncer.stateTTL))
 	_, version, _ := peerSnapshot(t, syncer)
 
 	server.Close()
 	time.Sleep(3 * syncer.stateTTL)
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	require.Error(t, syncer.set(ctx, testStateKey, testEndpointID, 4, sumInts))
+	require.Error(t, syncer.set(ctx, testStateKey, testEndpointID, 4, sumInts, syncer.stateTTL))
 
 	require.Equal(t, 11, getSum(t, syncer, testStateKey, testEndpointID, 4))
 	peer, heldVersion, ok := peerSnapshot(t, syncer)
@@ -905,17 +973,17 @@ func TestSetAfterOutageDropsDepartedPeers(t *testing.T) {
 	server := miniredis.RunT(t)
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
 	seedReplica(t, server, testStateKey, "epp-b", 7)
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 
 	server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	require.Error(t, syncer.set(ctx, testStateKey, testEndpointID, 4, sumInts))
+	require.Error(t, syncer.set(ctx, testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 	require.Equal(t, 11, getSum(t, syncer, testStateKey, testEndpointID, 4))
 
 	require.NoError(t, server.Restart())
 	server.HDel(string(testStateKey)+":"+testEndpointID, "epp-b")
-	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts))
+	require.NoError(t, syncer.set(context.Background(), testStateKey, testEndpointID, 4, sumInts, testStateTTL))
 
 	require.Equal(t, 4, getSum(t, syncer, testStateKey, testEndpointID, 4))
 	cached, ok := syncer.cache.Load(syncer.hashKey(testStateKey, testEndpointID))

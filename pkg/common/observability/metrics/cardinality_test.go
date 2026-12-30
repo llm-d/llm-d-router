@@ -107,6 +107,7 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 		in       string
 		want     string
 		overflow bool
+		pinned   bool
 	}
 	tests := []struct {
 		name  string
@@ -119,7 +120,7 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 			{in: "b", want: OverflowValue, overflow: true},
 			{in: "a", want: "a"},
 			{in: OverflowValue, want: OverflowValue},
-			{in: "pinned", want: "pinned"},
+			{in: "pinned", want: "pinned", pinned: true},
 		}},
 		{name: "literal overflow value after the cap fills", steps: []step{
 			{in: "a", want: "a"},
@@ -135,6 +136,9 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 				got, overflow := b.BoundWithOverflow(s.in)
 				require.Equal(t, s.want, got, "value %q", s.in)
 				require.Equal(t, s.overflow, overflow, "overflow for %q", s.in)
+				got, pinned := b.BoundWithPinned(s.in)
+				require.Equal(t, s.want, got, "value %q", s.in)
+				require.Equal(t, s.pinned, pinned, "pin for %q", s.in)
 			}
 		})
 	}
@@ -243,6 +247,21 @@ func TestPinFairnessIDIgnoresUnemittableIDs(t *testing.T) {
 	}
 	require.Equal(t, 0, PinnedFairnessIDCount())
 	require.Equal(t, OverflowValue, BoundFairnessID(long))
+}
+
+// FairnessIDAdmitted reports the IDs that keep their own label and takes no cap slot itself.
+func TestFairnessIDAdmitted(t *testing.T) {
+	resetFairnessPins(t)
+
+	SetFairnessIDLabelLimit(1)
+	PinFairnessID("configured")
+	require.False(t, FairnessIDAdmitted("probe"), "an ID not seen yet is not admitted")
+	require.Equal(t, "first", BoundFairnessID("first"), "checking an ID takes no cap slot")
+	require.Equal(t, OverflowValue, BoundFairnessID("second"))
+
+	require.True(t, FairnessIDAdmitted("first"), "an ID holding a cap slot is admitted")
+	require.False(t, FairnessIDAdmitted("second"), "an ID the cap folded is not admitted")
+	require.True(t, FairnessIDAdmitted("configured"), "a pinned ID is admitted without a cap slot")
 }
 
 // PinnedFairnessIDCount counts each pinned ID once.

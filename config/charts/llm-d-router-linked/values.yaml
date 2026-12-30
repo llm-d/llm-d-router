@@ -1,0 +1,121 @@
+router:
+  # Internal marker read by the templates this chart shares with
+  # llm-d-router-gateway and llm-d-router-standalone. They cannot rely on the
+  # chart name, which Helm replaces with the alias when the chart is a
+  # dependency. Do not modify.
+  chartKind: linked
+
+  # modelServers:
+  #   matchLabels: # REQUIRED
+  #     app: vllm-qwen3-32b
+
+  # cmd/router selects the model server pods by router.modelServers.matchLabels.
+  # The chart does not support an InferencePool.
+  inferencePool:
+    create: false
+
+  # The router (cmd/router): the Coordinator pipeline and one EPP engine in one
+  # process. It sends each call to the model server pod that the engine selects,
+  # without a proxy.
+  #
+  # These router.* values configure the engine as in the other charts:
+  # router.epp.pluginsConfigFile, pluginsConfig, pluginsCustomConfig,
+  # sharedPlugins, watchConfigFile, crossReplica, parsers, metricsDataSource,
+  # router.coordinator.roles, router.metricsPort, router.monitoring and
+  # router.tracing. router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods
+  # and router.epp.bodyFieldsSanitizationPolicy also apply to the front end of
+  # the router. router.epp.flags accepts allow-experimental-plugins and
+  # feature-gates only.
+  #
+  # router.linked configures the router Deployment. The chart does not read
+  # router.epp.image and router.epp.resources, and it rejects the other
+  # router.epp.* values of the EPP Deployment, a proxy, a Coordinator, the
+  # latency predictor and the tokenizer sidecar.
+  linked:
+    # The pipeline of a request:
+    #   passthrough    no pipeline step: the router selects a pod and forwards the request.
+    #   tokenize-once  the render and decode steps with kv-none: the router tokenizes the
+    #                  prompt and one pod serves the request from the token IDs (vLLM v0.27.0
+    #                  or later). Requires renderAddress.
+    #   disaggregated  the prefill and decode steps with kv-nixl, after a render step when
+    #                  renderAddress is set. The built-in EPP config has one profile for each
+    #                  enabled role of router.coordinator.roles, uses the Alpha
+    #                  header-profile-handler plugin and requires
+    #                  router.epp.flags.allow-experimental-plugins=true.
+    # config.pipeline.steps and config.pipeline.kv_connector replace the steps and the
+    # connector of the mode.
+    mode: passthrough
+
+    # http or https URL of the service that the render step calls, for example a Service
+    # over the model server pods. Not used in the passthrough mode.
+    renderAddress: ""
+
+    # With more than one replica, set router.epp.crossReplica to share the endpoint
+    # state. The replicas are all active.
+    replicas: 1
+    image:
+      registry: ghcr.io/llm-d
+      repository: llm-d-router
+      tag: main
+      # Pins the image by digest; when set, the tag is ignored. See router.epp.image.digest.
+      digest: ""
+      pullPolicy: Always
+
+    # Inference listener port. The chart sets server.listen_addr from it.
+    port: 8080
+    # Serve the inference listener over TLS (the default of cmd/router). The chart sets
+    # server.secure_serving from it, and the probes use HTTPS.
+    secureServing: true
+
+    # The cmd/router config, rendered as YAML over the values of the mode. The keys are
+    # those of the Coordinator (config/coordinator/coordinator.yaml) without gateway and
+    # server.loopback, and the backend and epp blocks of cmd/router. The chart sets
+    # server.listen_addr, server.metrics_port, server.secure_serving,
+    # server.metrics_endpoint_auth, server.http_allowed_paths, server.grpc_allowed_methods,
+    # server.body_fields_sanitization_policy, tracing, epp.config_file,
+    # epp.watch_config_file, epp.allow_experimental_plugins, epp.feature_gates,
+    # epp.endpoint_selector and epp.endpoint_target_ports.
+    config: {}
+
+    # With router.epp.crossReplica.enabled=true and type=p2p, the chart renders a NetworkPolicy for the
+    # router pods. It allows the p2p port from the router pods only, because that port has
+    # no encryption and no authentication. It allows the inference port and the metrics
+    # port from each source. extraIngress adds ingress rules.
+    networkPolicy:
+      enabled: true
+      extraIngress: []
+
+    extraArgs: []
+    env: []
+    # The chart sets GOMEMLIMIT from limits.memory, and the engine sets its default request
+    # body budget from GOMEMLIMIT.
+    resources:
+      requests:
+        cpu: "8"
+        memory: 8Gi
+      limits:
+        memory: 16Gi
+
+    # Grace period before SIGKILL. Must exceed the preStop sleep plus server.drain_timeout
+    # and server.shutdown_timeout of the config.
+    terminationGracePeriodSeconds: 70
+    # Container lifecycle, rendered verbatim. Unset renders a preStop sleep of 15 seconds on
+    # Kubernetes >= 1.30, so the Service drops a terminating pod before it stops taking
+    # requests. {} renders none.
+    # lifecycle: {}
+
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+    # Each constraint needs a labelSelector matching the router pods:
+    # llm-d-router-linked: <release>-router.
+    topologySpreadConstraints: []
+    priorityClassName: ""
+    podLabels: {}
+    podAnnotations: {}
+    podSecurityContext: {}
+    securityContext: {}
+    # Volumes of the router pod and their mounts in the router container, for example for a
+    # file that server.cert_path, backend.ca_cert_path or epp.objectives_file of config names.
+    volumes: []
+    volumeMounts: []

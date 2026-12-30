@@ -101,6 +101,9 @@ type FlowRegistry struct {
 	flowStates sync.Map // FlowKey -> *flowState
 
 	// priorityBandStates tracks dynamically provisioned bands, keyed by priority (int)
+	// sync.Map: one entry per priority, loaded by every new flow's band pin. GC or
+	// ApplyDesiredPriorities can delete an entry, and a later pin stores it again. The pin itself never
+	// takes fr.mu.
 	priorityBandStates sync.Map // stores `int` -> *priorityBandState
 
 	// totals aggregates occupancy across all priority bands, updated lock-free by every managedQueue.
@@ -111,6 +114,9 @@ type FlowRegistry struct {
 	// addition of new priority bands.
 	// Key: int (priority), Value: *priorityBand
 	priorityBands sync.Map
+
+	// liveRequestCapacity holds the latest sample published through contracts.DynamicCapacityReceiver.
+	liveRequestCapacity atomic.Uint64
 
 	// orderedPriorityLevels is a sorted list of active priority levels, published copy-on-write.
 	// Writers (band provisioning and removal, serialized by fr.mu) build a fresh slice and swap the
@@ -139,7 +145,26 @@ var (
 	_ contracts.FlowRegistry             = &FlowRegistry{}
 	_ contracts.PriorityBandControlPlane = &FlowRegistry{}
 	_ contracts.FlowRegistryBackground   = &FlowRegistry{}
+	_ contracts.DynamicCapacityReceiver  = &FlowRegistry{}
 )
+
+// SetLiveRequestCapacity implements contracts.DynamicCapacityReceiver: it publishes the pool's
+// live intake request capacity for the capacity limits left unset in the configuration.
+func (fr *FlowRegistry) SetLiveRequestCapacity(capacity uint64) {
+	fr.liveRequestCapacity.Store(capacity)
+}
+
+// resolveCapacityRequests resolves the global request-count capacity limit: the configured value
+// when set, else the published live intake capacity, else the configured value (zero, unlimited).
+func (fr *FlowRegistry) resolveCapacityRequests(configured uint64) uint64 {
+	if configured > 0 {
+		return configured
+	}
+	if live := fr.liveRequestCapacity.Load(); live > 0 {
+		return live
+	}
+	return configured
+}
 
 // RegistryOption allows configuring the `FlowRegistry` during initialization.
 type RegistryOption func(*FlowRegistry)
@@ -375,11 +400,7 @@ func (fr *FlowRegistry) provisionPriorityBandLocked(priority int) {
 
 	fr.logger.V(logging.DEFAULT).Info("Provisioning priority band from control plane", "priority", priority)
 
-	template := fr.config.DefaultPriorityBand
-	if priority < 0 && fr.config.DefaultNegativePriorityBand != nil {
-		template = fr.config.DefaultNegativePriorityBand
-	}
-	newBand := *template
+	newBand := *fr.config.bandTemplate(priority)
 	newBand.Priority = priority
 	fr.config.PriorityBands[priority] = &newBand
 
@@ -431,7 +452,7 @@ func (fr *FlowRegistry) CapacitySnapshot(priority int) (contracts.CapacitySnapsh
 	}
 	band := val.(*priorityBand)
 	return contracts.CapacitySnapshot{
-		Band:               band.capacityDimension(),
+		Band:               band.capacityDimension(fr.liveRequestCapacity.Load()),
 		Global:             fr.globalCapacityDimension(),
 		MaxBytesPerFlow:    band.config.MaxBytesPerFlow,
 		MaxRequestsPerFlow: band.config.MaxRequestsPerFlow,
@@ -443,7 +464,7 @@ func (fr *FlowRegistry) globalCapacityDimension() contracts.CapacityDimension {
 	return contracts.CapacityDimension{
 		Len:              clamp.Uint64(fr.totals.len.Load()),
 		ByteSize:         clamp.Uint64(fr.totals.byteSize.Load()),
-		CapacityRequests: fr.config.MaxRequests,
+		CapacityRequests: fr.resolveCapacityRequests(fr.config.MaxRequests),
 		CapacityBytes:    fr.config.MaxBytes,
 	}
 }
@@ -463,7 +484,7 @@ func (fr *FlowRegistry) Stats() AggregateStats {
 		PerPriorityBand: make(map[int]contracts.CapacityDimension),
 	}
 	fr.priorityBands.Range(func(key, value any) bool {
-		stats.PerPriorityBand[key.(int)] = value.(*priorityBand).capacityDimension()
+		stats.PerPriorityBand[key.(int)] = value.(*priorityBand).capacityDimension(fr.liveRequestCapacity.Load())
 		return true
 	})
 	return stats
@@ -583,5 +604,6 @@ func (fr *FlowRegistry) buildFlowComponents(
 	if !ok {
 		return nil, nil, fmt.Errorf("priority band %d not found: %w", key.Priority, contracts.ErrPriorityBandNotFound)
 	}
-	return bandConfig.OrderingPolicy, queue.New(bandConfig.OrderingPolicy), nil
+	policy := queue.NewOrderingPolicy(bandConfig.OrderingPolicy)
+	return policy, queue.New(policy), nil
 }

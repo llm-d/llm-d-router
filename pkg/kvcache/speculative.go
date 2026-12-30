@@ -20,6 +20,7 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -39,16 +40,39 @@ import (
 // once per TTL and drops the one retired before it, whose hints have all
 // expired by then, so reclaiming memory does not scan the hints.
 type SpeculativeIndex struct {
-	ttl time.Duration
+	ttl   time.Duration
+	epoch time.Time
 
 	mu                sync.RWMutex
+	lastNowNanos      int64
 	current, previous map[kvblock.BlockHash][]speculativeHint
+	reqCurrent        map[string]*speculativeLease
+	reqPrevious       map[string]*speculativeLease
+}
+
+// speculativeLease tracks a single AddForRequest call so Release can tombstone
+// it in O(1) without copying or retaining the request's block keys.
+type speculativeLease struct {
+	expiresNanos int64
+	released     atomic.Bool
+	next         *speculativeLease
+}
+
+// leaseNode forms a singly-linked fallback chain of prior live leases on a
+// (key, pod) pair, shared across keys of the same request renewal. prev uses
+// an atomic pointer so concurrent Match readers can path-compress released
+// nodes with CompareAndSwap under s.mu.RLock().
+type leaseNode struct {
+	lease *speculativeLease
+	prev  atomic.Pointer[leaseNode]
 }
 
 // speculativeHint is one pod's hint for a block.
 type speculativeHint struct {
-	pod       string
-	expiresAt time.Time
+	pod          string
+	untrackedExp int64 // nanoseconds since epoch for untracked Add; 0 if none
+	lease        *speculativeLease
+	prev         *leaseNode
 }
 
 // NewSpeculativeIndex builds an index whose hints live for ttl. With a
@@ -56,6 +80,7 @@ type speculativeHint struct {
 func NewSpeculativeIndex(ttl time.Duration) *SpeculativeIndex {
 	return &SpeculativeIndex{
 		ttl:     ttl,
+		epoch:   time.Now(),
 		current: make(map[kvblock.BlockHash][]speculativeHint),
 	}
 }
@@ -74,23 +99,187 @@ func (s *SpeculativeIndex) Add(keys []kvblock.BlockHash, pod string) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addLocked(keys, pod, nil)
+}
+
+// AddForRequest behaves like Add and associates the hints with requestID so
+// Release can withdraw them before TTL expiry if the request aborts. When
+// requestID is empty, it falls back to Add.
+func (s *SpeculativeIndex) AddForRequest(requestID string, keys []kvblock.BlockHash, pod string) {
+	if len(keys) == 0 || s.ttl <= 0 {
+		return
+	}
+	if requestID == "" {
+		s.Add(keys, pod)
+		return
+	}
+
+	lease := &speculativeLease{}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addLocked(keys, pod, lease)
+	if s.reqCurrent == nil {
+		s.reqCurrent = make(map[string]*speculativeLease)
+	}
+	head := s.reqCurrent[requestID]
+	for head != nil && head.released.Load() {
+		head = head.next
+	}
+	lease.next = head
+	s.reqCurrent[requestID] = lease
+}
+
+func (s *SpeculativeIndex) nowNanosLocked() int64 {
+	nowNanos := time.Since(s.epoch).Nanoseconds()
+	if nowNanos < s.lastNowNanos {
+		return s.lastNowNanos
+	}
+	s.lastNowNanos = nowNanos
+	return nowNanos
+}
+
+func (s *SpeculativeIndex) addLocked(keys []kvblock.BlockHash, pod string, lease *speculativeLease) {
 	// Read under mu, so an Add that writes later never sets an earlier expiry
 	// and a renewed prefix does not expire before the keys past it.
-	expiresAt := time.Now().Add(s.ttl)
+	nowNanos := s.nowNanosLocked()
+	expNanos := nowNanos + s.ttl.Nanoseconds()
+	if lease != nil {
+		lease.expiresNanos = expNanos
+	}
+
+	// Coalesce leaseNode allocations across consecutive keys sharing the same
+	// prior (lease, prev) pair on this request renewal.
+	var cachedLease *speculativeLease
+	var cachedPrev *leaseNode
+	var cachedNode *leaseNode
+
 	for _, key := range keys {
 		hints := s.current[key]
 		renewed := false
 		for i := range hints {
-			if hints[i].pod == pod {
-				hints[i].expiresAt = expiresAt
-				renewed = true
+			if hints[i].pod != pod {
+				continue
+			}
+			renewed = true
+			if lease == nil {
+				// Untracked Add dominates any prior tracked leases in this
+				// generation because expNanos >= all earlier expiries.
+				hints[i].untrackedExp = expNanos
+				if hints[i].lease != nil {
+					hints[i].lease = nil
+					hints[i].prev = nil
+				}
 				break
 			}
+
+			oldLease := hints[i].lease
+			if oldLease == nil {
+				hints[i].lease = lease
+				break
+			}
+			if oldLease == lease {
+				break
+			}
+			if oldLease.expiresNanos <= nowNanos {
+				hints[i].lease = lease
+				hints[i].prev = nil
+				break
+			}
+			if oldLease.released.Load() {
+				origPrev := hints[i].prev
+				stop := origPrev
+				for stop != nil && stop.lease.expiresNanos > nowNanos && stop.lease.released.Load() {
+					stop = stop.prev.Load()
+				}
+				for cur := origPrev; cur != stop; {
+					next := cur.prev.Load()
+					if next != stop {
+						cur.prev.Store(stop)
+					}
+					cur = next
+				}
+				if stop != nil && stop.lease.expiresNanos <= nowNanos {
+					stop = nil
+				}
+				hints[i].lease = lease
+				hints[i].prev = stop
+				break
+			}
+			oldPrev := hints[i].prev
+			if cachedNode == nil || cachedLease != oldLease || cachedPrev != oldPrev {
+				cachedLease = oldLease
+				cachedPrev = oldPrev
+				cachedNode = &leaseNode{lease: oldLease}
+				cachedNode.prev.Store(oldPrev)
+			}
+			hints[i].prev = cachedNode
+			hints[i].lease = lease
+			break
 		}
 		if !renewed {
-			s.current[key] = append(hints, speculativeHint{pod: pod, expiresAt: expiresAt})
+			if lease == nil {
+				s.current[key] = append(hints, speculativeHint{pod: pod, untrackedExp: expNanos})
+			} else {
+				s.current[key] = append(hints, speculativeHint{pod: pod, lease: lease})
+			}
 		}
 	}
+}
+
+// Release withdraws the speculative hints recorded for requestID before their
+// TTL elapses. Hints shared with another live request in the same generation
+// stay active until all their leases are released or the TTL expires. Release
+// is idempotent and safe for unknown or already-expired requestIDs.
+func (s *SpeculativeIndex) Release(requestID string) {
+	if requestID == "" {
+		return
+	}
+
+	s.mu.RLock()
+	if l := s.reqCurrent[requestID]; l != nil {
+		markLeaseChainReleased(l)
+	}
+	if l := s.reqPrevious[requestID]; l != nil {
+		markLeaseChainReleased(l)
+	}
+	s.mu.RUnlock()
+}
+
+func markLeaseChainReleased(l *speculativeLease) {
+	for ; l != nil; l = l.next {
+		if !l.released.Load() {
+			l.released.Store(true)
+		}
+	}
+}
+
+func (h *speculativeHint) isLive(nowNanos int64) bool {
+	if h.untrackedExp > nowNanos {
+		return true
+	}
+	if h.lease == nil || h.lease.expiresNanos <= nowNanos {
+		return false
+	}
+	if !h.lease.released.Load() {
+		return true
+	}
+	first := h.prev
+	if first == nil || first.lease.expiresNanos <= nowNanos {
+		return false
+	}
+	if !first.lease.released.Load() {
+		return true
+	}
+	origNext := first.prev.Load()
+	n := origNext
+	for n != nil && n.lease.expiresNanos > nowNanos && n.lease.released.Load() {
+		n = n.prev.Load()
+	}
+	if n != origNext {
+		first.prev.CompareAndSwap(origNext, n)
+	}
+	return n != nil && n.lease.expiresNanos > nowNanos
 }
 
 // Match returns, per pod, the number of leading keys it is hinted for.
@@ -101,17 +290,22 @@ func (s *SpeculativeIndex) Match(keys []kvblock.BlockHash, podFilter sets.Set[st
 	if len(keys) == 0 {
 		return nil
 	}
-	now := time.Now()
+	nowNanos := time.Since(s.epoch).Nanoseconds()
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var chains map[string]int
 	for _, generation := range [...]map[kvblock.BlockHash][]speculativeHint{s.current, s.previous} {
-		for _, h := range generation[keys[0]] {
-			if !h.expiresAt.After(now) || (podFilter.Len() > 0 && !podFilter.Has(h.pod)) {
+		hints := generation[keys[0]]
+		for i := range hints {
+			h := &hints[i]
+			if podFilter.Len() > 0 && !podFilter.Has(h.pod) {
 				continue
 			}
 			if _, matched := chains[h.pod]; matched {
+				continue
+			}
+			if !h.isLive(nowNanos) {
 				continue
 			}
 			if chains == nil {
@@ -119,8 +313,8 @@ func (s *SpeculativeIndex) Match(keys []kvblock.BlockHash, podFilter sets.Set[st
 			}
 			// The pod's hinted keys are a leading run, so bisection finds
 			// the first key past it.
-			chains[h.pod] = 1 + sort.Search(len(keys)-1, func(i int) bool {
-				return !s.hinted(keys[i+1], h.pod, now)
+			chains[h.pod] = 1 + sort.Search(len(keys)-1, func(j int) bool {
+				return !s.hinted(keys[j+1], h.pod, nowNanos)
 			})
 		}
 	}
@@ -128,10 +322,11 @@ func (s *SpeculativeIndex) Match(keys []kvblock.BlockHash, podFilter sets.Set[st
 }
 
 // hinted reports whether pod holds a live hint for key. The caller holds mu.
-func (s *SpeculativeIndex) hinted(key kvblock.BlockHash, pod string, now time.Time) bool {
+func (s *SpeculativeIndex) hinted(key kvblock.BlockHash, pod string, nowNanos int64) bool {
 	for _, generation := range [...]map[kvblock.BlockHash][]speculativeHint{s.current, s.previous} {
-		for _, h := range generation[key] {
-			if h.pod == pod && h.expiresAt.After(now) {
+		hints := generation[key]
+		for i := range hints {
+			if hints[i].pod == pod && hints[i].isLive(nowNanos) {
 				return true
 			}
 		}
@@ -146,13 +341,20 @@ func (s *SpeculativeIndex) hinted(key kvblock.BlockHash, pod string, now time.Ti
 func (s *SpeculativeIndex) rotate() {
 	s.mu.RLock()
 	size := len(s.current)
+	reqSize := len(s.reqCurrent)
 	s.mu.RUnlock()
 	next := make(map[kvblock.BlockHash][]speculativeHint, size)
+	var nextReqs map[string]*speculativeLease
+	if reqSize > 0 {
+		nextReqs = make(map[string]*speculativeLease, reqSize)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.previous = s.current
 	s.current = next
+	s.reqPrevious = s.reqCurrent
+	s.reqCurrent = nextReqs
 }
 
 // Run rotates the generations once per TTL until ctx is done. Rotations are
@@ -178,7 +380,7 @@ func (s *SpeculativeIndex) Run(ctx context.Context) {
 }
 
 // Len reports the number of block keys held in the two generations. A key
-// hinted in both counts twice, and an expired hint counts until its
+// hinted in both counts twice, and expired or released hints count until their
 // generation is dropped.
 func (s *SpeculativeIndex) Len() int {
 	s.mu.RLock()

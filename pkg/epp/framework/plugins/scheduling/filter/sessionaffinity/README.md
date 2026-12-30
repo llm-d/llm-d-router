@@ -31,7 +31,7 @@ Supports two algorithms, selected by the `strategy` parameter:
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `sources` | list | one `header` source `x-session-id` | Where the session identifier is read from, in priority order; the first non-empty match wins. Each source sets exactly one of `header` (a request header name) or `attribute` (a request-attribute key published by an upstream plugin). |
-| `evictionTtlSeconds` | float | `300` | How long a session binding survives unused. |
+| `evictionTtlSeconds` | float | `300` | How long a session binding survives unused. A request of the session running on the bound pod uses the binding until its stream ends. |
 | `evictionSweepSeconds` | float | `10` | How often expired bindings are swept. |
 
 ### Default Configuration (without PD disaggregation)
@@ -98,6 +98,25 @@ Configuring both the filter and the scorer is unnecessary:
 - Under `session_id`, the filter and scorer keep independent binding stores, so their routing decisions for a session can diverge; run only one.
 
 Choose one: the filter for a hard pin, or the scorer for a soft preference that can be outweighed by other scorers.
+
+## WebSocket upgrades
+
+A WebSocket upgrade is routed at the request-header phase and the ext_proc
+stream closes immediately after, so the response phase never runs:
+
+- `session_id` **works**: the binding is written during scheduling
+  (`PreRequest`), before the stream closes, and a reconnecting client resends
+  the same `x-session-id`, so the upgrade returns to the pod that owns the
+  session. Use this strategy for sticky WebSocket traffic.
+- `encoded_endpoint_header` **cannot work**: the pod token is stamped on the
+  response, which an upgrade never produces, so the client never learns its
+  pod and sessions never pin.
+
+P/D-disaggregated pools: the profile that serves upgrades must include a role
+filter (e.g. [`bylabel`](../bylabel/README.md) on the decode role), or an
+upgrade can pin a session to a prefill-only endpoint. A WebSocket session
+never gets a second routing decision to correct the placement. Single-pool
+deployments, where every endpoint serves every role, are unaffected.
 
 ## Multi-cluster support
 

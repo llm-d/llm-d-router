@@ -23,9 +23,15 @@ import "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 // writes it with PutAttribute. After each processor the Director copies the
 // value onto the request, so later processors and flow control see it. Writing
 // the request fields directly has no effect: each processor works on a copy.
-// The keys carry no producer name, so any plugin may produce them.
+// The keys carry no producer name, so any plugin may produce them. At most one
+// RequestHeaderProcessor may declare each key in Produces(): the EPP rejects a
+// configuration with two producers at startup, since the last one to run would
+// otherwise win silently.
 var (
 	// PriorityKey holds the int priority that replaces Objectives.Priority.
+	// It is also a ceiling on a resolved band (the "resolved-band" attribute):
+	// when a processor publishes a band, the Director applies the lower of the
+	// two, so a declared downgrade is never undone by band inheritance.
 	PriorityKey = plugin.NewDataKey("request-priority", "")
 	// TenantKey holds the string tenant used as the FairnessID of a request
 	// that arrived without a fairness-ID header. The header takes precedence.

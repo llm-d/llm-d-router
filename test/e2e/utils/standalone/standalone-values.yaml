@@ -6,7 +6,6 @@ router:
     flags:
       v: 4
       allow-experimental-plugins: true
-      drain-timeout: "0"
     extraContainerPorts:
       - name: zmq
         containerPort: 5557
@@ -24,6 +23,7 @@ router:
         memory: 1Gi
   proxy:
     failOpen: false
+    lifecycle: {}
     resources:
       requests:
         cpu: 100m

@@ -23,14 +23,17 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -96,7 +99,7 @@ func revLabels(revision string) map[string]string {
 	return map[string]string{testRevLabel: revision, testRoleLabel: "prefill"}
 }
 
-func podEvent(t *testing.T, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.NotificationEvent {
+func podEvent(t testing.TB, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.NotificationEvent {
 	t.Helper()
 	object, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)
 	if err != nil {
@@ -108,7 +111,7 @@ func podEvent(t *testing.T, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.No
 	return *result
 }
 
-func seedPods(t *testing.T, screener *Screener, pods ...*corev1.Pod) {
+func seedPods(t testing.TB, screener *Screener, pods ...*corev1.Pod) {
 	t.Helper()
 	handler := &podNotificationHandler{screener: screener}
 	for _, pod := range pods {
@@ -303,10 +306,11 @@ func TestDominantRoleUsesCountsAcrossCoveredRevisions(t *testing.T) {
 
 func TestRevisionModesCacheExpectedShares(t *testing.T) {
 	tests := []struct {
-		name   string
-		mode   GatingMode
-		counts map[string]map[string]int
-		wantV2 float64
+		name      string
+		mode      GatingMode
+		shareRole string
+		counts    map[string]map[string]int
+		wantV2    float64
 	}{
 		{
 			name: "2p10d sum",
@@ -381,11 +385,61 @@ func TestRevisionModesCacheExpectedShares(t *testing.T) {
 			},
 			wantV2: 2.0 / 10.0,
 		},
+		{
+			name: "6p9d_max_role",
+			mode: GatingModeMaxRole,
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 2.0 / 9.0,
+		},
+		{
+			name:      "6p9d_share_role_prefill",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 1.0 / 6.0,
+		},
+		{
+			name:      "6p5d_share_role_prefill",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 3},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 1.0 / 6.0,
+		},
+		{
+			name:      "6p5d_share_role_decode",
+			mode:      GatingModeMaxRole,
+			shareRole: "decode",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 3},
+				"v2": {"prefill": 1, "decode": 2},
+			},
+			wantV2: 2.0 / 5.0,
+		},
+		{
+			name:      "share_role_prefill_missing_decode",
+			mode:      GatingModeMaxRole,
+			shareRole: "prefill",
+			counts: map[string]map[string]int{
+				"v1": {"prefill": 5, "decode": 7},
+				"v2": {"prefill": 1},
+			},
+			wantV2: 0,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			config := validConfig()
 			config.RevisionGating.Mode = test.mode
+			config.RevisionGating.ShareRole = test.shareRole
 			screener := newTestScreener(config)
 			seedCounts(t, screener, test.counts)
 
@@ -407,19 +461,46 @@ func TestPickWeightedRevision(t *testing.T) {
 	}
 }
 
-func TestScreenerPinnedUncoveredRevisionFailsClosed(t *testing.T) {
+func decodeEndpoint(name, revision string) fwksched.Endpoint {
+	return endpoint(name, map[string]string{testRevLabel: revision, testRoleLabel: "decode"})
+}
+
+// A decode EPP can receive a revision forwarded by prefill before its own Pod
+// watch has seen that revision's prefill Pod turn Ready. The header is
+// authoritative, so the revision's decode endpoints still serve the request.
+func TestScreenerForwardedRevisionNotYetCoveredLocally(t *testing.T) {
 	screener := newTestScreener(validConfig())
 	seedCounts(t, screener, map[string]map[string]int{
-		"v1": {"prefill": 3},
-		"v2": {"prefill": 1, "decode": 1},
+		"v1": {"prefill": 1, "decode": 1},
+		"v2": {"decode": 1},
 	})
-	candidates := []fwksched.Endpoint{
-		endpoint("v1-p", revLabels("v1")),
-		endpoint("v2-p", revLabels("v2")),
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1"), decodeEndpoint("v2-d", "v2")}
+
+	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-disagg-revision": "v2"}}
+	got := screenCandidates(t, screener, request, candidates)
+	if len(got) != 1 || got[0].GetMetadata().Name != "v2-d" {
+		t.Fatalf("forwarded revision v2 must keep its decode endpoint, got %v", got)
 	}
-	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-disagg-revision": "v1"}}
+
+	// Without the header the Screener draws the revision itself, and the
+	// uncovered revision stays gated. Only v1 holds a share, so the draw is
+	// deterministic and one call covers it.
+	got = screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, candidates)
+	if len(got) != 1 || got[0].GetMetadata().Name != "v1-d" {
+		t.Fatalf("a drawn revision must be covered, got %v", got)
+	}
+}
+
+func TestScreenerForwardedRevisionWithoutCandidatesFailsClosed(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{
+		"v1": {"prefill": 1, "decode": 1},
+		"v2": {"prefill": 1},
+	})
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}
+	request := &fwksched.InferenceRequest{Headers: map[string]string{"x-llm-d-disagg-revision": "v2"}}
 	if got := screenCandidates(t, screener, request, candidates); len(got) != 0 {
-		t.Fatalf("uncovered pinned revision must fail closed, got %v", got)
+		t.Fatalf("a forwarded revision with no candidate endpoint must fail closed, got %v", got)
 	}
 }
 
@@ -511,6 +592,8 @@ func (s *decisionSyncer) GetOrSet(_ context.Context, _ fwkdl.StateKey, id string
 func TestRequiresCoordinationFollowsRevisionGating(t *testing.T) {
 	disabled := validConfig()
 	disabled.RevisionGating.DisableCoordination = true
+	local := validConfig()
+	local.RevisionGating.LocalCoordination = true
 	inactive := validConfig()
 	inactive.RevisionGating.Mode = GatingModeDisabled
 	for name, tc := range map[string]struct {
@@ -519,6 +602,7 @@ func TestRequiresCoordinationFollowsRevisionGating(t *testing.T) {
 	}{
 		"coordination on":     {config: validConfig(), want: true},
 		"disableCoordination": {config: disabled, want: false},
+		"localCoordination":   {config: local, want: false},
 		"revision gating off": {config: inactive, want: false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -593,6 +677,30 @@ func TestScreenerCoordinationCanBeDisabled(t *testing.T) {
 	}
 	if syncer.calls != 0 {
 		t.Fatalf("disableCoordination=true called GetOrSet %d times", syncer.calls)
+	}
+}
+
+func TestScreenerLocalCoordinationIgnoresSyncer(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.LocalCoordination = true
+	screener := newTestScreener(config)
+	seedCounts(t, screener, map[string]map[string]int{
+		"v1": {"prefill": 1, "decode": 1},
+		"v2": {"prefill": 1, "decode": 1},
+	})
+	syncer := &decisionSyncer{err: errors.New("must not be called")}
+	screener.handle.SetCrossReplicaSyncer(syncer)
+
+	request := &fwksched.InferenceRequest{Headers: map[string]string{reqcommon.RevisionDecisionIDHeaderKey: "decision-id"}}
+	if first := screenCandidates(t, screener, request, []fwksched.Endpoint{endpoint("v1", revLabels("v1"))}); len(first) != 1 {
+		t.Fatalf("initial local decision returned %v", first)
+	}
+	second := screenCandidates(t, screener, request, candidatePool(1, 1))
+	if len(second) != 1 || second[0].GetMetadata().Labels[testRevLabel] != "v1" {
+		t.Fatalf("local decision was not stable: %v", second)
+	}
+	if syncer.calls != 0 {
+		t.Fatalf("localCoordination=true called GetOrSet %d times", syncer.calls)
 	}
 }
 
@@ -743,5 +851,119 @@ func TestResponseHeaderStampsRevisionWithGatingDisabled(t *testing.T) {
 	screener.ResponseHeader(context.Background(), nil, response, &fwkdl.EndpointMetadata{Labels: revLabels("v1")})
 	if response.Headers["x-llm-d-disagg-revision"] != "v1" {
 		t.Fatalf("revision header not stamped with gating disabled: %#v", response.Headers)
+	}
+}
+
+func TestImmediateResponseHeaderStampsRevision(t *testing.T) {
+	t.Run("stamps_revision_header", func(t *testing.T) {
+		screener := newTestScreener(validConfig())
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if headers["x-llm-d-disagg-revision"] != "v2" {
+			t.Fatalf("revision header not stamped on immediate response: %#v", headers)
+		}
+	})
+
+	t.Run("stamps_with_gating_disabled", func(t *testing.T) {
+		config := validConfig()
+		config.RevisionGating = &RevisionGating{Mode: GatingModeDisabled}
+		screener := newTestScreener(config)
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if headers["x-llm-d-disagg-revision"] != "v2" {
+			t.Fatalf("revision header not stamped with gating disabled: %#v", headers)
+		}
+	})
+
+	t.Run("no_op_when_endpoint_or_label_missing", func(t *testing.T) {
+		screener := newTestScreener(validConfig())
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, nil)
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{})
+		screener.ImmediateResponseHeader(context.Background(), nil, nil, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if len(headers) != 0 {
+			t.Fatalf("expected no headers when endpoint or revision label is missing, got %#v", headers)
+		}
+	})
+}
+
+const missingRoleLog = "Required roles have no Ready Pod in scope"
+
+func missingRoleLogContext(logged *int) context.Context {
+	return log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+		if strings.Contains(args, missingRoleLog) {
+			*logged++
+		}
+	}, funcr.Options{}))
+}
+
+func screenCountingMissingRoleLogs(t *testing.T, screener *Screener, candidates []fwksched.Endpoint) int {
+	t.Helper()
+	logged := 0
+	ctx := missingRoleLogContext(&logged)
+	request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+	// Three requests: the log must appear once, not once per request.
+	for range 3 {
+		screener.Screen(ctx, request, candidates)
+	}
+	return logged
+}
+
+// A scope that matches only the decode pool hides every prefill Pod, so no
+// revision is ever covered and every request without a revision header fails
+// closed.
+func TestScreenerLogsRequiredRoleMissingFromScopeOnce(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"decode": 2}, "v2": {"decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}); got != 1 {
+		t.Fatalf("want one log for the missing prefill role, got %d", got)
+	}
+}
+
+// During a rollout step a new revision lacks a role while the old one is
+// covered. Every required role has a Ready Pod in scope, so nothing is logged.
+func TestScreenerDoesNotLogUncoveredRevisionDuringRollout(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"prefill": 1, "decode": 1}, "v2": {"decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}); got != 0 {
+		t.Fatalf("want no missing-role log during a rollout step, got %d", got)
+	}
+}
+
+// A roleLabelKey the Pods do not carry leaves the Screener tracking no Pod,
+// so every required role is missing while the pool has endpoints.
+func TestScreenerLogsRequiredRolesWhenNoPodIsTracked(t *testing.T) {
+	config := validConfig()
+	config.RevisionGating.RoleLabelKey = "llm-d.ai/role"
+	screener := newTestScreener(config)
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"prefill": 1, "decode": 1}})
+	if got := screenCountingMissingRoleLogs(t, screener, []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}); got != 1 {
+		t.Fatalf("want one log for the untracked required roles, got %d", got)
+	}
+}
+
+func TestScreenerDoesNotLogMissingRolesForEmptyPool(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	if got := screenCountingMissingRoleLogs(t, screener, nil); got != 0 {
+		t.Fatalf("want no missing-role log without Pods or endpoints, got %d", got)
+	}
+}
+
+// A request that took its snapshot before recovery and logs after a newer
+// request must not restore the resolved warning.
+func TestScreenerIgnoresStaleMissingRoleSnapshot(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	seedCounts(t, screener, map[string]map[string]int{"v1": {"decode": 1}})
+	stale := screener.distributionSnapshot()
+	seedPods(t, screener, readyPod("v1-p", "v1", "prefill"))
+	candidates := []fwksched.Endpoint{decodeEndpoint("v1-d", "v1")}
+	request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+	logged := 0
+	ctx := missingRoleLogContext(&logged)
+	screener.Screen(ctx, request, candidates)
+	screener.logMissingRoles(ctx, stale.generation, stale.missingRoles)
+	screener.Screen(ctx, request, candidates)
+	if logged != 0 {
+		t.Fatalf("want no missing-role log from a stale snapshot, got %d", logged)
 	}
 }

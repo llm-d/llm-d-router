@@ -26,6 +26,8 @@ import (
 	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -33,7 +35,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 )
 
 // keepaliveTestWait bounds waits for events. Passing tests return as soon as the event happens,
@@ -182,7 +183,6 @@ func TestExtProcServerRunnerClosesDeadConnections(t *testing.T) {
 	r := NewDefaultExtProcServerRunner()
 	r.SecureServing = false
 	r.GrpcListener = lis
-	r.Datastore = datastore.NewDatastore(t.Context(), nil)
 	r.keepaliveTime, r.keepaliveTimeout = time.Second, 500*time.Millisecond
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -209,4 +209,82 @@ func TestExtProcServerRunnerClosesDeadConnections(t *testing.T) {
 	case <-time.After(keepaliveTestWait):
 		t.Fatal("server kept the connection open after the network was cut")
 	}
+}
+
+func TestExtProcServerRunnerServing(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewDefaultExtProcServerRunner()
+	r.SecureServing = false
+	r.GrpcListener = lis
+	if r.Serving() {
+		t.Fatal("Serving() = true before Start")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- r.AsRunnable(logutil.NewTestLogger()).Start(ctx) }()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.True(c, r.Serving())
+	}, keepaliveTestWait, 10*time.Millisecond, "Serving() stayed false after Start")
+	conn, err := net.DialTimeout("tcp", lis.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("server does not accept connections while Serving() is true: %v", err)
+	}
+	_ = conn.Close()
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(keepaliveTestWait):
+		t.Fatal("server did not return after cancel")
+	}
+	if r.Serving() {
+		t.Fatal("Serving() = true after the server returned")
+	}
+}
+
+func TestExtProcServerRunnerServing_OwnListener(t *testing.T) {
+	newRunner := func(port uint16) *ExtProcServerRunner {
+		r := NewDefaultExtProcServerRunner()
+		r.SecureServing = false
+		r.GrpcListener = nil
+		r.GrpcPort = port
+		return r
+	}
+
+	t.Run("bind succeeds", func(t *testing.T) {
+		r := newRunner(0)
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() { done <- r.AsRunnable(logutil.NewTestLogger()).Start(ctx) }()
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.True(c, r.Serving())
+		}, keepaliveTestWait, 10*time.Millisecond, "Serving() stayed false after Start")
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(keepaliveTestWait):
+			t.Fatal("server did not return after cancel")
+		}
+		if r.Serving() {
+			t.Fatal("Serving() = true after the server returned")
+		}
+	})
+
+	t.Run("port occupied", func(t *testing.T) {
+		occupied, err := net.Listen("tcp", ":0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = occupied.Close() })
+		r := newRunner(uint16(occupied.Addr().(*net.TCPAddr).Port))
+		err = r.AsRunnable(logutil.NewTestLogger()).Start(t.Context())
+		require.Error(t, err)
+		if r.Serving() {
+			t.Fatal("Serving() = true after a failed bind")
+		}
+	})
 }

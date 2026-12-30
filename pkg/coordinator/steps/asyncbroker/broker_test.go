@@ -20,8 +20,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -114,6 +117,11 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			wantErr: "redis_url is required",
 		},
 		{
+			name:    "setting that only other steps read",
+			mutate:  func(p map[string]any) { p[steps.ParamKVConnector] = "kv-nixl" },
+			wantErr: `unknown field "kv_connector"`,
+		},
+		{
 			name:    "bad wakeup_mode",
 			mutate:  func(p map[string]any) { p["wakeup_mode"] = "sometimes" },
 			wantErr: "wakeup_mode",
@@ -166,6 +174,23 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			},
 			wantErr: "quota.limits.team-a",
 		},
+		{
+			name: "quota limits differing only in case",
+			mutate: func(p map[string]any) {
+				p["quota"] = map[string]any{"limits": map[string]any{"TeamA": 1, "teama": 2}}
+			},
+			wantErr: "differ only in case",
+		},
+		{
+			name: "objectives differing only in case",
+			mutate: func(p map[string]any) {
+				p["objectives"] = map[string]any{
+					"Gold": map[string]any{"reserved": "a"},
+					"gold": map[string]any{"reserved": "b"},
+				}
+			},
+			wantErr: "differ only in case",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,16 +201,6 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
-
-	// The injected connector and format params must not trip unknown-key
-	// rejection.
-	params := base()
-	params[steps.ParamKVConnector] = "kv-shared-storage"
-	params[steps.ParamECConnector] = "ec-shared-storage"
-	params[config.ParamWorkerFormat] = config.WorkerFormatPassthrough
-	params[config.ParamUseOpenAIFormat] = true
-	_, err := New(nil, params)
-	require.NoError(t, err)
 }
 
 func TestAsyncBrokerNoModeHeaderIsNoOp(t *testing.T) {
@@ -648,6 +663,26 @@ func TestAsyncBrokerWaitDeadlineAnswersTimeout(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
 }
 
+// TestAsyncBrokerWaitHugeCapAnswersTimeout checks that a wait_cap_seconds too
+// large for a time.Duration does not wrap negative and end the hold at once
+// with a 202: the request deadline is shorter, so the hold must end in a 504.
+func TestAsyncBrokerWaitHugeCapAnswersTimeout(t *testing.T) {
+	step, _ := newAsyncTestStep(t, map[string]any{
+		"wait_cap_seconds": int64(math.MaxInt64),
+		"timeouts":         map[string]any{"wait": map[string]any{"default_seconds": 1}},
+	})
+	reqCtx, rec := asyncReqCtx(t, `{"model":"test-model"}`,
+		map[string]string{defaultModeHeader: "wait", defaultTenantHeader: "team-a"})
+
+	start := time.Now()
+	err := step.Execute(t.Context(), reqCtx)
+	require.Error(t, err)
+	require.False(t, errors.Is(err, pipeline.ErrPipelineDone), "want a step error, got %v", err)
+	assert.GreaterOrEqual(t, time.Since(start), time.Second)
+	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
+	assert.Contains(t, rec.Body.String(), api.ErrCodeDeadlineExceeded)
+}
+
 func TestAsyncBrokerDeadlineClamping(t *testing.T) {
 	readDeadline := func(t *testing.T, rdb *redis.Client) int64 {
 		t.Helper()
@@ -759,6 +794,72 @@ func TestAsyncBrokerPassthroughStampsAndClassifies(t *testing.T) {
 	require.NoError(t, step.Execute(t.Context(), reqCtx4))
 	assert.Equal(t, "interactive-reserved", reqCtx4.OriginalHeaders.Get("x-llm-d-inference-objective"))
 	assert.Equal(t, "team-free", reqCtx4.OriginalHeaders.Get("x-llm-d-inference-fairness-id"))
+}
+
+// TestAsyncBrokerPassthroughNamesFromConfigFile loads the step params through
+// config.Load, as the coordinator does. The loader lowercases map keys, so
+// tenant names under quota.limits and tier names under objectives must still
+// match a mixed-case tenant header and tier.
+func TestAsyncBrokerPassthroughNamesFromConfigFile(t *testing.T) {
+	tests := []struct {
+		name   string
+		tier   string
+		tenant string
+	}{
+		{name: "lowercase_names", tier: "gold", tenant: "teama"},
+		{name: "mixed_case_names", tier: "Gold", tenant: "TeamA"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			body := `pipeline:
+  steps:
+    - type: async-broker
+      params:
+        redis_url: redis://` + mr.Addr() + `
+        wakeup_mode: poll
+        default_tier: ` + tt.tier + `
+        objectives:
+          ` + tt.tier + `:
+            reserved: gold-reserved
+            overflow: gold-overflow
+        quota:
+          limits:
+            ` + tt.tenant + `: 1
+`
+			path := filepath.Join(t.TempDir(), "coordinator.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+			cfg, err := config.Load(path)
+			require.NoError(t, err)
+			step, err := New(nil, cfg.Pipeline.Steps[0].Params)
+			require.NoError(t, err)
+
+			// The first request takes the tenant's only reserved slot and
+			// holds it until ctx1 is canceled. The counter key keeps the
+			// tenant as sent, so it matches the AP's redis-quota gate key.
+			ctx1, cancel1 := context.WithCancel(t.Context())
+			defer cancel1()
+			reqCtx1, _ := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+				defaultModeHeader:   "passthrough",
+				defaultTenantHeader: tt.tenant,
+			})
+			require.NoError(t, step.Execute(ctx1, reqCtx1))
+			assert.Equal(t, "gold-reserved", reqCtx1.OriginalHeaders.Get("x-llm-d-inference-objective"),
+				"tier %q must get its configured reserved objective", tt.tier)
+			count, err := mr.Get("quota:userid:" + tt.tenant)
+			require.NoError(t, err, "tenant %q's reserved slot must be counted in Redis", tt.tenant)
+			assert.Equal(t, "1", count)
+
+			// A second concurrent request exceeds the limit of 1.
+			reqCtx2, _ := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+				defaultModeHeader:   "passthrough",
+				defaultTenantHeader: tt.tenant,
+			})
+			require.NoError(t, step.Execute(t.Context(), reqCtx2))
+			assert.Equal(t, "gold-overflow", reqCtx2.OriginalHeaders.Get("x-llm-d-inference-objective"),
+				"tenant %q's quota limit of 1 must be enforced", tt.tenant)
+		})
+	}
 }
 
 func TestAsyncBrokerRoutes(t *testing.T) {
@@ -1130,4 +1231,19 @@ func TestAsyncBrokerRetryReattaches(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "chat.completion")
 		assert.Equal(t, int64(0), queueLen(t, rdb), "no enqueue for a completed request")
 	})
+}
+
+// TestAsyncBrokerConfigHugeSecondsDoNotOverflow checks that very large
+// fetch_grace_seconds and wait_cap_seconds values are clamped instead of
+// wrapping to a negative time.Duration.
+func TestAsyncBrokerConfigHugeSecondsDoNotOverflow(t *testing.T) {
+	huge := int64(math.MaxInt64)
+	cfg := &asyncBrokerConfig{FetchGraceSeconds: &huge, WaitCapSeconds: huge}
+
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.fetchGrace())
+	assert.Equal(t, cfg.fetchGrace(), cfg.waitGrace())
+	assert.Equal(t, time.Duration(maxTimeoutSeconds)*time.Second, cfg.waitCap())
+
+	assert.Equal(t, time.Duration(0), (&asyncBrokerConfig{}).waitCap())
+	assert.Equal(t, 30*time.Second, (&asyncBrokerConfig{WaitCapSeconds: 30}).waitCap())
 }

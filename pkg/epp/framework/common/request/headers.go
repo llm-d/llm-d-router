@@ -40,9 +40,17 @@ func stripQuery(path string) string {
 	return clean
 }
 
-// MatchPathSuffix checks if the path matches the suffix.
+// MatchPathSuffix checks if path ends with suffix on a path or gRPC package
+// boundary ('/' or '.').
 func MatchPathSuffix(path, suffix string) bool {
 	path = strings.TrimSuffix(strings.TrimSpace(path), "/")
 	suffix = strings.Trim(strings.TrimSpace(suffix), "/")
-	return strings.HasSuffix(path, suffix)
+	if suffix == "" || !strings.HasSuffix(path, suffix) {
+		return false
+	}
+	if len(path) == len(suffix) {
+		return true
+	}
+	prev := path[len(path)-len(suffix)-1]
+	return prev == '/' || prev == '.'
 }

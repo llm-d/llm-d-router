@@ -52,6 +52,11 @@ func TestWithAttributionHandoff(t *testing.T) {
 			wantID:  "root-9", wantSource: AttributionSourceDerivedRoot,
 		},
 		{
+			name:    "tenant key resolved by EPP",
+			headers: map[string]string{FairnessIDHandoffHeader: "team-a", FairnessSourceHandoffHeader: AttributionSourceTenantKey},
+			wantID:  "team-a", wantSource: AttributionSourceTenantKey,
+		},
+		{
 			name:    "header identity resolved by EPP",
 			headers: map[string]string{FairnessIDHandoffHeader: "team-a", FairnessSourceHandoffHeader: AttributionSourceHeader},
 			wantID:  "team-a", wantSource: AttributionSourceHeader,

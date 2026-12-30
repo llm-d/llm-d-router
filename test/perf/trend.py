@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -132,8 +133,13 @@ def metric_value(record, metric):
         if not isinstance(value, dict) or part not in value:
             return None
         value = value[part]
-    # The runner reports 0 for a metric it could not measure.
-    if not isinstance(value, (int, float)) or value <= 0:
+    # The runner reports 0 for a metric it could not measure, except client_metrics where 0.0 (e.g. 0% success rate) is valid.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    if metric.path and metric.path[0] == "client_metrics":
+        if value < 0:
+            return None
+    elif value <= 0:
         return None
     return float(value)
 
@@ -157,6 +163,9 @@ def compare_metric(metric, baseline_records, candidate, min_runs):
         result["verdict"] = "insufficient baseline"
         return result
     baseline = statistics.median(values)
+    if baseline <= 0:
+        result["verdict"] = "no data"
+        return result
     over = is_over(metric, tonight, baseline, values)
     result.update(baseline=baseline, delta=(tonight - baseline) / baseline, min=min(values), max=max(values), over=over)
     if not over:

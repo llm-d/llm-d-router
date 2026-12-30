@@ -299,8 +299,8 @@ func TestNewEncoderPrimingBody(t *testing.T) {
 			"model":               "m",
 			"mm_processor_kwargs": map[string]any{"num_crops": 4},
 			"media_io_kwargs":     map[string]any{"video": map[string]any{"num_frames": 8}},
-			// Salts the KV cache rather than the multimodal hash, and nothing
-			// reads the blocks a priming call leaves.
+			// Scopes the multimodal hash, so the encoder must hash under it as
+			// the prefiller does.
 			"cache_salt": "salt",
 			// State the router does not keep, an uncapped limit, and a second
 			// image: none belong on a per-part priming request.
@@ -326,6 +326,7 @@ func TestNewEncoderPrimingBody(t *testing.T) {
 			"model":               "m",
 			"mm_processor_kwargs": map[string]any{"num_crops": 4},
 			"media_io_kwargs":     map[string]any{"video": map[string]any{"num_frames": 8}},
+			"cache_salt":          "salt",
 			"store":               false,
 			"stream":              false,
 			"max_output_tokens":   1,
@@ -384,6 +385,7 @@ func TestNewEncoderPrimingBody(t *testing.T) {
 			// ride on a request capped to one token.
 			"thinking":   map[string]any{"type": "enabled", "budget_tokens": 512},
 			"max_tokens": 1024,
+			"cache_salt": "salt",
 			"system":     "be brief",
 			"tools":      []any{map[string]any{"name": "f", "input_schema": map[string]any{}}},
 			"messages":   []any{map[string]any{"role": "user", "content": []any{part}}},
@@ -393,6 +395,7 @@ func TestNewEncoderPrimingBody(t *testing.T) {
 
 		want := map[string]any{
 			"model":      "m",
+			"cache_salt": "salt",
 			"stream":     false,
 			"max_tokens": 1,
 			"messages":   []map[string]any{{"role": "user", "content": []map[string]any{part}}},

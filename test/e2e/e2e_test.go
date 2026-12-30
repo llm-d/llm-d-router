@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -847,6 +848,49 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 		})
 	}))
 
+	ginkgo.When("Running SGLang model servers that publish KV events", ginkgo.Ordered, testWrapper(func() {
+		ginkgo.It("should send a repeated prefix to the pod that cached it", func() {
+			createModelServersDecodeSGLang(2)
+			standalone.Create(standaloneConfig(), sglangKVConfig, 1, 8000)
+
+			_, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, getNamespace())
+			gomega.Expect(decodePods).Should(gomega.HaveLen(2))
+
+			metricsURL := fmt.Sprintf("http://localhost:%d/metrics", getMetricsPort())
+			eppMetric := func(name string) func() int {
+				return func() int { return metrics.GetCounterMetric(metricsURL, name, "") }
+			}
+			gomega.Eventually(eppMetric("llm_d_epp_kv_cache_events_active_subscribers"), readyTimeout, 100*time.Millisecond).
+				Should(gomega.Equal(2))
+			admissions := eppMetric("llm_d_epp_kv_cache_index_admissions_total")
+
+			// Pods with equal scores take turns, so without a hit a repeat would reach the other pod.
+			firstToken := 0
+			for range 2 {
+				var body, warmPod string
+				// An active subscriber may still be connecting to its pod. The events of that moment are
+				// lost, and the pod does not send them again, so the next attempt uses another prompt.
+				gomega.Eventually(func() int {
+					firstToken += 1000
+					body = tokenCompletionBody(firstToken, 64)
+					before := admissions()
+					_, warmPod, _ = doPost("/v1/completions", body, nil)
+					for end := time.Now().Add(5 * time.Second); admissions() < before+4 && time.Now().Before(end); {
+						time.Sleep(100 * time.Millisecond)
+					}
+					return admissions() - before
+				}, readyTimeout, 100*time.Millisecond).
+					Should(gomega.Equal(4), "the EPP should index the four 16-token blocks of a prompt from the pod's KV events")
+				gomega.Expect(decodePods).Should(gomega.ContainElement(warmPod))
+
+				for range 2 {
+					_, podHdr, _ := doPost("/v1/completions", body, nil)
+					gomega.Expect(podHdr).Should(gomega.Equal(warmPod))
+				}
+			}
+		})
+	}))
+
 	ginkgo.When("Scaling up and down the model servers", ginkgo.Ordered, testWrapper(func() {
 		ginkgo.It("should distribute inference requests across all model servers", func() {
 			modelServers := createModelServersDecode(1)
@@ -941,6 +985,122 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 				}
 			}
 			gomega.Expect(parallelPortHdr).ShouldNot(gomega.Equal(portHdr))
+		})
+	}))
+
+	for _, tc := range []struct {
+		name   string
+		pods   int
+		sglang bool
+		config string
+		send   func(prompt string) rankEndpoint
+	}{
+		{name: "in one pod", pods: 1, config: decodeOnlyConfig, send: runCompletionServedRank},
+		{name: "in two pods", pods: 2, config: decodeOnlyConfig, send: runCompletionServedRank},
+		{name: "in one SGLang pod serving /generate", pods: 1, sglang: true, config: decodeOnlySGLangConfig(), send: runSGLangGenerateServedRank},
+	} {
+		ginkgo.When("Running data-parallel ranks behind one port "+tc.name, ginkgo.Ordered, testWrapper(func() {
+			ginkgo.It("should serve each request on the pod and rank the EPP picked", func() {
+				createModelServersDecodeDPSinglePort(tc.pods, tc.sglang)
+
+				router := standalone.Create(rankLoggingConfig(), tc.config, 1, 8000)
+
+				prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, getNamespace())
+				gomega.Expect(prefillPods).Should(gomega.BeEmpty())
+				gomega.Expect(decodePods).Should(gomega.HaveLen(tc.pods))
+
+				unserved := map[rankEndpoint]bool{}
+				for _, pod := range decodePods {
+					unserved[rankEndpoint{pod: pod, rank: "0"}] = true
+					unserved[rankEndpoint{pod: pod, rank: "1"}] = true
+				}
+
+				// The prefix cache keeps a repeated prompt on the rank endpoint
+				// that served it. The model server sends a request without a rank
+				// header to its ranks in turn, so the rank holds only when the
+				// EPP's header reaches it.
+				var served []rankEndpoint
+				for range 6 {
+					served = append(served, tc.send(simplePrompt))
+				}
+				gomega.Expect(served).Should(gomega.HaveEach(served[0]))
+				delete(unserved, served[0])
+
+				// Prompts that share no prefix tie on every rank endpoint, so the
+				// picker spreads them over all of them.
+				for i := 0; i < 60 && len(unserved) > 0; i++ {
+					endpoint := tc.send(fmt.Sprintf("%d %s", i, extraPrompt))
+					served = append(served, endpoint)
+					delete(unserved, endpoint)
+				}
+				gomega.Expect(unserved).Should(gomega.BeEmpty())
+
+				gomega.Eventually(func() []rankEndpoint {
+					return eppPickedRanks(router, "decode")
+				}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Equal(served))
+			})
+		}))
+	}
+
+	ginkgo.When("Running prefill data-parallel ranks behind one port", ginkgo.Ordered, testWrapper(func() {
+		ginkgo.It("should send each prefill to the rank the EPP picked", func() {
+			createModelServersPDPrefillDPSinglePort()
+
+			router := standalone.Create(rankLoggingConfig(), pdConfig, 1, 8000)
+			nsName := getNamespace()
+
+			prefillPods, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
+			gomega.Expect(prefillPods).Should(gomega.HaveLen(1))
+			gomega.Expect(decodePods).Should(gomega.HaveLen(1))
+
+			// sendPrefill runs a completion whose prompt needs a prefill and returns
+			// the rank the EPP picked for each prefill so far.
+			sent := 0
+			sendPrefill := func(prompt string) []rankEndpoint {
+				_, podHdr, _ := runCompletion(prompt, simModelName)
+				gomega.Expect(podHdr).Should(gomega.Equal(decodePods[0]))
+				sent++
+				var picked []rankEndpoint
+				gomega.Eventually(func() []rankEndpoint {
+					picked = eppPickedRanks(router, "prefill")
+					return picked
+				}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.HaveLen(sent))
+				return picked
+			}
+
+			// Each prompt extends the one before, so the prefix cache keeps their
+			// prefills on one rank endpoint, and its uncached tail is long enough to
+			// need a prefill. The first prompt spans more than one prefix-cache
+			// block, which is 64 tokens: approx-prefix-cache-producer raises the
+			// smaller blockSizeTokens in pdConfig to that minimum.
+			prompt := strings.Repeat(simplePrompt+" ", 3)
+			picked := sendPrefill(prompt)
+			for range 2 {
+				prompt += extraPrompt + " " + extraPrompt + " "
+				picked = sendPrefill(prompt)
+			}
+			first := picked[0]
+			gomega.Expect(picked).Should(gomega.HaveEach(first))
+
+			// Prompts that share no prefix tie on both rank endpoints, so the picker
+			// reaches the other rank too. The model server sends a request without
+			// a rank header to its ranks in turn, which would split the prefills
+			// evenly instead of at least three to one.
+			for i := range 30 {
+				picked = sendPrefill(fmt.Sprintf("%d %s %s", i, extraPrompt, simplePrompt))
+				if picked[len(picked)-1] != first {
+					break
+				}
+			}
+			gomega.Expect(picked[len(picked)-1]).ShouldNot(gomega.Equal(first))
+
+			want := map[string]int{}
+			for _, endpoint := range picked {
+				want[endpoint.rank]++
+			}
+			gomega.Eventually(func() (map[string]int, error) {
+				return metrics.GetPodRequestCountByRank(testConfig, nsName, prefillPods[0], "engine")
+			}, testConfig.ReadyTimeout, testConfig.Interval).Should(gomega.Equal(want))
 		})
 	}))
 })

@@ -18,7 +18,9 @@ package disagg_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +28,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log" // Import config for thresholds
 
@@ -37,7 +41,9 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
@@ -66,6 +72,14 @@ func completionsBody(prompt string) *fwkrequest.InferenceRequestBody {
 	}
 }
 
+// scrapedQueue returns metrics as a scrape at time at that reported queue
+// waiting requests writes them.
+func scrapedQueue(queue int, at time.Time) *fwkdl.Metrics {
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", at, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(queue))
+	return &fwkdl.Metrics{WaitingQueueSize: queue, UpdateTime: at, ScalarSamples: samples.Result()}
+}
+
 // Tests the scheduler expected behavior.
 func TestPDSchedule(t *testing.T) {
 	scrapedAt := time.Now()
@@ -75,7 +89,7 @@ func TestPDSchedule(t *testing.T) {
 			Address: "1.2.3.4",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 	endpoint2 := fwksched.NewEndpoint(
@@ -84,7 +98,7 @@ func TestPDSchedule(t *testing.T) {
 			Address: "5.6.7.8",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 	noRoleEndpoint1 := fwksched.NewEndpoint(
@@ -92,7 +106,7 @@ func TestPDSchedule(t *testing.T) {
 			ID:      k8stypes.NamespacedName{Name: "noRoleEndpoint1"},
 			Address: "1.1.1.1",
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 2, UpdateTime: scrapedAt},
+		scrapedQueue(2, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 
@@ -130,6 +144,7 @@ func TestPDSchedule(t *testing.T) {
 		},
 		PrimaryProfileName: decode,
 		PrefillProfileName: prefill,
+		PrefillDeclined:    true,
 	}
 
 	tests := []struct {
@@ -354,6 +369,73 @@ func TestPDSchedule(t *testing.T) {
 	}
 }
 
+// A burst of 400-token prompts goes to the prefill endpoint until it has
+// prefillBusyTokens in flight. The decode endpoint then prefills the rest,
+// unless its KV cache is too full. The load comes from the real producer, which
+// charges the decode endpoint for the prompts it prefills.
+func TestPDSchedule_BusyPrefillEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		producerParams   string
+		decodeKV         float64
+		wantRemote       []bool
+		wantDecodeTokens int64
+	}{
+		{"decode_endpoint_has_room", `{}`, 0.5, []bool{true, true, true, false, false}, 5 * 400},
+		{"decode_endpoint_is_full", `{}`, 0.9, []bool{true, true, true, true, true}, 5 * 400},
+		{
+			"output_tokens_estimated", `{"addEstimatedOutputTokens": true, "maxEstimatedOutputTokens": 100}`,
+			0.5, []bool{true, true, true, false, false}, 5*100 + 2*400,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			plugin, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, json.NewDecoder(strings.NewReader(tt.producerParams)),
+				fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
+			require.NoError(t, err)
+			producer := plugin.(*inflightload.InFlightLoadProducer)
+			scrapedAt := time.Now()
+			newEndpoint := func(role string, kvUsage float64) fwksched.Endpoint {
+				samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", scrapedAt, 0)
+				samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, kvUsage)
+				endpoint := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID:     k8stypes.NamespacedName{Name: role},
+					Labels: map[string]string{bylabel.RoleLabel: role},
+				}, &fwkdl.Metrics{KVCacheUsagePercent: kvUsage, UpdateTime: scrapedAt, ScalarSamples: samples.Result()})
+				require.NoError(t, producer.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
+				endpoint.GetAttributes().Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 400, 1))
+				return fwksched.NewEndpoint(endpoint.GetMetadata(), endpoint.GetMetrics(), endpoint.GetAttributes())
+			}
+			endpoints := []fwksched.Endpoint{newEndpoint(bylabel.RolePrefill, 0), newEndpoint(bylabel.RoleDecode, tt.decodeKV)}
+
+			decider, err := disagg.NewPrefixBasedPDDecider(disagg.PrefixBasedPDDeciderConfig{
+				NonCachedTokens: 16, PrefillBusyTokens: 1000, DecodeKVCacheUtilThreshold: 0.8,
+			})
+			require.NoError(t, err)
+			scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(
+				disagg.NewDisaggProfileHandler(decode, prefill, "", decider, nil),
+				map[string]fwksched.SchedulerProfile{
+					prefill: scheduling.NewSchedulerProfile().WithFilters(bylabel.NewPrefillRole()).
+						WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints)),
+					decode: scheduling.NewSchedulerProfile().WithFilters(bylabel.NewDecodeRole()).
+						WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints)),
+				}))
+
+			for i, wantRemote := range tt.wantRemote {
+				req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), Body: completionsBody(strings.Repeat("x", 400*averageCharactersPerToken))}
+				result, err := scheduler.Schedule(ctx, req, endpoints)
+				require.NoError(t, err)
+				_, remote := result.ProfileResults[prefill]
+				assert.Equal(t, wantRemote, remote, "request %d", i+1)
+				require.NoError(t, producer.PreRequest(ctx, req, result))
+			}
+			load, ok := endpoints[1].Get(attrconcurrency.InFlightLoadDataKey)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantDecodeTokens, load.(*attrconcurrency.InFlightLoad).Tokens)
+		})
+	}
+}
+
 func TestPDSchedule_PrefillFirst(t *testing.T) {
 	ctx := context.Background()
 	scrapedAt := time.Now()
@@ -364,7 +446,7 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 			Address: "1.2.3.4",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 	endpoint2 := fwksched.NewEndpoint(
@@ -373,7 +455,7 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 			Address: "5.6.7.8",
 			Labels:  map[string]string{bylabel.RoleLabel: bylabel.RoleDecode},
 		},
-		&fwkdl.Metrics{WaitingQueueSize: 0, UpdateTime: scrapedAt},
+		scrapedQueue(0, scrapedAt),
 		fwkdl.NewAttributes(),
 	)
 

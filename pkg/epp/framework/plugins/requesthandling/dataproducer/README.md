@@ -1,6 +1,6 @@
 # Request-Control Data Producer Plugins
 
-Data producer plugins run in the `PrepareRequestData` phase of the request-control pipeline, before filters and scorers execute. Each plugin implements `requesthandling.DataProducer` and writes typed attributes onto endpoints or the `InferenceRequest` itself. Downstream plugins (scorers, filters, admission controllers) read these attributes without re-doing the computation.
+Data producer plugins run in two phases of the request-control pipeline (`DataProducerPhaseRequestHandling` before `Screener` plugins, and `DataProducerPhaseScheduling` after `Screener` plugins and before `Admitter` plugins, filters, and scorers). Each plugin implements `requesthandling.DataProducer` and writes typed attributes onto endpoints or the `InferenceRequest` itself. Downstream plugins (screeners, admission controllers, filters, scorers) read these attributes without re-doing the computation.
 
 The following diagram shows how producers are connected to the request control and scheduling plugins:
 ![alt text](image.png)
@@ -20,7 +20,7 @@ The same declarations limit the endpoint attributes a plugin reaches at request 
 
 A plugin that only extracts data from model servers, such as the [models extractor](../../datalayer/extractor/models/extractor.go), implements `ProducerPlugin` and a datalayer extractor interface, without `DataProducer`. Extractors write to the datastore endpoint directly, outside the request-time scope. The [Data Layer](https://github.com/llm-d/llm-d/blob/main/docs/architecture/router/datalayer.md) doc describes extractors.
 
-`Produce()` runs after `Screener` plugins and before `Admitter` plugins. Each request gets its own copy of every candidate endpoint's attribute map, so a value a producer puts on an endpoint is visible to that request only. The copy is of the map entries: a `DynamicAttribute` entry keeps its getter and resolves the current value on every `Get` ([`attributemap.go`](../../../interface/datalayer/attributemap.go)). A value about the request as a whole goes in `InferenceRequest.PutAttribute`, with its key still declared in `Produces()` so that consumers are ordered after the producer, as in [`sessionid`](sessionid/producer.go).
+`Produce()` runs in `DataProducerPhaseRequestHandling` (before `Screener` plugins, when listed under `requestHandler.dataProducers` or consumed by a screener or request-handling producer) or in `DataProducerPhaseScheduling` (after `Screener` plugins and before `Admitter` plugins). Each candidate endpoint wraps the shared base attribute map in a lazily allocated copy-on-write overlay (`NewOverlayAttributes` via `NewEndpointFromSnapshot`). Reads (`Get`) check the local overlay and fall through to the base map without cloning the map, resolving any `DynamicAttribute` getter and cloning the returned value. `Put` clones non-nil values into the local overlay, allocating the overlay on the first non-nil cloned write so per-request values stay isolated to that request ([`attributemap.go`](../../../interface/datalayer/attributemap.go), [`types.go`](../../../interface/scheduling/types.go)). A value about the request as a whole goes in `InferenceRequest.PutAttribute`, with its key still declared in `Produces()` so that consumers are ordered after the producer, as in [`sessionid`](sessionid/producer.go).
 
 Per-endpoint state shared across requests lives in the plugin. In [`inflightload`](inflightload/producer.go), `Extract` (an `EndpointExtractor`) puts a `DynamicAttribute` over the plugin's counters on each datastore endpoint, `PreRequest` and `ResponseBody` update the counters, and `Produce` writes only the per-request `UncachedRequestTokens`.
 
@@ -45,6 +45,7 @@ The DAG order applies to every request-control hook (`PreRequest`, `ResponseBody
 | `predicted-latency-producer` | [`predictedlatency`](predictedlatency/) | `LatencyPredictionInfo` | Trains XGBoost models via a sidecar and generates per-endpoint TTFT/TPOT predictions. |
 | `latency-observer-producer-hub` | [`latencyobserver`](latencyobserver/) | `TTFTPercentiles` | Measures each request's actual time-to-first-token and publishes per-endpoint percentile anchors for `latency-observation-scorer-hub`. Needs nothing from the endpoint but its response. |
 | `session-id-producer` | [`sessionid`](sessionid/) | `SessionID` | Extracts a session identifier from a request header or cookie and publishes it for affinity-aware plugins. |
+| `session-state-producer` | [`sessionstate`](sessionstate/) | `SessionState` | Tracks per-EPP session history for `agent-identity` sessions and publishes it before flow control for flow-control and scheduling plugins. |
 | `mm-embeddings-cache-producer` | [`multimodal`](multimodal/) | `EncoderCacheMatchInfo` | Tracks which pods recently processed each multimodal input hash and scores encoder-cache affinity. |
 | `p2p-source-producer` | [`p2psource`](p2psource/) | `ReusablePrefixTokens` | Samples a P2P source, publishes a reusable-prefix floor for scheduling, and sets the source header after the computing pod is selected. |
 
@@ -59,7 +60,7 @@ The framework resolves a DAG from each plugin's `Produces` and `Consumes` declar
 - `p2p-source-producer` **requires** `PrefixCacheMatchInfo` from a prefix producer; set `prefixMatchInfoProducerName` to select a non-default producer instance. Omitting it binds the default key, which auto-wires the approximate producer (no error). Set it explicitly for precise-only deployments. `prefillProfileName` is unset by default and follows the prefill profile the scheduling result
 names; set it only to pin a name the result does not carry.
 - `context-length-aware` can require the name-bound `ReusablePrefixTokens` output by setting `reusableTokensProducerName` to the `p2p-source-producer` instance name. See [P2P cache-aware prefill work](../../scheduling/scorer/contextlengthaware/README.md#p2p-cache-aware-prefill-work) for the profile and label requirements.
-- `predicted-latency-producer` **optionally** consumes `PrefixCacheMatchInfo`; set `prefixMatchInfoProducerName` in its config to the name of the prefix producer instance.
+- `predicted-latency-producer` **requires** `PrefixCacheMatchInfo` (auto-wiring `approx-prefix-cache-producer` when absent and `prefixMatchInfoProducerName` is unset); set `prefixMatchInfoProducerName` in its config to select a specific prefix producer instance.
 - `latency-observer-producer-hub` **requires** `InFlightLoad`, so `inflight-load-producer` is ordered ahead of it and auto-created when absent. It must itself be listed under `dataLayer.sources`; auto-creation from `latency-observation-scorer-hub`'s required data key only wires the attribute, not the periodic tick that publishes it. See the [producer README](latencyobserver/README.md#configuration).
 
 ## Related documentation
@@ -72,4 +73,5 @@ names; set it only to pin a name the result does not carry.
 - [Predicted Latency Producer](predictedlatency/README.md)
 - [Latency Observer Producer](latencyobserver/README.md)
 - [Session ID Producer](sessionid/README.md)
+- [Session State Producer](sessionstate/README.md)
 - [Multimodal Embeddings Cache Producer](multimodal/README.md)

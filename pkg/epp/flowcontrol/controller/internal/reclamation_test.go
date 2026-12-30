@@ -29,6 +29,9 @@ import (
 	testclock "k8s.io/utils/clock/testing"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 // fakeInFlightEvictor is a configurable InFlightEvictor for controller tests.
@@ -288,6 +291,61 @@ func TestDispatchCycle_NoQueuedDemand_NoReclamation(t *testing.T) {
 	assert.Empty(t, evictor.totalEvictCalls(), "no queued demand means nothing to reclaim for")
 }
 
+func TestDispatchCycle_CancelledDemandOnly_NoReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick)
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 3, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+
+	q := h.addQueue(testFlow) // Priority 10.
+	item := h.newTestItem("req-cancelled", testFlow, testTTL)
+	require.NoError(t, q.Add(item))
+	// The client disconnects while the request waits in the gated band: the controller finalizes it
+	// asynchronously and the item stays in the queue until the next cleanup sweep.
+	item.Finalize(context.Canceled)
+	require.NotNil(t, item.FinalState())
+
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.2 }
+
+	h.processor.dispatchCycle(h.ctx)
+	assert.Empty(t, evictor.totalEvictCalls(), "a band holding only cancelled requests has no demand to reclaim for")
+}
+
+func TestDispatchCycle_CancelledBesideLiveQueue_TriggersReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick)
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 3, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+
+	// The cancelled queue is visited first, so the scan must move on to its live sibling.
+	cancelledQueue := h.addQueue(testFlow) // Priority 10.
+	cancelled := h.newTestItem("req-cancelled", testFlow, testTTL)
+	require.NoError(t, cancelledQueue.Add(cancelled))
+	cancelled.Finalize(context.Canceled)
+
+	liveFlow := flowcontrol.FlowKey{ID: "flow-b", Priority: testFlow.Priority}
+	liveQueue := h.addQueue(liveFlow)
+	require.NoError(t, liveQueue.Add(h.newTestItem("req-live", liveFlow, testTTL)))
+
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.2 }
+
+	h.processor.dispatchCycle(h.ctx)
+	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a live request beside a cancelled one is still demand")
+}
+
+func TestBandHasWaitingRequests_DrainedQueueWithNilHead(t *testing.T) {
+	t.Parallel()
+	// A cleanup sweep drained the queue but has not updated its length yet.
+	drained := &fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow, LenV: 1}
+	band := &fwkfcmocks.MockPriorityBandAccessor{
+		PriorityV: testFlow.Priority,
+		IterateQueuesFunc: func(callback func(flowcontrol.FlowQueueAccessor) bool) {
+			callback(drained)
+		},
+	}
+	assert.False(t, bandHasWaitingRequests(band), "a queue with no head has no waiting request")
+}
+
 func TestDispatchCycle_VictimNotStrictlyLower_NoReclamation(t *testing.T) {
 	t.Parallel()
 	h := newTestHarness(t, testCleanupTick)
@@ -358,6 +416,55 @@ func TestMaybeReclaim_ZeroCeilingBand_NotEligibleDemand(t *testing.T) {
 	// Positive control: the same demand against an attainable ceiling reclaims.
 	h.processor.maybeReclaim(h.ctx, 1.0, []int{testFlow.Priority}, []float64{0.9}, 0)
 	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "an attainable blocked ceiling must reclaim")
+}
+
+func TestDispatchCycle_EmptyPool_NoReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick)
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 6, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+
+	q := h.addQueue(testFlow) // Priority 10.
+	require.NoError(t, q.Add(h.newTestItem("req-blocked", testFlow, testTTL)))
+
+	// The built-in detectors report 1.0 for an empty pool. That value does not measure load, and
+	// revoking in-flight requests cannot change it or let the queued request dispatch.
+	h.saturationDetector.SaturationFunc = func(_ context.Context, endpoints []fwkdl.Endpoint) float64 {
+		if len(endpoints) == 0 {
+			return 1.0
+		}
+		return 1.2
+	}
+
+	h.endpointCandidates.Candidates = nil
+	assert.False(t, h.processor.dispatchCycle(h.ctx), "a cycle against an empty pool must not dispatch")
+	assert.Empty(t, evictor.totalEvictCalls(), "an empty pool must not trigger reclamation")
+
+	// Positive control: the same demand against a measured overload reclaims.
+	h.endpointCandidates.Candidates = []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}
+	assert.False(t, h.processor.dispatchCycle(h.ctx), "a saturated cycle must not dispatch")
+	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a measured overload must reclaim")
+}
+
+// Decode reads 0.2 and holds evictable in-flight requests, and the queued request is gated by the required prefill
+// stage, which has no endpoints, so revoking decode work cannot let it dispatch.
+func TestDispatchCycle_RequiredStageWithoutEndpoints_NoReclamation(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t, testCleanupTick, withRequiredStages(flowcontrol.SaturationStagePrefill))
+	evictor := &fakeInFlightEvictor{inFlight: 6, evictable: 6, victimPriority: -1, hasVictim: true}
+	withReclamation(h, evictor, testReclamationConfig)
+	require.NoError(t, h.addQueue(testFlow).Add(h.newTestItem("req-blocked", testFlow, testTTL)))
+
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 0.2 }
+	h.endpointCandidates.Candidates = roleEndpoints(bylabel.RoleDecode)
+	assert.False(t, h.processor.dispatchCycle(h.ctx))
+	assert.Empty(t, evictor.totalEvictCalls(), "a required stage without endpoints must not trigger reclamation")
+
+	// Positive control: with both stages present, a measured overload reclaims.
+	h.saturationDetector.SaturationFunc = func(context.Context, []fwkdl.Endpoint) float64 { return 1.2 }
+	h.endpointCandidates.Candidates = roleEndpoints(bylabel.RolePrefill, bylabel.RoleDecode)
+	assert.False(t, h.processor.dispatchCycle(h.ctx))
+	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a measured overload must reclaim")
 }
 
 func TestReclaim_PassesDemandPriorityAsVictimBound(t *testing.T) {

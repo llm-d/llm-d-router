@@ -459,6 +459,49 @@ func TestSGLangParseMessage_ModelOnlyTopic(t *testing.T) {
 	assert.Equal(t, "llama-2-7b", modelName)
 }
 
+// TestSGLangParseMessage_OwnerTopicSuffix: SGLang appends "/owner/<sha256 hexdigest>"
+// to the KV-event topic (config.topic in python/sglang/srt/managers/scheduler_components/kv_events_publisher.py).
+func TestSGLangParseMessage_OwnerTopicSuffix(t *testing.T) {
+	const hex64 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	payload, err := msgpack.Marshal([]any{
+		1234567890.0,
+		[]any{[]any{"BlockStored", []any{uint64(100)}, uint64(99), []uint32{1, 2, 3}, 16, nil, "GPU"}},
+		0,
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		topic     string
+		endpoint  string
+		wantPod   string
+		wantModel string
+	}{
+		{"pod_and_model_topic_strips_suffix", "kv@pod-1@Qwen/Qwen3-8B/owner/" + hex64, "", "pod-1", "Qwen/Qwen3-8B"},
+		{"model_only_topic_strips_suffix", "kv@Qwen/Qwen3-8B/owner/" + hex64, "10.0.0.5:5557", "10.0.0.5:5557", "Qwen/Qwen3-8B"},
+		{"model_only_topic_without_endpoint_unchanged", "kv@Qwen/Qwen3-8B/owner/" + hex64, "", "kv@Qwen/Qwen3-8B/owner/" + hex64, ""},
+		{"plain_topic_unchanged", "kv@pod-1@Qwen/Qwen3-8B", "", "pod-1", "Qwen/Qwen3-8B"},
+		{"uppercase_hex_unchanged", "kv@pod-1@m/owner/" + strings.ToUpper(hex64), "", "pod-1", "m/owner/" + strings.ToUpper(hex64)},
+		{"hex_63_chars_unchanged", "kv@pod-1@m/owner/" + hex64[:63], "", "pod-1", "m/owner/" + hex64[:63]},
+		{"hex_65_chars_unchanged", "kv@pod-1@m/owner/" + hex64 + "0", "", "pod-1", "m/owner/" + hex64 + "0"},
+		{"non_hex_chars_unchanged", "kv@pod-1@m/owner/" + strings.Repeat("g", 64), "", "pod-1", "m/owner/" + strings.Repeat("g", 64)},
+		{"suffix_only_model_without_slash_unchanged", "kv@pod-1@owner/" + hex64, "", "pod-1", "owner/" + hex64},
+		{"suffix_only_model_never_strips_to_empty", "kv@pod-1@/owner/" + hex64, "", "pod-1", "/owner/" + hex64},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			podID, modelName, _, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+				Topic:          tc.topic,
+				SourceEndpoint: tc.endpoint,
+				Payload:        payload,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPod, podID)
+			assert.Equal(t, tc.wantModel, modelName)
+		})
+	}
+}
+
 // TestSGLangParseMessage_InvalidPayload tests error handling for invalid msgpack data.
 func TestSGLangParseMessage_InvalidPayload(t *testing.T) {
 	adapter := NewSGLangAdapter()
@@ -815,33 +858,53 @@ func TestSGLangParseMessage_MapEncodedBlockStored_CacheSaltAtRoot(t *testing.T) 
 	blockStored, ok := eventBatch.Events[0].(*kvevents.BlockStoredEvent)
 	require.True(t, ok)
 	assert.Equal(t, uint64(0), blockStored.ParentHash)
-	assert.Equal(t, [][]any{{"tenant-a"}, nil}, blockStored.ExtraKeys)
+	assert.Equal(t, [][]any{{kvblock.CacheSaltKey("tenant-a")}, nil}, blockStored.ExtraKeys)
 }
 
-// TestSGLangBlockStored_PositionalSaltMetadataIgnored verifies that a positional
-// event carrying the {"cache_salt": ...} metadata slot (sgl-project/sglang#30827,
-// before #37482) still decodes, without reading its salt.
-func TestSGLangBlockStored_PositionalSaltMetadataIgnored(t *testing.T) {
+// The positional metadata slot in SGLang v0.5.18 and v0.5.19 carries cache_salt.
+func TestSGLangBlockStored_PositionalSaltMetadata(t *testing.T) {
 	adapter := NewSGLangAdapter()
-
-	event := []any{
-		"BlockStored", []any{uint64(1)}, nil, []uint32{1, 2}, 2, nil, "GPU",
-		map[string]any{"cache_salt": "tenant-a"},
+	parse := func(t *testing.T, metadata map[string]any) (kvevents.EventBatch, error) {
+		t.Helper()
+		event := []any{eventTagBlockStored, []uint64{1}, nil, []uint32{1, 2}, 2, nil, "GPU", metadata}
+		payload, err := msgpack.Marshal([]any{0.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := adapter.ParseMessage(&kvevents.RawMessage{Topic: "kv@pod-1@m", Payload: payload})
+		return batch, err
 	}
-	payload, err := msgpack.Marshal([]any{0.0, []any{event}, nil})
-	require.NoError(t, err)
 
-	_, _, eventBatch, err := adapter.ParseMessage(&kvevents.RawMessage{
-		Topic:   "kv@pod-1@m",
-		Payload: payload,
+	var nested any = true
+	for range maxDecodeDepth - 2 {
+		nested = []any{nested}
+	}
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]any
+		wantKeys [][]any
+	}{
+		{"salt_with_unknown_field", map[string]any{"cache_salt": "tenant-a", "unknown": nested}, [][]any{{kvblock.CacheSaltKey("tenant-a")}}},
+		{"nil_salt", map[string]any{"cache_salt": nil}, nil},
+		{"missing_salt", map[string]any{"other": 1}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch, err := parse(t, tc.metadata)
+			require.NoError(t, err)
+			require.Len(t, batch.Events, 1)
+			stored, ok := batch.Events[0].(*kvevents.BlockStoredEvent)
+			require.True(t, ok)
+			assert.Equal(t, []uint64{1}, stored.BlockHashes)
+			assert.Equal(t, tc.wantKeys, stored.ExtraKeys)
+		})
+	}
+
+	t.Run("non_string_salt", func(t *testing.T) {
+		_, err := parse(t, map[string]any{"cache_salt": 7})
+		require.ErrorContains(t, err, "cache_salt is not a string")
 	})
-	require.NoError(t, err)
-	require.Len(t, eventBatch.Events, 1)
-
-	blockStored, ok := eventBatch.Events[0].(*kvevents.BlockStoredEvent)
-	require.True(t, ok)
-	assert.Equal(t, []uint64{1}, blockStored.BlockHashes)
-	assert.Nil(t, blockStored.ExtraKeys)
+	t.Run("unknown_field_exceeds_depth", func(t *testing.T) {
+		_, err := parse(t, map[string]any{"unknown": []any{nested}})
+		require.ErrorContains(t, err, "maximum nesting depth")
+	})
 }
 
 // TestSGLangParseMessage_MapEncodedBlockStored_RealCaptureTwoBlocks replays a
@@ -953,6 +1016,16 @@ func TestSGLangMapEncodedErrors(t *testing.T) {
 			},
 			wantErr: "cache_salt is not a string",
 		},
+		"map_valued_cache_salt": {
+			event: map[string]any{
+				"type":         eventTagBlockStored,
+				"block_hashes": []uint64{1},
+				"token_ids":    []uint32{1},
+				"block_size":   1,
+				"cache_salt":   map[string]string{"cache_salt": "tenant-a"},
+			},
+			wantErr: "cache_salt is not a string",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			payload, err := msgpack.Marshal([]any{0.0, []any{tc.event}, nil})
@@ -1030,8 +1103,12 @@ func TestSGLangParseMessage_EngineSchema(t *testing.T) {
 			require.NoError(t, err)
 			session := "session"
 			require.Equal(t, []kvevents.GenericEvent{&kvevents.BlockStoredEvent{
-				SessionID:   &session,
-				BlockHashes: []uint64{1}, Tokens: []uint32{2}, BlockSize: 1, DeviceTier: "GPU",
+				SessionID:    &session,
+				BlockHashes:  []uint64{1},
+				Tokens:       []uint32{2},
+				BlockSize:    1,
+				DeviceTier:   "GPU",
+				MaskMMTokens: true,
 			}}, batch.Events)
 		})
 	}
@@ -1128,7 +1205,7 @@ func TestSGLangParseMessage_MapTagOrder(t *testing.T) {
 		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: buffer.Bytes()})
 		require.NoError(t, err)
 		require.Equal(t, []kvevents.GenericEvent{&kvevents.BlockStoredEvent{
-			BlockHashes: []uint64{1}, Tokens: []uint32{2}, BlockSize: 1,
+			BlockHashes: []uint64{1}, Tokens: []uint32{2}, BlockSize: 1, MaskMMTokens: true,
 		}}, batch.Events)
 	}
 }
@@ -1162,6 +1239,1080 @@ func TestSGLangCacheSaltMapFieldOrder(t *testing.T) {
 		require.NoError(t, err)
 		stored, ok := event.(*kvevents.BlockStoredEvent)
 		require.True(t, ok)
-		require.Equal(t, [][]any{{"tenant-a"}, nil}, stored.ExtraKeys)
+		require.Equal(t, [][]any{{kvblock.CacheSaltKey("tenant-a")}, nil}, stored.ExtraKeys)
 	}
+}
+
+func TestSGLangCacheSalt_EndToEndIndexParity(t *testing.T) {
+	t.Parallel()
+
+	const (
+		canonicalBlockSize = 16
+		podID              = "pod-a"
+	)
+
+	tokens := make([]uint32, 64)
+	for i := range tokens {
+		tokens[i] = uint32(100 + i) //nolint:gosec // small fixed loop bound
+	}
+
+	ingest := func(t *testing.T, idx kvblock.Index, tp kvblock.TokenProcessor, event any) {
+		t.Helper()
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		pod, model, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+			Topic:   "kv@" + podID + "@base-model",
+			Payload: payload,
+		})
+		require.NoError(t, err)
+		consumer := kvevents.NewIndexConsumer(idx, tp)
+		require.NoError(t, consumer.ProcessEvents(t.Context(), kvevents.EventSource{
+			Endpoint:  pod,
+			ModelName: model,
+		}, batch))
+	}
+
+	countMatched := func(t *testing.T, idx kvblock.Index, keys []kvblock.BlockHash) int {
+		t.Helper()
+		found, err := idx.Lookup(t.Context(), keys, nil)
+		require.NoError(t, err)
+		matched := 0
+		for _, k := range keys {
+			if len(found[k]) == 0 {
+				break
+			}
+			matched++
+		}
+		return matched
+	}
+
+	metadata := map[string]string{"cache_salt": "tenant-a"}
+	for name, stores := range map[string][][]any{
+		"positional_metadata_salt": {
+			{eventTagBlockStored, []uint64{3100}, nil, tokens, len(tokens), nil, "GPU", metadata},
+		},
+		"positional_root_and_child": {
+			{eventTagBlockStored, []uint64{3100}, nil, tokens[:32], 32, nil, "GPU", metadata},
+			{eventTagBlockStored, []uint64{3101}, uint64(3100), tokens[32:], 32, nil, "GPU", metadata},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+			require.NoError(t, err)
+			tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+				BlockSizeTokens: canonicalBlockSize,
+				HashSeed:        "test",
+			})
+			require.NoError(t, err)
+
+			for _, store := range stores {
+				ingest(t, idx, tp, store)
+			}
+
+			for _, salt := range []string{"tenant-a", "tenant-b", ""} {
+				features := []*kvblock.BlockExtraFeatures{{CacheSalt: salt}, nil, nil, nil}
+				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "base-model", features)
+				require.NoError(t, err)
+				require.Len(t, keys, 4)
+				want := 0
+				if salt == "tenant-a" {
+					want = len(keys)
+				}
+				assert.Equal(t, want, countMatched(t, idx, keys), "salt %q", salt)
+			}
+		})
+	}
+
+	t.Run("one_to_many_salted_text_only", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+
+		ingest(t, idx, tp, map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{3000},
+			"token_ids":    tokens,
+			"block_size":   64,
+			"cache_salt":   "tenant-a",
+		})
+
+		saltedKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "base-model",
+			[]*kvblock.BlockExtraFeatures{{CacheSalt: "tenant-a"}, nil, nil, nil})
+		require.NoError(t, err)
+		assert.Equal(t, 4, countMatched(t, idx, saltedKeys))
+
+		wrongSaltKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "base-model",
+			[]*kvblock.BlockExtraFeatures{{CacheSalt: "tenant-b"}, nil, nil, nil})
+		require.NoError(t, err)
+		assert.Equal(t, 0, countMatched(t, idx, wrongSaltKeys))
+	})
+
+	t.Run("salt_equals_lora_name", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+
+		ingest(t, idx, tp, map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{4000, 4001, 4002, 4003},
+			"token_ids":    tokens,
+			"block_size":   16,
+			"lora_name":    "adapter-x",
+			"cache_salt":   "adapter-x",
+		})
+
+		saltedKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "adapter-x",
+			[]*kvblock.BlockExtraFeatures{{CacheSalt: "adapter-x"}, nil, nil, nil})
+		require.NoError(t, err)
+		assert.Equal(t, 4, countMatched(t, idx, saltedKeys))
+
+		unsaltedKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "adapter-x", nil)
+		require.NoError(t, err)
+		assert.Equal(t, 0, countMatched(t, idx, unsaltedKeys))
+	})
+}
+
+func TestSGLangParseMessage_MMRoutingSpans(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sentinel62A uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+		sentinel62B uint64 = 1_000_000 + (0xdead_beef_cafe << 12)
+		// Sentinel above MM_PAD_SHIFT_VALUE that still fits in uint32 (2^-30 case).
+		sentinelLow uint64 = 1_000_042
+	)
+	scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-a", "img-b"})
+
+	t.Run("spans_and_canonical_token_masking", func(t *testing.T) {
+		t.Parallel()
+		event := map[string]any{
+			"type":               eventTagBlockStored,
+			"block_hashes":       []uint64{10, 11},
+			"token_ids":          []any{uint64(1), uint64(2), sentinel62A, sentinelLow, sentinel62A, sentinel62B, uint64(7), uint64(8)},
+			"block_size":         4,
+			"medium":             "GPU",
+			"cache_salt":         "sglang-mm-v1:aaaa",
+			"request_cache_salt": scopedSalt,
+			"mm_routing_spans": []any{
+				[]any{[]any{2, 2, "img-a"}},
+				[]any{[]any{0, 1, "img-a"}, []any{1, 1, "img-b"}},
+			},
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		require.Len(t, batch.Events, 1)
+		stored, ok := batch.Events[0].(*kvevents.BlockStoredEvent)
+		require.True(t, ok)
+		assert.True(t, stored.MaskMMTokens)
+		assert.Equal(t, []uint32{
+			1, 2, kvblock.CanonicalMMToken, kvblock.CanonicalMMToken,
+			kvblock.CanonicalMMToken, kvblock.CanonicalMMToken, 7, 8,
+		}, stored.Tokens)
+		assert.Equal(t, [][]any{
+			{[]any{"img-a", 2, 2}, kvblock.CacheSaltKey(scopedSalt)},
+			{[]any{"img-a", -1, 1}, []any{"img-b", 1, 1}},
+		}, stored.ExtraKeys)
+	})
+
+	t.Run("different_labels_at_block_boundary_start_new_item", func(t *testing.T) {
+		t.Parallel()
+		// Block 0 ends with img-a reaching block end (2+2 == 4). Block 1 starts
+		// at 0 with img-b, so block 1 must emit offset 0 (not -1).
+		event := map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{20, 21},
+			"token_ids":    []any{uint64(1), uint64(2), sentinel62A, sentinel62A, sentinel62B, sentinel62B, uint64(7), uint64(8)},
+			"block_size":   4,
+			"mm_routing_spans": []any{
+				[]any{[]any{2, 2, "img-a"}},
+				[]any{[]any{0, 2, "img-b"}},
+			},
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, [][]any{
+			{[]any{"img-a", 2, 2}},
+			{[]any{"img-b", 0, 2}},
+		}, stored.ExtraKeys)
+	})
+
+	t.Run("same_label_not_reaching_block_end_is_new_item", func(t *testing.T) {
+		t.Parallel()
+		event := map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{30, 31},
+			"token_ids":    []any{sentinel62A, sentinel62A, uint64(3), uint64(4), sentinel62A, sentinel62A, uint64(7), uint64(8)},
+			"block_size":   4,
+			"mm_routing_spans": []any{
+				[]any{[]any{0, 2, "img-a"}},
+				[]any{[]any{0, 2, "img-a"}},
+			},
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, [][]any{
+			{[]any{"img-a", 0, 2}},
+			{[]any{"img-a", 0, 2}},
+		}, stored.ExtraKeys)
+	})
+
+	t.Run("child_event_offset_zero_marks_continuation_and_omits_salt", func(t *testing.T) {
+		t.Parallel()
+		event := map[string]any{
+			"type":               eventTagBlockStored,
+			"block_hashes":       []uint64{41},
+			"parent_block_hash":  uint64(40),
+			"token_ids":          []any{sentinel62A, sentinel62A, uint64(3), uint64(4)},
+			"block_size":         4,
+			"cache_salt":         "sglang-mm-v1:aaaa",
+			"request_cache_salt": scopedSalt,
+			"mm_routing_spans":   []any{[]any{[]any{0, 2, "img-a"}}},
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, [][]any{{[]any{"img-a", -1, 2}}}, stored.ExtraKeys)
+	})
+
+	t.Run("invalid_mm_routing_spans_and_request_cache_salt", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			event   map[string]any
+			wantErr string
+		}{
+			{
+				name: "spans_not_array",
+				event: map[string]any{
+					"type": eventTagBlockStored, "block_hashes": []uint64{1}, "token_ids": []uint32{1, 2}, "block_size": 2,
+					"mm_routing_spans": "bad",
+				},
+				wantErr: "mm_routing_spans is not an array",
+			},
+			{
+				name: "block_entry_not_array",
+				event: map[string]any{
+					"type": eventTagBlockStored, "block_hashes": []uint64{1}, "token_ids": []uint32{1, 2}, "block_size": 2,
+					"mm_routing_spans": []any{"bad"},
+				},
+				wantErr: "mm_routing_spans[0] is not an array",
+			},
+			{
+				name: "wrong_tuple_length",
+				event: map[string]any{
+					"type": eventTagBlockStored, "block_hashes": []uint64{1}, "token_ids": []uint32{1, 2}, "block_size": 2,
+					"mm_routing_spans": []any{[]any{[]any{0, 2}}},
+				},
+				wantErr: "expected 3-element tuple",
+			},
+			{
+				name: "negative_start",
+				event: map[string]any{
+					"type": eventTagBlockStored, "block_hashes": []uint64{1}, "token_ids": []uint32{1, 2}, "block_size": 2,
+					"mm_routing_spans": []any{[]any{[]any{-1, 2, "img"}}},
+				},
+				wantErr: "start must be non-negative",
+			},
+			{
+				name: "zero_length",
+				event: map[string]any{
+					"type": eventTagBlockStored, "block_hashes": []uint64{1}, "token_ids": []uint32{1, 2}, "block_size": 2,
+					"mm_routing_spans": []any{[]any{[]any{0, 0, "img"}}},
+				},
+				wantErr: "length must be positive",
+			},
+			{
+				name: "non_string_label",
+				event: map[string]any{
+					"type": eventTagBlockStored, "block_hashes": []uint64{1}, "token_ids": []uint32{1, 2}, "block_size": 2,
+					"mm_routing_spans": []any{[]any{[]any{0, 2, 123}}},
+				},
+				wantErr: "label is not a string",
+			},
+			{
+				name: "non_string_request_cache_salt",
+				event: map[string]any{
+					"type": eventTagBlockStored, "block_hashes": []uint64{1}, "token_ids": []uint32{1, 2}, "block_size": 2,
+					"request_cache_salt": 42,
+				},
+				wantErr: "request_cache_salt is not a string",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				payload, err := msgpack.Marshal([]any{1.0, []any{tc.event}, nil})
+				require.NoError(t, err)
+				_, _, _, err = NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+				require.ErrorContains(t, err, tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestSGLangParseMessage_RequestCacheSaltScoping(t *testing.T) {
+	t.Parallel()
+
+	scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-1"})
+	for _, tc := range []struct {
+		name      string
+		cacheSalt any
+		reqSalt   any
+		hasReq    bool
+		wantSalt  string
+	}{
+		{
+			name:      "plain_text_salted",
+			cacheSalt: "tenant-a",
+			reqSalt:   "tenant-a",
+			hasReq:    true,
+			wantSalt:  "tenant-a",
+		},
+		{
+			name:      "reserved_prefix_user_salt_unwrapped",
+			cacheSalt: "sglang-mm-page-v1:user:sglang-mm-v1:custom",
+			reqSalt:   "sglang-mm-v1:custom",
+			hasReq:    true,
+			wantSalt:  "sglang-mm-v1:custom",
+		},
+		{
+			name:      "multimodal_with_scoped_salt_uses_request_salt",
+			cacheSalt: "sglang-mm-v1:engine-digest",
+			reqSalt:   scopedSalt,
+			hasReq:    true,
+			wantSalt:  scopedSalt,
+		},
+		{
+			name:      "multimodal_with_nil_request_salt_fails_closed",
+			cacheSalt: "sglang-mm-v1:engine-digest",
+			reqSalt:   nil,
+			hasReq:    true,
+			wantSalt:  "sglang-mm-v1:engine-digest",
+		},
+		{
+			name:      "multimodal_with_unscoped_tenant_salt_fails_closed",
+			cacheSalt: "sglang-mm-v1:engine-digest",
+			reqSalt:   "tenant-a",
+			hasReq:    true,
+			wantSalt:  "sglang-mm-v1:engine-digest",
+		},
+		{
+			name:      "multimodal_without_request_salt_field_fails_closed",
+			cacheSalt: "sglang-mm-v1:engine-digest",
+			hasReq:    false,
+			wantSalt:  "sglang-mm-v1:engine-digest",
+		},
+		{
+			name:      "multimodal_with_malformed_scoped_prefix_fails_closed",
+			cacheSalt: "sglang-mm-v1:engine-digest",
+			reqSalt:   "llm-d-mm-v1:short",
+			hasReq:    true,
+			wantSalt:  "sglang-mm-v1:engine-digest",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			event := map[string]any{
+				"type":         eventTagBlockStored,
+				"block_hashes": []uint64{100},
+				"token_ids":    []uint32{1, 2, 3, 4},
+				"block_size":   4,
+				"cache_salt":   tc.cacheSalt,
+			}
+			if tc.hasReq {
+				event["request_cache_salt"] = tc.reqSalt
+			}
+			payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+			require.NoError(t, err)
+			_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+			require.NoError(t, err)
+			stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+			require.Equal(t, [][]any{{kvblock.CacheSaltKey(tc.wantSalt)}}, stored.ExtraKeys)
+		})
+	}
+}
+
+func TestSGLangParseMessage_MultimodalSpanNormalizationAndPreservation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sentinel62  uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+		sentinelLow uint64 = 1_000_042
+	)
+	scopedSalt := kvblock.ComposeSGLangMMCacheSalt("", []string{"img-1"})
+
+	t.Run("unlabeled_multimodal_event_preserves_all_blocks_and_tokens", func(t *testing.T) {
+		t.Parallel()
+		event := map[string]any{
+			"type":               eventTagBlockStored,
+			"block_hashes":       []uint64{10, 11, 12},
+			"token_ids":          []any{uint64(1), uint64(2), uint64(3), uint64(4), sentinel62, sentinel62, uint64(7), uint64(8), uint64(9), uint64(10), uint64(11), uint64(12)},
+			"block_size":         4,
+			"cache_salt":         "sglang-mm-v1:aaaa",
+			"request_cache_salt": scopedSalt,
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, []uint64{10, 11, 12}, stored.BlockHashes)
+		assert.Equal(t, []uint32{1, 2, 3, 4, kvblock.CanonicalMMToken, kvblock.CanonicalMMToken, 7, 8, 9, 10, 11, 12}, stored.Tokens)
+		assert.Equal(t, [][]any{{kvblock.CacheSaltKey(scopedSalt)}, nil, nil}, stored.ExtraKeys)
+		assert.True(t, stored.MaskMMTokens)
+	})
+
+	t.Run("empty_label_span_dropped_without_truncating_or_masking", func(t *testing.T) {
+		t.Parallel()
+		event := map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{10, 11},
+			"token_ids":    []any{uint64(1), sentinel62, uint64(3), uint64(4), uint64(5), sentinelLow, uint64(7), uint64(8)},
+			"block_size":   4,
+			"mm_routing_spans": []any{
+				[]any{[]any{1, 1, "img-1"}},
+				[]any{[]any{1, 1, ""}},
+			},
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, []uint64{10, 11}, stored.BlockHashes)
+		assert.Equal(t, []uint32{1, kvblock.CanonicalMMToken, 3, 4, 5, uint32(sentinelLow), 7, 8}, stored.Tokens)
+		assert.Equal(t, [][]any{{[]any{"img-1", 1, 1}}, nil}, stored.ExtraKeys)
+	})
+
+	t.Run("bigram_event_keeps_blocks_and_disables_mm_masking", func(t *testing.T) {
+		t.Parallel()
+		event := map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{10, 11},
+			"token_ids": [][]any{
+				{uint64(1), uint64(2)},
+				{uint64(2), sentinel62},
+				{sentinel62, uint64(5)},
+				{uint64(5), uint64(6)},
+			},
+			"block_size": 2,
+			"cache_salt": "sglang-mm-v1:aaaa",
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, []uint64{10, 11}, stored.BlockHashes)
+		assert.Equal(t, []uint32{1, 2, kvblock.CanonicalMMToken, 5}, stored.Tokens)
+		require.NotNil(t, stored.LookaheadToken)
+		assert.Equal(t, uint32(6), *stored.LookaheadToken)
+		assert.False(t, stored.MaskMMTokens)
+	})
+
+	t.Run("span_count_mismatch_ignores_spans_without_panicking", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name  string
+			spans []any
+		}{
+			{
+				name: "more_span_blocks_than_hashes",
+				spans: []any{
+					[]any{[]any{0, 2, "img-1"}},
+					[]any{[]any{0, 2, "img-1"}},
+				},
+			},
+			{
+				name:  "fewer_span_blocks_than_hashes",
+				spans: []any{},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				event := map[string]any{
+					"type":             eventTagBlockStored,
+					"block_hashes":     []uint64{10},
+					"token_ids":        []uint32{1, 2, 3, 4},
+					"block_size":       4,
+					"mm_routing_spans": tc.spans,
+				}
+				payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+				require.NoError(t, err)
+				_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+				require.NoError(t, err)
+				stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+				assert.Equal(t, []uint32{1, 2, 3, 4}, stored.Tokens)
+				assert.Nil(t, stored.ExtraKeys)
+			})
+		}
+	})
+
+	t.Run("out_of_range_and_overflowing_spans_are_normalized_once", func(t *testing.T) {
+		t.Parallel()
+		event := map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{10, 11},
+			"token_ids":    []uint32{1, 2, 3, 4, 5, 6, 7, 8},
+			"block_size":   4,
+			"mm_routing_spans": []any{
+				// start=2, length=10 clamps to length=2 (reaches block boundary);
+				// start=4 is out of range and dropped.
+				[]any{[]any{2, 10, "img-1"}, []any{4, 1, "img-dropped"}},
+				// Continues from the clamped span above.
+				[]any{[]any{0, 2, "img-1"}},
+			},
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, []uint32{1, 2, kvblock.CanonicalMMToken, kvblock.CanonicalMMToken, kvblock.CanonicalMMToken, kvblock.CanonicalMMToken, 7, 8}, stored.Tokens)
+		assert.Equal(t, [][]any{
+			{[]any{"img-1", 2, 2}},
+			{[]any{"img-1", -1, 2}},
+		}, stored.ExtraKeys)
+	})
+
+	t.Run("long_str16_label_reused_across_spans", func(t *testing.T) {
+		t.Parallel()
+		longLabel := strings.Repeat("x", 300)
+		event := map[string]any{
+			"type":         eventTagBlockStored,
+			"block_hashes": []uint64{10, 11},
+			"token_ids":    []uint32{1, 2},
+			"block_size":   1,
+			"mm_routing_spans": []any{
+				[]any{[]any{0, 1, longLabel}},
+				[]any{[]any{0, 1, longLabel}},
+			},
+		}
+		payload, err := msgpack.Marshal([]any{1.0, []any{event}, nil})
+		require.NoError(t, err)
+		_, _, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+		require.NoError(t, err)
+		stored := batch.Events[0].(*kvevents.BlockStoredEvent)
+		assert.Equal(t, [][]any{
+			{[]any{longLabel, 0, 1}},
+			{[]any{longLabel, -1, 1}},
+		}, stored.ExtraKeys)
+	})
+}
+
+func TestSGLangMultimodal_EndToEndIndexParity(t *testing.T) {
+	t.Parallel()
+
+	const (
+		canonicalBlockSize        = 16
+		podID                     = "pod-a"
+		modelName                 = "qwen-vl"
+		placeholderTokenID uint32 = 151655
+	)
+
+	// Mimic SGLang's 4 repeating 62-bit pad sentinels per image plus a low
+	// sentinel fitting within uint32.
+	makeSentinels := func(seed uint64, n int) []any {
+		out := make([]any, n)
+		for i := range n {
+			if i == 1 {
+				out[i] = uint64(1_000_042)
+				continue
+			}
+			out[i] = uint64(1_000_000) + ((seed + uint64(i%4)) << 20) //nolint:gosec // small loop index
+		}
+		return out
+	}
+
+	ingest := func(t *testing.T, consumer *kvevents.Pool, events ...map[string]any) {
+		t.Helper()
+		rawEvents := make([]any, len(events))
+		for i, ev := range events {
+			rawEvents[i] = ev
+		}
+		payload, err := msgpack.Marshal([]any{1.0, rawEvents, nil})
+		require.NoError(t, err)
+		pod, model, batch, err := NewSGLangAdapter().ParseMessage(&kvevents.RawMessage{
+			Topic:   "kv@" + podID + "@" + modelName,
+			Payload: payload,
+		})
+		require.NoError(t, err)
+		require.NoError(t, consumer.ProcessEvents(t.Context(), kvevents.EventSource{
+			Endpoint:  pod,
+			ModelName: model,
+		}, batch))
+	}
+
+	countMatched := func(t *testing.T, idx kvblock.Index, keys []kvblock.BlockHash) int {
+		t.Helper()
+		found, err := idx.Lookup(t.Context(), keys, nil)
+		require.NoError(t, err)
+		matched := 0
+		for _, k := range keys {
+			if len(found[k]) == 0 {
+				break
+			}
+			matched++
+		}
+		return matched
+	}
+
+	requestKeys := func(
+		t *testing.T,
+		tp kvblock.TokenProcessor,
+		tokens []uint32,
+		salt string,
+		labels []string,
+		ranges []kvblock.PlaceholderRange,
+	) []kvblock.BlockHash {
+		t.Helper()
+		masked := slices.Clone(tokens)
+		for i, r := range ranges {
+			if labels[i] == "" {
+				continue
+			}
+			for p := r.Offset; p < r.Offset+r.Length; p++ {
+				masked[p] = kvblock.CanonicalMMToken
+			}
+		}
+		var extras []*kvblock.BlockExtraFeatures
+		if len(labels) > 0 {
+			extras = kvblock.ComputeBlockExtraFeatures(
+				map[string][]string{"image": labels},
+				map[string][]kvblock.PlaceholderRange{"image": ranges},
+				canonicalBlockSize, len(masked),
+			)
+		}
+		if salt != "" {
+			if extras == nil {
+				extras = make([]*kvblock.BlockExtraFeatures, len(masked)/canonicalBlockSize)
+			}
+			if extras[0] == nil {
+				extras[0] = &kvblock.BlockExtraFeatures{}
+			}
+			extras[0].CacheSalt = salt
+		}
+		keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, masked, modelName, extras)
+		require.NoError(t, err)
+		return keys
+	}
+
+	t.Run("page_size_1_leading_text_root_and_mm_child", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+		consumer := kvevents.NewIndexConsumer(idx, tp)
+
+		// 64 tokens: leading text [0..20), image [20..36), trailing text [36..64).
+		reqTokens := make([]uint32, 64)
+		for i := range reqTokens {
+			reqTokens[i] = uint32(100 + i) //nolint:gosec // small fixed bound
+		}
+		for i := 20; i < 36; i++ {
+			reqTokens[i] = placeholderTokenID
+		}
+		sentinels := makeSentinels(0x1111, 16)
+		scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-a"})
+
+		// Event 1: root leading text [0..20) at page_size=1.
+		ev1Hashes := make([]uint64, 20)
+		ev1Tokens := make([]any, 20)
+		ev1Spans := make([]any, 20)
+		for i := range 20 {
+			ev1Hashes[i] = uint64(1000 + i) //nolint:gosec // small fixed bound
+			ev1Tokens[i] = uint64(reqTokens[i])
+		}
+		// Event 2: child [20..64) carrying image [20..36) + trailing text [36..64).
+		ev2Hashes := make([]uint64, 44)
+		ev2Tokens := make([]any, 44)
+		ev2Spans := make([]any, 44)
+		for i := range 44 {
+			ev2Hashes[i] = uint64(1020 + i) //nolint:gosec // small fixed bound
+			if i < 16 {
+				ev2Tokens[i] = sentinels[i]
+				ev2Spans[i] = []any{[]any{0, 1, "img-a"}}
+			} else {
+				ev2Tokens[i] = uint64(reqTokens[20+i])
+			}
+		}
+
+		ingest(t, consumer,
+			map[string]any{
+				"type":               eventTagBlockStored,
+				"block_hashes":       ev1Hashes,
+				"token_ids":          ev1Tokens,
+				"block_size":         1,
+				"cache_salt":         "sglang-mm-v1:1111",
+				"request_cache_salt": scopedSalt,
+				"mm_routing_spans":   ev1Spans,
+			},
+			map[string]any{
+				"type":               eventTagBlockStored,
+				"block_hashes":       ev2Hashes,
+				"parent_block_hash":  ev1Hashes[len(ev1Hashes)-1],
+				"token_ids":          ev2Tokens,
+				"block_size":         1,
+				"cache_salt":         "sglang-mm-v1:1111",
+				"request_cache_salt": scopedSalt,
+				"mm_routing_spans":   ev2Spans,
+			},
+		)
+
+		format, ok := consumer.CacheFormats().Get(podID)
+		require.True(t, ok)
+		assert.True(t, format.MaskMMTokens)
+
+		matchKeys := requestKeys(t, tp, reqTokens, scopedSalt, []string{"img-a"}, []kvblock.PlaceholderRange{{Offset: 20, Length: 16}})
+		assert.Equal(t, 4, countMatched(t, idx, matchKeys))
+
+		otherSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-b"})
+		otherKeys := requestKeys(t, tp, reqTokens, otherSalt, []string{"img-b"}, []kvblock.PlaceholderRange{{Offset: 20, Length: 16}})
+		assert.Equal(t, 0, countMatched(t, idx, otherKeys))
+	})
+
+	t.Run("page_size_4_repeated_same_image_across_child_boundary", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+		consumer := kvevents.NewIndexConsumer(idx, tp)
+
+		// 16 tokens: [img-a(0..2), text(2..4)] in Event 1, [img-a(4..6), text(6..16)] in Event 2.
+		reqTokens := make([]uint32, 16)
+		for i := range reqTokens {
+			reqTokens[i] = uint32(200 + i) //nolint:gosec // small fixed bound
+		}
+		reqTokens[0], reqTokens[1] = placeholderTokenID, placeholderTokenID
+		reqTokens[4], reqTokens[5] = placeholderTokenID, placeholderTokenID
+		sentinels := makeSentinels(0x2222, 2)
+		scopedSalt := kvblock.ComposeSGLangMMCacheSalt("", []string{"img-a", "img-a"})
+
+		ev1Tokens := []any{sentinels[0], sentinels[1], uint64(reqTokens[2]), uint64(reqTokens[3])}
+		ev2Tokens := make([]any, 12)
+		ev2Tokens[0], ev2Tokens[1] = sentinels[0], sentinels[1]
+		for i := 2; i < 12; i++ {
+			ev2Tokens[i] = uint64(reqTokens[4+i])
+		}
+
+		ingest(t, consumer,
+			map[string]any{
+				"type":               eventTagBlockStored,
+				"block_hashes":       []uint64{2000},
+				"token_ids":          ev1Tokens,
+				"block_size":         4,
+				"cache_salt":         "sglang-mm-v1:2222",
+				"request_cache_salt": scopedSalt,
+				"mm_routing_spans":   []any{[]any{[]any{0, 2, "img-a"}}},
+			},
+			map[string]any{
+				"type":               eventTagBlockStored,
+				"block_hashes":       []uint64{2001, 2002, 2003},
+				"parent_block_hash":  uint64(2000),
+				"token_ids":          ev2Tokens,
+				"block_size":         4,
+				"cache_salt":         "sglang-mm-v1:2222",
+				"request_cache_salt": scopedSalt,
+				"mm_routing_spans":   []any{[]any{[]any{0, 2, "img-a"}}, nil, nil},
+			},
+		)
+
+		matchKeys := requestKeys(t, tp, reqTokens, scopedSalt,
+			[]string{"img-a", "img-a"},
+			[]kvblock.PlaceholderRange{{Offset: 0, Length: 2}, {Offset: 4, Length: 2}},
+		)
+		assert.Equal(t, 1, countMatched(t, idx, matchKeys))
+	})
+
+	t.Run("page_size_64_image_followed_by_text_in_one_engine_block", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+		consumer := kvevents.NewIndexConsumer(idx, tp)
+
+		// 64 tokens in one engine block: text [0..16), img-a [16..32), text [32..64).
+		reqTokens := make([]uint32, 64)
+		evTokens := make([]any, 64)
+		sentinels := makeSentinels(0x3333, 16)
+		for i := range 64 {
+			reqTokens[i] = uint32(300 + i) //nolint:gosec // small fixed bound
+			evTokens[i] = uint64(reqTokens[i])
+		}
+		for i := 16; i < 32; i++ {
+			reqTokens[i] = placeholderTokenID
+			evTokens[i] = sentinels[i-16]
+		}
+		scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-a"})
+
+		ingest(t, consumer, map[string]any{
+			"type":               eventTagBlockStored,
+			"block_hashes":       []uint64{3000},
+			"token_ids":          evTokens,
+			"block_size":         64,
+			"cache_salt":         "sglang-mm-v1:3333",
+			"request_cache_salt": scopedSalt,
+			"mm_routing_spans":   []any{[]any{[]any{16, 16, "img-a"}}},
+		})
+
+		matchKeys := requestKeys(t, tp, reqTokens, scopedSalt, []string{"img-a"}, []kvblock.PlaceholderRange{{Offset: 16, Length: 16}})
+		assert.Equal(t, 4, countMatched(t, idx, matchKeys))
+	})
+
+	t.Run("page_size_not_aligned_with_block_size", func(t *testing.T) {
+		t.Parallel()
+		// Each image starts inside a page that straddles a canonical boundary, unless noted.
+		cases := []struct {
+			name      string
+			pageSize  int
+			imgStart  int
+			numTokens int
+		}{
+			{"page_20_partial_tail", 20, 17, 40},
+			{"page_24_single_page", 24, 16, 24},
+			{"page_3", 3, 17, 0},
+			{"page_5", 5, 17, 0},
+			{"page_6", 6, 17, 0},
+			{"page_12", 12, 33, 0},
+			{"page_24", 24, 22, 0},
+			{"page_5_image_not_in_straddling_page", 5, 20, 0},
+			{"page_4", 4, 17, 0},
+			{"page_8", 8, 17, 0},
+			{"page_48", 48, 22, 0},
+		}
+		const imgLen = 8
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+				require.NoError(t, err)
+				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+					BlockSizeTokens: canonicalBlockSize,
+					HashSeed:        "test",
+				})
+				require.NoError(t, err)
+				consumer := kvevents.NewIndexConsumer(idx, tp)
+
+				numTokens := (48 + tc.pageSize - 1) / tc.pageSize * tc.pageSize
+				if tc.numTokens > 0 {
+					numTokens = tc.numTokens
+				}
+				reqTokens := make([]uint32, numTokens)
+				evTokens := make([]any, numTokens)
+				for i := range numTokens {
+					reqTokens[i] = uint32(500 + i) //nolint:gosec // small fixed bound
+					evTokens[i] = uint64(reqTokens[i])
+				}
+				sentinels := makeSentinels(0x5555, imgLen)
+				for i := range imgLen {
+					reqTokens[tc.imgStart+i] = placeholderTokenID
+					evTokens[tc.imgStart+i] = sentinels[i]
+				}
+				numPages := numTokens / tc.pageSize
+				hashes := make([]uint64, numPages)
+				spans := make([]any, numPages)
+				for p := range numPages {
+					hashes[p] = uint64(5000 + p) //nolint:gosec // small fixed bound
+					pageStart := p * tc.pageSize
+					start := max(tc.imgStart, pageStart)
+					end := min(tc.imgStart+imgLen, pageStart+tc.pageSize)
+					if start < end {
+						spans[p] = []any{[]any{start - pageStart, end - start, "img-a"}}
+					}
+				}
+				scopedSalt := kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{"img-a"})
+
+				ingest(t, consumer, map[string]any{
+					"type":               eventTagBlockStored,
+					"block_hashes":       hashes,
+					"token_ids":          evTokens,
+					"block_size":         tc.pageSize,
+					"cache_salt":         "sglang-mm-v1:5555",
+					"request_cache_salt": scopedSalt,
+					"mm_routing_spans":   spans,
+				})
+
+				matchKeys := requestKeys(t, tp, reqTokens, scopedSalt, []string{"img-a"},
+					[]kvblock.PlaceholderRange{{Offset: tc.imgStart, Length: imgLen}})
+				assert.Equal(t, numTokens/canonicalBlockSize, countMatched(t, idx, matchKeys))
+			})
+		}
+	})
+
+	t.Run("leading_text_eviction_isolation", func(t *testing.T) {
+		t.Parallel()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: canonicalBlockSize,
+			HashSeed:        "test",
+		})
+		require.NoError(t, err)
+		consumer := kvevents.NewIndexConsumer(idx, tp)
+
+		textTokens := make([]uint32, 64)
+		textWire := make([]any, 64)
+		for i := range 64 {
+			textTokens[i] = uint32(400 + i) //nolint:gosec // small fixed bound
+			textWire[i] = uint64(textTokens[i])
+		}
+		// Store a live unsalted text-only prompt.
+		ingest(t, consumer, map[string]any{
+			"type":               eventTagBlockStored,
+			"block_hashes":       []uint64{4000, 4001, 4002, 4003},
+			"token_ids":          textWire,
+			"block_size":         16,
+			"request_cache_salt": nil,
+		})
+		textKeys := requestKeys(t, tp, textTokens, "", nil, nil)
+		require.Equal(t, 4, countMatched(t, idx, textKeys))
+
+		// Store two multimodal prompts sharing the first 32 leading text tokens:
+		// one unscoped (request_cache_salt: nil) and one scoped.
+		mmWire := make([]any, 64)
+		copy(mmWire[:32], textWire[:32])
+		copy(mmWire[32:48], makeSentinels(0x4444, 16))
+		copy(mmWire[48:], textWire[48:])
+		scopedSalt := kvblock.ComposeSGLangMMCacheSalt("", []string{"img-a"})
+
+		ingest(t, consumer,
+			map[string]any{
+				"type":               eventTagBlockStored,
+				"block_hashes":       []uint64{4100, 4101, 4102, 4103},
+				"token_ids":          mmWire,
+				"block_size":         16,
+				"cache_salt":         "sglang-mm-v1:unscoped",
+				"request_cache_salt": nil,
+				"mm_routing_spans":   []any{nil, nil, []any{[]any{0, 16, "img-a"}}, nil},
+			},
+			map[string]any{
+				"type":               eventTagBlockStored,
+				"block_hashes":       []uint64{4200, 4201, 4202, 4203},
+				"token_ids":          mmWire,
+				"block_size":         16,
+				"cache_salt":         "sglang-mm-v1:scoped",
+				"request_cache_salt": scopedSalt,
+				"mm_routing_spans":   []any{nil, nil, []any{[]any{0, 16, "img-a"}}, nil},
+			},
+		)
+
+		// Evict both multimodal branches. The live text-only branch must remain
+		// intact (no eviction aliasing).
+		ingest(t, consumer, map[string]any{
+			"type":         eventTagBlockRemoved,
+			"block_hashes": []uint64{4100, 4101, 4102, 4103, 4200, 4201, 4202, 4203},
+			"medium":       "GPU",
+		})
+		assert.Equal(t, 4, countMatched(t, idx, textKeys))
+	})
+}
+
+func BenchmarkSGLangParseMessage_LabeledMultimodalPageSize1(b *testing.B) {
+	const numTokens = 1024
+	const sentinelBase uint64 = 1_000_000 + (0x1234_5678_9abc << 12)
+	label := strings.Repeat("a", 64)
+
+	hashes := make([]uint64, numTokens)
+	tokens := make([]any, numTokens)
+	spans := make([]any, numTokens)
+	for i := range numTokens {
+		hashes[i] = uint64(i + 1) //nolint:gosec // small fixed bound
+		tokens[i] = sentinelBase + uint64(i%4)
+		spans[i] = []any{[]any{0, 1, label}}
+	}
+	// Encode keys in SGLang's msgspec.Struct wire order ("type" first).
+	var buf bytes.Buffer
+	enc := msgpack.NewEncoder(&buf)
+	require.NoError(b, enc.EncodeArrayLen(3))
+	require.NoError(b, enc.EncodeFloat64(1.0))
+	require.NoError(b, enc.EncodeArrayLen(1))
+	fields := []struct {
+		name string
+		val  any
+	}{
+		{"type", eventTagBlockStored},
+		{"block_hashes", hashes},
+		{"token_ids", tokens},
+		{"block_size", 1},
+		{"medium", "GPU"},
+		{"cache_salt", "sglang-mm-v1:" + label},
+		{"request_cache_salt", kvblock.ComposeSGLangMMCacheSalt("tenant-a", []string{label})},
+		{"mm_routing_spans", spans},
+	}
+	require.NoError(b, enc.EncodeMapLen(len(fields)))
+	for _, f := range fields {
+		require.NoError(b, enc.EncodeString(f.name))
+		require.NoError(b, enc.Encode(f.val))
+	}
+	require.NoError(b, enc.EncodeNil())
+	payload := buf.Bytes()
+
+	adapter := NewSGLangAdapter()
+	msg := &kvevents.RawMessage{Topic: "kv@pod-a@qwen-vl", Payload: payload}
+
+	b.Run("decode_only", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		for b.Loop() {
+			if _, _, _, err := adapter.ParseMessage(msg); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("decode_and_index", func(b *testing.B) {
+		ctx := b.Context()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(b, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: 16,
+			HashSeed:        "bench",
+		})
+		require.NoError(b, err)
+		consumer := kvevents.NewIndexConsumer(idx, tp)
+
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		for b.Loop() {
+			pod, model, batch, err := adapter.ParseMessage(msg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, batch); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

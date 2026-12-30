@@ -18,7 +18,9 @@ package kvevents //nolint:testpackage // tests use unexported processEventBatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -33,10 +35,12 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -110,8 +114,14 @@ func TestNewPoolRejectsNonLocalGlobalSocket(t *testing.T) {
 
 type recordingIndex struct {
 	kvblock.Index
-	getRequestKeyCalls int
-	evictCalls         int
+	getRequestKeyCalls  int
+	getRequestKeysCalls int
+	evictCalls          int
+}
+
+func (i *recordingIndex) GetRequestKeys(ctx context.Context, engineKeys []kvblock.BlockHash) ([][]kvblock.BlockHash, error) {
+	i.getRequestKeysCalls++
+	return i.Index.GetRequestKeys(ctx, engineKeys)
 }
 
 func (i *recordingIndex) GetRequestKey(ctx context.Context, engineKey kvblock.BlockHash) (kvblock.BlockHash, error) {
@@ -162,7 +172,7 @@ func TestBigramStoreValidationAndFormatLifecycle(t *testing.T) {
 			Tokens: []uint32{11, 22}, LookaheadToken: &lookahead,
 			BlockSize: tc.blockSize, BlockHashes: tc.hashes,
 		}
-		ok, reason := blockStoredEventDigestible(event, event.KVCacheSpecKind, 1)
+		ok, reason := blockStoredEventDigestible(event, event.KVCacheSpecKind, 1, false)
 		require.Equal(t, tc.wantReason == "", ok)
 		require.Equal(t, tc.wantReason, reason)
 	}
@@ -240,10 +250,11 @@ func TestSubscriberManager_RemoveSubscriberResetsQueuedPodState(t *testing.T) {
 		sourceEndpoint = "10.0.0.1:8000"
 	)
 	done := make(chan struct{})
-	subscriber := newZMQSubscriber(pool, podIdentifier, sourceEndpoint, "", "", "", "kv@", false)
+	subscriber := newZMQSubscriber(pool, podIdentifier, sourceEndpoint, "", "", "kv@", false)
 
 	manager := NewSubscriberManager(pool)
 	manager.subscribers[podIdentifier] = &subscriberEntry{
+		releaseMetrics: metrics.RetainSubscriberMetrics(podIdentifier).Release,
 		subscriber:     subscriber,
 		cancel:         func() {},
 		sourceEndpoint: sourceEndpoint,
@@ -316,11 +327,12 @@ func TestSubscriberManager_RemoveSubscriberKeepsSharedSourceUntilLastSubscriber(
 	manager := NewSubscriberManager(pool)
 	dones := []chan struct{}{make(chan struct{}), make(chan struct{})}
 	subscribers := []*zmqSubscriber{
-		newZMQSubscriber(pool, "ns/pod-rank-0", sourceEndpoint, "", "", "", "kv@", false),
-		newZMQSubscriber(pool, "ns/pod-rank-1", sourceEndpoint, "", "", "", "kv@", false),
+		newZMQSubscriber(pool, "ns/pod-rank-0", sourceEndpoint, "", "", "kv@", false),
+		newZMQSubscriber(pool, "ns/pod-rank-1", sourceEndpoint, "", "", "kv@", false),
 	}
 	for i, podIdentifier := range []string{"ns/pod-rank-0", "ns/pod-rank-1"} {
 		manager.subscribers[podIdentifier] = &subscriberEntry{
+			releaseMetrics: metrics.RetainSubscriberMetrics(podIdentifier).Release,
 			subscriber:     subscribers[i],
 			cancel:         func() {},
 			sourceEndpoint: sourceEndpoint,
@@ -358,7 +370,7 @@ func TestZMQSubscriber_RetireDropsMessagesWithoutSourceEndpoint(t *testing.T) {
 	pool.concurrency = 1
 	defer pool.Shutdown(ctx)
 
-	subscriber := newZMQSubscriber(pool, "local-subscriber", "", "", "", "", "kv@", false)
+	subscriber := newZMQSubscriber(pool, "local-subscriber", "", "", "", "kv@", false)
 	subscriber.addTask(ctx, "kv@10.0.0.1:8000@test-model", 1, []byte{1})
 	subscriber.retire(false)
 	subscriber.addTask(ctx, "kv@10.0.0.1:8000@test-model", 2, []byte{2})
@@ -389,6 +401,101 @@ func TestProcessRawMessage_FallsBackToTopicEndpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result[keys[0]], 1)
 	assert.Equal(t, "10.0.0.1:8000", result[keys[0]][0].PodIdentifier)
+}
+
+// topicPodAdapter returns the pod and model of a "kv@<pod>@<model>" topic and
+// stores one block, keyed by the payload's first byte, per message.
+type topicPodAdapter struct{}
+
+func (topicPodAdapter) ParseMessage(msg *RawMessage) (string, string, EventBatch, error) {
+	parts := strings.SplitN(msg.Topic, "@", 3)
+	return parts[1], parts[2], EventBatch{
+		Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes: []uint64{uint64(msg.Payload[0])},
+				Tokens:      makeTokens(16),
+			},
+		},
+	}, nil
+}
+
+func (topicPodAdapter) ShardingKey(*RawMessage) string {
+	return ""
+}
+
+func TestProcessRawMessage_DropsTopicNamingAnotherPod(t *testing.T) {
+	for _, tc := range []struct {
+		name, topicPod, source, wantPod string
+	}{
+		{"same endpoint", "10.0.0.1:8000", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"data-parallel rank on its own port", "10.0.0.1:8000", "10.0.0.1:8003", "10.0.0.1:8003"},
+		{"host without port", "10.0.0.1", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"no pod", "", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"IPv6 rank on its own port", "fd00::1:8000", "fd00::1:8001", "fd00::1:8001"},
+		{"IPv6 host without port", "fd00::1", "fd00::1:8000", "fd00::1:8000"},
+		{"IPv6 host without port ending in groups", "fd00::1:2", "fd00::1:2:8000", "fd00::1:2:8000"},
+		{"bracketed IPv6", "[fd00::1]:8000", "fd00::1:8000", "fd00::1:8000"},
+		{"bracketed IPv6 without port", "[fd00::1]", "fd00::1:8000", "fd00::1:8000"},
+		{"IPv6 written another way", "fd00:0:0::1:8000", "fd00::1:8000", "fd00::1:8000"},
+		{"pod name", "vllm-0", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"pod name with port", "vllm-0:8000", "10.0.0.1:8000", "10.0.0.1:8000"},
+		{"dialed by name", "10.0.0.2:8000", "vllm-0.vllm:8000", "vllm-0.vllm:8000"},
+		{"bound socket", "10.0.0.2:8000", "", "10.0.0.2:8000"},
+		{"another pod", "10.0.0.2:8000", "10.0.0.1:8000", ""},
+		{"another pod without port", "10.0.0.2", "10.0.0.1:8000", ""},
+		{"another IPv6 pod", "fd00::2:8000", "fd00::1:8000", ""},
+		{"another IPv6 host without port", "fd00::2", "fd00::1:8000", ""},
+		{"another IPv6 host without port ending in groups", "fd00::2:3", "fd00::1:2:8000", ""},
+		{"bracketed IPv6 of another pod", "[fd00::2]:8000", "fd00::1:8000", ""},
+		{"bracketed IPv6 of another pod without port", "[fd00::2]", "fd00::1:8000", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, idx, tokenProcessor := newTestPool(t, 16)
+			pool.adapter = topicPodAdapter{}
+			const subscriber = "default/pod-a"
+			t.Cleanup(func() { metrics.CleanupSubscriber(subscriber) })
+			dropped := counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch")
+
+			pool.processRawMessage(ctx, &RawMessage{
+				Topic:          "kv@" + tc.topicPod + "@test-model",
+				Payload:        []byte{1},
+				SourceEndpoint: tc.source,
+				PodIdentifier:  subscriber,
+			})
+
+			keys, err := tokenProcessor.TokensToKVBlockKeys(
+				kvblock.EmptyBlockHash, makeTokens(16), "test-model", nil)
+			require.NoError(t, err)
+			result, err := idx.Lookup(ctx, keys, nil)
+			require.NoError(t, err)
+			if tc.wantPod == "" {
+				assert.Empty(t, result[keys[0]])
+				assert.Equal(t, dropped+1, counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch"))
+				return
+			}
+			require.Len(t, result[keys[0]], 1)
+			assert.Equal(t, tc.wantPod, result[keys[0]][0].PodIdentifier)
+			assert.Equal(t, dropped, counterVecValue(t, metrics.EventsDropped, subscriber, "topic_pod_mismatch"))
+		})
+	}
+
+	// Without a subscriber-bound PodIdentifier the drop is counted under
+	// "unknown", as a decode failure is.
+	t.Run("no pod identifier", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, _, _ := newTestPool(t, 16)
+		pool.adapter = topicPodAdapter{}
+		dropped := counterVecValue(t, metrics.EventsDropped, "unknown", "topic_pod_mismatch")
+
+		pool.processRawMessage(ctx, &RawMessage{
+			Topic:          "kv@10.0.0.2:8000@test-model",
+			Payload:        []byte{1},
+			SourceEndpoint: "10.0.0.1:8000",
+		})
+
+		assert.Equal(t, dropped+1, counterVecValue(t, metrics.EventsDropped, "unknown", "topic_pod_mismatch"))
+	})
 }
 
 // TestCanonicalWritePath_FallbackLegacy verifies that when BlockSize equals
@@ -1258,6 +1365,107 @@ func TestRealignExtraFeatures(t *testing.T) {
 		assert.Equal(t, []*kvblock.BlockExtraFeatures{feat, feat, nil}, result)
 	})
 
+	t.Run("one_to_many_split_uses_event_lengths", func(t *testing.T) {
+		// Engine BS 16, canonical BS 4: 3-tuples carry lengths so trailing text
+		// sub-blocks inside the same engine block stay untagged.
+		cases := []struct {
+			name         string
+			raw          [][]any
+			hashes       []string
+			placeholders []kvblock.PlaceholderRange
+		}{
+			{
+				name:         "image_followed_by_text_in_same_engine_block",
+				raw:          [][]any{{[]any{"img", int64(0), int64(4)}}, nil},
+				hashes:       []string{"img"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 0, Length: 4}},
+			},
+			{
+				name:         "continuing_image_followed_by_text",
+				raw:          [][]any{{[]any{"img", int64(12), int64(4)}}, {[]any{"img", int64(-1), int64(4)}}},
+				hashes:       []string{"img"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 12, Length: 8}},
+			},
+			{
+				name:         "text_gap_between_two_images_in_same_engine_block",
+				raw:          [][]any{{[]any{"a", int64(4), int64(4)}, []any{"b", int64(12), int64(4)}}, nil},
+				hashes:       []string{"a", "b"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 4, Length: 4}, {Offset: 12, Length: 4}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				engine, err := kvblock.ParseRawExtraKeys(tc.raw, "")
+				require.NoError(t, err)
+				want := kvblock.ComputeBlockExtraFeatures(
+					map[string][]string{"image": tc.hashes},
+					map[string][]kvblock.PlaceholderRange{"image": tc.placeholders},
+					4, 32,
+				)
+				assert.Equal(t, want, realignExtraFeatures(engine, 4, 32))
+			})
+		}
+	})
+
+	t.Run("many_to_one_merge_uses_lengths_across_child_boundary", func(t *testing.T) {
+		// Engine BS 4, canonical BS 16: child events starting at offset 0 set
+		// FirstContinuation=Continues (offset -1) without knowing the parent's
+		// tail. prev's offset and length distinguish a genuine continuation from
+		// a second copy of the same image separated by text or another image.
+		cases := []struct {
+			name         string
+			raw          [][]any
+			hashes       []string
+			placeholders []kvblock.PlaceholderRange
+		}{
+			{
+				name: "same_image_separated_by_text_not_deduplicated",
+				raw: [][]any{
+					{[]any{"img-a", int64(0), int64(2)}},
+					{[]any{"img-a", int64(-1), int64(2)}},
+					nil,
+					nil,
+				},
+				hashes:       []string{"img-a", "img-a"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 0, Length: 2}, {Offset: 4, Length: 2}},
+			},
+			{
+				name: "same_image_separated_by_other_image_not_deduplicated",
+				raw: [][]any{
+					{[]any{"img-a", int64(0), int64(2)}, []any{"img-b", int64(2), int64(2)}},
+					{[]any{"img-a", int64(-1), int64(2)}},
+					nil,
+					nil,
+				},
+				hashes:       []string{"img-a", "img-b", "img-a"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 0, Length: 2}, {Offset: 2, Length: 2}, {Offset: 4, Length: 2}},
+			},
+			{
+				name: "image_reaching_block_end_deduplicated",
+				raw: [][]any{
+					{[]any{"img-a", int64(2), int64(2)}},
+					{[]any{"img-a", int64(-1), int64(2)}},
+					nil,
+					nil,
+				},
+				hashes:       []string{"img-a"},
+				placeholders: []kvblock.PlaceholderRange{{Offset: 2, Length: 4}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				engine, err := kvblock.ParseRawExtraKeys(tc.raw, "")
+				require.NoError(t, err)
+				want := kvblock.ComputeBlockExtraFeatures(
+					map[string][]string{"image": tc.hashes},
+					map[string][]kvblock.PlaceholderRange{"image": tc.placeholders},
+					16, 16,
+				)
+				assert.Equal(t, want, realignExtraFeatures(engine, 16, 16))
+			})
+		}
+	})
+
 	t.Run("zero canonical blocks (engine BS < canonical BS)", func(t *testing.T) {
 		// 1 engine block → 0 canonical blocks: tokens < canonical block size.
 		// realignExtraFeatures returns an empty slice instead of panicking.
@@ -1269,31 +1477,223 @@ func TestRealignExtraFeatures(t *testing.T) {
 	})
 }
 
+// sglangRawExtraKeys builds per-page [label, offset, length] extra keys as the SGLang adapter emits them.
+func sglangRawExtraKeys(items []kvblock.PlaceholderRange, labels []string, pageSize, numTokens int) [][]any {
+	raw := make([][]any, numTokens/pageSize)
+	for p := range raw {
+		pageStart := p * pageSize
+		for i, item := range items {
+			start := max(item.Offset, pageStart)
+			end := min(item.Offset+item.Length, pageStart+pageSize)
+			if start >= end {
+				continue
+			}
+			offset := start - pageStart
+			if item.Offset < pageStart {
+				offset = -1
+			}
+			raw[p] = append(raw[p], []any{labels[i], offset, end - start})
+		}
+	}
+	return raw
+}
+
+// blockLabels lists each block's MM hashes, nil for a block without any.
+func blockLabels(features []*kvblock.BlockExtraFeatures, numBlocks int) [][]string {
+	out := make([][]string, numBlocks)
+	for i, f := range features {
+		if f == nil {
+			continue
+		}
+		for _, h := range f.MMHashes {
+			out[i] = append(out[i], h.Hash)
+		}
+	}
+	return out
+}
+
+func TestRealignBySpanMatchesRequestSide(t *testing.T) {
+	const canonicalBlockSize = 16
+	rng := rand.New(rand.NewPCG(4342, 5093))
+	pageSizes := []int{3, 5, 6, 7, 12, 20, 24, 40}
+	for n := range 5000 {
+		pageSize := pageSizes[rng.IntN(len(pageSizes))]
+		numTokens := pageSize * (1 + rng.IntN(4+(canonicalBlockSize*4)/pageSize))
+		var items []kvblock.PlaceholderRange
+		var labels []string
+		for pos := rng.IntN(20); pos < numTokens && len(items) < 3; pos += 1 + rng.IntN(20) {
+			length := min(1+rng.IntN(30), numTokens-pos)
+			items = append(items, kvblock.PlaceholderRange{Offset: pos, Length: length})
+			labels = append(labels, fmt.Sprintf("img-%d", rng.IntN(2)))
+			pos += length
+		}
+		engine, err := kvblock.ParseRawExtraKeys(sglangRawExtraKeys(items, labels, pageSize, numTokens), "")
+		require.NoError(t, err)
+		numBlocks := numTokens / canonicalBlockSize
+		want := kvblock.ComputeBlockExtraFeatures(map[string][]string{"image": labels},
+			map[string][]kvblock.PlaceholderRange{"image": items}, canonicalBlockSize, numTokens)
+		got := realignExtraFeatures(engine, canonicalBlockSize, numTokens)
+		require.Equal(t, blockLabels(want, numBlocks), blockLabels(got, numBlocks),
+			"case %d: page %d, %d tokens, items %v %v", n, pageSize, numTokens, items, labels)
+	}
+}
+
+func TestRealignBySpanFallsBackWithoutLengths(t *testing.T) {
+	// vLLM events carry no item length, so a misaligned page keeps the per-engine-block placement.
+	engine, err := kvblock.ParseRawExtraKeys([][]any{nil, nil, nil, nil, nil, {[]any{"img", int64(2)}}, nil}, "")
+	require.NoError(t, err)
+	got := realignExtraFeatures(engine, 16, 21)
+	assert.Equal(t, [][]string{{"img"}}, blockLabels(got, 1))
+}
+
+func TestRealignBySpanCacheSalt(t *testing.T) {
+	// The salt stays on canonical block 0 while the item lands only on the blocks it overlaps.
+	raw := [][]any{{"salt"}, nil, nil, nil, {[]any{"img", 2, 3}}, nil, nil, nil}
+	engine, err := kvblock.ParseRawExtraKeys(raw, "")
+	require.NoError(t, err)
+	got := realignExtraFeatures(engine, 16, 24)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0])
+	assert.Equal(t, "salt", got[0].CacheSalt)
+	assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, got[0].MMHashes)
+}
+
 func TestDropOffsetsUnlessDense(t *testing.T) {
+	tupleShapes := []struct {
+		name        string
+		raw         [][]any
+		wantLengths []int
+	}{
+		{name: "vllm_two_tuple", raw: [][]any{{[]any{"img", int64(4)}}, nil}},
+		{name: "sglang_three_tuple", raw: [][]any{{[]any{"img", int64(4), int64(3)}}, nil}, wantLengths: []int{3}},
+	}
 	cases := []struct {
 		name      string
 		blockSize int
 		numTokens int
 		keep      bool
 	}{
-		{"one entry per page", 8, 16, true},
-		{"null page skipped", 8, 24, false},
-		{"undeclared block size", 0, 16, false},
+		{"one_entry_per_page", 8, 16, true},
+		{"null_page_skipped", 8, 24, false},
+		{"undeclared_block_size", 0, 16, false},
 	}
+	for _, shape := range tupleShapes {
+		for _, tc := range cases {
+			t.Run(shape.name+"_"+tc.name, func(t *testing.T) {
+				features, err := kvblock.ParseRawExtraKeys(shape.raw, "")
+				require.NoError(t, err)
+				ev := &BlockStoredEvent{BlockSize: tc.blockSize, Tokens: makeTokens(tc.numTokens)}
+				dropOffsetsUnlessDense(ev, features)
+				if tc.keep {
+					assert.Equal(t, []int{4}, features[0].MMOffsets)
+					assert.Equal(t, shape.wantLengths, features[0].MMLengths)
+				} else {
+					assert.Nil(t, features[0].MMOffsets)
+					assert.Nil(t, features[0].MMLengths)
+				}
+				assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, features[0].MMHashes)
+			})
+		}
+	}
+}
+
+func TestPool_LearnsMaskMMTokensFormat(t *testing.T) {
+	t.Parallel()
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	pool, _, _ := newTestPool(t, 16)
+
+	lookahead := uint32(99)
+	cases := []struct {
+		name   string
+		podID  string
+		event  *BlockStoredEvent
+		expect kvblock.CacheFormat
+	}{
+		{
+			name:  "plain_masked_store",
+			podID: "pod-sglang-plain",
+			event: &BlockStoredEvent{
+				BlockHashes:  []uint64{101},
+				Tokens:       makeTokens(16),
+				BlockSize:    16,
+				MaskMMTokens: true,
+			},
+			expect: kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true},
+		},
+		{
+			name:  "anchored_sub_canonical_masked_store",
+			podID: "pod-sglang-anchored",
+			event: &BlockStoredEvent{
+				BlockHashes:  []uint64{201, 202, 203, 204},
+				Tokens:       makeTokens(16),
+				BlockSize:    4,
+				MaskMMTokens: true,
+			},
+			expect: kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true},
+		},
+		{
+			name:  "bigram_masked_store",
+			podID: "pod-sglang-bigram",
+			event: &BlockStoredEvent{
+				BlockHashes:    []uint64{301},
+				Tokens:         makeTokens(4),
+				LookaheadToken: &lookahead,
+				BlockSize:      4,
+				MaskMMTokens:   true,
+			},
+			expect: kvblock.CacheFormat{Bigram: true, BlockSize: 4, MaskMMTokens: true},
+		},
+		{
+			name:  "unmasked_store",
+			podID: "pod-vllm",
+			event: &BlockStoredEvent{
+				BlockHashes: []uint64{401},
+				Tokens:      makeTokens(16),
+				BlockSize:   16,
+			},
+			expect: kvblock.CacheFormat{BlockSize: 16},
+		},
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			features, err := kvblock.ParseRawExtraKeys([][]any{{[]any{"img", int64(4)}}, nil}, "")
-			require.NoError(t, err)
-			ev := &BlockStoredEvent{BlockSize: tc.blockSize, Tokens: makeTokens(tc.numTokens)}
-			dropOffsetsUnlessDense(ev, features)
-			if tc.keep {
-				assert.Equal(t, []int{4}, features[0].MMOffsets)
-			} else {
-				assert.Nil(t, features[0].MMOffsets)
-			}
-			assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, features[0].MMHashes)
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{tc.event}}, tc.podID, "test-model")
+			format, ok := pool.CacheFormats().Get(tc.podID)
+			require.True(t, ok)
+			assert.Equal(t, tc.expect, format)
 		})
 	}
+
+	t.Run("sub_canonical_non_gpu_tier_mapped_store", func(t *testing.T) {
+		// Seed the engine-to-request key mapping from another pod's GPU store,
+		// then deliver an unanchored CPU_PINNED store with ExtraKeys == nil on
+		// a new pod so anchoredStore enters addToMappedRequestKeys.
+		tokens := makeTokens(16)
+		hashes := []uint64{501, 502, 503, 504}
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes:  hashes,
+				Tokens:       tokens,
+				BlockSize:    4,
+				DeviceTier:   "GPU",
+				MaskMMTokens: true,
+			},
+		}}, "pod-sglang-gpu-seed", "test-model")
+
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+			&BlockStoredEvent{
+				BlockHashes:  hashes,
+				Tokens:       tokens,
+				BlockSize:    4,
+				DeviceTier:   "CPU_PINNED",
+				MaskMMTokens: true,
+			},
+		}}, "pod-sglang-cpu-mapped", "test-model")
+
+		format, ok := pool.CacheFormats().Get("pod-sglang-cpu-mapped")
+		require.True(t, ok)
+		assert.Equal(t, kvblock.CacheFormat{BlockSize: 16, MaskMMTokens: true}, format)
+	})
 }
 
 // TestCanonicalWritePath_ExtraKeysOneToMany verifies that events with ExtraKeys
@@ -1640,6 +2040,24 @@ func TestUnsupportedCacheKindNotValidUTF8(t *testing.T) {
 	}}}, "pod-bad-kind", "test-model")
 
 	assert.Equal(t, 1.0, counterValue(t, skipped)-before)
+}
+
+// Bogus kinds can fill the cache_kind cap; known kinds, including unknown,
+// keep their own label.
+func TestCacheKindLimiterPinsKnownKinds(t *testing.T) {
+	limiter := newCacheKindLimiter()
+	for i := 0; i < maxCacheKindLabelValues; i++ {
+		limiter.Bound(fmt.Sprintf("bogus-kind-%d", i))
+	}
+	assert.Equal(t, metricsutil.OverflowValue, limiter.Bound("one-more-bogus-kind"))
+
+	for _, kind := range []KVCacheSpecKind{
+		KVCacheSpecKindFullAttention,
+		KVCacheSpecKindSlidingWindow,
+		KVCacheSpecKindUnknown,
+	} {
+		assert.Equal(t, string(kind), limiter.Bound(string(kind)))
+	}
 }
 
 func TestHMAGroupBackfilledKindPreservesSlidingWindowMetadata(t *testing.T) {
@@ -2149,9 +2567,52 @@ func TestAllBlocksCleared_Dispatch(t *testing.T) {
 	}
 }
 
+// TestAllBlocksCleared_NamedTier verifies AllBlocksCleared with a device tier
+// drops the pod's entries and reference counts on that tier and keeps both on
+// its other tiers.
+func TestAllBlocksCleared_NamedTier(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 16)
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 700)
+	canonicalKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+
+	store := func(tier string) GenericEvent {
+		return &BlockStoredEvent{BlockHashes: engineKeys, Tokens: tokens, DeviceTier: tier}
+	}
+	remove := func(tier string) GenericEvent {
+		return &BlockRemovedEvent{BlockHashes: engineKeys, DeviceTier: tier}
+	}
+	steps := []struct {
+		name   string
+		events []GenericEvent
+		want   []string // tiers holding every block
+	}{
+		{"duplicate stores on two tiers", []GenericEvent{store("GPU"), store("GPU"), store("CPU"), store("CPU")}, []string{"gpu", "cpu"}},
+		{"clear of one tier", []GenericEvent{&AllBlocksClearedEvent{DeviceTier: "GPU"}}, []string{"cpu"}},
+		{"store on the cleared tier", []GenericEvent{store("GPU")}, []string{"gpu", "cpu"}},
+		{"one remove on the cleared tier", []GenericEvent{remove("GPU")}, []string{"cpu"}},
+		{"first of two removes on the kept tier", []GenericEvent{remove("CPU")}, []string{"cpu"}},
+		{"second remove on the kept tier", []GenericEvent{remove("CPU")}, nil},
+	}
+	for _, step := range steps {
+		pool.processEventBatch(ctx, &EventBatch{Events: step.events}, "pod-a", "test-model")
+		for _, ck := range canonicalKeys {
+			result, err := idx.Lookup(ctx, []kvblock.BlockHash{ck}, nil)
+			require.NoError(t, err)
+			var tiers []string
+			for _, entry := range result[ck] {
+				tiers = append(tiers, entry.DeviceTier)
+			}
+			require.ElementsMatch(t, step.want, tiers, "%s: key %s", step.name, ck)
+		}
+	}
+}
+
 // TestPool_RetireResetDropsGroupCatalog verifies the two reset flavors differ
 // in what per-pod state they keep:
-//   - an in-stream reset (engine cache rebuild or replay invalidation) keeps
+//   - an in-stream reset (engine cache rebuild or snapshot reload) keeps
 //     the learned group metadata
 //   - a retire reset (the source's last subscriber is gone) drops it
 func TestPool_RetireResetDropsGroupCatalog(t *testing.T) {
@@ -2369,6 +2830,387 @@ func TestPool_DuplicateCPUOffloadRemovalSurvivesFirstRemove(t *testing.T) {
 	}
 }
 
+// TestPool_OffloadedBlockIsRemovedByItsEngineKey offloads a block after its engine and another one have removed
+// it from their GPUs. Every engine hashes the block differently, and the index keeps few unused engine keys.
+func TestPool_OffloadedBlockIsRemovedByItsEngineKey(t *testing.T) {
+	const canonicalBlockSize = 64
+	for _, tc := range []struct {
+		name                       string
+		engineBlockSize, indexSize int
+	}{
+		{name: "equal_blocks", engineBlockSize: 64, indexSize: 3},
+		{name: "smaller_engine_blocks", engineBlockSize: 16, indexSize: 12},
+		{name: "larger_engine_blocks", engineBlockSize: 128, indexSize: 4},
+	} {
+		for _, withTokens := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_with_tokens_%t", tc.name, withTokens), func(t *testing.T) {
+				idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: tc.indexSize, PodCacheSize: 5})
+				require.NoError(t, err)
+				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: canonicalBlockSize, HashSeed: "test"})
+				require.NoError(t, err)
+				pool, err := NewPool(DefaultConfig(), idx, tp, nil)
+				require.NoError(t, err)
+				send := func(pod string, event GenericEvent) {
+					pool.processEventBatch(t.Context(), &EventBatch{Events: []GenericEvent{event}}, pod, "test-model")
+				}
+				tokens := makeTokens(max(canonicalBlockSize, tc.engineBlockSize))
+				hashes := func(seed uint64) []uint64 { return makeEngineKeys(len(tokens)/tc.engineBlockSize, 100*seed) }
+				store := func(pod, tier string, seed uint64, tokens []uint32) {
+					send(pod, &BlockStoredEvent{BlockHashes: hashes(seed), Tokens: tokens, BlockSize: tc.engineBlockSize, DeviceTier: tier})
+				}
+
+				store("pod-a", "GPU", 1, tokens)
+				store("pod-b", "GPU", 2, tokens)
+				store("pod-c", "GPU", 3, tokens)
+				send("pod-a", &BlockRemovedEvent{BlockHashes: hashes(1), DeviceTier: "GPU"})
+				send("pod-b", &BlockRemovedEvent{BlockHashes: hashes(2), DeviceTier: "GPU"})
+				if withTokens {
+					store("pod-a", "CPU", 1, tokens)
+				} else {
+					store("pod-a", "CPU", 1, nil)
+				}
+				other := make([]uint32, len(tokens))
+				store("pod-d", "GPU", 4, other)
+				store("pod-e", "GPU", 5, other)
+
+				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+				require.NoError(t, err)
+				for _, key := range keys {
+					require.Equal(t, map[string]bool{"cpu": true, "gpu": true}, entryTiers(t, idx, key))
+				}
+				send("pod-a", &BlockRemovedEvent{BlockHashes: hashes(1), DeviceTier: "CPU"})
+				for _, key := range keys {
+					require.Equal(t, map[string]bool{"gpu": true}, entryTiers(t, idx, key))
+				}
+			})
+		}
+	}
+}
+
+// TestBlockStoredEvent_TierStoreKeepsMappedRequestKeys stores an image block on
+// the GPU tier, then the CPU tier stores the same blocks with tokens but without
+// extra keys, as vLLM's offloading connector publishes them. The CPU store must
+// add residency to the image-aware request keys, and a later GPU child of those
+// blocks must chain from them.
+func TestBlockStoredEvent_TierStoreKeepsMappedRequestKeys(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(192)
+	engineKeys := makeEngineKeys(3, 700)
+	extras := []*kvblock.BlockExtraFeatures{{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}, nil, nil}
+
+	store := func(hashes []uint64, toks []uint32, parent uint64, extraKeys [][]any, tier string) {
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: hashes,
+			Tokens:      toks,
+			ParentHash:  parent,
+			ExtraKeys:   extraKeys,
+			DeviceTier:  tier,
+		}}}, "pod-a", "test-model")
+	}
+	store(engineKeys[:2], tokens[:128], 0, [][]any{{"img-1"}, nil}, "GPU")
+	store(engineKeys[:2], tokens[:128], 0, nil, "CPU")
+	store(engineKeys[2:], tokens[128:], engineKeys[1], nil, "GPU")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", extras)
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 3)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		tiers := map[string]bool{}
+		for _, e := range result[key] {
+			tiers[e.DeviceTier] = true
+		}
+		assert.True(t, tiers["gpu"], "block %d: image-aware key has no gpu entry", i)
+		if i < 2 {
+			assert.True(t, tiers["cpu"], "block %d: image-aware key has no cpu entry", i)
+		}
+	}
+
+	imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens[:128], "test-model", nil)
+	require.NoError(t, err)
+	result, err = idx.Lookup(ctx, imageless[:1], nil)
+	require.NoError(t, err)
+	assert.Empty(t, result[imageless[0]], "the CPU store indexed an image-less key for an image block")
+}
+
+// TestBlockStoredEvent_TierStoreForUnmappedKeysIndexesTokens checks that a CPU
+// store with tokens for blocks the index has never mapped is indexed from its
+// tokens.
+func TestBlockStoredEvent_TierStoreForUnmappedKeysIndexesTokens(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(128)
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(2, 800),
+		Tokens:      tokens,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		require.Len(t, result[key], 1, "block %d not indexed", i)
+		assert.Equal(t, "cpu", result[key][0].DeviceTier)
+	}
+}
+
+// TestBlockStoredEvent_TierStoreForPartlyMappedKeysIndexesTokens checks that a
+// CPU store reaching past the blocks the index maps is indexed from its tokens,
+// so the blocks the index has not seen gain an entry.
+func TestBlockStoredEvent_TierStoreForPartlyMappedKeysIndexesTokens(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	tokens := makeTokens(128)
+	engineKeys := makeEngineKeys(2, 820)
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys[:1], Tokens: tokens[:64], DeviceTier: "GPU"},
+		&BlockStoredEvent{BlockHashes: engineKeys, Tokens: tokens, DeviceTier: "CPU"},
+	}}, "pod-a", "test-model")
+
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	assert.Len(t, result[requestKeys[0]], 2, "mapped block: want a gpu and a cpu entry")
+	require.Len(t, result[requestKeys[1]], 1, "unmapped block not indexed")
+	assert.Equal(t, "cpu", result[requestKeys[1]][0].DeviceTier)
+}
+
+// TestBlockStoredEvent_TierStoreResolvesEngineKeysInOneLookup checks that a CPU
+// store of mapped blocks resolves all of its engine keys in one index call.
+func TestBlockStoredEvent_TierStoreResolvesEngineKeysInOneLookup(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newTestPool(t, 64)
+	recording := &recordingIndex{Index: idx}
+	pool.index = recording
+	tokens := makeTokens(256)
+	engineKeys := makeEngineKeys(4, 850)
+
+	for _, tier := range []string{"GPU", "CPU"} {
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes: engineKeys,
+			Tokens:      tokens,
+			BlockSize:   64,
+			DeviceTier:  tier,
+		}}}, "pod-a", "test-model")
+	}
+
+	assert.Equal(t, 1, recording.getRequestKeysCalls)
+	assert.Zero(t, recording.getRequestKeyCalls)
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	result, err := idx.Lookup(ctx, requestKeys, nil)
+	require.NoError(t, err)
+	for i, key := range requestKeys {
+		assert.Len(t, result[key], 2, "block %d: want a gpu and a cpu entry", i)
+	}
+}
+
+// entryTiers returns the device tiers of the entries the index holds for key.
+// Lookup stops at the first key without entries, so each key is looked up alone.
+func entryTiers(t *testing.T, idx kvblock.Index, key kvblock.BlockHash) map[string]bool {
+	t.Helper()
+	result, err := idx.Lookup(context.Background(), []kvblock.BlockHash{key}, nil)
+	require.NoError(t, err)
+	tiers := map[string]bool{}
+	for _, e := range result[key] {
+		tiers[e.DeviceTier] = true
+	}
+	return tiers
+}
+
+// TestBlockStoredEvent_TierStoreKeepsImageKeys stores image blocks on the GPU
+// tier, replays CPU stores of some of their engine blocks without extra keys,
+// then evicts the GPU blocks. The CPU stores add their entry to the image's
+// request keys, none of them indexes an image-less key, and the eviction
+// leaves the CPU entries.
+func TestBlockStoredEvent_TierStoreKeepsImageKeys(t *testing.T) {
+	const canonicalBlockSize = 64
+	tests := []struct {
+		name            string
+		engineBlockSize int
+		// gpuBlocks is the number of engine blocks the GPU store holds.
+		gpuBlocks int
+		// imageBlocks lists the engine blocks whose extra keys hold the image.
+		// Every block holds it when empty.
+		imageBlocks []int
+		// cpuStores holds one [first, end) engine block range per CPU event. A
+		// store that starts inside a canonical block follows the stores of that
+		// block's earlier engine blocks, so the CPU tier holds every engine
+		// block of a canonical block it completes.
+		cpuStores [][2]int
+		// wantCPU lists the canonical blocks that end with a CPU entry.
+		wantCPU []int
+	}{
+		{name: "first_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0}},
+		{name: "second_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{1, 2}}, wantCPU: []int{1}},
+		{name: "one_event_per_canonical_block", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 1}, {1, 2}}, wantCPU: []int{0, 1}},
+		{name: "two_canonical_blocks", engineBlockSize: 64, gpuBlocks: 2, cpuStores: [][2]int{{0, 2}}, wantCPU: []int{0, 1}},
+		{name: "engine_block_of_two_canonical_blocks", engineBlockSize: 128, gpuBlocks: 1, cpuStores: [][2]int{{0, 1}}, wantCPU: []int{0, 1}},
+		{name: "sub_blocks_short_of_a_boundary", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 3}}},
+		{name: "sub_block_ending_a_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 3}, {3, 4}}, wantCPU: []int{0}},
+		{name: "one_event_per_sub_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}}, wantCPU: []int{0}},
+		{name: "sub_blocks_across_a_boundary", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 2}, {2, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_of_a_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 4}}, wantCPU: []int{0}},
+		{name: "sub_blocks_with_a_trailing_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_past_the_last_mapped_block", engineBlockSize: 16, gpuBlocks: 6, cpuStores: [][2]int{{0, 6}}, wantCPU: []int{0}},
+		{name: "sub_blocks_with_a_leading_partial_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 2}, {2, 8}}, wantCPU: []int{0, 1}},
+		{name: "sub_blocks_of_the_second_canonical_block", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{4, 8}}, wantCPU: []int{1}},
+		{name: "sub_blocks_of_two_canonical_blocks", engineBlockSize: 16, gpuBlocks: 8, cpuStores: [][2]int{{0, 8}}, wantCPU: []int{0, 1}},
+		{
+			name: "image_in_the_last_sub_block_only", engineBlockSize: 16, gpuBlocks: 8, imageBlocks: []int{3},
+			cpuStores: [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}}, wantCPU: []int{0},
+		},
+		{
+			name: "image_in_the_last_sub_block_of_one_event", engineBlockSize: 16, gpuBlocks: 8, imageBlocks: []int{3},
+			cpuStores: [][2]int{{0, 8}}, wantCPU: []int{0, 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, idx, tp := newTestPool(t, canonicalBlockSize)
+			tokens := makeTokens(2 * canonicalBlockSize)
+			hashes := makeEngineKeys(len(tokens)/tt.engineBlockSize, 900)
+			image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+			extraKeys := make([][]any, len(hashes))
+			// features holds the extra features of each canonical block.
+			features := make([]*kvblock.BlockExtraFeatures, len(tokens)/canonicalBlockSize)
+			for i := range extraKeys {
+				if len(tt.imageBlocks) > 0 && !slices.Contains(tt.imageBlocks, i) {
+					continue
+				}
+				extraKeys[i] = []any{"img-1"}
+				first := i * tt.engineBlockSize / canonicalBlockSize
+				last := ((i+1)*tt.engineBlockSize - 1) / canonicalBlockSize
+				for c := first; c <= last; c++ {
+					features[c] = image
+				}
+			}
+
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes: hashes[:tt.gpuBlocks],
+				Tokens:      tokens[:tt.gpuBlocks*tt.engineBlockSize],
+				BlockSize:   tt.engineBlockSize,
+				ExtraKeys:   extraKeys[:tt.gpuBlocks],
+				DeviceTier:  "GPU",
+			}}}, "pod-a", "test-model")
+			for _, blocks := range tt.cpuStores {
+				var parent uint64
+				if blocks[0] > 0 {
+					parent = hashes[blocks[0]-1]
+				}
+				pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+					BlockHashes: hashes[blocks[0]:blocks[1]],
+					Tokens:      tokens[blocks[0]*tt.engineBlockSize : blocks[1]*tt.engineBlockSize],
+					ParentHash:  parent,
+					BlockSize:   tt.engineBlockSize,
+					DeviceTier:  "CPU",
+				}}}, "pod-a", "test-model")
+			}
+
+			requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", features)
+			require.NoError(t, err)
+			require.Len(t, requestKeys, 2)
+			imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+			require.NoError(t, err)
+
+			for i, key := range requestKeys {
+				tiers := entryTiers(t, idx, key)
+				gpuHolds := (i+1)*canonicalBlockSize <= tt.gpuBlocks*tt.engineBlockSize
+				assert.Equal(t, gpuHolds, tiers["gpu"], "canonical block %d gpu entry", i)
+				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"], "canonical block %d cpu entry", i)
+			}
+			for i, key := range imageless {
+				assert.Empty(t, entryTiers(t, idx, key), "a CPU store indexed the image-less key of canonical block %d", i)
+			}
+
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockRemovedEvent{
+				BlockHashes: hashes[:tt.gpuBlocks],
+				DeviceTier:  "GPU",
+			}}}, "pod-a", "test-model")
+
+			for i, key := range requestKeys {
+				tiers := entryTiers(t, idx, key)
+				assert.False(t, tiers["gpu"], "canonical block %d gpu entry after the GPU eviction", i)
+				assert.Equal(t, slices.Contains(tt.wantCPU, i), tiers["cpu"],
+					"canonical block %d cpu entry after the GPU eviction", i)
+			}
+		})
+	}
+}
+
+// TestBlockStoredEvent_SubCanonicalTierStoreWithoutAnchorsKeepsMappedKeys
+// stores image blocks smaller than the canonical block on the GPU tier, then
+// replays a CPU store of them without extra keys on a pool that shares the
+// index and holds no anchors, as after a restart. The CPU store adds its entry
+// to the image's request key and indexes no image-less key.
+func TestBlockStoredEvent_SubCanonicalTierStoreWithoutAnchorsKeepsMappedKeys(t *testing.T) {
+	const (
+		canonicalBlockSize = 64
+		engineBlockSize    = 16
+	)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	first, idx, tp := newTestPool(t, canonicalBlockSize)
+	tokens := makeTokens(canonicalBlockSize)
+	hashes := makeEngineKeys(len(tokens)/engineBlockSize, 900)
+	extraKeys := make([][]any, len(hashes))
+	extraKeys[len(hashes)-1] = []any{"img-1"}
+	first.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: hashes,
+		Tokens:      tokens,
+		BlockSize:   engineBlockSize,
+		ExtraKeys:   extraKeys,
+		DeviceTier:  "GPU",
+	}}}, "pod-a", "test-model")
+
+	restarted, err := NewPool(DefaultConfig(), idx, tp, nil)
+	require.NoError(t, err)
+	restarted.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: hashes,
+		Tokens:      tokens,
+		BlockSize:   engineBlockSize,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	image := &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "img-1"}}}
+	requestKeys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model",
+		[]*kvblock.BlockExtraFeatures{image})
+	require.NoError(t, err)
+	require.Len(t, requestKeys, 1)
+	assert.Equal(t, map[string]bool{"gpu": true, "cpu": true}, entryTiers(t, idx, requestKeys[0]))
+
+	imageless, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+	require.NoError(t, err)
+	require.Len(t, imageless, 1)
+	assert.Empty(t, entryTiers(t, idx, imageless[0]), "the CPU store indexed the image-less key")
+}
+
+// TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup checks that
+// a CPU store with fewer tokens than a canonical block, which can hold no whole
+// block, does not query the index for its engine keys.
+func TestBlockStoredEvent_TierStoreBelowACanonicalBlockSkipsTheLookup(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, _ := newTestPool(t, 64)
+	recording := &recordingIndex{Index: idx}
+	pool.index = recording
+
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+		BlockHashes: makeEngineKeys(1, 870),
+		Tokens:      makeTokens(40),
+		BlockSize:   64,
+		DeviceTier:  "CPU",
+	}}}, "pod-a", "test-model")
+
+	assert.Zero(t, recording.getRequestKeysCalls)
+}
+
 // TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack pins the contract of
 // handleDeviceTierUpdate's bool return: a CPU offload for engine keys that were
 // never stored resolves nothing, so the store must NOT be reference-counted.
@@ -2378,6 +3220,8 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 	pool, _, _ := newTestPool(t, 16)
 
 	engineKeys := makeEngineKeys(4, 950) // never stored -> nothing resolves
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(""), "unresolved_blocks")
+	before := counterValue(t, skipped)
 
 	// CPU offload (empty tokens) for unknown engine keys: handleDeviceTierUpdate
 	// returns false, so trackStore must not be called.
@@ -2386,6 +3230,7 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 			&BlockStoredEvent{BlockHashes: engineKeys, Tokens: nil, ParentHash: 0, DeviceTier: "CPU"},
 		},
 	}, "pod-noresolve", "test-model")
+	assert.Equal(t, 1.0, counterValue(t, skipped)-before)
 
 	// The dedup filter must hold no references for these hashes, so a remove on
 	// the same scope passes through unchanged (nothing was tracked to suppress).
@@ -2398,6 +3243,47 @@ func TestPool_DeviceTierUpdateWithNoResolvedKeysDoesNotTrack(t *testing.T) {
 	kept, _ := pool.dedup.filterRemove(scope, engineKeys, false)
 	assert.Equal(t, engineKeys, kept,
 		"a device-tier update that resolved no keys must not be tracked; the remove passes through")
+}
+
+// failingAddIndex is an index whose writes fail once err is set.
+type failingAddIndex struct {
+	kvblock.Index
+	err error
+}
+
+func (i *failingAddIndex) Add(
+	ctx context.Context, engineKeys, requestKeys []kvblock.BlockHash, entries []kvblock.PodEntry,
+	geometry ...kvblock.EngineGeometry,
+) error {
+	if i.err != nil {
+		return i.err
+	}
+	return i.Index.Add(ctx, engineKeys, requestKeys, entries, geometry...)
+}
+
+// A CPU offload of mapped blocks whose index write fails is not an offload of
+// unknown blocks.
+func TestPool_DeviceTierUpdateWriteFailureIsNotUnresolved(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	failing := &failingAddIndex{Index: idx}
+	pool, err := NewPool(DefaultConfig(), failing, tp, nil)
+	require.NoError(t, err)
+
+	engineKeys := makeEngineKeys(4, 960)
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys, Tokens: makeTokens(64)},
+	}}, "pod-write-failure", "test-model")
+	_, err = idx.GetRequestKey(ctx, ModelEngineKey("test-model", engineKeys[0]))
+	require.NoError(t, err)
+
+	skipped := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(""), "unresolved_blocks")
+	before := counterValue(t, skipped)
+	failing.err = errors.New("write failed")
+	pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: engineKeys, DeviceTier: "CPU"},
+	}}, "pod-write-failure", "test-model")
+	assert.Zero(t, counterValue(t, skipped)-before)
 }
 
 // TestPool_DedupMetricsCountBlockHashes verifies the dedup counters record the
@@ -2521,6 +3407,14 @@ func TestNewPool_RejectsNonPositiveConcurrency(t *testing.T) {
 	}
 }
 
+func TestNewPool_RejectsNegativeGRPCBasePort(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PodDiscoveryConfig.GrpcBasePort = -1
+
+	_, err := NewPool(cfg, nil, nil, nil)
+	require.ErrorContains(t, err, "podDiscoveryConfig.grpcBasePort")
+}
+
 func TestNewPool_MaxConcurrentReplays(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PodDiscoveryConfig.MaxConcurrentReplays = -1
@@ -2581,7 +3475,7 @@ func TestFetchSnapshot_SlotWaitDoesNotCountAgainstTimeout(t *testing.T) {
 				}
 			}
 		}()
-		z := newZMQSubscriber(p, fmt.Sprintf("pod-%d", i), "", "", "", "tcp://"+rep.Addr().String(), "", true)
+		z := newZMQSubscriber(p, fmt.Sprintf("pod-%d", i), "", "", "tcp://"+rep.Addr().String(), "", true)
 		wg.Go(func() { _, _, _, errs[i] = z.fetchSnapshot(t.Context()) })
 	}
 	wg.Wait()
@@ -2647,28 +3541,6 @@ func counterValue(t *testing.T, c prometheus.Counter) float64 {
 	var m dto.Metric
 	require.NoError(t, c.Write(&m))
 	return m.GetCounter().GetValue()
-}
-
-func TestEffectiveReplayPort(t *testing.T) {
-	tests := []struct {
-		name       string
-		socketPort int
-		replayPort int
-		want       int
-	}{
-		{"disabled by default", 5556, 0, -1},
-		{"explicit value", 5556, 6000, 6000},
-		{"negative disabled", 5556, -1, -1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &PodDiscoveryConfig{
-				SocketPort:       tt.socketPort,
-				ReplaySocketPort: tt.replayPort,
-			}
-			assert.Equal(t, tt.want, cfg.EffectiveReplayPort())
-		})
-	}
 }
 
 func TestBlockStoredEvent_LoRAExtraKeysMatchRequestKeys(t *testing.T) {
@@ -2789,39 +3661,37 @@ func TestBlockStoredEvent_CacheSaltSeparatesEntries(t *testing.T) {
 	}
 }
 
-// A store whose engine blocks are smaller than the canonical block and whose
-// parent ended mid canonical block cannot be chained. It is counted as skipped
-// rather than logged as an error; a canonical-size store with an unknown parent
-// is not counted under that reason.
+// A parent ending inside a canonical block cannot supply a residual when
+// its engine page size does not divide the canonical block size.
 func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 	groupIdx := 5
 	tests := []struct {
-		name        string
-		events      []GenericEvent
-		childHash   uint64
-		wantSkipped float64
+		name       string
+		events     []GenericEvent
+		childHash  uint64
+		wantReason string
 	}{
 		{
-			name: "sub-canonical child of a mid-block parent",
+			name: "non_dividing_sub_canonical_child_of_mid_block_parent",
 			events: []GenericEvent{
 				&BlockStoredEvent{
 					BlockHashes:     []uint64{7001},
-					Tokens:          makeTokens(16),
+					Tokens:          makeTokens(24),
 					GroupIdx:        &groupIdx,
 					KVCacheSpecKind: KVCacheSpecKindFullAttention,
-					BlockSize:       16,
+					BlockSize:       24,
 				},
 				&BlockStoredEvent{
-					BlockHashes:     []uint64{7002, 7003, 7004, 7005},
-					Tokens:          makeTokens(80)[16:],
+					BlockHashes:     []uint64{7002, 7003, 7004},
+					Tokens:          makeTokens(96)[24:],
 					ParentHash:      7001,
 					GroupIdx:        &groupIdx,
 					KVCacheSpecKind: KVCacheSpecKindFullAttention,
-					BlockSize:       16,
+					BlockSize:       24,
 				},
 			},
-			childHash:   7002,
-			wantSkipped: 1,
+			childHash:  7002,
+			wantReason: "unresolved_sub_canonical_parent",
 		},
 		{
 			name: "sub_canonical_child_of_an_unknown_parent_with_kind_from_its_group",
@@ -2841,8 +3711,8 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 					BlockSize:   16,
 				},
 			},
-			childHash:   7109,
-			wantSkipped: 1,
+			childHash:  7109,
+			wantReason: "unresolved_sub_canonical_parent",
 		},
 		{
 			name: "canonical-size child of an unknown parent",
@@ -2856,8 +3726,8 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 					BlockSize:       64,
 				},
 			},
-			childHash:   8002,
-			wantSkipped: 0,
+			childHash:  8002,
+			wantReason: "unresolved_parent",
 		},
 	}
 
@@ -2866,12 +3736,12 @@ func TestProcessEventBatch_UnresolvedSubCanonicalParent(t *testing.T) {
 			ctx := logging.NewTestLoggerIntoContext(context.Background())
 			pool, idx, _ := newTestPool(t, 64)
 			skipped := metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(KVCacheSpecKindFullAttention), "unresolved_sub_canonical_parent")
+				cacheKindLabel(KVCacheSpecKindFullAttention), tt.wantReason)
 			before := counterValue(t, skipped)
 
 			pool.processEventBatch(ctx, &EventBatch{Events: tt.events}, "pod-a", "test-model")
 
-			assert.Equal(t, tt.wantSkipped, counterValue(t, skipped)-before)
+			assert.Equal(t, 1.0, counterValue(t, skipped)-before)
 			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", tt.childHash))
 			assert.Error(t, err, "a store with an unresolved parent is not indexed")
 		})
@@ -3214,38 +4084,108 @@ func TestProcessRawMessage_ProcessingLagMetric(t *testing.T) {
 	adapter := &timestampAdapter{}
 	pool.adapter = adapter
 
-	readLagCount := func() (uint64, float64) {
-		var m dto.Metric
-		require.NoError(t, metrics.EventsProcessingLag.Write(&m))
-		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+	// The subscriber key, the source endpoint and the adapter's pod are three
+	// different strings here, so the series can only be read under the one the
+	// label is meant to carry.
+	const subscriber = "ns/pod-a"
+	const endpoint = "192.0.2.1:8000"
+	live := func() *RawMessage {
+		return &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: subscriber, SourceEndpoint: endpoint}
 	}
 
-	countBefore, sumBefore := readLagCount()
-	// Timestamp == 0 does not observe processing lag.
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	countZero, _ := readLagCount()
+	readLag := func(engineType, podIdentifier string) (uint64, float64) {
+		t.Helper()
+		observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(engineType, podIdentifier)
+		require.NoError(t, err)
+		var m dto.Metric
+		require.NoError(t, observer.(prometheus.Metric).Write(&m))
+		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+	}
+	readDefault := func() (uint64, float64) { return readLag(EngineTypeVLLM, subscriber) }
+	t.Cleanup(func() { metrics.CleanupSubscriber(subscriber) })
+
+	countBefore, sumBefore := readDefault()
+
+	// A batch without a timestamp carries no lag to measure.
+	pool.processRawMessage(ctx, live())
+	countZero, _ := readDefault()
 	assert.Equal(t, countBefore, countZero)
 
-	// Replayed batches skip processing lag even with a historical timestamp.
+	// A replayed batch keeps the original engine timestamp, which would report
+	// the age of the snapshot rather than of live indexing.
 	adapter.timestamp = float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", replayed: true})
-	countReplay, sumReplay := readLagCount()
+	replay := live()
+	replay.replayed = true
+	pool.processRawMessage(ctx, replay)
+	countReplay, _ := readDefault()
 	assert.Equal(t, countBefore, countReplay)
-	assert.InDelta(t, sumBefore, sumReplay, 1e-9)
 
-	// Positive past timestamp on a live batch observes >= 0 lag.
+	// A live batch from the past observes its age under the engine and the
+	// subscriber the batch arrived on.
 	adapter.timestamp = float64(time.Now().Add(-200*time.Millisecond).UnixNano()) / 1e9
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	countAfter, sumAfter := readLagCount()
+	pool.processRawMessage(ctx, live())
+	countAfter, sumAfter := readDefault()
 	assert.Equal(t, countBefore+1, countAfter)
 	assert.GreaterOrEqual(t, sumAfter-sumBefore, 0.15)
 
-	// Future timestamp clamps observed lag at 0 rather than negative.
+	// Neither the source endpoint nor the adapter's pod labels the series:
+	// CleanupSubscriber deletes by the subscriber key and reaches neither.
+	endpointCount, _ := readLag(EngineTypeVLLM, endpoint)
+	assert.Zero(t, endpointCount, "the endpoint must not label the series")
+	adapterCount, _ := readLag(EngineTypeVLLM, "pod-a")
+	assert.Zero(t, adapterCount, "the adapter's pod must not label the series")
+
+	// A timestamp from a clock ahead of this host is dropped rather than
+	// recorded as zero: a zero claims a fresh index and would pull the
+	// quantiles down.
 	adapter.timestamp = float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9
-	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
-	countFuture, sumFuture := readLagCount()
-	assert.Equal(t, countAfter+1, countFuture)
-	assert.InDelta(t, sumAfter, sumFuture, 1e-9)
+	pool.processRawMessage(ctx, live())
+	countSkew, _ := readDefault()
+	assert.Equal(t, countAfter, countSkew, "clock skew must not observe")
+
+	// The series is per pod, so another subscriber's batch does not land here.
+	otherCount, _ := readLag(EngineTypeVLLM, "ns/pod-b")
+	assert.Zero(t, otherCount)
+
+	// A message with no subscriber key cannot be cleaned up under one, so it
+	// falls back to the same label the decode-error path uses.
+	adapter.timestamp = float64(time.Now().Add(-50*time.Millisecond).UnixNano()) / 1e9
+	unknownBefore, _ := readLag(EngineTypeVLLM, "unknown")
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", SourceEndpoint: endpoint})
+	unknownAfter, _ := readLag(EngineTypeVLLM, "unknown")
+	assert.Equal(t, unknownBefore+1, unknownAfter)
+	t.Cleanup(func() { metrics.CleanupSubscriber("unknown") })
+
+	// CleanupSubscriber drops the pod's series with its subscriber.
+	metrics.CleanupSubscriber(subscriber)
+	countCleaned, sumCleaned := readDefault()
+	assert.Zero(t, countCleaned)
+	assert.Zero(t, sumCleaned)
+}
+
+// TestProcessRawMessage_ProcessingLagEngineLabel verifies the label names the
+// configured engine rather than the default.
+func TestProcessRawMessage_ProcessingLagEngineLabel(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.engineType = EngineTypeSGLang
+	adapter := &timestampAdapter{timestamp: float64(time.Now().Add(-50*time.Millisecond).UnixNano()) / 1e9}
+	pool.adapter = adapter
+	t.Cleanup(func() { metrics.CleanupSubscriber("ns/pod-a") })
+
+	observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(EngineTypeSGLang, "ns/pod-a")
+	require.NoError(t, err)
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
+
+	var m dto.Metric
+	require.NoError(t, observer.(prometheus.Metric).Write(&m))
+	assert.Equal(t, uint64(1), m.GetHistogram().GetSampleCount())
+}
+
+// TestEngineTypeOrDefault covers the label resolution NewAdapter mirrors.
+func TestEngineTypeOrDefault(t *testing.T) {
+	assert.Equal(t, EngineTypeVLLM, engineTypeOrDefault(""))
+	assert.Equal(t, EngineTypeSGLang, engineTypeOrDefault(EngineTypeSGLang))
 }
 
 func counterVecValue(t *testing.T, vec *prometheus.CounterVec, labels ...string) float64 {
@@ -3305,4 +4245,273 @@ func TestCanonicalWritePath_StraddlingTailNamesTheCanonicalBlock(t *testing.T) {
 		require.NoError(t, err, "the child's fourth block ends at token 576")
 		assert.Equal(t, expected[8], rk)
 	})
+}
+
+// Scoring reports index freshness whether or not event tracing is on, so the
+// pool records the applied timestamp outside the tracing guard. Without
+// tracing there is no span to link to.
+func TestProcessRawMessage_RecordsFreshnessWithoutTracing(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-4*time.Second).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	obs := freshness.Observe(sets.New("pod-a"))
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 4.0, obs.MaxAge.Seconds(), 1.0)
+	assert.Empty(t, obs.Links, "no span to link to with event tracing off")
+}
+
+// An engine clock ahead of the router stamps a batch in the future. Recording
+// it would report the index as current and would outrank the batches behind it,
+// so the owned pool leaves the tracker alone and the next live batch sets the
+// age.
+func TestProcessRawMessage_FutureTimestampRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	adapter := &timestampAdapter{timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9}
+	pool.adapter = adapter
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
+	t.Cleanup(func() { metrics.CleanupSubscriber("ns/pod-a") })
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known, "a skewed batch reports no age")
+
+	adapter.timestamp = float64(time.Now().Add(-2*time.Second).UnixNano()) / 1e9
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a"})
+
+	obs := freshness.Observe(sets.New("pod-a"))
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 2.0, obs.MaxAge.Seconds(), 1.0, "the live batch behind the skewed one sets the age")
+}
+
+// A clock ahead of this host leaves every batch from that pod unobserved, so
+// an empty lag series and absent index freshness have a cause an operator can
+// find, reported once per pod rather than once per batch.
+// The subscribing pool carries the skew log in both wirings: with a consumer
+// it is the only place the condition is reported, since the consumer applies
+// the batch to its own index and records freshness there.
+func TestProcessRawMessage_LogsClockSkewOncePerPod(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		consumer bool
+	}{
+		{name: "owned_index"},
+		{name: "consumer", consumer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default funcr verbosity drops V(1) and above, so a captured line
+			// was logged at the level operators see without raising verbosity.
+			var skewLogs []string
+			logger := funcr.New(func(_, args string) {
+				if strings.Contains(args, "stamped ahead of this host's clock") {
+					skewLogs = append(skewLogs, args)
+				}
+			}, funcr.Options{})
+			ctx := log.IntoContext(context.Background(), logger)
+
+			adapter := &timestampAdapter{timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9}
+			// The index, the token processor and the tracker belong to the pool
+			// that applies the batch, which is the consumer where there is one.
+			// newTestPool supplies them here; its own pool serves the other mode.
+			pool, idx, tp := newTestPool(t, 16)
+			if tc.consumer {
+				consumer := NewIndexConsumer(idx, tp)
+				consumer.SetEventFreshness(kvcache.NewEventFreshness(0))
+				var err error
+				pool, err = NewConsumerPool(DefaultConfig(), adapter, consumer)
+				require.NoError(t, err)
+			} else {
+				pool.adapter = adapter
+				pool.SetEventFreshness(kvcache.NewEventFreshness(0))
+			}
+			t.Cleanup(func() {
+				metrics.CleanupSubscriber("ns/pod-a")
+				metrics.CleanupSubscriber("ns/pod-b")
+			})
+
+			// SourceEndpoint overrides the adapter's pod, and the effective pod is
+			// the identity the tracker is keyed by, so the line names that one.
+			first := &RawMessage{Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a", SourceEndpoint: "192.0.2.1:8000"}
+			pool.processRawMessage(ctx, first)
+			pool.processRawMessage(ctx, first)
+
+			require.Len(t, skewLogs, 1, "a pod's clock is reported once, not once per batch")
+			assert.Contains(t, skewLogs[0], `"podIdentifier"="192.0.2.1:8000"`)
+			assert.Contains(t, skewLogs[0], `"modelName"="test-model"`)
+			assert.Contains(t, skewLogs[0], `"skewSeconds"=`, "the line carries how far ahead the engine is")
+
+			second := &RawMessage{Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b", SourceEndpoint: "192.0.2.2:8000"}
+			pool.processRawMessage(ctx, second)
+			require.Len(t, skewLogs, 2, "each pod reports its own clock")
+
+			// A publisher restart leaves the same pod behind the same clock.
+			pool.processRawMessage(ctx, &RawMessage{
+				Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b",
+				SourceEndpoint: "192.0.2.2:8000", reset: true,
+			})
+			pool.processRawMessage(ctx, second)
+			require.Len(t, skewLogs, 2, "a reset that keeps the endpoint does not report the clock again")
+
+			pool.processRawMessage(ctx, &RawMessage{
+				Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a",
+				SourceEndpoint: "192.0.2.1:8000", reset: true, retire: true,
+			})
+			pool.processRawMessage(ctx, first)
+			assert.Len(t, skewLogs, 3, "an endpoint that comes back at a retired address reports its own clock")
+		})
+	}
+}
+
+// The consumer path reaches the same tracker, so a skewed batch is dropped
+// there on the same terms as on the owned pool.
+func TestIndexConsumer_FutureTimestampRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model"}
+	events := []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, EventBatch{
+		Timestamp: float64(time.Now().Add(10*time.Second).UnixNano()) / 1e9,
+		Events:    events,
+	}))
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known, "a skewed batch reports no age")
+
+	require.NoError(t, consumer.ProcessEvents(ctx, source, EventBatch{
+		Timestamp: float64(time.Now().Add(-2*time.Second).UnixNano()) / 1e9,
+		Events:    events,
+	}))
+
+	obs := freshness.Observe(sets.New("pod-a"))
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 2.0, obs.MaxAge.Seconds(), 1.0, "the live batch behind the skewed one sets the age")
+}
+
+// Each subscriber owns its own lag series, and removing one subscriber leaves
+// the other reporting. The endpoints differ from the subscriber keys so a
+// series labeled by the endpoint would survive the cleanup that should remove
+// it.
+//
+// These messages carry no metrics registration, so they cover the fallback
+// label. TestSubscriberMetricsLateProcessingLagIgnored covers the registered
+// path a receiver's messages take.
+func TestProcessRawMessage_ProcessingLagCleanupIsPerSubscriber(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-100*time.Millisecond).UnixNano()) / 1e9}
+
+	lagCount := func(subscriber string) uint64 {
+		t.Helper()
+		observer, err := metrics.EventsProcessingLag.GetMetricWithLabelValues(EngineTypeVLLM, subscriber)
+		require.NoError(t, err)
+		var m dto.Metric
+		require.NoError(t, observer.(prometheus.Metric).Write(&m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	t.Cleanup(func() {
+		metrics.CleanupSubscriber("ns/pod-a")
+		metrics.CleanupSubscriber("ns/pod-b")
+	})
+
+	beforeA, beforeB := lagCount("ns/pod-a"), lagCount("ns/pod-b")
+	pool.processRawMessage(ctx, &RawMessage{
+		Topic: "kv@pod-a@test-model", PodIdentifier: "ns/pod-a", SourceEndpoint: "192.0.2.1:8000",
+	})
+	pool.processRawMessage(ctx, &RawMessage{
+		Topic: "kv@pod-b@test-model", PodIdentifier: "ns/pod-b", SourceEndpoint: "192.0.2.2:8000",
+	})
+	require.Equal(t, beforeA+1, lagCount("ns/pod-a"))
+	require.Equal(t, beforeB+1, lagCount("ns/pod-b"))
+
+	metrics.CleanupSubscriber("ns/pod-a")
+	assert.Zero(t, lagCount("ns/pod-a"), "the removed subscriber's series is gone")
+	assert.Equal(t, beforeB+1, lagCount("ns/pod-b"), "the other subscriber still reports")
+
+	metrics.CleanupSubscriber("ns/pod-b")
+	assert.Zero(t, lagCount("ns/pod-b"))
+}
+
+// A replayed batch carries the original engine timestamp, so recording it
+// would describe the age of the snapshot rather than of the live index.
+func TestProcessRawMessage_ReplayedBatchRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model", replayed: true})
+
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
+}
+
+// A kv-events source subscribes with its own pool and hands each batch to the
+// consumers bound to it, so the consumer, not the subscribing pool, is what
+// holds the index these events land in and the freshness that describes it.
+func TestIndexConsumer_RecordsFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model"}
+	batch := EventBatch{
+		Timestamp: float64(time.Now().Add(-4*time.Second).UnixNano()) / 1e9,
+		Events:    []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}},
+	}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
+
+	obs := freshness.Observe(sets.New("pod-a"))
+	require.Equal(t, 1, obs.Known)
+	assert.InDelta(t, 4.0, obs.MaxAge.Seconds(), 1.0)
+}
+
+// A replayed batch carries the original engine timestamp, so recording it
+// would describe the age of the snapshot rather than of the live index.
+func TestIndexConsumer_ReplayedBatchRecordsNoFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model", Replayed: true}
+	batch := EventBatch{
+		Timestamp: float64(time.Now().Add(-time.Hour).UnixNano()) / 1e9,
+		Events:    []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}},
+	}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
+
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
+}
+
+// The pod's blocks leave the index when it is cleared, so an entry left
+// behind would report an age that only grows for blocks nothing can match.
+func TestClearPod_ForgetsFreshness(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, _, _ := newTestPool(t, 16)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-time.Second).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+	require.Equal(t, 1, freshness.Observe(sets.New("pod-a")).Known)
+
+	pool.clearPod(ctx, "pod-a", true)
+	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }

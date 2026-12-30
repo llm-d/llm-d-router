@@ -19,8 +19,10 @@ package server
 
 import (
 	"crypto/tls"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,124 @@ const (
 	testConfigFile = "fake-config.yaml"
 )
 
+func TestRequestBodyMemoryLimitOption(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    int64
+		wantErr bool
+	}{
+		{value: "128MiB", want: 128 << 20},
+		{value: "0", wantErr: true},
+		{value: "-1Mi", wantErr: true},
+		{value: "invalid", wantErr: true},
+		{value: "10Ei", wantErr: true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			opts := NewOptions()
+			flags := pflag.NewFlagSet("request-body-budget", pflag.ContinueOnError)
+			opts.AddFlags(flags)
+			require.NoError(t, flags.Parse([]string{"--request-body-memory-limit", tc.value}))
+			err := opts.Complete()
+			if err == nil {
+				err = opts.Validate()
+			}
+			if tc.wantErr {
+				require.ErrorContains(t, err, "request-body-memory-limit")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, opts.RequestBodyMemoryLimit)
+		})
+	}
+}
+
+func TestRequestBodyMemoryLimitDefaultFromGOMEMLIMIT(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	for _, tc := range []struct {
+		name        string
+		goMemLimit  int64
+		wantBudget  int64
+		wantMaxBody int
+	}{
+		{name: "unset falls back to 256MiB", goMemLimit: math.MaxInt64, wantBudget: 256 << 20, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "512MiB pod clamps default max body to half budget", goMemLimit: 512 << 20, wantBudget: 32 << 20, wantMaxBody: 16 << 20},
+		{name: "1GiB pod keeps 32MiB default max body", goMemLimit: 1 << 30, wantBudget: 64 << 20, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "16GiB pod", goMemLimit: 16 << 30, wantBudget: 1 << 30, wantMaxBody: DefaultMaxRequestBodySize},
+		{name: "128MiB pod clamps default max body", goMemLimit: 128 << 20, wantBudget: 8 << 20, wantMaxBody: 4 << 20},
+		{name: "tiny GOMEMLIMIT keeps minimum 1 byte cap", goMemLimit: 16, wantBudget: 1, wantMaxBody: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			debug.SetMemoryLimit(tc.goMemLimit)
+			opts := NewOptions()
+			require.Equal(t, tc.wantBudget, opts.RequestBodyMemoryLimit)
+			require.Equal(t, tc.wantMaxBody, opts.MaxRequestBodySize)
+		})
+	}
+
+	t.Run("explicit memory limit restores default max body after small GOMEMLIMIT", func(t *testing.T) {
+		debug.SetMemoryLimit(128 << 20)
+		opts := NewOptions()
+		flags := pflag.NewFlagSet("override", pflag.ContinueOnError)
+		opts.AddFlags(flags)
+		require.NoError(t, flags.Parse([]string{"--request-body-memory-limit", "128MiB"}))
+		require.NoError(t, opts.Complete())
+		require.NoError(t, opts.Validate())
+		require.EqualValues(t, 128<<20, opts.RequestBodyMemoryLimit)
+		require.Equal(t, DefaultMaxRequestBodySize, opts.MaxRequestBodySize)
+	})
+}
+
+func TestRequestBodyTimeoutOption(t *testing.T) {
+	opts := NewOptions()
+	require.Equal(t, DefaultRequestBodyTimeout, opts.RequestBodyTimeout)
+
+	for _, tc := range []struct {
+		value   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{value: "5s", want: 5 * time.Second},
+		{value: "0", want: 0},
+		{value: "-1s", wantErr: true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			opts := NewOptions()
+			flags := pflag.NewFlagSet("request-body-timeout", pflag.ContinueOnError)
+			opts.AddFlags(flags)
+			require.NoError(t, flags.Parse([]string{"--request-body-timeout", tc.value}))
+			require.NoError(t, opts.Complete())
+			err := opts.Validate()
+			if tc.wantErr {
+				require.ErrorContains(t, err, "request-body-timeout")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, opts.RequestBodyTimeout)
+		})
+	}
+}
+
+func TestGRPCReceiveWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		bodyLimit  int64
+		wantStream int32
+		wantConn   int32
+	}{
+		{name: "tiny budget clamps to floor", bodyLimit: 512 << 10, wantStream: 256 << 10, wantConn: 256 << 10},
+		{name: "512MiB pod (32MiB budget)", bodyLimit: 32 << 20, wantStream: 1 << 20, wantConn: 4 << 20},
+		{name: "16GiB pod (1GiB budget)", bodyLimit: 1 << 30, wantStream: 1 << 20, wantConn: 16 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotStream, gotConn := grpcReceiveWindows(tc.bodyLimit)
+			require.Equal(t, tc.wantStream, gotStream)
+			require.Equal(t, tc.wantConn, gotConn)
+		})
+	}
+}
+
 func TestToolCallingTelemetryOption(t *testing.T) {
 	opts := NewOptions()
 	require.False(t, opts.EnableToolCallingTelemetry)
@@ -45,6 +165,22 @@ func TestToolCallingTelemetryOption(t *testing.T) {
 	opts.AddFlags(fs)
 	require.NoError(t, fs.Parse([]string{"--enable-tool-calling-telemetry"}))
 	require.True(t, opts.EnableToolCallingTelemetry)
+}
+
+// The request ID returns to the client unless an operator turns it off, and the
+// trace context only when one turns it on.
+func TestCorrelationResponseHeaderOptions(t *testing.T) {
+	opts := NewOptions()
+	require.True(t, opts.EnableRequestIDResponseHeader)
+	require.False(t, opts.EnableTraceparentResponseHeader)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	require.NoError(t, fs.Parse([]string{
+		"--enable-request-id-response-header=false",
+		"--enable-traceparent-response-header",
+	}))
+	require.False(t, opts.EnableRequestIDResponseHeader)
+	require.True(t, opts.EnableTraceparentResponseHeader)
 }
 
 func TestTraceBaggageKeysOption(t *testing.T) {
@@ -102,6 +238,14 @@ func TestEndpointTargetPorts(t *testing.T) {
 			},
 			expectError:   true,
 			expectedPorts: []int{8080, -1},
+		},
+		{
+			name: "Invalid zero port",
+			args: []string{
+				"--endpoint-target-ports", "0",
+			},
+			expectError:   true,
+			expectedPorts: []int{0},
 		},
 		{
 			name: "Invalid over max port range",
@@ -265,16 +409,24 @@ func TestGRPCFlags(t *testing.T) {
 }
 
 func TestMaxRequestBodySizeFlag(t *testing.T) {
+	prev := debug.SetMemoryLimit(math.MaxInt64)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
 	tests := []struct {
 		name        string
 		args        []string
 		want        int
 		expectError bool
 	}{
-		{name: "Default is unlimited", want: 0},
+		{name: "Default is 32MiB", want: DefaultMaxRequestBodySize},
+		{name: "Zero disables cap", args: []string{"--max-request-body-size", "0"}, want: 0},
 		{name: "Raw integer", args: []string{"--max-request-body-size", "1048576"}, want: 1048576},
 		{name: "Binary unit with B suffix", args: []string{"--max-request-body-size", "64MiB"}, want: 64 << 20},
 		{name: "Decimal unit", args: []string{"--max-request-body-size", "64M"}, want: 64000000},
+		{name: "Exceeds memory limit", args: []string{"--max-request-body-size", "128MiB", "--request-body-memory-limit", "64MiB"}, expectError: true},
+		{name: "Explicit max body up to memory limit", args: []string{"--max-request-body-size", "16MiB", "--request-body-memory-limit", "16MiB"}, want: 16 << 20},
+		{name: "Small memory limit clamps default max body to half", args: []string{"--request-body-memory-limit", "16MiB"}, want: 8 << 20},
+		{name: "Large grpc receive size works with default budget", args: []string{"--grpc-max-recv-msg-size", "200MiB"}, want: DefaultMaxRequestBodySize},
 		{name: "Invalid unit", args: []string{"--max-request-body-size", "64invalid"}, expectError: true},
 		{name: "Negative", args: []string{"--max-request-body-size", "-1Mi"}, expectError: true},
 		{name: "Overflow", args: []string{"--max-request-body-size", "10Ei"}, expectError: true},
@@ -382,6 +534,59 @@ func TestPortFlags(t *testing.T) {
 	}
 }
 
+func TestMetricsBindAddressFlag(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		expectedAddr string
+	}{
+		{name: "default", args: []string{}, expectedAddr: ":9090"},
+		{name: "ipv4_loopback", args: []string{"--metrics-bind-address", "127.0.0.1"}, expectedAddr: "127.0.0.1:9090"},
+		{name: "ipv6_loopback", args: []string{"--metrics-bind-address", "::1"}, expectedAddr: "[::1]:9090"},
+		{name: "unspecified_ipv4", args: []string{"--metrics-bind-address", "0.0.0.0"}, expectedAddr: "0.0.0.0:9090"},
+		{name: "ipv6_link_local_with_zone", args: []string{"--metrics-bind-address", "fe80::1%eth0"}, expectedAddr: "[fe80::1%eth0]:9090"},
+		{name: "ephemeral_metrics_port", args: []string{"--metrics-bind-address", "127.0.0.1", "--metrics-port", "0"}, expectedAddr: "127.0.0.1:0"},
+		{name: "explicit_empty", args: []string{"--metrics-bind-address", ""}, expectedAddr: ":9090"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parseMetricsBindAddressFlags(t, tt.args)
+			require.NoError(t, opts.Validate())
+			require.Equal(t, tt.expectedAddr, opts.MetricsAddr())
+		})
+	}
+}
+
+func TestMetricsBindAddressFlagRejectsNonIP(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "hostname", value: "localhost"},
+		{name: "bracketed_ipv6", value: "[::1]"},
+		{name: "host_port", value: "127.0.0.1:9090"},
+		{name: "cidr", value: "127.0.0.0/8"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parseMetricsBindAddressFlags(t, []string{"--metrics-bind-address", tt.value})
+			require.ErrorContains(t, opts.Validate(), "metrics-bind-address")
+		})
+	}
+}
+
+func parseMetricsBindAddressFlags(t *testing.T, args []string) *Options {
+	t.Helper()
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts := NewOptions()
+	opts.AddFlags(fs)
+	argv := append([]string{"--pool-name", testPoolName, "--config-file", testConfigFile}, args...)
+	require.NoError(t, fs.Parse(argv), "flag parsing failed unexpectedly")
+	return opts
+}
+
 func TestValidateDirectValues(t *testing.T) {
 	opts := NewOptions()
 	opts.PoolName = testPoolName // bypass other validations
@@ -439,6 +644,57 @@ func TestValidateRefreshMetricsIntervalFloor(t *testing.T) {
 	if err := opts.Validate(); err != nil {
 		t.Errorf("Expected Validate() to pass for RefreshMetricsInterval of 50ms, got %v", err)
 	}
+}
+
+func TestPprofProfileRateFlags(t *testing.T) {
+	tests := []struct {
+		name              string
+		args              []string
+		wantMutexFraction int
+		wantBlockRate     int
+	}{
+		{name: "defaults"},
+		{name: "explicit_zero", args: []string{"--pprof-mutex-profile-fraction=0", "--pprof-block-profile-rate=0"}},
+		{name: "mutex_only", args: []string{"--pprof-mutex-profile-fraction=100"}, wantMutexFraction: 100},
+		{name: "block_only", args: []string{"--pprof-block-profile-rate=10000"}, wantBlockRate: 10000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := parsePprofFlags(t, tt.args)
+			if err := opts.Validate(); err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+			if opts.PprofMutexProfileFraction != tt.wantMutexFraction {
+				t.Errorf("PprofMutexProfileFraction = %d, want %d", opts.PprofMutexProfileFraction, tt.wantMutexFraction)
+			}
+			if opts.PprofBlockProfileRate != tt.wantBlockRate {
+				t.Errorf("PprofBlockProfileRate = %d, want %d", opts.PprofBlockProfileRate, tt.wantBlockRate)
+			}
+		})
+	}
+}
+
+func TestPprofProfileRateFlagsRejectNegative(t *testing.T) {
+	for _, flag := range []string{"pprof-mutex-profile-fraction", "pprof-block-profile-rate"} {
+		t.Run(flag, func(t *testing.T) {
+			err := parsePprofFlags(t, []string{"--" + flag + "=-1"}).Validate()
+			if err == nil || !strings.Contains(err.Error(), flag) {
+				t.Errorf("Validate() = %v, want an error naming %q", err, flag)
+			}
+		})
+	}
+}
+
+func parsePprofFlags(t *testing.T, args []string) *Options {
+	t.Helper()
+	opts := NewOptions()
+	opts.PoolName = testPoolName
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	opts.AddFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("Parse(%v) = %v", args, err)
+	}
+	return opts
 }
 
 func TestValidateMetricsTimingFlags(t *testing.T) {
@@ -604,6 +860,35 @@ func TestValidateMetricsMTLS(t *testing.T) {
 				return
 			}
 			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestValidateSchedulingCaptureAuth(t *testing.T) {
+	tests := []struct {
+		name         string
+		capture      bool
+		endpointAuth bool
+		mTLS         bool
+		wantErr      error
+	}{
+		{name: "capture_with_endpoint_auth", capture: true, endpointAuth: true},
+		{name: "capture_without_auth", capture: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "capture_with_mtls_only", capture: true, mTLS: true, wantErr: errSchedulingCaptureWithoutAuth},
+		{name: "no_capture_and_no_auth"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := NewOptions()
+			opts.AddFlags(pflag.NewFlagSet(tc.name, pflag.ContinueOnError))
+			opts.PoolName = testPoolName
+			opts.EnableSchedulingCapture = tc.capture
+			opts.MetricsEndpointAuth = tc.endpointAuth
+			if tc.mTLS {
+				opts.MetricsCertDir = "tls"
+				opts.MetricsClientCAFile = "ca.crt"
+			}
+			require.ErrorIs(t, opts.Validate(), tc.wantErr)
 		})
 	}
 }

@@ -1,0 +1,164 @@
+name: E2E Go Image Build
+description: Builds a static Go binary on the runner with Actions caches and packages it via the component Dockerfile.
+inputs:
+  docker-file:
+    required: true
+    description: Component Dockerfile whose runtime stage packages the binary
+  builder-stage:
+    required: true
+    description: Named Go build stage in the Dockerfile to override via --build-context
+  go-package:
+    required: true
+    description: Go package or main file to build
+  binary-name:
+    required: true
+    description: Output binary filename under /workspace/bin inside the overridden stage context
+  version-package:
+    required: true
+    description: Go package path carrying CommitSHA and BuildRef version variables
+  extra-copy-dir:
+    required: false
+    description: Optional repo directory copied into /workspace/<dir> inside the stage context
+    default: ''
+  image-name:
+    required: true
+    description: Image name under registry
+  tag:
+    required: true
+    description: Primary image tag
+  registry:
+    required: true
+    description: Container registry namespace (e.g., ghcr.io/llm-d)
+  output-tar:
+    required: true
+    description: Destination path for the exported Docker image tarball
+  commit-sha:
+    required: false
+    description: Git commit SHA embedded via CommitSHA and tagged when non-empty
+    default: ''
+  build-ref:
+    required: false
+    description: Human-readable build ref embedded via BuildRef (falls back to tag)
+    default: ''
+  ldflags:
+    required: false
+    description: Base Go linker flags
+    default: '-s -w'
+  save-cache:
+    required: false
+    description: Save the shared CGO_ENABLED=0 Go build cache after building (honored only on push to main)
+    default: 'false'
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        cache: false
+
+    # Use the exact same module cache path as CI - Test / test so
+    # actions/cache/restore extracts gomod-* into the directory Go reads.
+    - name: Resolve Go cache paths
+      id: go-cache
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.cache/llm-d-gomodcache" "$HOME/.cache/llm-d-gobuildcache"
+        echo "mod=$HOME/.cache/llm-d-gomodcache" >> "$GITHUB_OUTPUT"
+        echo "build=$HOME/.cache/llm-d-gobuildcache" >> "$GITHUB_OUTPUT"
+        echo "goversion=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Go modules
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.go-cache.outputs.mod }}
+        key: gomod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          gomod-${{ runner.os }}-
+
+    - name: Restore Go build cache
+      id: go-build-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.go-cache.outputs.build }}
+        key: gobuild-e2e-images-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-${{ hashFiles('**/*.go', '!**/*_test.go', '!test/**', 'go.mod', 'go.sum') }}
+        restore-keys: |
+          gobuild-e2e-images-${{ runner.os }}-${{ steps.go-cache.outputs.goversion }}-
+
+    - name: Build static Go binary
+      id: build-bin
+      shell: bash
+      env:
+        DOCKER_FILE: ${{ inputs.docker-file }}
+        BUILDER_STAGE: ${{ inputs.builder-stage }}
+        GO_PACKAGE: ${{ inputs.go-package }}
+        BINARY_NAME: ${{ inputs.binary-name }}
+        VERSION_PACKAGE: ${{ inputs.version-package }}
+        EXTRA_COPY_DIR: ${{ inputs.extra-copy-dir }}
+        COMMIT_SHA: ${{ inputs.commit-sha || 'unknown' }}
+        BUILD_REF: ${{ inputs.build-ref || inputs.tag || 'unknown' }}
+        LDFLAGS: ${{ inputs.ldflags }}
+        GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        GOCACHE: ${{ steps.go-cache.outputs.build }}
+      run: |
+        set -euo pipefail
+        if [[ "${VERSION_PACKAGE}${COMMIT_SHA}${BUILD_REF}" =~ [[:space:]] ]]; then
+          echo "::error::version-package, commit-sha, and build-ref must not contain whitespace" >&2
+          exit 1
+        fi
+        .github/scripts/verify-dockerfile-copy-coverage.sh "${DOCKER_FILE}" "${BUILDER_STAGE}" "${GO_PACKAGE}"
+        stage_dir=$(mktemp -d "${RUNNER_TEMP}/e2e-stage.XXXXXX")
+        empty_ctx=$(mktemp -d "${RUNNER_TEMP}/e2e-empty-ctx.XXXXXX")
+        mkdir -p "${stage_dir}/workspace/bin"
+        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+          -ldflags="${LDFLAGS} -X ${VERSION_PACKAGE}.CommitSHA=${COMMIT_SHA} -X ${VERSION_PACKAGE}.BuildRef=${BUILD_REF}" \
+          -o "${stage_dir}/workspace/bin/${BINARY_NAME}" \
+          "${GO_PACKAGE}"
+        extra="${EXTRA_COPY_DIR%/}"
+        if [[ -n "${extra}" ]]; then
+          mkdir -p "${stage_dir}/workspace/$(dirname "${extra}")"
+          cp -a "${extra}" "${stage_dir}/workspace/${extra}"
+        fi
+        echo "stage_dir=${stage_dir}" >> "$GITHUB_OUTPUT"
+        echo "empty_ctx=${empty_ctx}" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+
+    # Override the Dockerfile's Go build stage with the prebuilt binary context
+    # so Dockerfile.* remains the single source of truth for runtime packaging
+    # without exporting BuildKit mode=max blobs into the 10 GiB Actions cache.
+    - name: Package container image
+      shell: bash
+      env:
+        DOCKER_FILE: ${{ inputs.docker-file }}
+        BUILDER_STAGE: ${{ inputs.builder-stage }}
+        STAGE_DIR: ${{ steps.build-bin.outputs.stage_dir }}
+        EMPTY_CTX: ${{ steps.build-bin.outputs.empty_ctx }}
+        REGISTRY: ${{ inputs.registry }}
+        IMAGE_NAME: ${{ inputs.image-name }}
+        TAG: ${{ inputs.tag }}
+        COMMIT_SHA: ${{ inputs.commit-sha }}
+        OUTPUT_TAR: ${{ inputs.output-tar }}
+      run: |
+        set -euo pipefail
+        trap 'rm -rf "${STAGE_DIR}" "${EMPTY_CTX}"' EXIT
+        tag_args=(-t "${REGISTRY}/${IMAGE_NAME}:${TAG}")
+        if [[ -n "${COMMIT_SHA}" ]]; then
+          tag_args+=(-t "${REGISTRY}/${IMAGE_NAME}:${COMMIT_SHA}")
+        fi
+        docker buildx build \
+          --file "${DOCKER_FILE}" \
+          --platform linux/amd64 \
+          --build-context "${BUILDER_STAGE}=${STAGE_DIR}" \
+          --output "type=docker,dest=${OUTPUT_TAR}" \
+          "${tag_args[@]}" \
+          "${EMPTY_CTX}"
+
+    - name: Save Go build cache (main branch only)
+      if: inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.go-build-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ steps.go-cache.outputs.build }}
+        key: ${{ steps.go-build-cache.outputs.cache-primary-key }}

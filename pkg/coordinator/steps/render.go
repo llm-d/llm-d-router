@@ -32,6 +32,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -71,6 +72,11 @@ type RenderStep struct {
 }
 
 func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
+	if err := rejectUnknownParams(RenderStepName, params, "address", "timeout", "max_idle_conns_per_host",
+		"idle_conn_timeout", "max_total_tokens", "max_total_placeholder_tokens", "mm_payload"); err != nil {
+		return nil, err
+	}
+
 	timeout := 30 * time.Second
 	if v, ok, err := paramDuration(params, "timeout"); err != nil {
 		return nil, err
@@ -135,10 +141,18 @@ func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, err
 			mmPayloadTensors, mmPayloadNone, mmPayload)
 	}
 
+	// Shorter than the client timeout so a dial that never completes fails
+	// as a dial error, which sendRender maps to 503. A timeout <= 0 means
+	// no client cap, so the dial keeps its own 30s bound.
+	dialTimeout := 30 * time.Second
+	if timeout > 0 {
+		dialTimeout = min(timeout/2, dialTimeout)
+	}
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
+			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
+			Control:   sockopt.Control,
 		}).DialContext,
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,
 		IdleConnTimeout:     idleConnTimeout,
@@ -150,7 +164,11 @@ func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, err
 		maxTotalTokens:            maxTokens,
 		maxTotalPlaceholderTokens: maxPlaceholders,
 		mmPayload:                 mmPayload,
-		client:                    &http.Client{Timeout: timeout, Transport: transport},
+		client: &http.Client{
+			Timeout:       timeout,
+			Transport:     transport,
+			CheckRedirect: reqcommon.RejectRedirect,
+		},
 	}, nil
 }
 
@@ -173,6 +191,8 @@ func (s *RenderStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return fmt.Errorf("render: %w", err)
 	}
 	switch reqcommon.DetectAPIType(reqCtx.OriginalPath) {
+	case reqcommon.APITypeSGLangGenerate:
+		return s.checkSGLangTokenLimit(reqCtx)
 	case reqcommon.APITypeVLLMGenerate:
 		return s.executeGenerate(ctx, reqCtx)
 	case reqcommon.APITypeCompletions:
@@ -208,6 +228,7 @@ func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.Reque
 		return err
 	}
 	reqCtx.TokenIDs = tokenIDs
+	reqCtx.PreTokenized = nil
 
 	if rawSampling := reqCtx.Body["sampling_params"]; rawSampling != nil {
 		if _, ok := rawSampling.(map[string]any); !ok {
@@ -278,10 +299,13 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		}
 		tokenIDs := renderResp[0].TokenIDs
 		reqCtx.TokenIDs = tokenIDs
+		reqCtx.PreTokenized = nil
 		if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 			return err
 		}
-		reqCtx.Body["prompt"] = tokenIDs
+		if forwardsCompletionsTokenIDs(reqCtx) {
+			reqCtx.Body[reqcommon.FieldPrompt] = tokenIDs
+		}
 		logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(tokenIDs))
 		return nil
 
@@ -292,6 +316,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		// because RequestContext.TokenIDs holds one sequence.
 		if len(p) == 0 {
 			reqCtx.TokenIDs = []uint32{}
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is empty array, skipping render", "token_ids_len", 0)
 			return nil
 		}
@@ -311,6 +336,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 				return fmt.Errorf("render: %w", err)
 			}
 			reqCtx.TokenIDs = tokenIDs
+			reqCtx.PreTokenized = nil
 			logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", len(tokenIDs))
 			return nil
 		case string:
@@ -328,20 +354,51 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 
 // executeRender posts the client body to the render service under path and
 // applies the token_ids and per-image features it returns. The render service
-// tokenizes whatever shape the prompt field holds, so this step does not
-// inspect it.
+// tokenizes whatever shape the prompt field holds, so this step reads the prompt
+// only to check, before calling the service, that the media it carries has been
+// registered (see checkMediaRegistered).
 //
 // Chat completions and responses share this path because vLLM's renderer
 // declares the same response model for both. /v1/completions/render returns
 // one object per prompt instead, so executeCompletions decodes and applies its
 // own shape.
 func (s *RenderStep) executeRender(ctx context.Context, reqCtx *pipeline.RequestContext, path string) error {
+	if err := checkMediaRegistered(reqCtx, reqcommon.DetectAPIType(path)); err != nil {
+		return err
+	}
 	var renderResp renderResponse
 	askedToOmit, err := s.postRender(ctx, reqCtx, path, &renderResp)
 	if err != nil {
 		return err
 	}
 	return s.applyRenderResponse(ctx, reqCtx, renderResp, askedToOmit)
+}
+
+// checkMediaRegistered rejects a request that carries media parts when no entry
+// is registered for them. replace-media-urls is the only step that registers
+// entries for chat, Responses and Messages requests, and the renderer hashes
+// every media part regardless, so without that step applyRenderResponse fails
+// on the hash count after the renderer has done the work.
+//
+// Parts are found with the gate and walker replace-media-urls registers from,
+// so both agree on what counts as media. A request that does not positively
+// show a media part passes unchanged. collectMediaParts may add a type to an
+// untyped chat part in place; the request ends with this error, so that body is
+// never forwarded.
+func checkMediaRegistered(reqCtx *pipeline.RequestContext, apiType reqcommon.APIType) error {
+	if len(reqCtx.MultimodalEntries) > 0 || !mayContainMedia(reqCtx.Body, apiType) {
+		return nil
+	}
+	items, ok := promptItems(reqCtx.Body, apiType)
+	if !ok {
+		return nil
+	}
+	parts := collectMediaParts(items, apiType)
+	if len(parts) == 0 {
+		return nil
+	}
+	return fmt.Errorf("render: request carries %d media part(s), the first at %s, but no replace-media-urls step ran before render; configure replace-media-urls ahead of render to serve multimodal requests",
+		len(parts), parts[0].location)
 }
 
 // applyRenderResponse stores a renderResponse's token_ids and reconciles its
@@ -353,6 +410,7 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
 	reqCtx.TokenIDs = renderResp.TokenIDs
+	reqCtx.PreTokenized = nil
 	if err := s.checkTokenLimit(len(reqCtx.TokenIDs)); err != nil {
 		return err
 	}
@@ -475,18 +533,24 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 // The server keeps both fields as json.RawMessage, so an explicit JSON null
 // arrives as the bytes "null" rather than a nil value.
 func bodySetsProcessorKwargs(body map[string]any) bool {
-	for _, field := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
-		switch v := body[field].(type) {
-		case nil:
-		case json.RawMessage:
-			if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				return true
-			}
-		default:
-			return true
-		}
+	return bodyFieldSet(body, reqcommon.FieldMMProcessorKwargs) || bodyFieldSet(body, reqcommon.FieldMediaIOKwargs)
+}
+
+// bodyFieldSet reports whether body sets field to a non-null value. The server
+// keeps uninspected fields as json.RawMessage, so an explicit JSON null arrives
+// as the bytes "null" rather than a nil value.
+func bodyFieldSet(body map[string]any, field string) bool {
+	if body == nil {
+		return false
 	}
-	return false
+	switch v := body[field].(type) {
+	case nil:
+		return false
+	case json.RawMessage:
+		return !bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+	default:
+		return true
+	}
 }
 
 // postRender marshals reqCtx.Body, asking for no tensors unless mm_payload is
@@ -518,7 +582,7 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 			askedToOmit = true
 		}
 	}
-	body, err := json.Marshal(renderBody)
+	bodySegments, err := reqcommon.MarshalRequestBodySegments(renderBody)
 	if err != nil {
 		return false, fmt.Errorf("marshaling request for render: %w", err)
 	}
@@ -526,21 +590,9 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 	url := s.serviceAddress + basePath + "/render"
 	logger.V(logutil.DEFAULT).Info("sending request", "url", url)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	resp, err := s.sendRender(ctx, reqCtx, url, bodySegments)
 	if err != nil {
-		return false, fmt.Errorf("creating render request: %w", err)
-	}
-	req.ContentLength = int64(len(body))
-	req.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
-	for k, v := range reqCtx.ForwardedHeaders() {
-		req.Header.Set(k, v)
-	}
-
-	call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamRender)
-	resp, err := s.client.Do(req)
-	call.Done()
-	if err != nil {
-		return false, fmt.Errorf("render request failed: %w", err)
+		return false, err
 	}
 	defer resp.Body.Close()
 
@@ -552,6 +604,50 @@ func (s *RenderStep) postRender(ctx context.Context, reqCtx *pipeline.RequestCon
 		return false, fmt.Errorf("decoding render response: %w", err)
 	}
 	return askedToOmit, nil
+}
+
+// sendRender POSTs body to url. It sends the request a second time after a
+// transport error, including the client timeout, or a 5xx, since the render
+// Service can route the second attempt to another pod. A failure to connect
+// on the last attempt wraps pipeline.ErrServiceUnavailable.
+func (s *RenderStep) sendRender(ctx context.Context, reqCtx *pipeline.RequestContext, url string, body [][]byte) (*http.Response, error) {
+	const attempts = 2
+	for attempt := 1; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+		if err != nil {
+			return nil, fmt.Errorf("creating render request: %w", err)
+		}
+		reqcommon.SetSegmentedBody(req, body)
+		req.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
+		for k, v := range reqCtx.ForwardedHeaders() {
+			req.Header.Set(k, v)
+		}
+
+		call := coordmetrics.StartUpstreamCall(coordmetrics.UpstreamRender)
+		resp, err := s.client.Do(req)
+		call.Done(ctx)
+		if err == nil && resp.StatusCode < http.StatusInternalServerError {
+			return resp, nil
+		}
+		if attempt == attempts || ctx.Err() != nil {
+			if err == nil {
+				return resp, nil
+			}
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "dial" {
+				return nil, fmt.Errorf("render request failed: %w: %w: %w",
+					pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: RenderStepName}, err)
+			}
+			return nil, fmt.Errorf("render request failed: %w", err)
+		}
+		logger := log.FromContext(ctx).WithName(RenderStepName).V(logutil.DEFAULT)
+		if err != nil {
+			logger.Info("retrying render request", "attempt", attempt, "error", err)
+			continue
+		}
+		_ = resp.Body.Close()
+		logger.Info("retrying render request", "attempt", attempt, "status", resp.StatusCode)
+	}
 }
 
 type renderResponse struct {
@@ -571,6 +667,45 @@ type renderFeatures struct {
 // (request_id, sampling_params, model, etc.) are ignored.
 type completionsRenderResponse struct {
 	TokenIDs []uint32 `json:"token_ids"`
+}
+
+func (s *RenderStep) checkSGLangTokenLimit(reqCtx *pipeline.RequestContext) error {
+	body := reqCtx.Body
+	if s.maxTotalTokens > 0 {
+		for _, key := range []string{reqcommon.FieldText, "input_embeds"} {
+			if raw, ok := body[key].(json.RawMessage); ok && string(raw) != "null" {
+				return fmt.Errorf("render: cannot enforce max_total_tokens with %s: %w", key, pipeline.ErrBadRequest)
+			}
+		}
+	}
+	raw, _ := body[reqcommon.FieldInputIDs].(json.RawMessage)
+	count := 0
+	countToken := func(elem json.RawMessage) error {
+		if elem[0] < '0' || elem[0] > '9' {
+			return fmt.Errorf("render: expected flat input_ids: %w", pipeline.ErrBadRequest)
+		}
+		count++
+		return s.checkTokenLimit(count)
+	}
+	ok, err := reqcommon.VisitJSONArrayElements(raw, func(elem json.RawMessage) error {
+		if s.maxTotalTokens == 0 && elem[0] == '[' {
+			_, err := reqcommon.VisitJSONArrayElements(elem, countToken)
+			return err
+		}
+		return countToken(elem)
+	})
+	// Without admission limits, counting must not reject pass-through requests.
+	if s.maxTotalTokens == 0 && (!ok || err != nil) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !ok || (count == 0 && s.maxTotalTokens > 0) {
+		return fmt.Errorf("render: input_ids required with max_total_tokens: %w", pipeline.ErrBadRequest)
+	}
+	reqCtx.SGLangInputTokens = &count
+	return nil
 }
 
 func (s *RenderStep) checkTokenLimit(tokenCount int) error {

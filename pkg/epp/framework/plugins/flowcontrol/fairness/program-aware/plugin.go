@@ -70,18 +70,13 @@ func DefaultConfig() Config {
 	}
 }
 
+// evictionDurations returns the eviction TTL and sweep interval. A zero TTL
+// turns eviction off.
+func (c Config) evictionDurations() (ttl, sweep time.Duration, err error) {
+	return duration.TTLAndSweep("evictionTtlSeconds", c.EvictionTTLSeconds, "evictionSweepSeconds", c.EvictionSweepSeconds)
+}
+
 func (c Config) validate() error {
-	if c.EvictionTTLSeconds < 0 {
-		return fmt.Errorf("evictionTtlSeconds must be >= 0, got %v", c.EvictionTTLSeconds)
-	}
-	if c.EvictionTTLSeconds > 0 {
-		if err := duration.ValidateSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
-			return err
-		}
-	}
-	if err := duration.ValidateSeconds("evictionSweepSeconds", c.EvictionSweepSeconds); err != nil {
-		return err
-	}
 	if c.LASWeightService < 0 {
 		return fmt.Errorf("lasWeightService must be >= 0, got %v", c.LASWeightService)
 	}
@@ -101,12 +96,13 @@ func (c Config) validate() error {
 }
 
 var (
-	_ flowcontrol.FairnessPolicy  = &ProgramAwarePlugin{}
-	_ fwkrh.PreRequest            = &ProgramAwarePlugin{}
-	_ fwkrh.ResponseBodyProcessor = &ProgramAwarePlugin{}
-	_ plugin.StateDumper          = &ProgramAwarePlugin{}
-	_ plugin.ProducerPlugin       = &ProgramAwarePlugin{}
-	_ plugin.ConsumerPlugin       = &ProgramAwarePlugin{}
+	_ flowcontrol.FairnessPolicy        = &ProgramAwarePlugin{}
+	_ fwkrh.PreRequest                  = &ProgramAwarePlugin{}
+	_ fwkrh.ResponseBodyProcessor       = &ProgramAwarePlugin{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &ProgramAwarePlugin{}
+	_ plugin.StateDumper                = &ProgramAwarePlugin{}
+	_ plugin.ProducerPlugin             = &ProgramAwarePlugin{}
+	_ plugin.ConsumerPlugin             = &ProgramAwarePlugin{}
 )
 
 func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
@@ -115,6 +111,10 @@ func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plu
 		if err := parameters.Decode(&cfg); err != nil {
 			return nil, fmt.Errorf("invalid config for %s plugin %q: %w", ProgramAwarePluginType, name, err)
 		}
+	}
+	ttl, sweep, err := cfg.evictionDurations()
+	if err != nil {
+		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", ProgramAwarePluginType, name, err)
@@ -139,10 +139,8 @@ func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plu
 				}
 			}
 		}
-		if cfg.EvictionTTLSeconds > 0 {
-			interval := time.Duration(cfg.EvictionSweepSeconds * float64(time.Second))
-			ttl := time.Duration(cfg.EvictionTTLSeconds * float64(time.Second))
-			go p.runEviction(handle.Context(), interval, ttl)
+		if ttl > 0 {
+			go p.runEviction(handle.Context(), sweep, ttl)
 		}
 	}
 	return p, nil
@@ -301,6 +299,11 @@ func (p *ProgramAwarePlugin) PreRequest(_ context.Context, request *fwksched.Inf
 
 	p.getStrategy().OnPreRequest(metrics, request)
 	return nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *ProgramAwarePlugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody acts on the final stream chunk only; intermediate chunks are

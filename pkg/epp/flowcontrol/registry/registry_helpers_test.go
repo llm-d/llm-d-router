@@ -737,3 +737,30 @@ func TestRegistry_Concurrency_AllOrderedPriorityLevels_RaceSafety(t *testing.T) 
 	assert.Equal(t, []int{highPriority, lowPriority, 0}, h.registry.AllOrderedPriorityLevels(),
 		"After all add/delete cycles, only original priority levels should remain")
 }
+
+type releasableQueueItem struct {
+	*mocks.MockQueueItemAccessor
+	released int
+}
+
+func (r *releasableQueueItem) ReleaseRequestBody() {
+	r.released++
+}
+
+func TestDeleteFlow_ReleasesDrainedItemRequestBody(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t)
+	mq, err := h.registry.ManagedQueue(h.highPriorityKey1)
+	require.NoError(t, err)
+
+	item := &releasableQueueItem{
+		MockQueueItemAccessor: mocks.NewMockQueueItemAccessor(128, "req-unswept", h.highPriorityKey1),
+	}
+	require.NoError(t, mq.Add(item))
+
+	h.registry.mu.Lock()
+	h.registry.deleteFlow(h.highPriorityKey1)
+	h.registry.mu.Unlock()
+
+	assert.Equal(t, 1, item.released, "deleteFlow must release request body reservations for unswept drained items")
+}

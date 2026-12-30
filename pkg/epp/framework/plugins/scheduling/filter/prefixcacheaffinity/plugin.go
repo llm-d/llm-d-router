@@ -98,7 +98,7 @@ type Config struct {
 	// MaxTTFTPenaltyMs is the max TTFT penalty (ms) before breaking stickiness.
 	// If the best sticky endpoint's TTFT exceeds the best non-sticky endpoint's
 	// TTFT by more than this value, all endpoints are kept. Set to 0 to always
-	// stick. Default: 18000.
+	// stick. Default: 5000.
 	MaxTTFTPenaltyMs float64 `json:"maxTTFTPenaltyMs,omitempty"`
 
 	// TTFTSource selects where the load gate reads per-endpoint TTFT from.
@@ -114,8 +114,8 @@ type Config struct {
 	PeakPrefillThroughput float64 `json:"peakPrefillThroughput,omitempty"`
 
 	// TTFTEstimate selects how to compute the TTFT when the source is set to prefillThroughput.
-	// TTFTEstimateBackLog (default) only accounts inFlightTokens and TTFTEstimateFull also handles
-	// the request's uncached tokens.
+	// TTFTEstimateFull (default) accounts for inFlightTokens, the request's uncached tokens,
+	// and queue wait; TTFTEstimateBackLog accounts only for inFlightTokens.
 	TTFTEstimate TTFTEstimate `json:"ttftEstimate,omitempty"`
 
 	// MaxNumSeqs is the model server's limit on running requests (vLLM
@@ -127,6 +127,12 @@ type Config struct {
 	// an endpoint's waiting requests wait for KV cache. With TTFTEstimateFull, a
 	// value > 0 adds their wait to the estimate; 0 leaves it out. Default: 0.95.
 	QueueWaitKVCacheThreshold float64 `json:"queueWaitKVCacheThreshold,omitempty"`
+
+	// MaxColdKVCacheUsage is the KV cache usage ceiling, in [0, 1], for non-sticky
+	// endpoints considered by the TTFT load gate. Non-sticky endpoints at or above
+	// this usage are excluded from spillover; when none remain below it, stickiness
+	// is kept. Set to 0 to disable. Default: 0.85.
+	MaxColdKVCacheUsage float64 `json:"maxColdKVCacheUsage,omitempty"`
 
 	PrefixMatchInfoProducerName       string `json:"prefixMatchInfoProducerName,omitempty"`
 	LatencyPredictionInfoProducerName string `json:"latencyPredictionInfoProducerName,omitempty"`
@@ -142,13 +148,14 @@ type Config struct {
 var DefaultConfig = Config{
 	AffinityThreshold:      0.80,
 	ExplorationProbability: 0,
-	MaxTTFTPenaltyMs:       18000,
+	MaxTTFTPenaltyMs:       5000,
 	TTFTSource:             TTFTSourcePrefillThroughput,
 
 	// Calibrated for Qwen 32B on 2x H100 80GB (TP=2), vLLM 0.19; see README.
 	PeakPrefillThroughput:     15928,
-	TTFTEstimate:              TTFTEstimateBackLog,
+	TTFTEstimate:              TTFTEstimateFull,
 	QueueWaitKVCacheThreshold: 0.95,
+	MaxColdKVCacheUsage:       0.85,
 }
 
 type Plugin struct {
@@ -168,7 +175,16 @@ type pairedPlugin struct {
 	*Plugin
 }
 
-// affinityOutcome is the outcome Filter stores on the request for PreRequest.
+func outcomeKey(name string) fwkplugin.DataKey {
+	return fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name)
+}
+
+// Decision returns the affinity decision for a named filter in the profile.
+func Decision(request *fwksched.InferenceRequest, name string) string {
+	outcome, _ := fwksched.ReadRequestAttribute[affinityOutcome](request, outcomeKey(name))
+	return string(outcome)
+}
+
 type affinityOutcome string
 
 func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -192,7 +208,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(config.LatencyPredictionInfoProducerName),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
-		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name),
+		outcomeDataKey:               outcomeKey(name),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 	}
@@ -230,6 +246,9 @@ func (c *Config) validate() error {
 	}
 	if c.QueueWaitKVCacheThreshold < 0 || c.QueueWaitKVCacheThreshold > 1.0 {
 		return fmt.Errorf("queueWaitKVCacheThreshold must be in [0, 1], got %f", c.QueueWaitKVCacheThreshold)
+	}
+	if c.MaxColdKVCacheUsage < 0 || c.MaxColdKVCacheUsage > 1.0 {
+		return fmt.Errorf("maxColdKVCacheUsage must be in [0, 1], got %f", c.MaxColdKVCacheUsage)
 	}
 	if !c.usesLatencyPredictor() && c.MaxTTFTPenaltyMs > 0 && c.PeakPrefillThroughput == 0 {
 		return errors.New("peakPrefillThroughput must be > 0 when ttftSource is prefillThroughput")
@@ -302,44 +321,69 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	if len(sticky) == 0 {
 		logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: no sticky endpoints",
 			"affinityThreshold", p.config.AffinityThreshold, "total", len(endpoints))
-		p.decide(request, span, outcomeNoMatch)
+		p.decide(request, span, OutcomeNoMatch)
 		return endpoints
 	}
 
 	// TTFT load gate: break stickiness if sticky endpoints are too slow.
 	if p.config.MaxTTFTPenaltyMs > 0 && len(nonSticky) > 0 {
-		bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
-		bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
-		if !stickyOk || !nonStickyOk {
-			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
-				"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
-			p.decide(request, span, outcomeMissingSignal)
-			return endpoints
-		}
-		penalty := bestStickyTTFT - bestNonStickyTTFT
-		span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
-		if penalty > p.config.MaxTTFTPenaltyMs {
-			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
-				"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
-				"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
-			p.decide(request, span, outcomeLoadOverride)
-			return endpoints
+		eligibleNonSticky := p.eligibleColdTargets(nonSticky)
+		if len(eligibleNonSticky) > 0 {
+			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
+			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(eligibleNonSticky)
+			if !stickyOk || !nonStickyOk {
+				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
+					"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
+				p.decide(request, span, outcomeMissingSignal)
+				return endpoints
+			}
+			penalty := bestStickyTTFT - bestNonStickyTTFT
+			recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
+			if penalty > p.config.MaxTTFTPenaltyMs {
+				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
+					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
+					"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
+				p.decide(request, span, OutcomeLoadOverride)
+				if len(eligibleNonSticky) == len(nonSticky) {
+					return endpoints
+				}
+				kept := make([]fwksched.Endpoint, 0, len(sticky)+len(eligibleNonSticky))
+				kept = append(kept, sticky...)
+				kept = append(kept, eligibleNonSticky...)
+				return kept
+			}
+		} else {
+			// Every non-sticky endpoint is at or above MaxColdKVCacheUsage, so the
+			// sticky set is kept. Record when the gate would otherwise have broken it.
+			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
+			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
+			if stickyOk && nonStickyOk {
+				penalty := bestStickyTTFT - bestNonStickyTTFT
+				recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
+				if penalty > p.config.MaxTTFTPenaltyMs {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate break suppressed by maxColdKVCacheUsage",
+						"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
+						"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
+					p.decide(request, span, outcomeColdTargetGuard)
+					return sticky
+				}
+			}
 		}
 	}
 
 	logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: narrowed to sticky",
 		"affinityThreshold", p.config.AffinityThreshold, "sticky", len(sticky), "total", len(endpoints))
-	p.decide(request, span, outcomeSticky)
+	p.decide(request, span, OutcomeSticky)
 	return sticky
 }
 
-// decide records the outcome. With pairing on, a repeat call for the same
+// decide records the outcome. A repeat call for the same
 // request (the instance runs in several scheduling profiles) stores
 // outcomeMultiple.
 func (p *Plugin) decide(request *fwksched.InferenceRequest, span trace.Span, outcome string) {
 	recordDecision(p.typedName.Name, outcome)
 	span.SetAttributes(semconv.LLMDEPPFilterDecision(outcome))
-	if !p.pairsP2P() || request == nil {
+	if request == nil {
 		return
 	}
 	if _, decided := fwksched.ReadRequestAttribute[affinityOutcome](request, p.outcomeDataKey); decided {
@@ -385,9 +429,8 @@ func (p *pairedPlugin) Consumes() fwkplugin.DataDependencies {
 	return deps
 }
 
-// Produces declares the outcome Filter stores on the request; PreRequest reads
-// it back.
-func (p *pairedPlugin) Produces() map[fwkplugin.DataKey]any {
+// Produces declares the decision for each filter instance.
+func (p *Plugin) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{p.outcomeDataKey: affinityOutcome("")}
 }
 
@@ -410,17 +453,62 @@ func (p *pairedPlugin) PreRequest(_ context.Context, request *fwksched.Inference
 	return nil
 }
 
+// prefixCacheScore is the share of the prompt's blocks cached on ep, without
+// tier weights. MatchBlocks is a weighted sum rounded down, which would keep a
+// prompt cached entirely in a lower tier below the threshold; the weights rank
+// endpoints in the scorers that run after the filter.
 func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 	if raw, ok := ep.Get(p.prefixMatchDataKey); ok {
 		info := raw.(*attrprefix.PrefixCacheMatchInfo)
 		if info.TotalBlocks() > 0 {
-			score := float64(info.MatchBlocks()) / float64(info.TotalBlocks())
+			score := float64(info.CachedBlockCount()) / float64(info.TotalBlocks())
 			if !math.IsNaN(score) {
 				return score
 			}
 		}
 	}
 	return 0
+}
+
+// recordTTFTPenalty sets the penalty and the two estimates it is the difference of.
+func recordTTFTPenalty(span trace.Span, sticky, nonSticky, penalty float64) {
+	if !span.IsRecording() {
+		return
+	}
+	span.SetAttributes(
+		semconv.LLMDEPPFilterStickyTTFTMs(sticky),
+		semconv.LLMDEPPFilterNonStickyTTFTMs(nonSticky),
+		semconv.LLMDEPPFilterTTFTPenaltyMs(penalty),
+	)
+}
+
+// eligibleColdTargets returns non-sticky endpoints with KV cache usage below
+// MaxColdKVCacheUsage. Endpoints without scraped metrics remain eligible.
+func (p *Plugin) eligibleColdTargets(nonSticky []fwksched.Endpoint) []fwksched.Endpoint {
+	if p.config.MaxColdKVCacheUsage <= 0 {
+		return nonSticky
+	}
+	var eligible []fwksched.Endpoint
+	filtered := false
+	for i, ep := range nonSticky {
+		if metrics := ep.GetMetrics(); metrics != nil && metrics.KVCacheUsagePercent >= p.config.MaxColdKVCacheUsage {
+			if !filtered {
+				filtered = true
+				if i > 0 {
+					eligible = make([]fwksched.Endpoint, i, len(nonSticky)-1)
+					copy(eligible, nonSticky[:i])
+				}
+			}
+			continue
+		}
+		if filtered {
+			eligible = append(eligible, ep)
+		}
+	}
+	if !filtered {
+		return nonSticky
+	}
+	return eligible
 }
 
 // bestTTFT returns the lowest per-endpoint TTFT (ms) across endpoints.

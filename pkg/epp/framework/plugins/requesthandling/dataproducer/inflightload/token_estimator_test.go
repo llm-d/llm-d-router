@@ -18,6 +18,7 @@ limitations under the License.
 package inflightload
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/outlenbucket"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 // ttsRequest builds a request whose body carries a text-to-speech payload.
@@ -56,6 +58,17 @@ func imagesRequest(size string, steps, n *int64) *fwksched.InferenceRequest {
 	}
 }
 
+// transcriptionRequest builds a request whose body carries an audio
+// transcription payload and the audio duration header.
+func transcriptionRequest(duration string) *fwksched.InferenceRequest {
+	return &fwksched.InferenceRequest{
+		Body: &fwkrequest.InferenceRequestBody{
+			Transcriptions: &fwkrequest.TranscriptionRequest{Prompt: "transcript"},
+		},
+		Headers: map[string]string{metadata.AudioDurationHeaderKey: duration},
+	}
+}
+
 // tokenizedRequest builds a request whose body carries a tokenized prompt of n tokens.
 func tokenizedRequest(n int) *fwksched.InferenceRequest {
 	return &fwksched.InferenceRequest{
@@ -72,6 +85,19 @@ func tokenizedRequest(n int) *fwksched.InferenceRequest {
 func requestWithBucket(bucket outlenbucket.Bucket, maxOut *int64) *fwksched.InferenceRequest {
 	req := &fwksched.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{MaxOutputTokens: maxOut},
+	}
+	req.PutAttribute(outlenbucket.AttributeKey, bucket)
+	return req
+}
+
+// chatRequest builds a chat-completions request whose body requests the given
+// output modalities, with the outlen bucket set as the plugin would.
+func chatRequest(modalities []string, bucket outlenbucket.Bucket, maxOut *int64) *fwksched.InferenceRequest {
+	req := &fwksched.InferenceRequest{
+		Body: &fwkrequest.InferenceRequestBody{
+			ChatCompletions: &fwkrequest.ChatCompletionsRequest{Modalities: modalities},
+			MaxOutputTokens: maxOut,
+		},
 	}
 	req.PutAttribute(outlenbucket.AttributeKey, bucket)
 	return req
@@ -178,6 +204,32 @@ func TestEstimateOutputFromRequest_Buckets(t *testing.T) {
 	})
 }
 
+func TestEstimateOutputFromRequest_Choices(t *testing.T) {
+	tests := []struct {
+		name             string
+		bucket           outlenbucket.Bucket
+		choices          int
+		client, operator *int64
+		want             int64
+	}{
+		{name: "single", choices: 1, want: UnknownOutputTokens},
+		{name: "short_per_choice", bucket: outlenbucket.Short, choices: 4, want: 400},
+		{name: "long_client_limit", bucket: outlenbucket.Long, choices: 3, client: ptr.To(int64(256)), want: 768},
+		{name: "operator_limit_on_total", choices: 4, client: ptr.To(int64(256)), operator: ptr.To(int64(800)), want: 800},
+		{name: "zero_operator_limit", choices: 4, operator: ptr.To(int64(0)), want: 0},
+		{name: "zero_client_limit", choices: 2, client: ptr.To(int64(0)), want: 2000},
+		{name: "oversized_choice_count", bucket: outlenbucket.Long, choices: math.MaxInt, want: maxEstimatedChoices * LongOutputTokens},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := requestWithBucket(tc.bucket, tc.client)
+			req.Body.OutputChoiceCount = tc.choices
+			e := NewSimpleTokenEstimator(tc.operator)
+			require.Equal(t, tc.want, e.EstimateOutputFromRequest(req))
+		})
+	}
+}
+
 func TestEstimateOutputFromRequest_Images(t *testing.T) {
 	e := NewSimpleTokenEstimator(nil)
 
@@ -229,6 +281,92 @@ func TestEstimateOutputFromRequest_Images(t *testing.T) {
 func TestEstimateOutputFromRequest_ImagesSkipOperatorCap(t *testing.T) {
 	e := NewSimpleTokenEstimator(ptr.To(int64(10)))
 	require.Equal(t, int64(5243), e.EstimateOutputFromRequest(imagesRequest("", nil, nil)))
+}
+
+func TestEstimateOutputFromRequest_Transcriptions(t *testing.T) {
+	e := NewSimpleTokenEstimator(nil)
+
+	t.Run("ten seconds", func(t *testing.T) {
+		require.Equal(t, int64(40), e.EstimateOutputFromRequest(transcriptionRequest("10")))
+	})
+	t.Run("fractional duration", func(t *testing.T) {
+		require.Equal(t, int64(10), e.EstimateOutputFromRequest(transcriptionRequest("2.5")))
+	})
+	t.Run("missing duration uses the audio default", func(t *testing.T) {
+		require.Equal(t, int64(40), e.EstimateOutputFromRequest(transcriptionRequest("")))
+	})
+	t.Run("duration estimate ignores the text bucket", func(t *testing.T) {
+		req := transcriptionRequest("10")
+		req.PutAttribute(outlenbucket.AttributeKey, outlenbucket.Long)
+		require.Equal(t, int64(40), e.EstimateOutputFromRequest(req))
+	})
+	t.Run("duration estimate is capped", func(t *testing.T) {
+		require.Equal(t, asrMaxOutputTokens, e.EstimateOutputFromRequest(transcriptionRequest("1000000")))
+	})
+	t.Run("operator cap applies", func(t *testing.T) {
+		capped := NewSimpleTokenEstimator(ptr.To(int64(10)))
+		require.Equal(t, int64(10), capped.EstimateOutputFromRequest(transcriptionRequest("10")))
+	})
+	t.Run("client max_completion_tokens applies", func(t *testing.T) {
+		req := transcriptionRequest("10")
+		req.Body.MaxOutputTokens = ptr.To(int64(5))
+		require.Equal(t, int64(5), e.EstimateOutputFromRequest(req))
+	})
+	t.Run("long audio applies max_completion_tokens per chunk", func(t *testing.T) {
+		req := transcriptionRequest("60")
+		req.Body.MaxOutputTokens = ptr.To(int64(10))
+		require.Equal(t, int64(30), e.EstimateOutputFromRequest(req))
+	})
+	t.Run("very long audio still applies max_completion_tokens per chunk", func(t *testing.T) {
+		req := transcriptionRequest("7200")
+		req.Body.MaxOutputTokens = ptr.To(int64(1))
+		require.Equal(t, int64(249), e.EstimateOutputFromRequest(req))
+	})
+	t.Run("uploaded file without the header uses its byte rate", func(t *testing.T) {
+		req := transcriptionRequest("")
+		// 480000 bytes at the default 16000 B/s is 30s.
+		req.Body.Transcriptions.Audio = fwkrequest.UploadedMedia{SizeBytes: 480000, Head: []byte("ID3")}
+		require.Equal(t, int64(120), e.EstimateOutputFromRequest(req))
+	})
+}
+
+// TestEstimateOutputFromRequest_ChatAudio verifies that audio output modalities
+// scale the capped text estimate, and that other modalities keep it.
+func TestEstimateOutputFromRequest_ChatAudio(t *testing.T) {
+	e := NewSimpleTokenEstimator(nil)
+
+	t.Run("long_with_audio", func(t *testing.T) {
+		require.Equal(t, int64(8192), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, nil)))
+	})
+
+	t.Run("unknown_with_audio", func(t *testing.T) {
+		require.Equal(t, int64(2000), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Unknown, nil)))
+	})
+
+	t.Run("short_with_audio", func(t *testing.T) {
+		require.Equal(t, int64(200), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Short, nil)))
+	})
+
+	t.Run("audio_only_modalities", func(t *testing.T) {
+		require.Equal(t, int64(2000), e.EstimateOutputFromRequest(chatRequest([]string{"audio"}, outlenbucket.Unknown, nil)))
+	})
+
+	t.Run("text_only_modalities_keep_text_estimate", func(t *testing.T) {
+		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(chatRequest([]string{"text"}, outlenbucket.Long, nil)))
+	})
+
+	t.Run("absent_modalities_keep_text_estimate", func(t *testing.T) {
+		require.Equal(t, int64(4096), e.EstimateOutputFromRequest(chatRequest(nil, outlenbucket.Long, nil)))
+	})
+
+	t.Run("client_cap_bounds_tokens_before_frame_scale", func(t *testing.T) {
+		require.Equal(t, int64(4000), e.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, ptr.To(int64(2000)))))
+	})
+
+	t.Run("operator_cap_bounds_tokens_before_frame_scale", func(t *testing.T) {
+		capped := NewSimpleTokenEstimator(ptr.To(int64(200)))
+		require.Equal(t, int64(400), capped.EstimateOutputFromRequest(chatRequest([]string{"text", "audio"}, outlenbucket.Long, nil)))
+	})
 }
 
 func TestEstimateOutputFromRequest_OperatorCap(t *testing.T) {

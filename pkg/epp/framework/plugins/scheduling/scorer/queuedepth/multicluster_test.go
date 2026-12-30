@@ -111,3 +111,21 @@ func deref(p *float64) float64 {
 	}
 	return *p
 }
+
+// A pool with no ready pods reports queue 0, which says nothing about load, so the cluster
+// is left unscored and out of the normalization. An unreported count (-1) is still scored.
+func TestMultiClusterScorer_NoReadyEndpoints(t *testing.T) {
+	newEP := func(q, ready float64) fwksched.Endpoint {
+		ep := newQueueEP(q, true)
+		ep.Put(attrmetrics.MultiClusterReadyEndpointsDataKey, attrmetrics.ScalarMetricValue(ready))
+		return ep
+	}
+	empty, short, long := newEP(0, 0), newEP(4, 2), newEP(12, -1)
+
+	scores := (&MultiClusterScorer{}).Score(context.Background(), nil, []fwksched.Endpoint{empty, short, long})
+
+	_, ok := scores[empty]
+	assert.False(t, ok, "a cluster with no ready pods should be unscored")
+	assert.InDelta(t, 1.0, scores[short], 1e-9)
+	assert.InDelta(t, 0.0, scores[long], 1e-9)
+}

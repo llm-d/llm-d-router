@@ -18,25 +18,29 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
 	"github.com/felixge/httpsnoop"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
-const sseEventDelimiter = "\n\n"
-
-// bufferedResponseWriter receives responses from prefillers
+// bufferedResponseWriter holds an upstream response for inspection or relay.
 type bufferedResponseWriter struct {
-	headers    http.Header
-	buffer     bytes.Buffer
-	statusCode int
+	headers        http.Header
+	buffer         bytes.Buffer
+	statusCode     int
+	bodyLimit      int
+	overflowed     bool
+	discardSuccess bool
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -48,13 +52,34 @@ func (w *bufferedResponseWriter) Header() http.Header {
 
 func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
 	if w.statusCode == 0 {
-		w.statusCode = http.StatusOK
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.overflowed {
+		return 0, errPrefillResponseTooLarge
+	}
+	if w.discardSuccess && !isHTTPError(w.statusCode) {
+		return len(b), nil
+	}
+	if w.bodyLimit > 0 && len(b) > w.bodyLimit-w.buffer.Len() {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+		return 0, errPrefillResponseTooLarge
 	}
 	return w.buffer.Write(b)
 }
 
 func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
+	if isInformationalStatus(statusCode) {
+		return
+	}
 	w.statusCode = statusCode
+	if w.bodyLimit <= 0 || (w.discardSuccess && !isHTTPError(statusCode)) {
+		return
+	}
+	if n, err := strconv.ParseInt(w.headers.Get("Content-Length"), 10, 64); err == nil && n > int64(w.bodyLimit) {
+		w.overflowed = true
+		w.buffer = bytes.Buffer{}
+	}
 }
 
 // bodyBytes returns the buffered body without copying.
@@ -67,9 +92,10 @@ func (w *bufferedResponseWriter) bodyBytes() []byte {
 // streamed response (SSE included) can be observed for error metrics without
 // buffering its body.
 type responseStatus struct {
-	header      http.Header
-	statusCode  int
-	writeFailed bool
+	header       http.Header
+	statusCode   int
+	bytesWritten int64
+	writeFailed  bool
 }
 
 // captureResponseStatus wraps w so writes pass straight through while being
@@ -94,6 +120,7 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 			return func(b []byte) (int, error) {
 				s.implicitOK()
 				n, err := next(b)
+				s.bytesWritten += int64(n)
 				if err != nil {
 					s.writeFailed = true
 				}
@@ -104,6 +131,7 @@ func captureResponseStatus(w http.ResponseWriter) (http.ResponseWriter, *respons
 			return func(src io.Reader) (int64, error) {
 				s.implicitOK()
 				n, err := next(src)
+				s.bytesWritten += n
 				if err != nil {
 					s.writeFailed = true
 				}
@@ -125,7 +153,8 @@ func (s *responseStatus) implicitOK() {
 // The values are documented on routing.FailedStageHeader. A value the model
 // server set is dropped, so only the sidecar marks stages. The stamp goes on
 // the first write, header or body: a response can be written without a status,
-// which leaves the headers unset.
+// which leaves the headers unset. A non-final 1xx status is forwarded without
+// the header, and the stamp goes on the final status that follows it.
 func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.ResponseWriter {
 	var stamped atomic.Bool
 	stamp := func() {
@@ -139,7 +168,11 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 	return httpsnoop.Wrap(w, httpsnoop.Hooks{
 		WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
 			return func(statusCode int) {
-				stamp()
+				if isInformationalStatus(statusCode) {
+					w.Header().Del(routing.FailedStageHeader)
+				} else {
+					stamp()
+				}
 				next(statusCode)
 			}
 		},
@@ -164,6 +197,36 @@ func stampFailedStage(w http.ResponseWriter, summary *requestSummary) http.Respo
 // empty 200.
 func (s *responseStatus) failed() bool {
 	return s.statusCode == 0 || isHTTPError(s.statusCode) || s.writeFailed || grpcframe.HasErrorStatus(s.header)
+}
+
+// upstreamFailed reports whether the response is evidence that the server behind
+// the proxy is not the one the caller expects, as opposed to that server
+// rejecting the request: it answered nothing, answered with a 5xx, or its answer
+// could not be delivered. A 4xx is excluded — a malformed request, a rate limit
+// or a load-shedding rejection leaves the server's identity untouched, and a
+// caller that discards per-server state on this predicate would otherwise pay to
+// re-learn it under exactly the load that produced the rejection.
+//
+// A gRPC model server reports its outcome as a grpc-status on a 200, so a
+// non-OK status is classified by the HTTP status it corresponds to. Only the
+// server-side statuses count, for the reason above: a client error such as
+// InvalidArgument or ResourceExhausted leaves the server's identity untouched.
+func (s *responseStatus) upstreamFailed() bool {
+	if s.statusCode == 0 || s.statusCode >= http.StatusInternalServerError || s.writeFailed {
+		return true
+	}
+	status, ok := grpcframe.Status(s.header)
+	return ok && status != grpcframe.StatusOK && grpcframe.HTTPStatus(status) >= http.StatusInternalServerError
+}
+
+// abandoned reports whether the caller gave up before any part of the response
+// body reached it. A streamed response whose headers are already committed as a
+// 200 cannot be failed afterwards, so a transfer that never produced a byte —
+// for example a KV pull that never completes — ends with the client timing out
+// and no error status. The cancellation plus the empty body are then the only
+// evidence that the request made no progress.
+func (s *responseStatus) abandoned(ctx context.Context) bool {
+	return ctx.Err() != nil && s.statusCode == http.StatusOK && s.bytesWritten == 0 && !s.writeFailed
 }
 
 // deferredCommitWriter holds all writes until the caller decides the outcome
@@ -206,6 +269,7 @@ type deferredCommitWriter struct {
 	// ReverseProxy trailer writes.
 	trailers http.Header
 	buffer   bytes.Buffer
+	onFinish func() error
 }
 
 func newDeferredCommitWriter() *deferredCommitWriter {
@@ -346,6 +410,13 @@ func (w *deferredCommitWriter) flushTrailers() {
 // a fast-succeeding prefill never clobbers decode's status/headers with a
 // synthesized default. Returns false if the writer had already been aborted.
 func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
+	return w.commitWithFinish(dst, nil)
+}
+
+// commitWithFinish behaves like commit and registers onFinish to be invoked by
+// finishCommitted only if this call is the one that transitions the writer into
+// the committed state.
+func (w *deferredCommitWriter) commitWithFinish(dst http.ResponseWriter, onFinish func() error) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.aborted {
@@ -356,12 +427,26 @@ func (w *deferredCommitWriter) commit(dst http.ResponseWriter) bool {
 	}
 	w.committed = true
 	w.dst = dst
+	w.onFinish = onFinish
 	// Only flush now if decode already emitted its header/body; otherwise wait
 	// for decode's WriteHeader/Write so we relay its real status and headers.
 	if w.wroteHeader || w.buffer.Len() > 0 {
 		w.flushCommitLocked()
 	}
 	return true
+}
+
+// finishCommitted runs the flush hook registered by the winning commit call,
+// if any. Call only after the decode goroutine exits so no writes remain in flight.
+func (w *deferredCommitWriter) finishCommitted() error {
+	w.mu.Lock()
+	fn := w.onFinish
+	w.onFinish = nil
+	w.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // abort discards buffered output and drops all future writes. It is a no-op
@@ -409,6 +494,9 @@ type flushableResponseWriter interface {
 	http.Flusher
 }
 
+// Stop waiting for two data events on a stream of heartbeats or an unterminated line.
+const maxDecodeProbeBytes = 4 << 20
+
 // responseWriterWithBuffer wraps an http.ResponseWriter to buffer initial writes.
 // Start in buffer mode to inspect the first chunk, then call flushBufferAndGoDirect()
 // to write buffered content and switch to direct pass-through mode.
@@ -431,10 +519,11 @@ type responseWriterWithBuffer struct {
 	// flushed leaves the client's headers untouched.
 	header http.Header
 
-	// ready receives an error (or nil) when the first Write happens,
-	// signaling that there's data available for inspection or an error occurred.
-	ready     chan struct{}
-	readyOnce sync.Once
+	// The probe tracks offsets into buffer across writes under mu.
+	ready      chan struct{}
+	lineStart  int
+	hasData    bool
+	dataEvents int
 }
 
 // newResponseWriterWithBuffer creates a new writer starting in buffer mode.
@@ -442,7 +531,7 @@ func newResponseWriterWithBuffer(w flushableResponseWriter) *responseWriterWithB
 	rw := &responseWriterWithBuffer{
 		writerFlusher: w,
 		header:        make(http.Header),
-		ready:         make(chan struct{}, 1), // buffered to avoid blocking sender
+		ready:         make(chan struct{}),
 	}
 	rw.buffering.Store(true)
 	return rw
@@ -476,13 +565,7 @@ func (w *responseWriterWithBuffer) Write(b []byte) (int, error) {
 	// Write() always returns a nil error
 	n, _ := w.buffer.Write(b)
 
-	// Signal ready when buffer contains at least 2 complete SSE events.
-	// For SSE streaming, the first chunk is just the role announcement with
-	// finish_reason:null. We need the second chunk to see if cache_threshold
-	// was returned (early abort) or if decode is proceeding normally.
-	if shouldSignalBytes(w.buffer.Bytes()) {
-		w.signalReady()
-	}
+	w.probeEvents(w.buffer.Bytes(), w.buffer.Len()-n)
 
 	return n, nil
 }
@@ -516,32 +599,51 @@ func isInformationalStatus(statusCode int) bool {
 }
 
 func (w *responseWriterWithBuffer) Flush() {
-	if w.buffering.Load() {
-		// Apply same logic as Write(): only signal when we have at least 2 SSE events.
-		w.mu.Lock()
-		shouldSignal := shouldSignalBytes(w.buffer.Bytes())
-		w.mu.Unlock()
-		if shouldSignal {
-			w.signalReady()
-		}
-		return
+	if !w.buffering.Load() {
+		w.writerFlusher.Flush()
 	}
-	w.writerFlusher.Flush()
 }
 
-// firstChunkReady returns a channel that receives nil when the first complete
-// chunk of body data is available in the buffer. For SSE streaming responses,
-// this is signaled when the buffer contains "\n\n" (complete SSE event).
-// As a fallback, Flush() also signals readiness.
+// firstChunkReady closes when the buffered decode attempt can be inspected.
 func (w *responseWriterWithBuffer) firstChunkReady() <-chan struct{} {
 	return w.ready
 }
 
-func (w *responseWriterWithBuffer) signalReady() {
-	w.readyOnce.Do(func() {
-		w.ready <- struct{}{}
+// A role announcement can precede cache_threshold. Only complete events with
+// data count towards the two-event probe. Scan just the bytes appended by Write.
+func (w *responseWriterWithBuffer) probeEvents(data []byte, off int) {
+	select {
+	case <-w.ready:
+		return
+	default:
+	}
+	if len(data) >= maxDecodeProbeBytes {
 		close(w.ready)
-	})
+		return
+	}
+	for off < len(data) {
+		i := bytes.IndexByte(data[off:], '\n')
+		if i < 0 {
+			return
+		}
+		off += i + 1
+		line := bytes.TrimSuffix(data[w.lineStart:off-1], []byte{'\r'})
+		w.lineStart = off
+		if len(line) != 0 {
+			if payload, ok := reqcommon.SSEDataPayload(line); ok && len(bytes.TrimSpace(payload)) > 0 {
+				w.hasData = true
+			}
+			continue
+		}
+		if w.hasData {
+			w.hasData = false
+			w.dataEvents++
+			if w.dataEvents == 2 {
+				close(w.ready)
+				return
+			}
+		}
+	}
 }
 
 func (w *responseWriterWithBuffer) writeHeaderOnce() {
@@ -592,6 +694,8 @@ func (w *responseWriterWithBuffer) flushBufferAndGoDirect() error {
 		}
 	}
 
+	w.buffer = bytes.Buffer{}
+
 	// Flush BEFORE switching to direct mode.
 	// This prevents concurrent Flush() calls on the underlying writer,
 	// since the proxy goroutine's Flush() will no-op while buffering=true.
@@ -602,10 +706,4 @@ func (w *responseWriterWithBuffer) flushBufferAndGoDirect() error {
 	w.buffering.Store(false)
 
 	return nil
-}
-
-var sseEventDelimiterBytes = []byte(sseEventDelimiter)
-
-func shouldSignalBytes(data []byte) bool {
-	return bytes.Count(data, sseEventDelimiterBytes) >= 2
 }

@@ -25,7 +25,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
@@ -35,7 +35,7 @@ type Config struct {
 	SaturationDetector fwkfc.SaturationDetector
 	DataConfig         *datalayer.Config
 	FlowControlConfig  *flowcontrol.Config
-	ParserRegistry     *handlers.ParserRegistry
+	ParserRegistry     *parsing.ParserRegistry
 	// PropagatePriority mirrors requestHandler.propagatePriority: when true the
 	// director injects the resolved priority into the outbound request body.
 	PropagatePriority bool
@@ -44,8 +44,8 @@ type Config struct {
 	// "<tenant>/<session>".
 	ComposeFairnessIDs bool
 	// RequestStreamUsage mirrors requestHandler.requestStreamUsage: when true
-	// the director asks for usage in OpenAI chat completions and completions
-	// streams whose client did not.
+	// the director asks for usage in OpenAI chat completions, completions and
+	// vLLM /inference/v1/generate streams whose client did not.
 	RequestStreamUsage bool
 	// ForwardInputControlHeaders mirrors requestHandler.forwardInputControlHeaders:
 	// when true the EPP passes the client's input-control headers to the chosen
@@ -55,6 +55,9 @@ type Config struct {
 	// requestHandler.bodyFieldsSanitizationPolicy: "strip" (default), "reject",
 	// or "trustCaller".
 	BodyFieldsSanitizationPolicy reqcommon.BodyFieldsSanitizationPolicy
+	// TrustedCallerAuth verifies x-llm-d-trusted-caller-auth headers from
+	// trusted internal callers such as the Coordinator. Nil when unconfigured.
+	TrustedCallerAuth *reqcommon.TrustedCallerAuth
 	// DataProducerPhases places the producers listed in
 	// requestHandler.dataProducers, keyed by plugin name, in
 	// DataProducerPhaseRequestHandling. Producers not listed are absent.

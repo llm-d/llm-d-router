@@ -120,6 +120,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		testAddMappingOneToMany(t, ctx, index)
 	})
 
+	t.Run("get_request_keys", func(t *testing.T) {
+		index := indexFactory(t)
+		testGetRequestKeys(t, ctx, index)
+	})
+
 	t.Run("EvictOneToOne", func(t *testing.T) {
 		index := indexFactory(t)
 		testEvictOneToOne(t, ctx, index)
@@ -189,6 +194,11 @@ func testCommonIndexBehavior(t *testing.T, indexFactory func(testing.TB) Index) 
 		index := indexFactory(t)
 		testClearThenReAdd(t, ctx, index)
 	})
+
+	t.Run("clear_named_tiers", func(t *testing.T) {
+		index := indexFactory(t)
+		testClearNamedTiers(t, ctx, index)
+	})
 }
 
 // testClearBasic verifies Clear makes all of a pod's entries invisible to Lookup.
@@ -245,6 +255,41 @@ func testClearAllTiers(t *testing.T, ctx context.Context, index Index) {
 	require.NoError(t, err)
 	assert.Len(t, hits[key], 1, "all tiers and group variants of pod-tiers must be cleared; pod-other survives")
 	assert.Equal(t, other, hits[key][0])
+}
+
+// testClearNamedTiers verifies Clear with tiers removes the pod's entries on
+// those tiers, grouped or not, and keeps its other tiers and the other pods.
+func testClearNamedTiers(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	gpu := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "gpu"}
+	grouped := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "gpu", HasGroup: true, GroupIdx: 1}
+	cpu := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "cpu"}
+	storage := PodEntry{PodIdentifier: "pod-tiers", DeviceTier: "shared_storage"}
+	other := PodEntry{PodIdentifier: "pod-other", DeviceTier: "gpu"}
+	const mixed, gpuOnly = BlockHash(0xC1EA0005), BlockHash(0xC1EA0006)
+
+	require.NoError(t, index.Add(ctx, []BlockHash{0xE1}, []BlockHash{mixed}, []PodEntry{gpu, grouped, cpu, storage, other}))
+	require.NoError(t, index.Add(ctx, []BlockHash{0xE2}, []BlockHash{gpuOnly}, []PodEntry{gpu}))
+
+	steps := []struct {
+		name  string
+		tiers []string
+		want  []PodEntry
+	}{
+		{"tier the pod does not hold", []string{"object_store"}, []PodEntry{gpu, grouped, cpu, storage, other}},
+		{"one tier", []string{"gpu"}, []PodEntry{cpu, storage, other}},
+		{"two tiers", []string{"cpu", "shared_storage"}, []PodEntry{other}},
+	}
+	for _, step := range steps {
+		require.NoError(t, index.Clear(ctx, "pod-tiers", step.tiers...), step.name)
+		hits, err := index.Lookup(ctx, []BlockHash{mixed}, sets.Set[string]{})
+		require.NoError(t, err, step.name)
+		assert.ElementsMatch(t, step.want, hits[mixed], step.name)
+	}
+
+	hits, err := index.Lookup(ctx, []BlockHash{gpuOnly}, sets.Set[string]{})
+	require.NoError(t, err)
+	assert.Empty(t, hits[gpuOnly], "a key held only on a cleared tier must miss")
 }
 
 // testClearThenReAdd verifies a pod re-added after Clear is visible again.
@@ -884,6 +929,32 @@ func testAddMappingOneToMany(t *testing.T, ctx context.Context, index Index) {
 	}
 }
 
+// testGetRequestKeys verifies the batch lookup returns every request key an
+// engine key maps to, in the order of the engine keys given. An engine key that
+// ends inside a canonical block yields the request key of that block, and an
+// unmapped engine key yields none.
+func testGetRequestKeys(t *testing.T, ctx context.Context, index Index) {
+	t.Helper()
+	pod := []PodEntry{{PodIdentifier: "pod-batch", DeviceTier: "gpu"}}
+	require.NoError(t, index.Add(ctx, []BlockHash{100, 200}, []BlockHash{1000, 2000}, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{10, 11, 12, 13}, []BlockHash{9000}, pod))
+	require.NoError(t, index.Add(ctx, []BlockHash{500}, []BlockHash{5000, 5001}, pod))
+
+	got, err := index.GetRequestKeys(ctx, []BlockHash{200, 10, 13, 999, 500, 100})
+	require.NoError(t, err)
+	require.Len(t, got, 6)
+	assert.Equal(t, []BlockHash{2000}, got[0])
+	assert.Equal(t, []BlockHash{9000}, got[1], "engine key inside the canonical block")
+	assert.Equal(t, []BlockHash{9000}, got[2], "engine key ending the canonical block")
+	assert.Empty(t, got[3], "unmapped engine key")
+	assert.Equal(t, []BlockHash{5000, 5001}, got[4])
+	assert.Equal(t, []BlockHash{1000}, got[5])
+
+	got, err = index.GetRequestKeys(ctx, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
 // testEvictOneToOne verifies that evicting an engine key in 1:1 mode removes
 // pods from the corresponding request key while leaving others intact.
 func testEvictOneToOne(t *testing.T, ctx context.Context, index Index) {
@@ -1008,7 +1079,7 @@ func testEvictEmptyInput(t *testing.T, ctx context.Context, index Index) {
 func testAddWithNilEngineKeys(t *testing.T, ctx context.Context, index Index) {
 	t.Helper()
 	requestKey := BlockHash(55555555)
-	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", Speculative: true}
+	pod := PodEntry{PodIdentifier: "10.0.0.3:8080", DeviceTier: "cpu"}
 
 	// Add with nil engineKeys should not panic or error
 	err := index.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{pod})

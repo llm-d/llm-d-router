@@ -271,7 +271,9 @@ func convertToInferenceRequestBody(pbReq *pb.GenerateRequest, logger logr.Logger
 			Completions: &fwkrequest.CompletionsRequest{
 				Prompt: fwkrequest.Prompt{Raw: pbReq.GetText()},
 			},
-			Payload: fwkrequest.PayloadProto{Message: pbReq},
+			Payload:              fwkrequest.PayloadProto{Message: pbReq},
+			HasMedia:             pbReq.GetMmInputs() != nil,
+			TruncatePromptTokens: pbReq.GetSamplingParams() != nil && pbReq.GetSamplingParams().TruncatePromptTokens != nil,
 		}
 	case *pb.GenerateRequest_Tokenized:
 		tokenized := pbReq.GetTokenized()
@@ -309,7 +311,7 @@ func convertToInferenceRequestBody(pbReq *pb.GenerateRequest, logger logr.Logger
 // Features without a hash stay in the list: multimodal detection (for example
 // the E/P/D encode decider) counts them, and their spans still account for
 // media tokens. Every cache-key path (tokenizer.ConvertMMFeaturesFromUpstream
-// and prefixhash.mmBlockExtra) excludes empty hashes, so they cannot
+// and prefixhash.writeMMBlockExtra) excludes empty hashes, so they cannot
 // contribute a content-blind identity to prefix block keys. A length mismatch
 // makes positional pairing ambiguous, so no hash is paired at all.
 func convertMultiModalFeatures(mmInputs *pb.MultimodalInputs, logger logr.Logger) []fwkrequest.MultiModalFeature {

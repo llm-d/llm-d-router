@@ -57,6 +57,7 @@ type reqSpec struct {
 	decode     time.Duration
 	streaming  bool
 	status     string
+	endStatus  string
 	cause      fwkrh.TerminationCause
 	scheduling *fwksched.SchedulingResult
 }
@@ -87,6 +88,9 @@ func run(p *Plugin, id string, s reqSpec) {
 		FirstTokenTimestamp: received.Add(s.ttft),
 		CompleteTimestamp:   received.Add(s.ttft + s.decode),
 		Streaming:           s.streaming,
+	}
+	if s.endStatus != "" {
+		resp.Headers = map[string]string{":status": s.endStatus}
 	}
 	resp.Usage.PromptTokens = s.prompt
 	resp.Usage.CompletionTokens = s.completion
@@ -202,6 +206,20 @@ func TestOutcomeAndPath(t *testing.T) {
 			wantOutcome: outcomeCompleted,
 		},
 		{
+			name:        "streamed error event is failed",
+			spec:        reqSpec{prompt: 100, ttft: 100 * time.Millisecond, streaming: true, endStatus: "500"},
+			bucket:      "le1024",
+			path:        pathLocal,
+			wantOutcome: outcomeFailed,
+		},
+		{
+			name:        "streamed success is completed",
+			spec:        reqSpec{prompt: 100, ttft: 100 * time.Millisecond, streaming: true, endStatus: "200"},
+			bucket:      "le1024",
+			path:        pathLocal,
+			wantOutcome: outcomeCompleted,
+		},
+		{
 			name:        "client disconnect is cancelled",
 			spec:        reqSpec{prompt: 100, cause: fwkrh.TerminationCauseClientDisconnect},
 			bucket:      "le1024",
@@ -258,6 +276,21 @@ func TestOutcomeAndPath(t *testing.T) {
 			run(p, "req-"+strconv.Itoa(prio), tc.spec)
 			assert.Equal(t, before+1, count(strconv.Itoa(prio), tc.bucket, tc.path, tc.spec.streaming, tc.wantOutcome))
 		})
+	}
+}
+
+// A request the EPP answered itself was not dispatched, so no outcome counts it.
+func TestAnsweredRequestIsNotCounted(t *testing.T) {
+	p := newTestPlugin(t, `{}`)
+	const prio = "350"
+	outcomes := []string{outcomeCompleted, outcomeFailed, outcomeCancelled, outcomeEvicted}
+	before := map[string]float64{}
+	for _, o := range outcomes {
+		before[o] = count(prio, "le1024", pathLocal, false, o)
+	}
+	run(p, "req-answered", reqSpec{priority: 350, prompt: 100, cause: fwkrh.TerminationCauseAnswered})
+	for _, o := range outcomes {
+		assert.InDelta(t, before[o], count(prio, "le1024", pathLocal, false, o), 1e-9, "outcome %q", o)
 	}
 }
 
@@ -473,10 +506,8 @@ func TestConsumes(t *testing.T) {
 			Headers:     map[string]string{},
 			Objectives:  fwksched.RequestObjectives{Priority: 401},
 			Body: &fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: strings.Repeat("abcd", 2000)}}},
-				},
-				Payload: fwkrequest.PayloadMap{},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: strings.Repeat("abcd", 2000)}}}),
+				Payload:         fwkrequest.PayloadMap{},
 			},
 		}
 		require.NoError(t, producer.Produce(t.Context(), req, nil))

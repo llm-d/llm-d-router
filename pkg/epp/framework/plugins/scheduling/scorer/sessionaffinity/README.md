@@ -29,7 +29,7 @@ Supports two algorithms, selected by the `strategy` parameter:
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `sources` | list | one `header` source `x-session-id` | Where the session identifier is read from, in priority order; the first non-empty match wins. Each source sets exactly one of `header` (a request header name) or `attribute` (a request-attribute key published by an upstream plugin). |
-| `evictionTtlSeconds` | float | `300` | How long a session binding survives unused. |
+| `evictionTtlSeconds` | float | `300` | How long a session binding survives unused. A request of the session running on the bound pod uses the binding until its stream ends. |
 | `evictionSweepSeconds` | float | `10` | How often expired bindings are swept. |
 
 ### Default Configuration (without PD disaggregation)
@@ -88,4 +88,4 @@ The decode instance uses the default behavior (writing the decode pod to `x-sess
 
 ## Relationship to the session affinity filter
 
-The [session affinity filter](../../filter/sessionaffinity/README.md) (`session-affinity-filter`) provides the same affinity behavior as a hard constraint. Configuring both alongside the scorer is unnecessary and can be misleading; see [Relationship to the session affinity scorer](../../filter/sessionaffinity/README.md#relationship-to-the-session-affinity-scorer) for details. Use the scorer for a soft preference that can be outweighed by other scorers, or the filter for a hard pin.
+The [session affinity filter](../../filter/sessionaffinity/README.md) (`session-affinity-filter`) provides the same affinity behavior as a hard constraint. Configuring both alongside the scorer is unnecessary and can be misleading; see [Relationship to the session affinity scorer](../../filter/sessionaffinity/README.md#relationship-to-the-session-affinity-scorer) for details. Use the scorer for a soft preference that can be outweighed by other scorers, or the filter for a hard pin. For WebSocket upgrades, use the `session_id` strategy; see the [filter's WebSocket section](../../filter/sessionaffinity/README.md#websocket-upgrades).

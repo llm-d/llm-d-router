@@ -36,7 +36,9 @@ package datalayer
 
 import (
 	"fmt"
+	"maps"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-logr/logr"
 
@@ -108,33 +110,35 @@ func (v *Violations) recordRead() bool {
 // production rather than leaving it to log verbosity.
 type ScopedEndpoint struct {
 	inner fwksched.Endpoint
-	*endpointScope
+	scope *invocationScope
+	index int
 }
 
-// endpointScope is the state every ScopedEndpoint of one invocation shares. The
-// wrappers hold a pointer to it so the per-endpoint cost of scoping is the
-// wrapped endpoint plus one word, whatever the scope carries.
-type endpointScope struct {
-	allowedPut map[fwkplugin.DataKey]struct{}
-	allowedGet map[fwkplugin.DataKey]struct{}
-	reporter
-}
-
-// reporter counts, logs, and accumulates the rejections of one plugin during one
-// extension-point invocation. ScopedEndpoint and requestScope share it so an
-// endpoint attribute and a request attribute are reported the same way.
-type reporter struct {
+// invocationScope is the confinement state shared by the scoped request and
+// every ScopedEndpoint of one plugin invocation. Embedding Violations inline
+// avoids separate allocations for endpoint scope, request scope, and violations.
+type invocationScope struct {
+	allowedPut     map[fwkplugin.DataKey]struct{}
+	allowedGet     map[fwkplugin.DataKey]struct{}
 	typedName      fwkplugin.TypedName
 	extensionPoint string
 	logger         logr.Logger
-	violations     *Violations
+	violations     Violations
 }
 
-var _ fwksched.Endpoint = &ScopedEndpoint{}
+var (
+	_ fwksched.Endpoint       = &ScopedEndpoint{}
+	_ fwksched.AttributeScope = &invocationScope{}
+)
 
 func (e *ScopedEndpoint) GetMetadata() *fwkdl.EndpointMetadata { return e.inner.GetMetadata() }
 func (e *ScopedEndpoint) GetMetrics() *fwkdl.Metrics           { return e.inner.GetMetrics() }
 func (e *ScopedEndpoint) String() string                       { return e.inner.String() }
+
+// Index returns the endpoint's position in the slice passed to Scope or
+// ScopeInvocation, allowing callers such as the scheduler to accumulate scores
+// by index without map lookups.
+func (e *ScopedEndpoint) Index() int { return e.index }
 
 // Unwrap returns the underlying endpoint. Callers hand plugin results back to
 // the framework unwrapped so endpoint identity -- which the scheduler relies on
@@ -142,19 +146,37 @@ func (e *ScopedEndpoint) String() string                       { return e.inner.
 func (e *ScopedEndpoint) Unwrap() fwksched.Endpoint { return e.inner }
 
 func (e *ScopedEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
-	if _, ok := e.allowedPut[key]; !ok {
-		e.reject(metrics.DataScopeAccessWrite, fmt.Errorf(
-			"plugin %q wrote undeclared DataKey %q; add it to Produces()", e.typedName.String(), key))
+	if _, ok := e.scope.allowedPut[key]; !ok {
+		e.scope.reject(metrics.DataScopeAccessWrite, fmt.Errorf(
+			"plugin %q wrote undeclared DataKey %q; add it to Produces()", e.scope.typedName.String(), key))
 		return
 	}
 	e.inner.Put(key, value)
 }
 
 func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
-	if _, ok := e.allowedGet[key]; !ok {
-		e.reject(metrics.DataScopeAccessRead, fmt.Errorf(
-			"plugin %q read undeclared DataKey %q; add it to Consumes()", e.typedName.String(), key))
+	if _, ok := e.scope.allowedGet[key]; !ok {
+		e.scope.reject(metrics.DataScopeAccessRead, fmt.Errorf(
+			"plugin %q read undeclared DataKey %q; add it to Consumes()", e.scope.typedName.String(), key))
 		return nil, false
+	}
+	return e.inner.Get(key)
+}
+
+// Peek returns an uncloned attribute view when key is allowed and the wrapped
+// endpoint supports Peek. Callers must not mutate the result. Falls back to
+// Get otherwise.
+func (e *ScopedEndpoint) Peek(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	if _, ok := e.scope.allowedGet[key]; !ok {
+		e.scope.reject(metrics.DataScopeAccessRead, fmt.Errorf(
+			"plugin %q read undeclared DataKey %q; add it to Consumes()", e.scope.typedName.String(), key))
+		return nil, false
+	}
+	type peeker interface {
+		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+	}
+	if p, ok := e.inner.(peeker); ok {
+		return p.Peek(key)
 	}
 	return e.inner.Get(key)
 }
@@ -163,22 +185,22 @@ func (e *ScopedEndpoint) Get(key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
 // invocation is logged at Error, the rest at DEBUG: a plugin that misreaches on
 // every candidate endpoint would otherwise emit one error line per endpoint per
 // request.
-func (r *reporter) reject(access string, err error) {
-	metrics.RecordPluginDataScopeViolation(r.extensionPoint, r.typedName.Type, r.typedName.Name, access)
+func (s *invocationScope) reject(access string, err error) {
+	metrics.RecordPluginDataScopeViolation(s.extensionPoint, s.typedName.Type, s.typedName.Name, access)
 
 	first := false
 	if access == metrics.DataScopeAccessWrite {
-		first = r.violations.recordWrite(err)
+		first = s.violations.recordWrite(err)
 	} else {
-		first = r.violations.recordRead()
+		first = s.violations.recordRead()
 	}
 	if first {
-		r.logger.Error(err, "Rejected access outside the plugin's declared keys",
-			"extensionPoint", r.extensionPoint, "access", access)
+		s.logger.Error(err, "Rejected access outside the plugin's declared keys",
+			"extensionPoint", s.extensionPoint, "access", access)
 		return
 	}
-	r.logger.V(logging.DEBUG).Info("Rejected access outside the plugin's declared keys",
-		"extensionPoint", r.extensionPoint, "access", access, "error", err.Error())
+	s.logger.V(logging.DEBUG).Info("Rejected access outside the plugin's declared keys",
+		"extensionPoint", s.extensionPoint, "access", access, "error", err.Error())
 }
 
 // Keys returns only the declared keys that are present, so enumeration cannot
@@ -186,7 +208,7 @@ func (r *reporter) reject(access string, err error) {
 func (e *ScopedEndpoint) Keys() []fwkplugin.DataKey {
 	var keys []fwkplugin.DataKey
 	for _, key := range e.inner.Keys() {
-		if _, ok := e.allowedGet[key]; ok {
+		if _, ok := e.scope.allowedGet[key]; ok {
 			keys = append(keys, key)
 		}
 	}
@@ -213,17 +235,16 @@ type scopeSpec struct {
 	allowedGet map[fwkplugin.DataKey]struct{}
 }
 
-// scopeSpecs maps a plugin's TypedName().String() to the spec derived from its
-// declarations. RegisterScopeSpecs writes it during startup; Scope only reads.
-// ValidateAndOrderDataDependencies keys plugins the same way, so within the
-// datalayer contract the typed name identifies the plugin.
+// scopeSpecs maps a plugin's TypedName to the spec derived from its
+// declarations. RegisterScopeSpecs publishes a copy-on-write snapshot at
+// startup so hot-path lookups read lock-free without allocating a name string.
 var (
-	scopeSpecsMu sync.RWMutex
-	scopeSpecs   = map[string]*scopeSpec{}
+	scopeSpecsWriteMu sync.Mutex
+	scopeSpecs        atomic.Pointer[map[fwkplugin.TypedName]*scopeSpec]
 
 	// unregisteredReported dedups the error log for plugins missing from
 	// scopeSpecs, which Scope would otherwise emit on every invocation.
-	unregisteredReported sync.Map // string -> struct{}
+	unregisteredReported sync.Map // fwkplugin.TypedName -> struct{}
 )
 
 // RegisterScopeSpecs derives the allowed-key sets from each plugin's
@@ -232,11 +253,23 @@ var (
 // here rather than on every Scope invocation. Call it after all plugins are
 // instantiated; registering a typed name again replaces its spec.
 func RegisterScopeSpecs(plugins []fwkplugin.Plugin) {
-	scopeSpecsMu.Lock()
-	defer scopeSpecsMu.Unlock()
-	for _, plugin := range plugins {
-		scopeSpecs[plugin.TypedName().String()] = buildScopeSpec(plugin)
+	if len(plugins) == 0 {
+		return
 	}
+	scopeSpecsWriteMu.Lock()
+	defer scopeSpecsWriteMu.Unlock()
+
+	var next map[fwkplugin.TypedName]*scopeSpec
+	if cur := scopeSpecs.Load(); cur != nil {
+		next = make(map[fwkplugin.TypedName]*scopeSpec, len(*cur)+len(plugins))
+		maps.Copy(next, *cur)
+	} else {
+		next = make(map[fwkplugin.TypedName]*scopeSpec, len(plugins))
+	}
+	for _, p := range plugins {
+		next[p.TypedName()] = buildScopeSpec(p)
+	}
+	scopeSpecs.Store(&next)
 }
 
 func buildScopeSpec(plugin fwkplugin.Plugin) *scopeSpec {
@@ -271,25 +304,125 @@ func buildScopeSpec(plugin fwkplugin.Plugin) *scopeSpec {
 // RegisterScopeSpecs would have stored; the miss is a wiring bug worth an error
 // log, reported once per typed name, but not a reason to cut a plugin off from
 // the data it declared.
-func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin) *scopeSpec {
-	name := p.TypedName().String()
-	scopeSpecsMu.RLock()
-	spec, ok := scopeSpecs[name]
-	scopeSpecsMu.RUnlock()
-	if ok {
-		return spec
+func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin, typedName fwkplugin.TypedName) *scopeSpec {
+	if cur := scopeSpecs.Load(); cur != nil {
+		if spec, ok := (*cur)[typedName]; ok {
+			return spec
+		}
 	}
 
-	spec = buildScopeSpec(p)
-	scopeSpecsMu.Lock()
-	scopeSpecs[name] = spec
-	scopeSpecsMu.Unlock()
+	spec := buildScopeSpec(p)
+	scopeSpecsWriteMu.Lock()
+	cur := scopeSpecs.Load()
+	var next map[fwkplugin.TypedName]*scopeSpec
+	if cur != nil {
+		if existing, ok := (*cur)[typedName]; ok {
+			scopeSpecsWriteMu.Unlock()
+			return existing
+		}
+		next = make(map[fwkplugin.TypedName]*scopeSpec, len(*cur)+1)
+		maps.Copy(next, *cur)
+	} else {
+		next = make(map[fwkplugin.TypedName]*scopeSpec, 1)
+	}
+	next[typedName] = spec
+	scopeSpecs.Store(&next)
+	scopeSpecsWriteMu.Unlock()
 
-	if _, reported := unregisteredReported.LoadOrStore(name, struct{}{}); !reported {
-		logger.Error(fmt.Errorf("plugin %q has no registered scope spec; pass it to RegisterScopeSpecs", name),
+	if _, reported := unregisteredReported.LoadOrStore(typedName, struct{}{}); !reported {
+		logger.Error(fmt.Errorf("plugin %q has no registered scope spec; pass it to RegisterScopeSpecs", typedName.String()),
 			"Deriving a plugin's scope from its declarations")
 	}
 	return spec
+}
+
+func newInvocationScope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin) *invocationScope {
+	typedName := p.TypedName()
+	spec := scopeSpecFor(logger, p, typedName)
+	return &invocationScope{
+		allowedPut:     spec.allowedPut,
+		allowedGet:     spec.allowedGet,
+		typedName:      typedName,
+		extensionPoint: extensionPoint,
+		logger:         logger,
+	}
+}
+
+// ScopeBuffer reuses ScopedEndpoint wrappers and endpoint slices across
+// sequential plugin invocations within one request. Do not use a buffer
+// concurrently.
+//
+// The next Scope or ScopeInvocation call on the buffer overwrites the returned
+// slice and every ScopedEndpoint wrapper in place. Framework callers and
+// plugins must not retain a scoped endpoint or the returned slice past the
+// current invocation. The next Unscope call reuses the slice that Unscope
+// returns, so callers must not retain it past that call.
+type ScopeBuffer struct {
+	wrappers  []ScopedEndpoint
+	scoped    []fwksched.Endpoint
+	unscoped  []fwksched.Endpoint
+	lastScope *invocationScope
+}
+
+func (b *ScopeBuffer) scopeEndpoints(scope *invocationScope, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	b.lastScope = scope
+	n := len(endpoints)
+	if cap(b.wrappers) < n {
+		b.wrappers = make([]ScopedEndpoint, n)
+		b.scoped = make([]fwksched.Endpoint, n)
+	} else {
+		b.wrappers = b.wrappers[:n]
+		b.scoped = b.scoped[:n]
+	}
+	for i, endpoint := range endpoints {
+		b.wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: i}
+		b.scoped[i] = &b.wrappers[i]
+	}
+	return b.scoped
+}
+
+// Scope confines endpoints to the plugin's declarations and reuses the
+// buffer's backing slices.
+func (b *ScopeBuffer) Scope(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
+	scope := newInvocationScope(logger, extensionPoint, p)
+	return b.scopeEndpoints(scope, endpoints), &scope.violations
+}
+
+// ScopeInvocation confines request and endpoint attributes under one
+// Violations and reuses the buffer's backing slices.
+func (b *ScopeBuffer) ScopeInvocation(logger logr.Logger, extensionPoint string, p fwkplugin.Plugin,
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint,
+) (*fwksched.InferenceRequest, []fwksched.Endpoint, *Violations) {
+	scope := newInvocationScope(logger, extensionPoint, p)
+	var scopedReq *fwksched.InferenceRequest
+	if request != nil {
+		scopedReq = request.WithAttributeScope(scope)
+	}
+	return scopedReq, b.scopeEndpoints(scope, endpoints), &scope.violations
+}
+
+// Unscope restores the underlying endpoints into the buffer's reusable
+// unscoped slice. The next Unscope call on the buffer overwrites the returned
+// slice, so callers must not retain it past that call. The unscoped slice uses
+// a separate backing array from scoped, so the input slice may alias the last
+// scoped slice.
+func (b *ScopeBuffer) Unscope(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	n := len(endpoints)
+	if cap(b.unscoped) < n {
+		b.unscoped = make([]fwksched.Endpoint, n)
+	} else {
+		b.unscoped = b.unscoped[:n]
+	}
+	for i, endpoint := range endpoints {
+		b.unscoped[i] = UnscopeEndpoint(endpoint)
+	}
+	return b.unscoped
+}
+
+// Owns reports whether se belongs to the most recent Scope or ScopeInvocation
+// call on this buffer.
+func (b *ScopeBuffer) Owns(se *ScopedEndpoint) bool {
+	return se != nil && b.lastScope != nil && se.scope == b.lastScope
 }
 
 // Scope confines endpoints to what plugin declares. extensionPoint labels the
@@ -305,29 +438,17 @@ func scopeSpecFor(logger logr.Logger, p fwkplugin.Plugin) *scopeSpec {
 // construction. A plugin missing from the registry has its spec derived from
 // its own declarations on first use.
 func Scope(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin, endpoints []fwksched.Endpoint) ([]fwksched.Endpoint, *Violations) {
-	violations := &Violations{}
-	return scopeEndpoints(logger, extensionPoint, plugin, endpoints, violations), violations
+	scope := newInvocationScope(logger, extensionPoint, plugin)
+	return wrapEndpoints(scope, endpoints), &scope.violations
 }
 
-func scopeEndpoints(logger logr.Logger, extensionPoint string, plugin fwkplugin.Plugin, endpoints []fwksched.Endpoint, violations *Violations) []fwksched.Endpoint {
-	spec := scopeSpecFor(logger, plugin)
-	scope := &endpointScope{
-		allowedPut: spec.allowedPut,
-		allowedGet: spec.allowedGet,
-		reporter: reporter{
-			typedName:      plugin.TypedName(),
-			extensionPoint: extensionPoint,
-			logger:         logger,
-			violations:     violations,
-		},
-	}
-
+func wrapEndpoints(scope *invocationScope, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	// One backing array rather than an allocation per endpoint: this runs for
 	// every filter and scorer on every request, over the whole candidate set.
 	wrappers := make([]ScopedEndpoint, len(endpoints))
 	scoped := make([]fwksched.Endpoint, len(endpoints))
 	for i, endpoint := range endpoints {
-		wrappers[i] = ScopedEndpoint{inner: endpoint, endpointScope: scope}
+		wrappers[i] = ScopedEndpoint{inner: endpoint, scope: scope, index: i}
 		scoped[i] = &wrappers[i]
 	}
 	return scoped

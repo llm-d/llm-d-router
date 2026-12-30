@@ -113,7 +113,10 @@ func TestQoSContract(t *testing.T) {
 	t.Run("over-commit traffic in the lowest class is rejected with 429", func(t *testing.T) {
 		requests := withHeader(fwkepp.ReqLLM(reqLogger, "hello", "modelName", "modelName"), metadata.FlowFairnessIDKey, "team-b")
 
-		responses, err := fwkepp.StreamedRequest(t, h.Client, requests, 1)
+		// A stream serves a single request lifecycle, and h.Client served the first subtest.
+		client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
+		require.NoError(t, err)
+		responses, err := fwkepp.StreamedRequest(t, client, requests, 1)
 		require.NoError(t, err)
 		require.Len(t, responses, 1)
 		ir := responses[0].GetImmediateResponse()

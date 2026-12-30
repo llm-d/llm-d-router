@@ -139,7 +139,7 @@ cmd_fix() {
     is_generated "${f}" && continue
     has_any_notice "${f}" && continue
 
-    local year block tmp
+    local year tmp
     year=$(creation_year "${f}")
     tmp=$(mktemp)
     case "${f}" in

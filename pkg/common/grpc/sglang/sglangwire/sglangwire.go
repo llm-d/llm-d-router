@@ -31,6 +31,8 @@ package sglangwire
 import (
 	"errors"
 	"fmt"
+	"math/bits"
+	"net/http"
 	"slices"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -92,7 +94,42 @@ var (
 	metaComplTokens  = protoscan.FieldNum(&sglangapiv1.GenerateMetaInfo{}, "completion_tokens")
 	metaFinishReason = protoscan.FieldNum(&sglangapiv1.GenerateMetaInfo{}, "finish_reason")
 	metaCachedTokens = protoscan.FieldNum(&sglangapiv1.GenerateMetaInfo{}, "cached_tokens")
+
+	// clientTransferFields lists every GenerateRequest field that names a remote
+	// prefill worker or pins a data-parallel rank. Neither ScanGenerateRequest
+	// nor DropBootstrap allows a client to set them.
+	clientTransferFields = []clientField{
+		{num: reqBootstrapHost, name: "bootstrap_host"},
+		{num: reqBootstrapPort, name: "bootstrap_port"},
+		{num: reqBootstrapRoom, name: "bootstrap_room"},
+		{num: reqRoutedDPRank, name: "routed_dp_rank"},
+		{num: reqDisaggPrefillDPRank, name: "disagg_prefill_dp_rank"},
+	}
 )
+
+type clientField struct {
+	num  protowire.Number
+	name string
+}
+
+func clientTransferFieldIndex(num protowire.Number) int {
+	for i, f := range clientTransferFields {
+		if f.num == num {
+			return i
+		}
+	}
+	return -1
+}
+
+func droppedClientFields(seen uint) []string {
+	dropped := make([]string, 0, bits.OnesCount(seen))
+	for i, f := range clientTransferFields {
+		if seen&(1<<i) != 0 {
+			dropped = append(dropped, f.name)
+		}
+	}
+	return dropped
+}
 
 func init() {
 	// The scan assumes every *OrList wrapper uses the same two field numbers.
@@ -134,8 +171,7 @@ func ScanGenerateRequest(payload []byte) (Request, error) {
 			return Request{}, ErrMalformed
 		}
 		end := pos + n + m
-		if num == reqBootstrapHost || num == reqBootstrapPort || num == reqBootstrapRoom ||
-			num == reqRoutedDPRank || num == reqDisaggPrefillDPRank {
+		if clientTransferFieldIndex(num) >= 0 {
 			if stripped == nil {
 				stripped = make([]byte, 0, len(payload)-(n+m))
 				stripped = append(stripped, payload[:pos]...)
@@ -411,12 +447,11 @@ func scanMediaItems(b []byte) (bool, error) {
 	return hasItems, err
 }
 
-// ScanTokenIDs decodes a TokenIds message into []uint32 in one allocation. It
-// accepts packed and unpacked encodings. An ID outside [0, MaxUint32] fails
-// with its position.
-func ScanTokenIDs(b []byte) ([]uint32, error) {
+// CountTokenIDs returns the number of IDs in a TokenIds message without
+// decoding them. It accepts packed and unpacked encodings.
+func CountTokenIDs(b []byte) (int, error) {
 	count := 0
-	if err := protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
+	err := protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
 		if num != tokenIDsIDs {
 			return nil
 		}
@@ -427,11 +462,20 @@ func ScanTokenIDs(b []byte) ([]uint32, error) {
 			count++
 		}
 		return nil
-	}); err != nil {
+	})
+	return count, err
+}
+
+// ScanTokenIDs decodes a TokenIds message into []uint32 in one allocation. It
+// accepts packed and unpacked encodings. An ID outside [0, MaxUint32] fails
+// with its position.
+func ScanTokenIDs(b []byte) ([]uint32, error) {
+	count, err := CountTokenIDs(b)
+	if err != nil {
 		return nil, err
 	}
 	ids := make([]uint32, 0, count)
-	err := protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
+	err = protoscan.ForEachField(b, func(num protowire.Number, wireType protowire.Type, value, _ []byte) error {
 		if num != tokenIDsIDs || (wireType != protowire.BytesType && wireType != protowire.VarintType) {
 			return nil
 		}
@@ -476,6 +520,60 @@ func ScanMaxNewTokens(b []byte) (v int64, ok bool, err error) {
 // is still written.
 func RewritePriority(frame []byte, priority int64) ([]byte, error) {
 	return protoscan.ReplaceVarintField(frame, reqPriority, int64Varint(priority), false)
+}
+
+// RewriteRoutedDPRank returns frame with every routed_dp_rank field removed
+// and rank set, in one allocation. Other fields, including bootstrap_* and
+// disagg_prefill_dp_rank, are kept. frame is a full gRPC frame, as is the
+// result. routed_dp_rank is optional, so rank 0 is still written.
+func RewriteRoutedDPRank(frame []byte, rank int64) ([]byte, error) {
+	return protoscan.ReplaceVarintField(frame, reqRoutedDPRank, int64Varint(rank), false)
+}
+
+// DropBootstrap returns a new frame without bootstrap_host, bootstrap_port,
+// bootstrap_room, routed_dp_rank, or disagg_prefill_dp_rank, along with the
+// canonical names of the dropped fields in schema order. When the request
+// carries none, it returns frame and a nil slice without allocating. frame is
+// a full gRPC frame, as is the result.
+func DropBootstrap(frame []byte) ([]byte, []string, error) {
+	payload, err := grpcframe.ParsePayload(frame)
+	if err != nil {
+		return nil, nil, err
+	}
+	if grpcframe.HeaderLen+len(payload) != len(frame) {
+		return nil, nil, grpcframe.ErrMalformed
+	}
+	kept := 0
+	var seen uint
+	err = protoscan.ForEachField(payload, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
+		if idx := clientTransferFieldIndex(num); idx >= 0 {
+			seen |= 1 << idx
+			return nil
+		}
+		kept += len(field)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if seen == 0 {
+		return frame, nil, nil
+	}
+	out := make([]byte, grpcframe.HeaderLen, grpcframe.HeaderLen+kept)
+	err = protoscan.ForEachField(payload, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
+		if clientTransferFieldIndex(num) < 0 {
+			out = append(out, field...)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err = grpcframe.FinishFrame(out)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, droppedClientFields(seen), nil
 }
 
 // StreamItem holds the GenerateStreamItem fields that the coordinator and EPP read.
@@ -524,6 +622,55 @@ func ScanStreamItem(payload []byte) (StreamItem, error) {
 		return nil
 	})
 	return item, err
+}
+
+// StreamErrorStatus returns the HTTP status of the first GenerateStreamItem
+// error item in whole gRPC frames, and 0 when none holds one. The status is the
+// item's ErrorBody code when that is a 4xx or 5xx, and 500 otherwise, including
+// an error item that does not decode. An item with an index is skipped: it
+// fails one sample of a batched request, and the other samples still stream to
+// the end.
+func StreamErrorStatus(frames []byte) int {
+	status := 0
+	_ = grpcframe.ForEachPayload(frames, func(payload []byte) {
+		if status != 0 || !isErrorItem(payload) {
+			return
+		}
+		var item sglangapiv1.GenerateStreamItem
+		if err := proto.Unmarshal(payload, &item); err != nil {
+			status = http.StatusInternalServerError
+			return
+		}
+		streamErr := item.GetError()
+		if streamErr != nil && streamErr.Index != nil {
+			return
+		}
+		status = http.StatusInternalServerError
+		if code := int(streamErr.GetError().GetCode()); code >= http.StatusBadRequest && code <= 599 {
+			status = code
+		}
+	})
+	return status
+}
+
+// isErrorItem reports whether a GenerateStreamItem payload holds the error
+// member of the item oneof. It reads only the top-level fields, and the last
+// member on the wire wins, as in proto.Unmarshal.
+func isErrorItem(payload []byte) bool {
+	isError := false
+	_ = protoscan.ForEachField(payload, func(num protowire.Number, wireType protowire.Type, _, _ []byte) error {
+		if wireType != protowire.BytesType {
+			return nil
+		}
+		switch num {
+		case itemError:
+			isError = true
+		case itemFrame:
+			isError = false
+		}
+		return nil
+	})
+	return isError
 }
 
 func scanResponse(b []byte, item *StreamItem) error {

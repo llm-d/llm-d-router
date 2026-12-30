@@ -54,6 +54,8 @@ func (d *DynamicAttribute) Clone() Cloneable {
 // recommended path because it additionally pins the value type at compile
 // time.
 type AttributeMap interface {
+	// Put stores a clone of value under key so subsequent caller mutations to
+	// value do not affect the stored entry.
 	Put(fwkplugin.DataKey, Cloneable)
 	Get(fwkplugin.DataKey) (Cloneable, bool)
 	Keys() []fwkplugin.DataKey
@@ -205,9 +207,12 @@ func (a *overlayAttributes) Put(key fwkplugin.DataKey, value Cloneable) {
 		return
 	}
 
-	st := a.ensureState()
 	cloned := value.Clone()
+	if cloned == nil {
+		return
+	}
 
+	st := a.ensureState()
 	st.mu.Lock()
 	if st.overlay == nil {
 		st.overlay = make(map[fwkplugin.DataKey]Cloneable, initialOverlayCapacity)

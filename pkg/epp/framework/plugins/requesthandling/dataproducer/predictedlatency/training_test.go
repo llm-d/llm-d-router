@@ -24,6 +24,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	latencypredictor "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient"
@@ -345,8 +346,8 @@ func TestRecordTTFTTrainingData_LookupSelectedPredictedTTFT(t *testing.T) {
 	plCtx.ttft = 120
 	plCtx.targetMetadata = endpoint.GetMetadata()
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"selected-pod": {Endpoint: endpoint, TTFT: 80, TPOT: 10, TTFTValid: false, TPOTValid: false, IsValid: false},
-		"other-pod":    {TTFT: 999, TPOT: 10, TTFTValid: true, TPOTValid: true, IsValid: true},
+		"default/selected-pod": {Endpoint: endpoint, TTFT: 80, TPOT: 10, TTFTValid: false, TPOTValid: false, IsValid: false},
+		"default/other-pod":    {TTFT: 999, TPOT: 10, TTFTValid: true, TPOTValid: true, IsValid: true},
 	}
 
 	// Resolve selected prediction the same way PreRequest does. SLO-invalid
@@ -418,8 +419,8 @@ func TestRecordTTFTTrainingData_PrefillLookupSelectedPredictedTTFT(t *testing.T)
 	plCtx.targetMetadata = decode.GetMetadata()
 	plCtx.prefillTargetMetadata = prefill.GetMetadata()
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"prefill-pod": {Endpoint: prefill, TTFT: 95, TPOT: 0},
-		"decode-pod":  {Endpoint: decode, TTFT: 40, TPOT: 12},
+		"default/prefill-pod": {Endpoint: prefill, TTFT: 95, TPOT: 0},
+		"default/decode-pod":  {Endpoint: decode, TTFT: 40, TPOT: 12},
 	}
 
 	processPreRequestForLatencyPrediction(context.Background(), plCtx)
@@ -465,8 +466,8 @@ func TestResponseBody_TPOTTrainingIncludesSelectedPredictedTPOT(t *testing.T) {
 	plCtx.avgTPOT = 25
 	plCtx.generatedTokenCount = 1 // keep pre-set avgTPOT; do not recompute
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"decode-pod": {Endpoint: endpoint, TTFT: 85, TPOT: 22},
-		"other-pod":  {TTFT: 10, TPOT: 999},
+		"default/decode-pod": {Endpoint: endpoint, TTFT: 85, TPOT: 22},
+		"default/other-pod":  {TTFT: 10, TPOT: 999},
 	}
 	predictFirstTPOT(context.Background(), plCtx)
 	assert.Equal(t, 22.0, plCtx.avgPredictedTPOT)
@@ -531,9 +532,9 @@ func TestResponseBody_PDDecodeTPOTUsesSelectedDecodePrediction(t *testing.T) {
 	plCtx.avgTPOT = 25
 	plCtx.generatedTokenCount = 1
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"prefill-pod":     {Endpoint: prefill, TTFT: 90, TPOT: 1},
-		"decode-selected": {Endpoint: decodeSelected, TTFT: 40, TPOT: 18},
-		"decode-other":    {Endpoint: decodeOther, TTFT: 35, TPOT: 777},
+		"default/prefill-pod":     {Endpoint: prefill, TTFT: 90, TPOT: 1},
+		"default/decode-selected": {Endpoint: decodeSelected, TTFT: 40, TPOT: 18},
+		"default/decode-other":    {Endpoint: decodeOther, TTFT: 35, TPOT: 777},
 	}
 	predictFirstTPOT(context.Background(), plCtx)
 	assert.Equal(t, 18.0, plCtx.avgPredictedTPOT, "TPOT must come from selected decode, not prefill/other")
@@ -665,4 +666,101 @@ func labelsForFamily(t *testing.T, families []*dto.MetricFamily, name string) ma
 	}
 	t.Fatalf("metric family %q not found", name)
 	return nil
+}
+
+// endOfStreamTPOT delivers the end-of-stream response for a streaming request
+// whose first token arrived 100ms after receipt and that has streamed
+// chunksSoFar chunks, counting the first. It returns the TPOT of the training
+// entry the response produces.
+func endOfStreamTPOT(t *testing.T, response *fwkrh.Response, chunksSoFar int, received, lastToken time.Time) float64 {
+	t.Helper()
+	router := createTestRouter()
+	router.config.StreamingMode = true
+	mp := &mockPredictor{}
+	router.latencypredictor = mp
+
+	endpoint := createTestEndpoint("decode-pod", 0.5, 1, 1)
+	request := createTestInferenceRequest("tpot-denominator", 100, 50)
+
+	plCtx := newPredictedLatencyContext(request)
+	plCtx.targetMetadata = endpoint.GetMetadata()
+	plCtx.schedulingResult = createTestSchedulingResult(endpoint.GetMetadata())
+	plCtx.targetModel = request.TargetModel
+	plCtx.incomingModelName = testModelName
+	plCtx.requestReceivedTimestamp = received
+	plCtx.lastTokenTimestamp = lastToken
+	plCtx.ttft = 100
+	plCtx.generatedTokenCount = chunksSoFar
+	plCtx.lastSeenMetrics["default"] = &fwkdl.Metrics{
+		KVCacheUsagePercent: 0.5,
+		WaitingQueueSize:    1,
+		RunningRequestsSize: 1,
+	}
+	router.setPredictedLatencyContextForRequest(request, plCtx)
+
+	queue := newRequestPriorityQueue()
+	queue.Add(request.Headers[reqcommon.RequestIDHeaderKey], 50.0)
+	router.runningRequestLists.Store(endpoint.GetMetadata().ID, queue)
+
+	router.ResponseBody(context.Background(), request, response, endpoint.GetMetadata())
+
+	for _, entry := range mp.capturedTrainingEntries {
+		if entry.ActualTPOT > 0 {
+			return entry.ActualTPOT
+		}
+	}
+	require.Fail(t, "expected a TPOT training entry")
+	return 0
+}
+
+// Without a usage block or an event count, the decode time is divided over the streamed chunks.
+func TestResponseBody_TPOTFallsBackToChunksWithoutUsage(t *testing.T) {
+	// The clock in the bubble does not advance, so the decode time is exact.
+	synctest.Test(t, func(t *testing.T) {
+		received := time.Now().Add(-1000 * time.Millisecond)
+		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural}
+
+		// The final chunk is the 6th: 900ms of decode over the 5 chunks after the first.
+		got := endOfStreamTPOT(t, response, 5, received, time.Time{})
+		assert.InDelta(t, 900.0/5, got, 1e-9)
+	})
+}
+
+// The usage count is trusted only when the model server ended the stream, so a
+// truncated stream divides the decode time over its stream data events.
+func TestResponseBody_TPOTIgnoresUsageOnTruncatedStream(t *testing.T) {
+	received := time.Now().Add(-1000 * time.Millisecond)
+	response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect, StreamedEvents: 7}
+	response.Usage.CompletionTokens = 9
+
+	// The last chunk arrived at 1000ms: 900ms of decode over the 6 events after the first.
+	got := endOfStreamTPOT(t, response, 3, received, received.Add(1000*time.Millisecond))
+	assert.InDelta(t, 900.0/6, got, 0.01)
+}
+
+func TestResponseBody_TPOTDividesByCompletionTokens(t *testing.T) {
+	// The clock in the bubble does not advance, so the decode time is exact.
+	synctest.Test(t, func(t *testing.T) {
+		received := time.Now().Add(-1000 * time.Millisecond)
+		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural, StreamedEvents: 12}
+		response.Usage.CompletionTokens = 9
+
+		// 900ms of decode over the 8 tokens after the first; the 12 events would give about 82ms.
+		got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+		assert.InDelta(t, 900.0/8, got, 1e-9)
+	})
+}
+
+// Without a usage block, the decode time is divided over the stream data events,
+// several of which can share one chunk.
+func TestResponseBody_TPOTFallsBackToStreamedEventsWithoutUsage(t *testing.T) {
+	// The clock in the bubble does not advance, so the decode time is exact.
+	synctest.Test(t, func(t *testing.T) {
+		received := time.Now().Add(-1000 * time.Millisecond)
+		response := &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseNatural, StreamedEvents: 7}
+
+		// 900ms of decode over the 6 events after the first; the 3 chunks would give 300ms.
+		got := endOfStreamTPOT(t, response, 3, received, time.Time{})
+		assert.InDelta(t, 900.0/6, got, 1e-9)
+	})
 }

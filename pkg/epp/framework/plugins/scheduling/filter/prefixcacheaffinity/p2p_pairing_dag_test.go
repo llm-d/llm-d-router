@@ -66,7 +66,8 @@ func TestStartupValidationWithP2PPairing(t *testing.T) {
 	prefix := &fakeProducer{name: "prefix", produces: map[plugin.DataKey]any{
 		attrprefix.PrefixCacheMatchInfoDataKey: attrprefix.PrefixCacheMatchInfo{}}}
 	inFlight := &fakeProducer{name: "in-flight", produces: map[plugin.DataKey]any{
-		attrconcurrency.InFlightLoadDataKey: attrconcurrency.InFlightLoad{}}}
+		attrconcurrency.InFlightLoadDataKey:          attrconcurrency.InFlightLoad{},
+		attrconcurrency.UncachedRequestTokensDataKey: attrconcurrency.UncachedRequestTokens{}}}
 	latency := &fakeProducer{name: "latency", produces: map[plugin.DataKey]any{
 		attrlatency.LatencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfo{}}}
 	p2p := p2psource.New("p2p", p2psource.Config{})

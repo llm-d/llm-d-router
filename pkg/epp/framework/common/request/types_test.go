@@ -19,8 +19,12 @@ package request
 
 import (
 	"encoding/json"
+	"math"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -183,6 +187,41 @@ func TestContent_UnmarshalJSON(t *testing.T) {
 				{Type: "video_url", VideoURL: VideoBlock{URL: "https://example.com/d.mp4"}},
 				{Type: "input_audio", InputAudio: AudioBlock{Data: "AAAA", Format: "wav"}},
 			}},
+		},
+		{
+			name:  "case_variant_type_key_is_not_the_part_type",
+			input: `[{"type":"text","text":"hi","Type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]`,
+			want: Content{Structured: []ContentBlock{
+				{Type: "text", Text: "hi", ImageURL: ImageBlock{URL: "data:image/png;base64,AAAA"}},
+			}},
+		},
+		{
+			name:  "case_variant_type_key_alone_leaves_the_part_untyped",
+			input: `[{"Type":"image_url","Text":"hi"}]`,
+			want:  Content{Structured: []ContentBlock{{}}},
+		},
+		{
+			name:  "case_variant_media_keys_are_not_media",
+			input: `[{"type":"text","text":"hi","Image_URL":{"url":"https://example.com/a.jpg"},"Audio_url":"https://example.com/b.wav","INPUT_AUDIO":{"data":"AAAA"},"Video_URL":"https://example.com/c.mp4"}]`,
+			want:  Content{Structured: []ContentBlock{{Type: "text", Text: "hi"}}},
+		},
+		{
+			name:  "case_variant_nested_media_keys_are_not_read",
+			input: `[{"image_url":{"URL":"https://example.com/a.jpg"}},{"type":"input_audio","input_audio":{"Data":"AAAA","Format":"wav"}}]`,
+			want: Content{Structured: []ContentBlock{
+				{},
+				{Type: "input_audio"},
+			}},
+		},
+		{
+			name:  "duplicate_keys_keep_the_last_value",
+			input: `[{"type":"image_url","type":"text","text":"a","text":"b"}]`,
+			want:  Content{Structured: []ContentBlock{{Type: "text", Text: "b"}}},
+		},
+		{
+			name:  "invalid_utf8_in_text_is_replaced",
+			input: "[{\"type\":\"text\",\"text\":\"a\xffb\"}]",
+			want:  Content{Structured: []ContentBlock{{Type: "text", Text: "a\uFFFDb"}}},
 		},
 		{
 			name:    "content block with mistyped media URL is rejected",
@@ -502,7 +541,7 @@ func TestPrompt_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1, 2, 3}}}, p)
 
 	p = stale
-	require.NoError(t, p.UnmarshalJSON([]byte(`[1.0]`)))
+	require.NoError(t, p.UnmarshalJSON([]byte(`[1e0]`)))
 	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1}}}, p)
 
 	p = stale
@@ -593,6 +632,109 @@ func TestEmbeddingsInput_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	assert.Equal(t, EmbeddingsInput{Raw: "hello"}, e)
 }
 
+func TestEmbeddingsRequest_UnmarshalJSON(t *testing.T) {
+	image := Message{Role: "user", Content: Content{Structured: []ContentBlock{
+		{Type: "image_url", ImageURL: ImageBlock{URL: "https://example.com/page.png"}},
+	}}}
+	query := Message{Role: "query", Content: Content{Raw: "what is shown"}}
+	const imageJSON = `{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/page.png"}}]}`
+	const queryJSON = `{"role":"query","content":"what is shown"}`
+
+	tests := []struct {
+		name string
+		body string
+		want EmbeddingsRequest
+	}{
+		{
+			name: "string_input",
+			body: `{"input":"hello","cache_salt":"salt"}`,
+			want: EmbeddingsRequest{Input: EmbeddingsInput{Raw: "hello"}, CacheSalt: "salt"},
+		},
+		{
+			name: "token_id_input",
+			body: `{"input":[[1,2],[3]]}`,
+			want: EmbeddingsRequest{Input: EmbeddingsInput{TokenIDs: [][]uint32{{1, 2}, {3}}}},
+		},
+		{
+			name: "messages_conversation",
+			body: `{"messages":[` + imageJSON + `,` + queryJSON + `],"cache_salt":"salt"}`,
+			want: EmbeddingsRequest{Messages: EmbeddingsMessages{{image, query}}, CacheSalt: "salt"},
+		},
+		{
+			name: "messages_batch",
+			body: `{"messages":[[` + imageJSON + `],[` + queryJSON + `]]}`,
+			want: EmbeddingsRequest{Messages: EmbeddingsMessages{{image}, {query}}},
+		},
+		{
+			name: "conversation_as_input",
+			body: `{"input":[` + imageJSON + `,` + queryJSON + `]}`,
+			want: EmbeddingsRequest{Messages: EmbeddingsMessages{{image, query}}},
+		},
+		{
+			name: "batch_as_input",
+			body: `{"input":[[` + imageJSON + `],[` + queryJSON + `]]}`,
+			want: EmbeddingsRequest{Messages: EmbeddingsMessages{{image}, {query}}},
+		},
+		{
+			name: "messages_take_precedence_over_input",
+			body: `{"input":{"ignored":true},"messages":[` + queryJSON + `]}`,
+			want: EmbeddingsRequest{Messages: EmbeddingsMessages{{query}}},
+		},
+		{
+			name: "null_messages_with_input",
+			body: `{"messages":null,"input":"hello"}`,
+			want: EmbeddingsRequest{Input: EmbeddingsInput{Raw: "hello"}},
+		},
+		{
+			name: "no_input",
+			body: `{"model":"m"}`,
+			want: EmbeddingsRequest{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got EmbeddingsRequest
+			require.NoError(t, json.Unmarshal([]byte(tt.body), &got))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestEmbeddingsRequest_UnmarshalJSONErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "messages_not_an_array", body: `{"messages":"hello"}`},
+		{name: "batch_with_empty_conversation", body: `{"messages":[[{"role":"user","content":"a"}],[]]}`},
+		{name: "messages_with_invalid_content", body: `{"messages":[{"role":"user","content":5}]}`},
+		{name: "input_objects_without_role", body: `{"input":[{"text":"a","image":"https://example.com/a.png"}]}`},
+		{name: "input_mixing_messages_and_strings", body: `{"input":[{"role":"user","content":"a"},"b"]}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got EmbeddingsRequest
+			assert.Error(t, json.Unmarshal([]byte(tt.body), &got))
+		})
+	}
+}
+
+func TestEmbeddingsRequest_IsEmpty(t *testing.T) {
+	assert.True(t, EmbeddingsRequest{CacheSalt: "salt"}.IsEmpty())
+	assert.True(t, EmbeddingsRequest{Messages: EmbeddingsMessages{}}.IsEmpty())
+	assert.False(t, EmbeddingsRequest{Input: EmbeddingsInput{Raw: "a"}}.IsEmpty())
+	assert.False(t, EmbeddingsRequest{Messages: EmbeddingsMessages{{{Role: "user"}}}}.IsEmpty())
+}
+
+func TestEmbeddingsRequest_String(t *testing.T) {
+	assert.Equal(t, nilStr, (*EmbeddingsRequest)(nil).String())
+	assert.Equal(t, "{InputType: request.EmbeddingsInput}", (&EmbeddingsRequest{Input: EmbeddingsInput{Raw: "hello"}}).String())
+	assert.Equal(t, "{ConversationsCount: 1}", (&EmbeddingsRequest{Messages: EmbeddingsMessages{{{Role: "user"}}}}).String())
+	assert.Equal(t, "{ConversationsCount: 2}", (&EmbeddingsRequest{Messages: EmbeddingsMessages{{{Role: "user"}}, {{Role: "query"}}}}).String())
+}
+
 func TestPrompt_PlainText(t *testing.T) {
 	tests := []struct {
 		name string
@@ -652,6 +794,64 @@ func TestVideoGenerationRequest_String(t *testing.T) {
 		"{PromptLength: 5, Size: 1280x720, Width: <nil>, Height: <nil>, NumFrames: 33, FPS: 12.5, Steps: <nil>, N: 1}",
 		(&VideoGenerationRequest{Prompt: "a cat", Size: "1280x720", NumFrames: ptr.To[int64](33), FPS: ptr.To(12.5), NumOutputsPerPrompt: ptr.To[int64](1)}).String())
 	assert.Equal(t, nilStr, (*VideoGenerationRequest)(nil).String())
+}
+
+// TestUnmarshalJSONInvalidTokenIDErrors pins that an array which opens with a
+// number and holds an invalid element is rejected with the error the []any
+// fallback produces, without that decode, and that payloads the scanner does
+// not own keep the fallback's errors: the json syntax error for a bare token,
+// and the type error for a non-number element.
+func TestUnmarshalJSONInvalidTokenIDErrors(t *testing.T) {
+	owners := map[string]struct {
+		prefix string
+		decode func(data []byte) error
+	}{
+		"prompt": {"prompt: ", func(data []byte) error {
+			var p Prompt
+			return p.UnmarshalJSON(data)
+		}},
+		"embeddings input": {"embeddings input: ", func(data []byte) error {
+			var e EmbeddingsInput
+			return e.UnmarshalJSON(data)
+		}},
+		"generate request": {"token_ids: ", func(data []byte) error {
+			var g GenerateRequest
+			return g.UnmarshalJSON([]byte(`{"token_ids":` + string(data) + `}`))
+		}},
+	}
+	tests := []struct {
+		name     string
+		input    string
+		wantErr  string
+		prefixed bool
+	}{
+		{"fraction", `[1,2.5,3]`, "token id at index 1: expected non-negative integer, got 2.5", true},
+		{"negative", `[-1]`, "token id at index 0: expected non-negative integer, got -1", true},
+		{"above uint32", `[4294967296]`, "token id at index 0 is above the uint32 range: 4294967296", true},
+		{"negative zero is zero", `[-0.0]`, "", false},
+		{"json error for a bare token", `[1,NaN]`, "invalid character 'N' looking for beginning of value", false},
+		{"fallback error for a string element", `[1,"a, b"]`, "token id at index 1: expected number, got string", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for owner, o := range owners {
+				t.Run(owner, func(t *testing.T) {
+					err := o.decode([]byte(tt.input))
+					if tt.wantErr == "" {
+						require.NoError(t, err)
+						return
+					}
+					require.Error(t, err)
+					if tt.prefixed {
+						assert.Contains(t, err.Error(), o.prefix+tt.wantErr)
+					} else {
+						assert.Contains(t, err.Error(), tt.wantErr)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestGenerateRequest_UnmarshalJSON(t *testing.T) {
@@ -803,5 +1003,169 @@ func TestCompletionsRequestEchoDisabled(t *testing.T) {
 		var r CompletionsRequest
 		require.NoError(t, json.Unmarshal([]byte(raw), &r), raw)
 		assert.Equal(t, want, r.EchoDisabled(), raw)
+	}
+}
+
+func TestPayloadMap_MarshalSplicesRawFields(t *testing.T) {
+	rawMessages := json.RawMessage(`[{"z":"<b>a&b</b>","a":9007199254740993}]`)
+	payload := PayloadMap{
+		"messages":   rawMessages,
+		"model":      "rewritten-model",
+		"stream":     true,
+		"max_tokens": json.Number("128"),
+	}
+
+	got, err := payload.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t,
+		`{"max_tokens":128,"messages":[{"z":"<b>a&b</b>","a":9007199254740993}],"model":"rewritten-model","stream":true}`,
+		string(got),
+	)
+
+	largePayload := PayloadMap{
+		"messages":   json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("x", 64<<10) + `"}]`),
+		"model":      "rewritten-model",
+		"stream":     true,
+		"max_tokens": json.Number("128"),
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		out, mErr := largePayload.Marshal()
+		if mErr != nil || len(out) == 0 {
+			t.Fatalf("Marshal failed: len=%d err=%v", len(out), mErr)
+		}
+	})
+	assert.Equal(t, 1.0, allocs, "PayloadMap.Marshal must allocate once for raw and scalar fields")
+}
+
+func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
+	got, err := PayloadMap(nil).Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, "null", string(got))
+
+	got, err = PayloadMap{}.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, "{}", string(got))
+
+	got, err = PayloadMap{"a": json.RawMessage(nil)}.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":null}`, string(got))
+
+	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
+	require.Error(t, err)
+}
+
+func TestResponsesRequestRawInputConcurrentRead(t *testing.T) {
+	r := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`[{"role":"user","n":1}]`))
+	want := []any{map[string]any{"role": "user", "n": 1.0}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff(want, r.Input()); diff != "" {
+				t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestChatCompletionsRequestLazyMessagesConcurrentRead(t *testing.T) {
+	loads := 0
+	r := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message {
+		loads++
+		return []Message{{Role: "user"}}
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff([]Message{{Role: "user"}}, r.Messages()); diff != "" {
+				t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+	if loads != 1 {
+		t.Errorf("load ran %d times, want 1", loads)
+	}
+}
+
+func TestLazyValuesReplacedBySetters(t *testing.T) {
+	chat := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message { return []Message{{Role: "lazy"}} })
+	if diff := cmp.Diff([]Message{{Role: "set"}}, chat.WithMessages([]Message{{Role: "set"}}).Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	responses := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`"lazy"`))
+	if diff := cmp.Diff("set", responses.WithInput("set").Input()); diff != "" {
+		t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestResponsesRequestHasTools(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		tools string
+		want  bool
+	}{
+		{name: "absent", tools: "", want: false},
+		{name: "null", tools: `null`, want: false},
+		{name: "empty_array", tools: `[]`, want: false},
+		{name: "empty_array_with_whitespace", tools: " [ \n ] ", want: false},
+		{name: "one_tool", tools: `[{"type":"function"}]`, want: true},
+		{name: "one_tool_with_whitespace", tools: ` [ {"type":"web_search"} ] `, want: true},
+		{name: "object", tools: `{"type":"function"}`, want: false},
+		{name: "string", tools: `"tools"`, want: false},
+		{name: "number", tools: `123`, want: false},
+		{name: "truncated_array", tools: `[ab`, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &ResponsesRequest{Tools: json.RawMessage(tt.tools)}
+			assert.Equal(t, tt.want, r.HasTools())
+		})
+	}
+	var nilRequest *ResponsesRequest
+	assert.False(t, nilRequest.HasTools())
+}
+
+func TestTokenizedRequestEffectivePromptTokenScale(t *testing.T) {
+	var nilTP *TokenizedRequest
+	assert.Equal(t, 1.0, nilTP.EffectivePromptTokenScale())
+
+	for _, tc := range []struct {
+		name  string
+		scale float64
+		want  float64
+	}{
+		{name: "zero_defaults_to_one", scale: 0, want: 1.0},
+		{name: "negative_defaults_to_one", scale: -1.5, want: 1.0},
+		{name: "nan_defaults_to_one", scale: math.NaN(), want: 1.0},
+		{name: "pos_inf_defaults_to_one", scale: math.Inf(1), want: 1.0},
+		{name: "neg_inf_defaults_to_one", scale: math.Inf(-1), want: 1.0},
+		{name: "positive_preserved", scale: 2.25, want: 2.25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tp := &TokenizedRequest{PromptTokenScale: tc.scale}
+			assert.Equal(t, tc.want, tp.EffectivePromptTokenScale())
+		})
+	}
+}
+
+func TestNonEmptyJSON_UnmarshalJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "null", raw: `null`, want: false},
+		{name: "padded_null", raw: `  null  `, want: false},
+		{name: "empty_string", raw: `""`, want: false},
+		{name: "non_empty_string", raw: `"step"`, want: true},
+		{name: "object", raw: `{"a":1}`, want: true},
+		{name: "array", raw: `[1]`, want: true},
+		{name: "number", raw: `0`, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := !NonEmptyJSON(tc.want)
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &n))
+			assert.Equal(t, tc.want, bool(n))
+		})
 	}
 }

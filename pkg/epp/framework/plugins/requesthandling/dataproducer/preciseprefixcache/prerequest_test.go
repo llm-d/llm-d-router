@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,17 +36,27 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	mmobs "github.com/llm-d/llm-d-router/pkg/epp/framework/common/observability/multimodal"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
+
+var nameSeq atomic.Int64
+
+// uniqueName returns a plugin name no earlier test run has used, so tests that
+// read the process-wide prefix metrics start from empty series under -count.
+func uniqueName(base string) string {
+	return fmt.Sprintf("%s-%d", base, nameSeq.Add(1))
+}
 
 func newProducerForPreRequest(ctx context.Context, speculativeEnabled bool, idx *fakeKVBlockIndex) *Producer {
 	return newNamedProducerForPreRequest(ctx, "test", speculativeEnabled, idx)
@@ -477,7 +488,7 @@ func TestProduceThenPreRequest_RecordsBothMaxima(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-produce-to-prerequest"
+	name := uniqueName("precise-produce-to-prerequest")
 	const chosenBlocks, warmerBlocks, promptBlocks = 2, 5, 8
 
 	idx := &fakeKVCacheIndexer{
@@ -537,18 +548,50 @@ func (e *countingGetEndpoint) Get(key plugin.DataKey) (datalayer.Cloneable, bool
 func TestBestAvailableState_Clone(t *testing.T) {
 	id := freshEndpoints()[0].GetMetadata().ID
 	state := &bestAvailableState{
-		cachedTokens:          7 * testBlockSize,
-		predictedCachedTokens: map[datalayer.ID]int{id: testBlockSize},
-		gpuCachedTokens:       map[datalayer.ID]int{id: testBlockSize},
+		cachedTokens: 7 * testBlockSize,
+		predictions:  map[datalayer.ID]endpointPrediction{id: {predicted: testBlockSize, gpu: testBlockSize}},
 	}
 	cloned, ok := state.Clone().(*bestAvailableState)
 	require.True(t, ok)
 	require.Equal(t, state, cloned)
 
-	cloned.predictedCachedTokens[id] = 0
-	cloned.gpuCachedTokens[id] = 0
-	assert.Equal(t, testBlockSize, state.predictedCachedTokens[id])
-	assert.Equal(t, testBlockSize, state.gpuCachedTokens[id])
+	cloned.predictions[id] = endpointPrediction{}
+	assert.Equal(t, endpointPrediction{predicted: testBlockSize, gpu: testBlockSize}, state.predictions[id])
+}
+
+type countingPeekEndpoint struct {
+	scheduling.Endpoint
+	gets  int
+	peeks int
+}
+
+func (e *countingPeekEndpoint) Get(key plugin.DataKey) (datalayer.Cloneable, bool) {
+	e.gets++
+	return e.Endpoint.Get(key)
+}
+
+func (e *countingPeekEndpoint) Peek(key plugin.DataKey) (datalayer.Cloneable, bool) {
+	e.peeks++
+	type peeker interface {
+		Peek(plugin.DataKey) (datalayer.Cloneable, bool)
+	}
+	if pk, ok := e.Endpoint.(peeker); ok {
+		return pk.Peek(key)
+	}
+	return e.Endpoint.Get(key)
+}
+
+func TestMatchInfo_PeeksThroughScoredEndpoint(t *testing.T) {
+	p := newProducerWithIndexer(utils.NewTestContext(t), &fakeKVCacheIndexer{})
+	inner := &countingPeekEndpoint{Endpoint: freshEndpoints()[0]}
+	inner.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(3, 8, testBlockSize))
+
+	scored := &scheduling.ScoredEndpoint{Endpoint: inner, Score: 0.75}
+	info, ok := p.matchInfo(scored)
+	require.True(t, ok)
+	assert.Equal(t, 3, info.MatchBlocks())
+	assert.Equal(t, 1, inner.peeks)
+	assert.Zero(t, inner.gets, "matchInfo must peek through ScoredEndpoint without cloning via Get")
 }
 
 // Produce captures each candidate's GPU-tier and confirmed chains before the
@@ -560,7 +603,7 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-gpu-miss"
+	name := uniqueName("precise-gpu-miss")
 	const promptBlocks = 8
 
 	idx := &fakeKVCacheIndexer{
@@ -598,6 +641,13 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 
 	_ = p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1]))
 
+	outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+	require.True(t, ok)
+	assert.Equal(t, 6*testBlockSize, outcome.Selected)
+	assert.Equal(t, 7*testBlockSize, outcome.BestAvailable)
+	assert.Equal(t, testBlockSize, outcome.BlockSize)
+	assert.True(t, outcome.BestHolders.Has(endpoints[3].GetMetadata().ID))
+
 	for reason, blocks := range map[string]int{
 		prefixmetrics.GPUMissFiltered:      1,
 		prefixmetrics.GPUMissNotPicked:     1,
@@ -616,7 +666,7 @@ func TestPreRequest_GPUMissWithoutProduceState(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-gpu-miss-no-state"
+	name := uniqueName("precise-gpu-miss-no-state")
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
 
 	endpoint := freshEndpoints()[0]
@@ -630,13 +680,37 @@ func TestPreRequest_GPUMissWithoutProduceState(t *testing.T) {
 	assert.Zero(t, gpuMissTokens(t, name, prefixmetrics.GPUMissFiltered))
 }
 
+// The outcome names the default key that the producer publishes under, so that a pull
+// decided from that key counts for this producer.
+func TestPreRequest_OutcomeAliasMatchKey(t *testing.T) {
+	for name, key := range map[string]plugin.DataKey{
+		"precise-aliased": attrprefix.PrefixCacheMatchInfoDataKey,
+		"precise-own-key": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
+			p.EnableDefaultKeyAlias(key)
+
+			endpoint := freshEndpoints()[0]
+			endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(1, 2, testBlockSize))
+			req := tokenizedRequest("req-alias-match-key", 2*testBlockSize)
+			require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoint, endpoint)))
+
+			outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+			require.True(t, ok)
+			assert.Equal(t, key, outcome.AliasMatchKey)
+		})
+	}
+}
+
 func TestProduceThenPreRequest_ReadsOnlySelectedMatchInfo(t *testing.T) {
 	for _, scenario := range []string{"decode", "prefill", "no-scored-candidates", "missing-selected-match"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := utils.NewTestContext(t)
 			prefixmetrics.Register()
 
-			name := "precise-prediction-reads-" + scenario
+			name := uniqueName("precise-prediction-reads-" + scenario)
 			const chosenBlocks, scoredBlocks, filteredBlocks, promptBlocks = 1, 5, 7, 8
 			idx := &fakeKVCacheIndexer{
 				computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
@@ -713,7 +787,7 @@ func TestProduceThenPreRequest_NoScoredCandidates_BothMaximaFallBack(t *testing.
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
 
-	const name = "precise-produce-no-scored"
+	name := uniqueName("precise-produce-no-scored")
 	const chosenBlocks, warmerBlocks, promptBlocks = 1, 6, 8
 
 	idx := &fakeKVCacheIndexer{
@@ -1453,4 +1527,217 @@ func TestPreRequest_RankEndpointSeedsItsOwnRank(t *testing.T) {
 	_ = p.PreRequest(ctx, req, primaryOnly("default", rankEndpoints()[1]))
 
 	assert.Equal(t, map[string]int{"10.0.0.1:8000/rank-1": 1}, p.speculative.Match([]kvblock.BlockHash{0xAA}, nil))
+}
+
+func newSpeculativeLifecycleProducer(ctx context.Context, t *testing.T, ttl time.Duration, lifecycle bool) *Producer {
+	t.Helper()
+	speculative := kvcache.NewSpeculativeIndex(ttl)
+	go speculative.Run(ctx)
+	return &Producer{
+		typedName:                   plugin.TypedName{Type: PluginType, Name: "speculative-lifecycle"},
+		kvCacheIndexer:              &fakeKVCacheIndexer{index: &fakeKVBlockIndex{}},
+		dk:                          attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("speculative-lifecycle"),
+		speculative:                 speculative,
+		speculativeLifecycleRelease: lifecycle,
+		pluginState:                 plugin.NewPluginState(ctx),
+		subscriberCtx:               ctx,
+	}
+}
+
+func seedSpeculativeHint(ctx context.Context, t *testing.T, p *Producer, requestID string, keys []kvblock.BlockHash, pod scheduling.Endpoint) {
+	t.Helper()
+	p.pluginState.Write(requestID, blockKeysStateKey, &blockKeysState{
+		perFormatKeys: map[kvblock.CacheFormat][][]kvblock.BlockHash{
+			{BlockSize: testBlockSize}: {keys},
+		},
+	})
+	require.NoError(t, p.PreRequest(ctx, &scheduling.InferenceRequest{RequestID: requestID}, primaryOnly("default", pod)))
+}
+
+func TestSpeculativeLifecycleRelease_AbortEvictsWhileNaturalKeepsTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		cause            fwkrh.TerminationCause
+		headers          map[string]string
+		hasFirstToken    bool
+		expectEarlyEvict bool
+	}{
+		{name: "natural_completion_preserves_ttl", cause: fwkrh.TerminationCauseNatural, expectEarlyEvict: false},
+		{name: "natural_http_200_preserves_ttl", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200"}, expectEarlyEvict: false},
+		{name: "natural_grpc_ok_preserves_ttl", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: grpcframe.StatusOK}, expectEarlyEvict: false},
+		{name: "natural_http_503_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}, expectEarlyEvict: true},
+		{name: "natural_http_500_header_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.HeaderStatus: "500"}, expectEarlyEvict: true},
+		{name: "natural_http_500_with_first_token_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "500"}, hasFirstToken: true, expectEarlyEvict: true},
+		{name: "natural_grpc_error_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "14"}, expectEarlyEvict: true},
+		{name: "natural_grpc_error_with_first_token_evicts", cause: fwkrh.TerminationCauseNatural, headers: map[string]string{reqcommon.PseudoHeaderStatus: "200", grpcframe.HeaderStatus: "13"}, hasFirstToken: true, expectEarlyEvict: true},
+		{name: "not_observed_preserves_ttl", cause: fwkrh.TerminationCauseNotObserved, expectEarlyEvict: false},
+		{name: "client_disconnect_pre_first_token_evicts", cause: fwkrh.TerminationCauseClientDisconnect, expectEarlyEvict: true},
+		{name: "evicted_pre_first_token_evicts", cause: fwkrh.TerminationCauseEvicted, expectEarlyEvict: true},
+		{name: "error_pre_first_token_evicts", cause: fwkrh.TerminationCauseError, expectEarlyEvict: true},
+		{name: "answered_evicts", cause: fwkrh.TerminationCauseAnswered, expectEarlyEvict: true},
+		{name: "client_disconnect_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseClientDisconnect, hasFirstToken: true, expectEarlyEvict: false},
+		{name: "evicted_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseEvicted, hasFirstToken: true, expectEarlyEvict: false},
+		{name: "error_mid_decode_preserves_ttl", cause: fwkrh.TerminationCauseError, hasFirstToken: true, expectEarlyEvict: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+				defer func() {
+					cancel()
+					synctest.Wait()
+				}()
+
+				p := newSpeculativeLifecycleProducer(ctx, t, 500*time.Millisecond, true)
+				r := &speculativeLifecycleReleaser{Producer: p}
+
+				keys := []kvblock.BlockHash{0x10, 0x20, 0x30}
+				pod := testEndpoints[0]
+				podID := p.indexPodIdentifier(pod.GetMetadata())
+				seedSpeculativeHint(ctx, t, p, "req-1", keys, pod)
+				assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+				r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-1"}, &fwkrh.Response{
+					RequestID:   "req-1",
+					EndOfStream: false,
+				}, nil)
+				assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+				var firstToken time.Time
+				if tc.hasFirstToken {
+					firstToken = time.Now()
+				}
+				r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-1"}, &fwkrh.Response{
+					RequestID:           "req-1",
+					EndOfStream:         true,
+					TerminationCause:    tc.cause,
+					Headers:             tc.headers,
+					FirstTokenTimestamp: firstToken,
+				}, nil)
+
+				if tc.expectEarlyEvict {
+					assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+				} else {
+					assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID],
+						"successful natural completions and mid-decode aborts must keep speculative hints until TTL so periodic KV-event flushes are not raced")
+				}
+
+				time.Sleep(550 * time.Millisecond)
+				synctest.Wait()
+				assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+			})
+		})
+	}
+}
+
+func TestSpeculativeLifecycleRelease_SharedLeaseRefcountingOnAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		p := newSpeculativeLifecycleProducer(ctx, t, 30*time.Second, true)
+		r := &speculativeLifecycleReleaser{Producer: p}
+
+		keys := []kvblock.BlockHash{0xA1, 0xA2}
+		pod := testEndpoints[0]
+		podID := p.indexPodIdentifier(pod.GetMetadata())
+		seedSpeculativeHint(ctx, t, p, "req-A", keys, pod)
+		seedSpeculativeHint(ctx, t, p, "req-B", keys, pod)
+		assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+		r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-A"}, &fwkrh.Response{
+			RequestID:        "req-A",
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseClientDisconnect,
+		}, nil)
+		assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID])
+
+		r.ResponseBody(ctx, &scheduling.InferenceRequest{RequestID: "req-B"}, &fwkrh.Response{
+			RequestID:        "req-B",
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseError,
+		}, nil)
+		assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+	})
+}
+
+func TestSpeculativeLifecycleRelease_IdempotentDoubleReleaseAndTTLSafetyNet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		p := newSpeculativeLifecycleProducer(ctx, t, 500*time.Millisecond, true)
+		r := &speculativeLifecycleReleaser{Producer: p}
+
+		keys := []kvblock.BlockHash{0xB1}
+		pod := testEndpoints[0]
+		podID := p.indexPodIdentifier(pod.GetMetadata())
+		seedSpeculativeHint(ctx, t, p, "req-dup", keys, pod)
+		seedSpeculativeHint(ctx, t, p, "req-orphan", keys, pod)
+
+		resp := &fwkrh.Response{RequestID: "req-dup", EndOfStream: true, TerminationCause: fwkrh.TerminationCauseError}
+		req := &scheduling.InferenceRequest{RequestID: "req-dup"}
+		r.ResponseBody(ctx, req, resp, nil)
+		r.ResponseBody(ctx, req, resp, nil)
+		p.RequestAbandoned(ctx, req)
+
+		assert.Equal(t, len(keys), p.speculative.Match(keys, nil)[podID], "req-orphan still holds a lease")
+
+		time.Sleep(550 * time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, p.speculative.Match(keys, nil)[podID])
+	})
+}
+
+func TestSpeculativeLifecycleRelease_RequestAbandonedAndDisabledMode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		pEnabled := newSpeculativeLifecycleProducer(ctx, t, 30*time.Second, true)
+		keys := []kvblock.BlockHash{0xC1, 0xC2}
+		pod := testEndpoints[0]
+		podID := pEnabled.indexPodIdentifier(pod.GetMetadata())
+		seedSpeculativeHint(ctx, t, pEnabled, "req-abandoned", keys, pod)
+		pEnabled.RequestAbandoned(ctx, &scheduling.InferenceRequest{RequestID: "req-abandoned"})
+		assert.Zero(t, pEnabled.speculative.Match(keys, nil)[podID])
+
+		pDisabled := newSpeculativeLifecycleProducer(ctx, t, 500*time.Millisecond, false)
+		seedSpeculativeHint(ctx, t, pDisabled, "req-legacy", keys, pod)
+		pDisabled.RequestAbandoned(ctx, &scheduling.InferenceRequest{RequestID: "req-legacy"})
+		assert.Equal(t, len(keys), pDisabled.speculative.Match(keys, nil)[podID])
+		time.Sleep(550 * time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, pDisabled.speculative.Match(keys, nil)[podID])
+	})
+}
+
+func TestProduceThenPreRequest_AllocationCeiling(t *testing.T) {
+	prefixmetrics.Register()
+	const candidates = 100
+	p, req, endpoints, result := newPredictionBenchmark(t, candidates)
+	require.NoError(t, p.PreRequest(t.Context(), req, result))
+
+	// Steady-state single-format Produce + PreRequest is ~447 allocs for 100
+	// candidates (down from ~986). Any per-candidate regression adds >=100
+	// allocations and trips this ceiling.
+	const maxAllocs = 500
+	allocs := testing.AllocsPerRun(20, func() {
+		if err := p.Produce(t.Context(), req, endpoints); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.PreRequest(t.Context(), req, result); err != nil {
+			t.Fatal(err)
+		}
+	})
+	assert.LessOrEqual(t, allocs, float64(maxAllocs),
+		"Produce+PreRequest for %d candidates allocated %.0f times, ceiling is %d", candidates, allocs, maxAllocs)
 }

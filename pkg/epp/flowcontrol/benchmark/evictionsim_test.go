@@ -19,7 +19,7 @@ limitations under the License.
 // occupied by sheddable leases, with configurable sensor lag between a lease's termination and
 // the moment the saturation gauge reflects the freed capacity. All flow control components are
 // real (FlowController, registry, RequestEvictor, ReclamationController); only the pool and its
-// sensor are synthetic. See docs/flow-control-eviction.md for the pacing design under test.
+// sensor are synthetic.
 package benchmark
 
 import (
@@ -340,6 +340,7 @@ type hpBenchRequest struct {
 func (r *hpBenchRequest) FlowKey() flowcontrol.FlowKey                 { return r.key }
 func (r *hpBenchRequest) ByteSize() uint64                             { return 1024 }
 func (r *hpBenchRequest) InitialEffectiveTTL() time.Duration           { return 5 * time.Minute }
+func (r *hpBenchRequest) Resumed() bool                                { return false }
 func (r *hpBenchRequest) ID() string                                   { return r.id }
 func (r *hpBenchRequest) GetMetadata() map[string]any                  { return nil }
 func (r *hpBenchRequest) InferencePoolName() string                    { return "bench-pool" }
@@ -387,10 +388,13 @@ func setupEvictionBenchHarness(
 		EvictionConfirmationTimeout: 10 * time.Second,
 	}
 
+	// One candidate, because the controller does not reclaim for an empty pool.
+	candidates := []fwkdl.Endpoint{fwkdl.NewEndpoint(pool.epMeta, fwkdl.NewMetrics())}
+
 	deps := controller.Deps{
 		Registry:            reg,
 		SaturationDetector:  pool,
-		EndpointCandidates:  &mocks.MockEndpointCandidates{},
+		EndpointCandidates:  &mocks.MockEndpointCandidates{Candidates: candidates},
 		UsageLimitPolicy:    usagelimits.NewConstPolicy("evict-bench", sc.hpCeiling),
 		BandSelectionPolicy: bandselection.DefaultPolicy(),
 	}

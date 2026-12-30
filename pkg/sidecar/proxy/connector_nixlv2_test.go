@@ -27,11 +27,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/llm-d/llm-d-router/test/sidecar/mock"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
+	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
@@ -40,6 +44,10 @@ import (
 
 const eventStreamContentType = "text/event-stream"
 const testMoRIRequestID = "00000000-0000-0000-0000-000000000002"
+
+// testInboundRequestID stands in for the x-request-id Envoy stamps on requests
+// through the gateway.
+const testInboundRequestID = "inbound-request-id"
 
 var _ = Describe("NIXL Connector (v2)", func() {
 
@@ -114,14 +122,22 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		return string(responseBody)
 	}
 
-	cachedTokensFromResponse := func(response map[string]any) float64 {
+	// usageDetail reads the numeric field a chat completion response's
+	// prompt_tokens_details carries.
+	usageDetail := func(response map[string]any, field string) float64 {
 		usage, ok := response["usage"].(map[string]any)
 		Expect(ok).To(BeTrue())
 		details, ok := usage["prompt_tokens_details"].(map[string]any)
 		Expect(ok).To(BeTrue())
-		cachedTokens, ok := details["cached_tokens"].(float64)
+		count, ok := details[field].(float64)
 		Expect(ok).To(BeTrue())
-		return cachedTokens
+		return count
+	}
+	cachedTokensFromResponse := func(response map[string]any) float64 {
+		return usageDetail(response, "cached_tokens")
+	}
+	createdCacheTokensFromResponse := func(response map[string]any) float64 {
+		return usageDetail(response, "created_cache_tokens")
 	}
 
 	It("should successfully send request to 1. prefill 2. decode with the correct fields", func() {
@@ -400,6 +416,83 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		responseBody := sendStreamingChatCompletionsRequest(proxyBaseAddr)
 
 		Expect(responseBody).ToNot(ContainSubstring(`prompt_tokens_details`))
+		Expect(responseBody).To(ContainSubstring("data: [DONE]"))
+	})
+
+	It("should overwrite decoder created cache tokens with the prefiller's", func() {
+		// vLLM PD: the prefill stage writes the KV/prefix cache and reports the
+		// count at created_cache_tokens, while the decoder, which never runs the
+		// prefill, reports zero. The proxy must substitute the prefiller's
+		// measurement the way it does for cached_tokens.
+		testInfo.prefillHandler.RawResponse = `{"kv_transfer_params":{"remote_block_ids":[1,2,3],"remote_engine_id":"5b5fb28f-3f30-4bdd-9a36-958d52459200","remote_host":"ahost","remote_port":4032},"usage":{"prompt_tokens":6440,"completion_tokens":30,"total_tokens":6470,"prompt_tokens_details":{"cached_tokens":0,"created_cache_tokens":4608}}}`
+		testInfo.decodeHandler.RawResponse = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":6440,"completion_tokens":30,"total_tokens":6470,"prompt_tokens_details":{"cached_tokens":6440,"created_cache_tokens":0}}}`
+		proxyBaseAddr := startProxy()
+
+		response := sendChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(createdCacheTokensFromResponse(response)).To(BeNumerically("==", 4608))
+		Expect(cachedTokensFromResponse(response)).To(BeNumerically("==", 0))
+	})
+
+	It("should add prefiller created cache tokens when decoder usage details omit them", func() {
+		testInfo.prefillHandler.RawResponse = `{"kv_transfer_params":{"remote_block_ids":[1,2,3],"remote_engine_id":"5b5fb28f-3f30-4bdd-9a36-958d52459200","remote_host":"ahost","remote_port":4032},"usage":{"prompt_tokens":6440,"completion_tokens":30,"total_tokens":6470,"prompt_tokens_details":{"cached_tokens":0,"created_cache_tokens":4608}}}`
+		testInfo.decodeHandler.RawResponse = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":6440,"completion_tokens":30,"total_tokens":6470,"prompt_tokens_details":{"cached_tokens":6440}}}`
+		proxyBaseAddr := startProxy()
+
+		response := sendChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(createdCacheTokensFromResponse(response)).To(BeNumerically("==", 4608))
+	})
+
+	It("should keep the decoder created cache tokens when the prefiller reports no count", func() {
+		// The default mock prefiller reports cached_tokens only; a decoder
+		// reporting created_cache_tokens measured the writes itself, so its
+		// count is the measurement that reaches the client.
+		testInfo.decodeHandler.RawResponse = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49,"created_cache_tokens":1920}}}`
+		proxyBaseAddr := startProxy()
+
+		response := sendChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(createdCacheTokensFromResponse(response)).To(BeNumerically("==", 1920))
+	})
+
+	It("should keep the decoder created cache tokens when the handoff produced no transfer params", func() {
+		// No blocks moved, so the decoder recomputes the prompt and writes the
+		// cache itself: its own count is the measurement that reaches the client.
+		testInfo.prefillHandler.RawResponse = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7,"created_cache_tokens":4608}}}`
+		testInfo.decodeHandler.RawResponse = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49,"created_cache_tokens":1920}}}`
+		proxyBaseAddr := startProxy()
+
+		response := sendChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(createdCacheTokensFromResponse(response)).To(BeNumerically("==", 1920))
+	})
+
+	It("should replace created cache tokens in streamed usage chunks", func() {
+		testInfo.prefillHandler.RawResponse = `{"kv_transfer_params":{"remote_block_ids":[1,2,3],"remote_engine_id":"5b5fb28f-3f30-4bdd-9a36-958d52459200","remote_host":"ahost","remote_port":4032},"usage":{"prompt_tokens":6440,"completion_tokens":30,"total_tokens":6470,"prompt_tokens_details":{"cached_tokens":0,"created_cache_tokens":4608}}}`
+		testInfo.decodeHandler.RawResponseType = eventStreamContentType
+		testInfo.decodeHandler.RawResponse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":6440,\"completion_tokens\":30,\"total_tokens\":6470,\"prompt_tokens_details\":{\"cached_tokens\":6440,\"created_cache_tokens\":0}}}\n\ndata: [DONE]\n"
+		proxyBaseAddr := startProxy()
+
+		responseBody := sendStreamingChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(responseBody).To(ContainSubstring(`"content":"hello"`))
+		Expect(responseBody).To(ContainSubstring(`"created_cache_tokens":4608`))
+		Expect(responseBody).ToNot(ContainSubstring(`"created_cache_tokens":0`))
+		Expect(responseBody).To(ContainSubstring(`"cached_tokens":0`))
+		Expect(responseBody).ToNot(ContainSubstring(`"cached_tokens":6440`))
+		Expect(responseBody).To(ContainSubstring("data: [DONE]"))
+	})
+
+	It("should create created cache tokens in streamed usage chunks that omit them", func() {
+		testInfo.prefillHandler.RawResponse = `{"kv_transfer_params":{"remote_block_ids":[1,2,3],"remote_engine_id":"5b5fb28f-3f30-4bdd-9a36-958d52459200","remote_host":"ahost","remote_port":4032},"usage":{"prompt_tokens":6440,"completion_tokens":30,"total_tokens":6470,"prompt_tokens_details":{"cached_tokens":0,"created_cache_tokens":4608}}}`
+		testInfo.decodeHandler.RawResponseType = eventStreamContentType
+		testInfo.decodeHandler.RawResponse = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6440,\"completion_tokens\":30,\"total_tokens\":6470}}\n\ndata: [DONE]\n"
+		proxyBaseAddr := startProxy()
+
+		responseBody := sendStreamingChatCompletionsRequest(proxyBaseAddr)
+
+		Expect(responseBody).To(ContainSubstring(`"created_cache_tokens":4608`))
 		Expect(responseBody).To(ContainSubstring("data: [DONE]"))
 	})
 
@@ -1397,6 +1490,8 @@ var _ = Describe("NIXL Connector (v2)", func() {
 			decodeRank, err := strconv.Atoi(dpRankHeader(env.decodeHandler, 0))
 			Expect(err).ToNot(HaveOccurred())
 
+			Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
+			Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
 			requestID := env.prefillHandler.GetCompletionHeaders()[0].Get(reqcommon.RequestIDHeaderKey)
 			expectedGlobalRank, expectedLocalRank := pickDPRanks(requestID, 16, 8)
 			Expect(expectedGlobalRank).To(Equal(15))
@@ -1507,6 +1602,7 @@ var _ = Describe("NIXL Connector (v2)", func() {
 		Expect(rp.StatusCode).To(Equal(http.StatusBadGateway), string(response))
 		Expect(string(response)).To(ContainSubstring("internal error"))
 		Expect(env.decodeHandler.RequestCount.Load()).To(BeNumerically("==", 0))
+		Expect(rp.Header.Get(routing.FailedStageHeader)).To(Equal(routing.StageUnattributed))
 	})
 
 	It("serial READ-mode 2P2D uses a pod-local prefill header without changing decode metadata", func() {
@@ -1627,6 +1723,65 @@ var _ = Describe("NIXL Connector (v2)", func() {
 			Expect(prefillHeaders.Get(routing.PrefillDataParallelRankHeader)).To(BeEmpty())
 		}
 	})
+
+	// A valid inbound x-request-id is the sidecar's ID. The generator is set to
+	// a different value so that ignoring the inbound header fails the test.
+	It("reuses a valid inbound x-request-id as the serial NIXLv2 request ID", func() {
+		env := startMoRIProxy(nil)
+		env.proxy.nixlRequestIDFn = func() (string, error) {
+			return testMoRIRequestID, nil
+		}
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		// transfer_id stays sidecar-generated so a reused inbound ID cannot collide.
+		Expect(kvParams(env.prefillHandler, 0)).To(HaveKeyWithValue(reqcommon.FieldTransferID, "tx"+testMoRIRequestID))
+	})
+
+	It("generates the serial NIXLv2 request ID when the inbound x-request-id is invalid", func() {
+		env := startMoRIProxy(nil)
+		env.proxy.nixlRequestIDFn = func() (string, error) {
+			return testMoRIRequestID, nil
+		}
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, "not valid!")
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
+		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testMoRIRequestID}))
+	})
+
+	It("reuses a valid inbound x-request-id in MoRI-IO parallel dispatch", func() {
+		env := startMoRIProxy(func(c *Config) {
+			c.MoRIIOParallelDispatch = true
+		})
+		env.proxy.nixlRequestIDFn = func() (string, error) {
+			return testMoRIRequestID, nil
+		}
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		Expect(env.decodeHandler.GetCompletionHeaders()[0].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		Expect(kvParams(env.decodeHandler, 0)).To(HaveKeyWithValue("remote_request_id", testInboundRequestID))
+		Expect(kvParams(env.prefillHandler, 0)).To(HaveKeyWithValue(reqcommon.FieldTransferID, "tx"+testMoRIRequestID))
+		Expect(kvParams(env.decodeHandler, 0)).To(HaveKeyWithValue(reqcommon.FieldTransferID, "tx"+testMoRIRequestID))
+	})
+
+	It("gives requests that share an inbound x-request-id distinct MoRI-IO transfer_ids", func() {
+		env := startMoRIProxy(func(c *Config) {
+			c.MoRIIOParallelDispatch = true
+		})
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+		env.sendWithRequestID(reqcommon.PathChatCompletions, chatCompletionsRequestBody, testInboundRequestID)
+
+		Expect(env.prefillHandler.GetCompletionHeaders()[1].Values(reqcommon.RequestIDHeaderKey)).To(Equal([]string{testInboundRequestID}))
+		first := kvParams(env.prefillHandler, 0)[reqcommon.FieldTransferID]
+		second := kvParams(env.prefillHandler, 1)[reqcommon.FieldTransferID]
+		Expect(first).To(HavePrefix("tx"))
+		Expect(second).To(HavePrefix("tx"))
+		Expect(first).ToNot(Equal("tx" + testInboundRequestID))
+		Expect(second).ToNot(Equal(first))
+		Expect(kvParams(env.decodeHandler, 1)).To(HaveKeyWithValue(reqcommon.FieldTransferID, second))
+	})
 })
 
 // moriProxyEnv bundles a running MoRI-IO proxy with its mock prefill/decode
@@ -1714,11 +1869,21 @@ func (env *moriProxyEnv) send() {
 	env.sendTo(reqcommon.PathChatCompletions, chatCompletionsRequestBody)
 }
 
-// sendTo sends a caller-supplied body to one of the proxy's inference paths.
+// sendTo sends a caller-supplied body to one of the proxy's inference paths
+// without an inbound x-request-id, so the sidecar generates the request ID.
 func (env *moriProxyEnv) sendTo(path, body string) {
+	env.sendWithRequestID(path, body, "")
+}
+
+// sendWithRequestID sends body with requestID as the inbound x-request-id when
+// it is non-empty.
+func (env *moriProxyEnv) sendWithRequestID(path, body, requestID string) {
 	req, err := http.NewRequest(http.MethodPost, env.baseAddr+path, strings.NewReader(body))
 	Expect(err).ToNot(HaveOccurred())
 	req.Header.Add(routing.PrefillEndpointHeader, env.prefillBackend.URL[len("http://"):])
+	if requestID != "" {
+		req.Header.Set(reqcommon.RequestIDHeaderKey, requestID)
+	}
 
 	rp, err := http.DefaultClient.Do(req)
 	Expect(err).ToNot(HaveOccurred())
@@ -1728,7 +1893,7 @@ func (env *moriProxyEnv) sendTo(path, body string) {
 }
 
 // kvParams returns the kv_transfer_params map of the i-th request captured by h.
-func kvParams(h *mock.ChatCompletionHandler, i int) map[string]any { //nolint:unparam // i kept for future multi-request tests
+func kvParams(h *mock.ChatCompletionHandler, i int) map[string]any {
 	reqs := h.GetCompletionRequests()
 	ExpectWithOffset(1, len(reqs)).To(BeNumerically(">", i))
 	kv, ok := reqs[i][reqcommon.FieldKVTransferParams].(map[string]any)
@@ -1742,4 +1907,127 @@ func dpRankHeader(h *mock.ChatCompletionHandler, i int) string { //nolint:unpara
 	hdrs := h.GetCompletionHeaders()
 	ExpectWithOffset(1, len(hdrs)).To(BeNumerically(">", i))
 	return hdrs[i].Get(routing.DataParallelRankHeader)
+}
+
+// Each NIXLv2 leg's GetBody returns the body that leg sent, not the client body.
+func TestNIXLV2LegsReplayDispatchedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+	}{
+		{name: "serial"},
+		{name: "parallel", parallel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu      sync.Mutex
+				sent    = map[string][]byte{}
+				replays = map[string][]byte{}
+			)
+			capture := func(leg, reply string) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					var replay []byte
+					if r.GetBody != nil {
+						if rc, err := r.GetBody(); err == nil {
+							replay, _ = io.ReadAll(rc)
+						}
+					}
+					mu.Lock()
+					sent[leg], replays[leg] = body, replay
+					mu.Unlock()
+					statusHandler(http.StatusOK, reply).ServeHTTP(w, r)
+				})
+			}
+			decoderURL, err := url.Parse("http://127.0.0.1:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2,
+				MoRIIOWriteMode: tc.parallel, MoRIIOParallelDispatch: tc.parallel,
+				MoRIIODecodePodIP: "127.0.0.1", MoRIIOParallelDecodeWaitTimeout: time.Second})
+			s.allowlistValidator = &AllowlistValidator{}
+			s.prefillerProxies.Add("prefill:8000", capture("prefill", `{"kv_transfer_params":{}}`))
+			s.decoderProxy = capture("decode", `{"choices":[]}`)
+
+			// The KV-cache-source path hands the connector a request whose
+			// GetBody replays the client body.
+			client := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"logprobs":true,"logprob_token_ids":[32,33]}`)
+			inbound := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
+			r := cloneRequestWithBody(t.Context(), inbound, client)
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, r, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+			require.Equal(t, http.StatusOK, rw.Code, rw.Body.String())
+
+			mu.Lock()
+			defer mu.Unlock()
+			for _, leg := range []string{"prefill", "decode"} {
+				require.NotEmpty(t, sent[leg], "%s leg did not run", leg)
+				require.Equal(t, string(sent[leg]), string(replays[leg]), "%s GetBody must replay the dispatched body", leg)
+			}
+			var prefill, decode map[string]any
+			require.NoError(t, json.Unmarshal(sent["prefill"], &prefill))
+			require.NoError(t, json.Unmarshal(sent["decode"], &decode))
+			require.NotContains(t, prefill, reqcommon.FieldLogprobs)
+			require.NotContains(t, prefill, reqcommon.FieldLogprobTokenIDs)
+			require.Equal(t, true, decode[reqcommon.FieldLogprobs])
+			require.Equal(t, []any{float64(32), float64(33)}, decode[reqcommon.FieldLogprobTokenIDs])
+		})
+	}
+}
+
+func TestNIXLV2OversizedPrefill(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		parallel bool
+		status   int
+	}{
+		{"serial_no_retry", false, http.StatusServiceUnavailable},
+		{"serial_success_status", false, http.StatusOK},
+		{"parallel_cancels_decode", true, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			decoderURL, err := url.Parse("http://127.0.0.1:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorNIXLV2,
+				PrefillMaxRetries: 2, MoRIIOWriteMode: tc.parallel, MoRIIOParallelDispatch: tc.parallel,
+				MoRIIODecodePodIP: "127.0.0.1", MoRIIOParallelDecodeWaitTimeout: concurrentPDTestWait})
+			s.allowlistValidator = &AllowlistValidator{}
+			var attempts atomic.Int32
+			started := make(chan struct{})
+			s.prefillerProxies.Add("prefill:8000", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				if tc.parallel {
+					select {
+					case <-started:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				w.Header().Set("X-Worker", "upstream")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write(make([]byte, reqcommon.MaxPrefillResponseBytes+1))
+			}))
+			var canceled atomic.Bool
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				if !tc.parallel {
+					t.Error("serial decode ran after rejected prefill")
+					return
+				}
+				_, _ = io.WriteString(w, "uncommitted")
+				<-r.Context().Done()
+				canceled.Store(true)
+			})
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+			rw := httptest.NewRecorder()
+			s.handleNIXLV2(rw, r, "prefill:8000", p2pRouting{}, reqcommon.APITypeChatCompletions)
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(1), attempts.Load())
+			require.Equal(t, tc.parallel, canceled.Load())
+			require.Equal(t, http.StatusBadGateway, rw.Code)
+			require.Empty(t, rw.Header().Get("X-Worker"))
+			require.NotContains(t, rw.Body.String(), "uncommitted")
+		})
+	}
 }

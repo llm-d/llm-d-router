@@ -1,5 +1,5 @@
 /*
-Copyright 2026 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -18,11 +18,14 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
@@ -39,6 +42,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -60,7 +64,7 @@ func (p *reloadTestPicker) Pick(_ context.Context, candidates []*fwksched.Scored
 	return nil
 }
 
-const reloadTestConfig = `apiVersion: llm-d.ai/v1alpha1
+const reloadTestConfig = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: picker-a
@@ -81,6 +85,75 @@ func TestConfigFileReloadChangesPicker(t *testing.T) {
 
 	reloadConfigWithSecondPicker(t, r, path)
 	require.Equal(t, "endpoint-b", selectedEndpoint())
+}
+
+// TestConfigFileReloadKeepsDecisionRecorder checks that a scheduler built by a
+// config reload records into the same decision history as the startup one.
+func TestConfigFileReloadKeepsDecisionRecorder(t *testing.T) {
+	r, path, selectedEndpoint := runConfigWatcherForTest(t)
+	require.Equal(t, "endpoint-a", selectedEndpoint())
+	require.Len(t, r.decisionRecorder.Snapshot(), 1)
+
+	reloadConfigWithSecondPicker(t, r, path)
+	require.Equal(t, "endpoint-b", selectedEndpoint())
+	decisions := r.decisionRecorder.Snapshot()
+	require.Len(t, decisions, 2)
+	require.Equal(t, "/endpoint-b", decisions[0].TargetEndpoint)
+	require.Equal(t, "/endpoint-a", decisions[1].TargetEndpoint)
+}
+
+func TestConfigFileReloadFallsBackToPolling(t *testing.T) {
+	metrics.Register()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dir := filepath.Join(t.TempDir(), "config")
+		path := filepath.Join(dir, "config.yaml")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		require.NoError(t, os.WriteFile(path, []byte(reloadTestConfig), 0o600))
+		r, opts, selectedEndpoint := newConfigWatcherTestRunner(ctx, t, path)
+
+		// Make registering the directory watch fail after the startup config is loaded.
+		require.NoError(t, os.Rename(dir, dir+".old"))
+		watchErrors := reloadCounter(t, "watch_error")
+		done := make(chan error, 1)
+		go func() { done <- r.runConfigWatcher(ctx, opts) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("watcher returned after setup failed: %v", err)
+		default:
+		}
+		require.Equal(t, watchErrors+1, reloadCounter(t, "watch_error"))
+		require.Equal(t, "endpoint-a", selectedEndpoint())
+
+		require.NoError(t, os.Rename(dir+".old", dir))
+		candidate := strings.Replace(reloadTestConfig, "pluginRef: picker-a", "pluginRef: picker-b", 1)
+		require.NoError(t, os.WriteFile(path, []byte(candidate), 0o600))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Equal(t, uint64(2), r.reloadableScheduler.Generation())
+		require.Equal(t, "endpoint-b", selectedEndpoint())
+
+		unsupported := reloadCounter(t, "unsupported")
+		candidate = strings.Replace(candidate, "name: default", "name: renamed", 1)
+		require.NoError(t, os.WriteFile(path, []byte(candidate), 0o600))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Equal(t, unsupported+1, reloadCounter(t, "unsupported"))
+		require.Equal(t, uint64(2), r.reloadableScheduler.Generation())
+		require.Equal(t, "endpoint-b", selectedEndpoint())
+		require.Equal(t, watchErrors+1, reloadCounter(t, "watch_error"))
+
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			t.Fatal("config poller did not stop")
+		}
+	})
 }
 
 func reloadConfigWithSecondPicker(t *testing.T, r *Runner, path string) {
@@ -126,6 +199,41 @@ func TestConfigFileRejectsFailedReloads(t *testing.T) {
 	}
 }
 
+// reloadTestKnob is a Reconfigurable plugin whose level changes on reload.
+type reloadTestKnob struct {
+	level atomic.Int64
+}
+
+func (k *reloadTestKnob) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "reload-test-knob", Name: "knob"}
+}
+
+func (k *reloadTestKnob) PrepareReconfigure(parameters *json.Decoder) (func(), error) {
+	var p struct {
+		Level int64 `json:"level"`
+	}
+	if err := parameters.Decode(&p); err != nil {
+		return nil, err
+	}
+	return func() { k.level.Store(p.Level) }, nil
+}
+
+// TestConfigFileReloadAppliesReconfigurablePlugin checks that the watcher
+// applies a Reconfigurable plugin's new parameters along with the scheduler.
+func TestConfigFileReloadAppliesReconfigurablePlugin(t *testing.T) {
+	configText := strings.Replace(reloadTestConfig, "- name: handler\n",
+		"- name: knob\n  type: reload-test-knob\n  parameters:\n    level: 1\n- name: handler\n", 1)
+	knob := &reloadTestKnob{}
+	knob.level.Store(1)
+	r, path, _ := runConfigWatcherWithConfig(t, configText, map[string]fwkplugin.Plugin{"knob": knob})
+
+	candidate := strings.Replace(configText, "level: 1", "level: 7", 1)
+	require.NoError(t, os.WriteFile(path+".new", []byte(candidate), 0o600))
+	require.NoError(t, os.Rename(path+".new", path))
+	require.Eventually(t, func() bool { return r.reloadableScheduler.Generation() == 2 }, 3*time.Second, 10*time.Millisecond)
+	require.Equal(t, int64(7), knob.level.Load())
+}
+
 func reloadCounter(t *testing.T, result string) float64 {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()
@@ -147,9 +255,16 @@ func reloadCounter(t *testing.T, result string) float64 {
 
 func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 	t.Helper()
+	return runConfigWatcherWithConfig(t, reloadTestConfig, nil)
+}
+
+// runConfigWatcherWithConfig starts the watcher on configText, with extra
+// plugins registered in the handle by name.
+func runConfigWatcherWithConfig(t *testing.T, configText string, extra map[string]fwkplugin.Plugin) (*Runner, string, func() string) {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(reloadTestConfig), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(configText), 0o600))
 
 	watchReady := make(chan struct{})
 	logger := funcr.New(func(_, args string) {
@@ -158,29 +273,7 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 		}
 	}, funcr.Options{})
 	ctx := log.IntoContext(t.Context(), logger)
-	startup, _, err := loader.LoadRawConfig([]byte(reloadTestConfig), logging.NewTestLogger())
-	require.NoError(t, err)
-	pickerA := &reloadTestPicker{name: "picker-a", target: "endpoint-a"}
-	pickerB := &reloadTestPicker{name: "picker-b", target: "endpoint-b"}
-	handle := fwkplugin.NewEppHandle(ctx, nil)
-	handle.AddPlugin("picker-a", pickerA)
-	handle.AddPlugin("picker-b", pickerB)
-	profileHandler := single.NewSingleProfileHandler()
-	handle.AddPlugin("handler", profileHandler)
-	initialProfile := scheduling.NewSchedulerProfile().WithPicker(pickerA)
-	initial := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(profileHandler,
-		map[string]fwksched.SchedulerProfile{"default": initialProfile}))
-	r := &Runner{
-		rawConfig:           startup,
-		startupSourceConfig: startup.DeepCopy(),
-		startupConfigBytes:  []byte(reloadTestConfig),
-		PluginHandle:        handle,
-	}
-	opts := runserver.NewOptions()
-	opts.ConfigFile = path
-	opts.WatchConfigFile = true
-	runtimeScheduler := r.newRuntimeScheduler(opts, initial)
-	require.NotNil(t, r.reloadableScheduler)
+	r, opts, selectedEndpoint := newConfigWatcherTestRunnerWithConfig(ctx, t, path, configText, extra)
 	done := make(chan error, 1)
 	go func() {
 		done <- r.runConfigWatcher(ctx, opts)
@@ -198,6 +291,45 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 	case <-time.After(time.Second):
 		t.Fatal("config watcher did not start")
 	}
+	return r, path, selectedEndpoint
+}
+
+func newConfigWatcherTestRunner(ctx context.Context, t *testing.T, path string) (*Runner, *runserver.Options, func() string) {
+	t.Helper()
+	return newConfigWatcherTestRunnerWithConfig(ctx, t, path, reloadTestConfig, nil)
+}
+
+func newConfigWatcherTestRunnerWithConfig(ctx context.Context, t *testing.T, path, configText string,
+	extra map[string]fwkplugin.Plugin) (*Runner, *runserver.Options, func() string) {
+	t.Helper()
+	startup, _, err := loader.LoadRawConfig([]byte(configText), logging.NewTestLogger())
+	require.NoError(t, err)
+	pickerA := &reloadTestPicker{name: "picker-a", target: "endpoint-a"}
+	pickerB := &reloadTestPicker{name: "picker-b", target: "endpoint-b"}
+	handle := fwkplugin.NewEppHandle(ctx, nil)
+	handle.AddPlugin("picker-a", pickerA)
+	handle.AddPlugin("picker-b", pickerB)
+	profileHandler := single.NewSingleProfileHandler()
+	handle.AddPlugin("handler", profileHandler)
+	for name, plugin := range extra {
+		handle.AddPlugin(name, plugin)
+	}
+	initialProfile := scheduling.NewSchedulerProfile().WithPicker(pickerA)
+	recorder := decisionhistory.NewRecorder(8, 1)
+	initial := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(profileHandler,
+		map[string]fwksched.SchedulerProfile{"default": initialProfile})).WithDecisionRecorder(recorder)
+	r := &Runner{
+		rawConfig:           startup,
+		startupSourceConfig: startup.DeepCopy(),
+		startupConfigBytes:  []byte(configText),
+		PluginHandle:        handle,
+		decisionRecorder:    recorder,
+	}
+	opts := runserver.NewOptions()
+	opts.ConfigFile = path
+	opts.WatchConfigFile = true
+	runtimeScheduler := r.newRuntimeScheduler(opts, initial)
+	require.NotNil(t, r.reloadableScheduler)
 
 	endpoints := []fwksched.Endpoint{
 		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "endpoint-a"}}, nil, nil),
@@ -208,14 +340,14 @@ func runConfigWatcherForTest(t *testing.T) (*Runner, string, func() string) {
 		require.NoError(t, err)
 		return result.ProfileResults[result.PrimaryProfileName].TargetEndpoints[0].GetMetadata().ID.Name
 	}
-	return r, path, selectedEndpoint
+	return r, opts, selectedEndpoint
 }
 
 func TestConfigWatcherStopsAfterFileDiscoveryFailure(t *testing.T) {
 	dir := t.TempDir()
 	endpointsPath := filepath.Join(dir, "endpoints.yaml")
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: [\n"), 0o600))
-	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1alpha1
+	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: file-discovery
@@ -238,7 +370,8 @@ schedulingProfiles:
 dataLayer:
   injectDefaults: false
   discovery:
-    pluginRef: file-discovery
+    endpoints:
+      pluginRef: file-discovery
   sources:
   - pluginRef: metrics-source
     extractors:
@@ -252,6 +385,7 @@ dataLayer:
 	opts := runserver.NewOptions()
 	opts.ConfigFile = configPath
 	opts.WatchConfigFile = true
+	opts.MetricsPort = 0
 	r := NewRunner()
 	rawConfig, err := r.parseConfigurationPhaseOne(ctx, opts)
 	require.NoError(t, err)

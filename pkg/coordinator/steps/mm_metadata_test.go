@@ -87,6 +87,7 @@ type ecServer struct {
 	mu       sync.Mutex
 	encode   []map[string]any
 	prefill  map[string]any
+	spans    string // of the prefill request
 	metadata func(hash string) map[string]any
 	// noDescriptor, when set, makes the encode response for hash carry no
 	// descriptor, as ec-shared-storage does.
@@ -114,6 +115,7 @@ func (e *ecServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.prefill = body
+	e.spans = r.Header.Get(reqcommon.MMPlaceholderSpansHeaderKey)
 	_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
 }
 
@@ -154,6 +156,7 @@ func TestEncodeAndPrefill_MMPayloadNoneRebuildsMetadata(t *testing.T) {
 	require.NotContains(t, body, "content_parts")
 	require.Equal(t, []any{float64(1), float64(9), float64(9), float64(9), float64(7), float64(8), float64(8), float64(2)}, body["token_ids"],
 		"prefill keeps the expanded prompt when it sends features")
+	require.Empty(t, srv.spans)
 	features := body["features"].(map[string]any)
 	require.Equal(t, map[string]any{"image": []any{"h-img"}, "audio": []any{"h-aud"}}, features["mm_hashes"])
 	require.Equal(t, map[string]any{"image": []any{vllmGridThwMetadata}, "audio": []any{vllmGridThwMetadata}}, features["mm_metadata"])
@@ -177,6 +180,22 @@ func TestEncodeAndPrefill_MMPayloadNoneFallsBackToContentParts(t *testing.T) {
 	require.Len(t, body["content_parts"], 2)
 	require.Equal(t, []any{float64(1), float64(9), float64(7), float64(8), float64(2)}, body["token_ids"])
 	require.Contains(t, body, reqcommon.FieldECTransferParams)
+}
+
+// Encode and prefill hash the media under the same cache_salt, so prefill
+// finds the encoder's output.
+func TestEncodeAndPrefill_MMPayloadNoneForwardsCacheSalt(t *testing.T) {
+	var got any
+	reqCtx := runRender(t, map[string]any{"mm_payload": mmPayloadNone}, &got)
+	reqCtx.Body[reqcommon.FieldCacheSalt] = "salt"
+	srv := &ecServer{metadata: func(string) map[string]any { return nil }}
+	encodePrefill(t, srv, reqCtx)
+
+	require.NotEmpty(t, srv.encode)
+	for _, body := range srv.encode {
+		require.Equal(t, "salt", body[reqcommon.FieldCacheSalt])
+	}
+	require.Equal(t, "salt", srv.prefill[reqcommon.FieldCacheSalt])
 }
 
 // mm_metadata the render response carried is sent as-is: the EC descriptor

@@ -1,0 +1,23 @@
+# Runnable example for the endpoint-health-filter Beta graduation, listed in
+# ../beta_maturity.yaml. Poll and response health use their defaults, written
+# out; stall health stays off, its default. See the plugin's README.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: single-profile-handler
+- type: max-score-picker
+- type: endpoint-health-filter
+  parameters:
+    pollSource: metrics-data-source
+    pollFailureThreshold: 3
+    pollFailureDuration: 10s
+    responseFailureThreshold: 5
+    responseFailureCodes: [502, 503]
+    ejectionDuration: 30s
+    maxEjectionDuration: 5m
+    maxEjectionPercent: 10
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: endpoint-health-filter
+  - pluginRef: max-score-picker

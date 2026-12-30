@@ -33,13 +33,15 @@ type sessionIDHeaderStrategy struct {
 	*sessionutil.SessionIDHeader
 }
 
-func newSessionIDHeaderStrategy(params parameters, handle plugin.Handle) strategy {
-	return &sessionIDHeaderStrategy{
-		SessionIDHeader: sessionutil.NewSessionIDHeader(
-			params.SessionIDConfig, params.ProfileName,
-			plugin.StateKey(SessionAffinityType), handle,
-		),
+func newSessionIDHeaderStrategy(params parameters, handle plugin.Handle) (strategy, error) {
+	s, err := sessionutil.NewSessionIDHeader(
+		params.SessionIDConfig, params.ProfileName,
+		plugin.StateKey(SessionAffinityType), handle,
+	)
+	if err != nil {
+		return nil, err
 	}
+	return &sessionIDHeaderStrategy{SessionIDHeader: s}, nil
 }
 
 // preRequest and responseHeader forward to the embedded shared implementation.

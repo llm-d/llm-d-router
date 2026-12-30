@@ -162,6 +162,29 @@ func TestCalculateSLODeadline(t *testing.T) {
 	accOverflow := &mocks.MockQueueItemAccessor{OriginalRequestV: reqOverflow}
 	assert.Equal(t, sloMaxDeadlineTime, calculateSLODeadline(accOverflow))
 
+	// Fractional value, as accepted by the latency SLO plugins reading the same header.
+	reqFractional := mocks.NewMockFlowControlRequest(6, "fractional", testFlowKey)
+	reqFractional.ReceivedTimestampV = now
+	reqFractional.InferenceRequestV = &scheduling.InferenceRequest{Headers: map[string]string{sloTtftHeader: "250.5"}}
+	accFractional := &mocks.MockQueueItemAccessor{OriginalRequestV: reqFractional}
+	assert.Equal(t, now.Add(250500*time.Microsecond), calculateSLODeadline(accFractional))
+
+	// 4.1ms scales to 4099999.9999999995ns in float64.
+	reqInexact := mocks.NewMockFlowControlRequest(8, "inexact", testFlowKey)
+	reqInexact.ReceivedTimestampV = now
+	reqInexact.InferenceRequestV = &scheduling.InferenceRequest{Headers: map[string]string{sloTtftHeader: "4.1"}}
+	accInexact := &mocks.MockQueueItemAccessor{OriginalRequestV: reqInexact}
+	assert.Equal(t, now.Add(4100*time.Microsecond), calculateSLODeadline(accInexact))
+
+	// Non-finite and negative values.
+	for _, v := range []string{"NaN", "Inf", "-Inf", "-1.5"} {
+		reqNonFinite := mocks.NewMockFlowControlRequest(7, "non-finite", testFlowKey)
+		reqNonFinite.ReceivedTimestampV = now
+		reqNonFinite.InferenceRequestV = &scheduling.InferenceRequest{Headers: map[string]string{sloTtftHeader: v}}
+		accNonFinite := &mocks.MockQueueItemAccessor{OriginalRequestV: reqNonFinite}
+		assert.Equal(t, sloMaxDeadlineTime, calculateSLODeadline(accNonFinite), "value %q", v)
+	}
+
 	// Nil OriginalRequest
 	accNilReq := &mocks.MockQueueItemAccessor{OriginalRequestV: nil}
 	assert.Equal(t, sloMaxDeadlineTime, calculateSLODeadline(accNilReq))

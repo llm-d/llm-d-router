@@ -19,7 +19,7 @@ package burstprefix
 import (
 	"time"
 
-	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 )
 
@@ -108,16 +108,23 @@ var defaultConfig = config{
 	BalanceBy:              balanceByRequests,
 }
 
+// candidate snapshots the endpoint fields assign needs so entry does not retain
+// scoped Endpoint wrappers after Produce returns.
+type candidate struct {
+	id      fwkdl.ID
+	running int
+}
+
 // entry is one request collected into a batch window.
 type entry struct {
-	hashes [][]prefixhash.BlockHash
-	pods   []fwksched.Endpoint
+	hashes     [][]prefixhash.BlockHash
+	candidates []candidate
 	// enqueued is when the request joined the batch, used to report the window wait.
 	enqueued time.Time
-	// assigned is the replica this request is steered to, filled when the batch
+	// assigned is the replica ID this request is steered to, filled when the batch
 	// is sealed. nil means no affinity (singleton group or empty prompt): the
 	// request is scored 0 on every endpoint so other scorers decide.
-	assigned fwksched.Endpoint
+	assigned *fwkdl.ID
 }
 
 // batch accumulates requests arriving within one window and releases them

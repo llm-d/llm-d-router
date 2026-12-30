@@ -2109,3 +2109,24 @@ func TestEncodeStep_SkipsSGLangGRPCGenerate(t *testing.T) {
 		t.Fatalf("encode sent %d gateway requests for a gRPC Generate request, want 0", got)
 	}
 }
+
+func TestEncodeStep_RejectsOversizedTrailingData(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "{}")
+		_, _ = io.WriteString(w, strings.Repeat(" ", reqcommon.MaxPrefillResponseBytes))
+	}))
+	defer server.Close()
+	step, err := NewEncodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
+	})
+	require.NoError(t, err)
+	reqCtx := &pipeline.RequestContext{
+		RequestID: "req-limit", Model: testModelName, TokenIDs: []uint32{1, 32000},
+		MultimodalEntries: []pipeline.MultimodalEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hash", KwargsData: "dDE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
+		},
+	}
+	var limit *http.MaxBytesError
+	require.ErrorAs(t, step.Execute(t.Context(), reqCtx), &limit)
+}

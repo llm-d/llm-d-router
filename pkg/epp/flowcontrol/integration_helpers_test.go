@@ -56,6 +56,8 @@ type testRequest struct {
 	key       flowcontrol.FlowKey
 	byteSize  uint64
 	ttl       time.Duration
+	resumed   bool
+	poolName  string
 	infReq    *fwksched.InferenceRequest
 	timestamp time.Time
 }
@@ -63,11 +65,17 @@ type testRequest struct {
 func (r *testRequest) FlowKey() flowcontrol.FlowKey       { return r.key }
 func (r *testRequest) ByteSize() uint64                   { return r.byteSize }
 func (r *testRequest) InitialEffectiveTTL() time.Duration { return r.ttl }
+func (r *testRequest) Resumed() bool                      { return r.resumed }
 func (r *testRequest) ID() string                         { return r.id }
 func (r *testRequest) GetMetadata() map[string]any        { return nil }
-func (r *testRequest) InferencePoolName() string          { return "test-pool" }
-func (r *testRequest) ModelName() string                  { return "test-model" }
-func (r *testRequest) TargetModelName() string            { return "test-target" }
+func (r *testRequest) InferencePoolName() string {
+	if r.poolName != "" {
+		return r.poolName
+	}
+	return "test-pool"
+}
+func (r *testRequest) ModelName() string       { return "test-model" }
+func (r *testRequest) TargetModelName() string { return "test-target" }
 
 func (r *testRequest) InferenceRequest() *fwksched.InferenceRequest { return r.infReq }
 
@@ -119,6 +127,12 @@ func (d *switchableDetector) Unblock(limit int64) {
 	d.blocked.Store(false)
 }
 
+// Block returns the detector to full saturation, so dispatch cycles keep ticking without
+// dispatching.
+func (d *switchableDetector) Block() {
+	d.blocked.Store(true)
+}
+
 func (d *switchableDetector) Release() {
 	d.inFlight.Add(-1)
 }
@@ -151,7 +165,7 @@ type dispatchResult struct {
 // scheduling under CI load. The returned release func cancels the queued requests' context,
 // drains their results, and asserts none was rejected for capacity.
 func (h *integrationHarness) fillQueue(
-	t *testing.T, key flowcontrol.FlowKey, n int, byteSize uint64, settled func() bool, //nolint:unparam // n matches each test's band capacity
+	t *testing.T, key flowcontrol.FlowKey, n int, byteSize uint64, settled func() bool,
 ) (release func()) {
 	t.Helper()
 	queuedCtx, queuedCancel := context.WithCancel(h.ctx)
@@ -237,17 +251,18 @@ type integrationHarness struct {
 }
 
 type harnessOpts struct {
-	ordering           flowcontrol.OrderingPolicy
-	fairness           flowcontrol.FairnessPolicy
-	detector           flowcontrol.SaturationDetector
-	bands              []*registry.PriorityBandConfig
-	maxRequests        uint64
-	maxBytes           uint64
-	bandMaxBytes       uint64
-	bandMaxRequests    uint64
-	controllerCfg      *controller.Config
-	endpointCandidates contracts.EndpointCandidates
-	usageLimitPolicy   flowcontrol.UsageLimitPolicy
+	ordering            flowcontrol.OrderingPolicy
+	fairness            flowcontrol.FairnessPolicy
+	detector            flowcontrol.SaturationDetector
+	bands               []*registry.PriorityBandConfig
+	maxRequests         uint64
+	maxBytes            uint64
+	bandMaxBytes        uint64
+	bandMaxRequests     uint64
+	controllerCfg       *controller.Config
+	endpointCandidates  contracts.EndpointCandidates
+	usageLimitPolicy    flowcontrol.UsageLimitPolicy
+	bandSelectionPolicy flowcontrol.BandSelectionPolicy
 }
 
 func newHarness(t *testing.T, opts harnessOpts) *integrationHarness {
@@ -325,6 +340,10 @@ func newHarness(t *testing.T, opts harnessOpts) *integrationHarness {
 		endpointCandidates = &contractmocks.MockEndpointCandidates{}
 	}
 
+	bandSelectionPolicy := opts.bandSelectionPolicy
+	if bandSelectionPolicy == nil {
+		bandSelectionPolicy = bandselection.DefaultPolicy()
+	}
 	usageLimitPolicy := opts.usageLimitPolicy
 	if usageLimitPolicy == nil {
 		usageLimitPolicy = usagelimits.DefaultPolicy()
@@ -335,7 +354,7 @@ func newHarness(t *testing.T, opts harnessOpts) *integrationHarness {
 		SaturationDetector:  opts.detector,
 		EndpointCandidates:  endpointCandidates,
 		UsageLimitPolicy:    usageLimitPolicy,
-		BandSelectionPolicy: bandselection.DefaultPolicy(),
+		BandSelectionPolicy: bandSelectionPolicy,
 	})
 
 	t.Cleanup(func() {

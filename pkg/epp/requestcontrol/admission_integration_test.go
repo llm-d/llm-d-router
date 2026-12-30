@@ -40,7 +40,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -139,10 +138,10 @@ func newRealFlowControlHarness(t *testing.T, opts realFlowControlOpts) *realFlow
 
 // newSeamRequestContext builds the minimal RequestContext the admission controller adapts into a
 // FlowControlRequest. FairnessID must be non-empty: the registry rejects empty flow IDs.
-func newSeamRequestContext(id string) *handlers.RequestContext {
-	return &handlers.RequestContext{
+func newSeamRequestContext(id string) *RequestContext {
+	return &RequestContext{
 		SchedulingRequest:        &fwksched.InferenceRequest{RequestID: id, FairnessID: "seam-flow"},
-		Request:                  &handlers.Request{Metadata: map[string]any{}},
+		Request:                  &Request{Metadata: map[string]any{}},
 		RequestSize:              100,
 		RequestReceivedTimestamp: time.Now(),
 		IncomingModelName:        "test-model",

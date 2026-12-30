@@ -16,10 +16,13 @@ limitations under the License.
 
 package kv
 
+import "github.com/llm-d/llm-d-router/pkg/coordinator/config"
+
 const (
 	NIXL          = "kv-nixl"
 	SharedStorage = "kv-shared-storage"
-	SGLang        = "kv-sglang"
+	SGLang        = config.KVConnectorSGLang
 	Offloading    = "kv-offloading"
 	Mooncake      = "kv-mooncake"
+	None          = "kv-none"
 )

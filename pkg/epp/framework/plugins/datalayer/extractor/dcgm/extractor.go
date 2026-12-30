@@ -40,6 +40,8 @@ var _ fwkplugin.ProducerPlugin = &Extractor{}
 
 var _ fwkdl.PollingExtractor[sourcemetrics.PrometheusMetricMap] = &Extractor{}
 
+var _ sourcemetrics.FamilyReader = &Extractor{}
+
 // Extractor reads DCGM Exporter metrics and stores aggregated GPU
 // utilization in the endpoint's AttributeMap.
 type Extractor struct {
@@ -70,6 +72,11 @@ func DCGMExtractorFactory(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwk
 	ext := NewDCGMExtractor()
 	ext.typedName.Name = name
 	return ext, nil
+}
+
+// MetricFamilies declares the metric family used for GPU utilization.
+func (e *Extractor) MetricFamilies() []string {
+	return []string{gpuUtilMetricName}
 }
 
 // Extract parses DCGM_FI_DEV_GPU_UTIL from the Prometheus families,

@@ -23,8 +23,8 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"unicode/utf8"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
@@ -33,7 +33,7 @@ var ErrTrailingData = errors.New("unexpected trailing data after JSON value")
 
 // ParseRenderRequest reads only the envelope required for model routing.
 func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
-	payload, err := UnmarshalEnvelope(data, "prompt", "system")
+	payload, err := UnmarshalEnvelope(data, "prompt", "system", reqcommon.FieldInput, reqcommon.FieldInstructions)
 	if err != nil {
 		return nil, err
 	}
@@ -49,18 +49,20 @@ func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
 // values can share memory with data, so callers must not modify them in place; to
 // change a value, replace it.
 func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error) {
-	fields, ok := splitObject(data)
-	if !ok {
-		if err := json.Unmarshal(data, &fields); err != nil {
-			if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
-				return nil, fallbackErr
-			}
+	if result, _, ok := scanEnvelope(data, nil, rawFields); ok {
+		return result, nil
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
+			return nil, fallbackErr
 		}
 	}
-	result := make(map[string]any, len(fields))
+	fallback := make(map[string]any, len(fields))
 	for key, raw := range fields {
-		if slices.Contains(rawFields, key) || raw[0] == '{' || raw[0] == '[' {
-			result[key] = raw
+		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
+			fallback[key] = raw
 			continue
 		}
 		var value any
@@ -71,9 +73,61 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 		if err := decode(raw, &value); err != nil {
 			return nil, err
 		}
-		result[key] = value
+		fallback[key] = value
 	}
-	return result, nil
+	return fallback, nil
+}
+
+// UnmarshalStrictEnvelope is UnmarshalEnvelope for callers that decode a raw
+// field with encoding/json later and need the result and error they would get
+// from decoding data at once. It returns false if data is invalid, repeats a
+// top-level key, or may hold a number outside the float64 range.
+func UnmarshalStrictEnvelope(data []byte, rawFields ...string) (map[string]any, bool) {
+	return UnmarshalStrictEnvelopeFunc(data, nil, rawFields...)
+}
+
+// UnmarshalStrictEnvelopeFunc is UnmarshalStrictEnvelope with a scanner that
+// checks or decodes heavy fields while the envelope is read, so that they need
+// no second scan. The result holds the same values as without scan, but numbers
+// in the values that scan reads are not checked.
+func UnmarshalStrictEnvelopeFunc(data []byte, scan reqcommon.FieldScanner, rawFields ...string) (map[string]any, bool) {
+	result, strict, _ := scanEnvelope(data, scan, rawFields)
+	return result, strict
+}
+
+// scanEnvelope reads the envelope in one pass. ok is false if data is not a valid
+// JSON object. strict is the condition of UnmarshalStrictEnvelope.
+func scanEnvelope(data []byte, scan reqcommon.FieldScanner, rawFields []string) (result map[string]any, strict, ok bool) {
+	result = make(map[string]any, 8)
+	keys := 0
+	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, scan, func(keyBytes []byte, raw json.RawMessage, plainASCII bool) error {
+		keys++
+		key := internKey(keyBytes)
+		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
+			result[key] = raw
+			return nil
+		}
+		result[key] = DecodeValidScalar(raw, plainASCII)
+		return nil
+	})
+	return result, ok && float64Safe && keys == len(result), ok
+}
+
+// DecodeValidScalar decodes a validated JSON scalar token (string, boolean,
+// null, or number) without constructing a json.Decoder per field.
+func DecodeValidScalar(raw []byte, plainASCII bool) any {
+	switch raw[0] {
+	case '"':
+		return reqcommon.DecodeValidJSONString(raw, plainASCII)
+	case 't':
+		return true
+	case 'f':
+		return false
+	case 'n':
+		return nil
+	default:
+		return json.Number(raw)
+	}
 }
 
 // ObjectField returns payload[key] as a JSON object. UnmarshalEnvelope keeps
@@ -90,116 +144,6 @@ func ObjectField(payload map[string]any, key string) (map[string]any, bool) {
 		}
 	}
 	return nil, false
-}
-
-// splitObject returns the members of a valid JSON object as slices of data, so the
-// envelope does not copy message content. Each slice has its capacity capped at its
-// length, so an append cannot write into data. It reports false for invalid JSON and
-// for any top-level value that is not an object; json.Unmarshal handles those.
-func splitObject(data []byte) (map[string]json.RawMessage, bool) {
-	if !json.Valid(data) {
-		return nil, false
-	}
-	i := skipSpace(data, 0)
-	if data[i] != '{' {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	i = skipSpace(data, i+1)
-	if data[i] == '}' {
-		return fields, true
-	}
-	for {
-		keyEnd := stringEnd(data, i)
-		key := objectKey(data[i:keyEnd])
-		i = skipSpace(data, skipSpace(data, keyEnd)+1) // past ':'
-		valueEnd := jsonValueEnd(data, i)
-		fields[key] = json.RawMessage(data[i:valueEnd:valueEnd])
-		i = skipSpace(data, valueEnd)
-		if data[i] == '}' {
-			return fields, true
-		}
-		i = skipSpace(data, i+1) // past ','
-	}
-}
-
-// objectKey decodes a quoted key. A key that is plain ASCII without escapes is
-// used as is; any other key goes through json.Unmarshal, which unescapes it and
-// replaces invalid UTF-8. The caller has validated data, so json.Unmarshal of a
-// key cannot fail.
-func objectKey(quoted []byte) string {
-	plain := true
-	for _, c := range quoted {
-		if c == '\\' || c >= utf8.RuneSelf {
-			plain = false
-			break
-		}
-	}
-	if plain {
-		return string(quoted[1 : len(quoted)-1])
-	}
-	var key string
-	_ = json.Unmarshal(quoted, &key)
-	return key
-}
-
-// The scanners below assume data is valid JSON and i is at the start of a token.
-
-func skipSpace(data []byte, i int) int {
-	for i < len(data) {
-		switch data[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
-}
-
-// stringEnd returns the index after the closing quote of the string at i.
-func stringEnd(data []byte, i int) int {
-	for j := i + 1; ; j++ {
-		switch data[j] {
-		case '\\':
-			j++
-		case '"':
-			return j + 1
-		}
-	}
-}
-
-// jsonValueEnd returns the index after the value at i.
-func jsonValueEnd(data []byte, i int) int {
-	switch data[i] {
-	case '"':
-		return stringEnd(data, i)
-	case '{', '[':
-		depth := 0
-		for j := i; ; j++ {
-			switch data[j] {
-			case '"':
-				j = stringEnd(data, j) - 1
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-				if depth == 0 {
-					return j + 1
-				}
-			}
-		}
-	default:
-		j := i
-		for j < len(data) {
-			switch data[j] {
-			case ',', '}', ']', ' ', '\t', '\n', '\r':
-				return j
-			}
-			j++
-		}
-		return j
-	}
 }
 
 // Unmarshal decodes one JSON value, preserves numbers as json.Number, and rejects trailing data.
@@ -243,4 +187,59 @@ func UnmarshalMapWithRawField(data []byte, rawField string) (map[string]any, err
 		result[key] = value
 	}
 	return result, nil
+}
+
+// internKey returns key as a string. It does not allocate for common request
+// fields.
+func internKey(key []byte) string {
+	switch string(key) {
+	case reqcommon.FieldModel:
+		return reqcommon.FieldModel
+	case reqcommon.FieldMessages:
+		return reqcommon.FieldMessages
+	case reqcommon.FieldInput:
+		return reqcommon.FieldInput
+	case reqcommon.FieldTools:
+		return reqcommon.FieldTools
+	case reqcommon.FieldStream:
+		return reqcommon.FieldStream
+	case reqcommon.FieldStreamOptions:
+		return reqcommon.FieldStreamOptions
+	case reqcommon.FieldMaxTokens:
+		return reqcommon.FieldMaxTokens
+	case reqcommon.FieldMaxCompletionTokens:
+		return reqcommon.FieldMaxCompletionTokens
+	case reqcommon.FieldTruncatePromptTokens:
+		return reqcommon.FieldTruncatePromptTokens
+	case reqcommon.FieldPrompt:
+		return reqcommon.FieldPrompt
+	case "temperature":
+		return "temperature"
+	case "top_p":
+		return "top_p"
+	case "n":
+		return "n"
+	case "stop":
+		return "stop"
+	case "seed":
+		return "seed"
+	case "user":
+		return "user"
+	case "tool_choice":
+		return "tool_choice"
+	case "response_format":
+		return "response_format"
+	case "presence_penalty":
+		return "presence_penalty"
+	case "frequency_penalty":
+		return "frequency_penalty"
+	case "logprobs":
+		return "logprobs"
+	case "top_logprobs":
+		return "top_logprobs"
+	case "parallel_tool_calls":
+		return "parallel_tool_calls"
+	default:
+		return string(key)
+	}
 }

@@ -212,19 +212,22 @@ func messagesPartArrays(item map[string]any) []PartArray {
 }
 
 // encoderPassthroughFields are the client fields NewEncoderPrimingBody
-// forwards: both kwargs fields change preprocessing and feed vLLM's multimodal
-// hash, so an encoder primed at the deployment default stores its entry under a
-// hash the prefiller never looks up.
+// forwards. Each feeds vLLM's multimodal hash: both kwargs fields change
+// preprocessing, and cache_salt scopes the hash to the client's salt
+// (vllm-project/vllm#70850). An encoder primed without one of them stores its
+// entry under a hash the prefiller, which receives all three, never looks up.
 var encoderPassthroughFields = []string{
 	FieldModel,
 	FieldMMProcessorKwargs,
 	FieldMediaIOKwargs,
+	FieldCacheSalt,
 }
 
 // messagesEncoderPassthroughFields are the fields a Messages body forwards.
 // vLLM's /v1/messages accepts neither kwargs field, so the prefiller hashes a
-// Messages image at the deployment defaults and the encoder has to as well.
-var messagesEncoderPassthroughFields = []string{FieldModel}
+// Messages image at the deployment defaults and the encoder has to as well. It
+// does accept cache_salt, which scopes the hash there too.
+var messagesEncoderPassthroughFields = []string{FieldModel, FieldCacheSalt}
 
 // NewEncoderPrimingBody builds a single-part encoder request: the passthrough
 // fields off clientBody plus one synthetic user turn wrapping part, capped to a

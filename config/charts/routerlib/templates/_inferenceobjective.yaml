@@ -1,6 +1,12 @@
+{{/*
+One InferenceObjective for each router.inferenceObjectives entry. In the perRole topology the release
+renders it, with a reference to the pool of each role, and a per-role EPP renders none.
+*/}}
 {{- define "llm-d-router.inferenceobjective-resource" -}}
+{{- $roleEPPs := include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray }}
+{{- if not (.Values.router.coordinator | default dict).eppRole }}
 {{- range .Values.router.inferenceObjectives }}
-apiVersion: llm-d.ai/v1alpha2
+apiVersion: llm-d.ai/{{ ternary "v1" "v1alpha2" (not (empty $roleEPPs)) }}
 kind: InferenceObjective
 metadata:
   name: {{ .name }}
@@ -9,9 +15,18 @@ metadata:
     {{- include "llm-d-router.labels" $ | nindent 4 }}
 spec:
   priority: {{ .priority }}
+  {{- if $roleEPPs }}
+  poolRefs:
+    {{- range $roleEPPs }}
+    - group: "inference.networking.k8s.io"
+      name: {{ .name }}
+    {{- end }}
+  {{- else }}
   poolRef:
     group: "inference.networking.k8s.io"
     name: {{ $.Release.Name }}
+  {{- end }}
 ---
+{{- end }}
 {{- end }}
 {{- end }}

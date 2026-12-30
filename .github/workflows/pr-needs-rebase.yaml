@@ -4,7 +4,8 @@
 #    removes `needs-rebase`, adds `re-approve`, and pings the previous approver(s) if the PR was
 #    approved before the rebase.
 # 3. Removes `re-approve` once the PR is re-approved (via `/lgtm` or `/approve` comment, `lgtm` or
-#    `approved` label, or an approving PR review).
+#    `approved` label, or an approving PR review). On a fork PR an approving review gets a
+#    read-only token, so `Auto Merge Queue` removes the label when a review approves the head commit.
 
 name: PR Needs Rebase
 

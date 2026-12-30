@@ -149,8 +149,7 @@ func respondOK(string) string { return "200" }
 
 // gatheredValue returns the value of the named counter or gauge series with the
 // given labels, or zero when the series does not exist.
-func gatheredValue(t *testing.T, name string, labels map[string]string) float64 {
-	t.Helper()
+func gatheredValue(t require.TestingT, name string, labels map[string]string) float64 {
 	families, err := crmetrics.Registry.Gather()
 	require.NoError(t, err)
 	for _, family := range families {

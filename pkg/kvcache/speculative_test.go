@@ -17,6 +17,7 @@ limitations under the License.
 package kvcache_test
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -447,4 +449,368 @@ func TestSpeculativeHintsMatchIndexRows(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSpeculativeIndexRelease_RemovesSingleRequestAndIsIdempotent(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+	s.AddForRequest("req-1", keys, hintPodA)
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+	assert.Equal(t, 3, s.Len())
+
+	s.Release("req-1")
+	assert.Nil(t, s.Match(keys, nil))
+
+	// Second release and unknown/empty IDs are no-ops.
+	s.Release("req-1")
+	s.Release("unknown")
+	s.Release("")
+	assert.Nil(t, s.Match(keys, nil))
+
+	// Released hints remain counted in Len until two rotations drop the generation.
+	s.Rotate()
+	s.Rotate()
+	assert.Equal(t, 0, s.Len())
+}
+
+func TestSpeculativeIndexRelease_SharedPrefixRefcountingAndAsymmetricLengths(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3, 4}
+
+	// req-long holds [1,2,3,4], req-short holds [1,2].
+	s.AddForRequest("req-long", keys, hintPodA)
+	s.AddForRequest("req-short", keys[:2], hintPodA)
+	assert.Equal(t, map[string]int{hintPodA: 4}, s.Match(keys, nil))
+
+	// Releasing req-long withdraws [3,4] while preserving [1,2] for req-short.
+	s.Release("req-long")
+	assert.Equal(t, map[string]int{hintPodA: 2}, s.Match(keys, nil))
+
+	// Releasing req-short clears the remaining shared prefix.
+	s.Release("req-short")
+	assert.Nil(t, s.Match(keys, nil))
+
+	s.Rotate()
+	s.Rotate()
+	assert.Equal(t, 0, s.Len())
+}
+
+func TestSpeculativeIndexRelease_AcrossGenerationRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		go s.Run(ctx)
+
+		keys := []kvblock.BlockHash{10, 20, 30}
+		// Seed req-A late in generation 0 so it is still live after the first rotation.
+		time.Sleep(150 * time.Millisecond)
+		s.AddForRequest("req-A", keys, hintPodA) // expires at 350ms
+
+		// Wait for generation 0 -> previous at 200ms.
+		time.Sleep(70 * time.Millisecond) // 220ms
+		synctest.Wait()
+		assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+
+		// Seed req-B in generation 1 (current) on the same keys.
+		s.AddForRequest("req-B", keys[:2], hintPodA) // expires at 420ms
+
+		// Releasing req-A removes its generation-0 hints; req-B stays live in generation 1.
+		s.Release("req-A")
+		assert.Equal(t, map[string]int{hintPodA: 2}, s.Match(keys, nil))
+
+		// Releasing req-B removes generation-1 hints immediately.
+		s.Release("req-B")
+		assert.Nil(t, s.Match(keys, nil))
+	})
+}
+
+func TestSpeculativeIndexRelease_MultiPodAndUntrackedCoexistence(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2}
+
+	s.Add(keys[:1], hintPodA)
+	s.AddForRequest("req-multi", keys, hintPodA)
+	s.AddForRequest("req-multi", keys, hintPodB)
+	assert.Equal(t, map[string]int{hintPodA: 2, hintPodB: 2}, s.Match(keys, nil))
+
+	s.Release("req-multi")
+	// Untracked Add on hintPodA key[0] survives; hintPodB is completely withdrawn.
+	assert.Equal(t, map[string]int{hintPodA: 1}, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ConcurrentAddReleaseMatchRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		s := kvcache.NewSpeculativeIndex(50 * time.Millisecond)
+		go s.Run(ctx)
+
+		keys := []kvblock.BlockHash{1, 2, 3, 4}
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := range 20 {
+					reqID := fmt.Sprintf("req-%d-%d", id, i)
+					s.AddForRequest(reqID, keys, hintPodA)
+					_ = s.Match(keys, nil)
+					if i%2 == 0 {
+						s.Release(reqID)
+					} else {
+						s.Release("unknown-req")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}
+
+func TestRedisSpeculativeRowDoesNotOutliveTTL(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	server := miniredis.RunT(t)
+	idx, err := kvblock.NewRedisIndex(&kvblock.RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	keys := []kvblock.BlockHash{1, 2, 3, 4}
+	const orphanField = `{"PodIdentifier":"10.0.0.1:8080","DeviceTier":"","Speculative":true,"HasGroup":false,"GroupIdx":0}`
+	for _, k := range keys {
+		server.HSet(k.String(), orphanField, "")
+	}
+	cpuPod := kvblock.PodEntry{PodIdentifier: hintPodB, DeviceTier: "cpu"}
+	require.NoError(t, idx.Add(ctx, nil, keys, []kvblock.PodEntry{cpuPod}))
+
+	s := kvcache.NewSpeculativeIndex(20 * time.Millisecond)
+	go s.Run(ctx)
+	m := kvcache.NewIndexerForTest(&mockTokenProcessor{}, idx, kvcache.DefaultKVCacheBackendConfig())
+	m.SetSpeculativeIndex(s)
+
+	// Re-routing the prefix gives hintPodA a live in-process hint; once that
+	// hint expires, the orphaned Redis row must not score or outrank cpuPod.
+	s.Add(keys, hintPodA)
+
+	want := kvcache.PodMatch{
+		WeightedScore:   3.2,
+		MatchedBlocks:   4,
+		ConfirmedBlocks: 4,
+		BlocksByTier:    map[string]int{"cpu": 4},
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got, err := m.MatchBlockKeys(ctx, keys, nil)
+		if !assert.NoError(c, err) {
+			return
+		}
+		if !assert.Len(c, got, 1) {
+			return
+		}
+		match, ok := got[hintPodB]
+		if !assert.True(c, ok) {
+			return
+		}
+		assert.InDelta(c, want.WeightedScore, match.WeightedScore, 1e-9)
+		assert.Equal(c, want.MatchedBlocks, match.MatchedBlocks)
+		assert.Equal(c, want.ConfirmedBlocks, match.ConfirmedBlocks)
+		assert.Equal(c, want.BlocksByTier, match.BlocksByTier)
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestSpeculativeIndexRelease_ExpiredPriorLeaseDoesNotBlockAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		go s.Run(ctx)
+
+		keys := []kvblock.BlockHash{101, 102, 103, 104, 105, 106, 107, 108}
+
+		// t=10ms: req-A adds keys (expires at 210ms) and completes naturally without Release.
+		time.Sleep(10 * time.Millisecond)
+		s.AddForRequest("req-A", keys, hintPodA)
+
+		// t=150ms: req-B renews the same keys in the same generation (expires at 350ms).
+		time.Sleep(140 * time.Millisecond)
+		s.AddForRequest("req-B", keys, hintPodA)
+
+		// t=200ms: Run rotates generation 0 -> previous.
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		// t=220ms: req-A is already expired (210ms < 220ms), and req-B aborts.
+		time.Sleep(20 * time.Millisecond)
+		before := s.Match(keys, nil)
+		s.Release("req-B")
+		after220 := s.Match(keys, nil)
+
+		time.Sleep(120 * time.Millisecond) // t=340ms, still before 350ms
+		after340 := s.Match(keys, nil)
+
+		time.Sleep(20 * time.Millisecond) // t=360ms, past 350ms
+		after360 := s.Match(keys, nil)
+
+		assert.Equal(t, len(keys), before[hintPodA])
+		assert.Zero(t, after220[hintPodA])
+		assert.Zero(t, after340[hintPodA])
+		assert.Zero(t, after360[hintPodA])
+	})
+}
+
+func TestSpeculativeIndexRelease_ExpiredHintInCurrentBeforeRotate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		keys := []kvblock.BlockHash{1, 2, 3, 4}
+
+		// t=0: untracked Add and req-A both expire at 200ms without rotate() running.
+		s.Add(keys[:2], hintPodA)
+		s.AddForRequest("req-A", keys, hintPodA)
+
+		// t=220ms: prior entries in current are expired; req-B renews.
+		time.Sleep(220 * time.Millisecond)
+		s.AddForRequest("req-B", keys, hintPodA)
+		assert.Equal(t, map[string]int{hintPodA: 4}, s.Match(keys, nil))
+
+		// Releasing req-B must immediately withdraw all 4 blocks.
+		s.Release("req-B")
+		assert.Nil(t, s.Match(keys, nil))
+	})
+}
+
+func TestSpeculativeIndexRelease_AbortDoesNotExtendEarlierTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		keys := []kvblock.BlockHash{1, 2, 3, 4}
+
+		// t=0: req-A holds [1..4] until 200ms.
+		s.AddForRequest("req-A", keys, hintPodA)
+		// t=150ms: req-B renews [1..2] until 350ms, then aborts at 160ms.
+		time.Sleep(150 * time.Millisecond)
+		s.AddForRequest("req-B", keys[:2], hintPodA)
+		time.Sleep(10 * time.Millisecond)
+		s.Release("req-B")
+
+		// At t=160ms, req-A is still live across all 4 blocks.
+		assert.Equal(t, map[string]int{hintPodA: 4}, s.Match(keys, nil))
+
+		// At t=210ms, req-A has expired and must not be extended to 350ms by aborted req-B.
+		time.Sleep(50 * time.Millisecond)
+		assert.Nil(t, s.Match(keys, nil))
+	})
+}
+
+func TestSpeculativeIndexRelease_DuplicateKeysInSingleCallPreservesFallback(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.AddForRequest("req-B", []kvblock.BlockHash{1, 1}, hintPodA)
+	s.Release("req-B")
+
+	// req-A's fallback lease on key 1 must survive req-B's duplicate key and release.
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_CompactionPreservesLiveFallback(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.AddForRequest("req-B", keys, hintPodA)
+	s.Release("req-B")
+	// Adding req-C compacts released req-B out of the chain while keeping live req-A.
+	s.AddForRequest("req-C", keys, hintPodA)
+	s.Release("req-C")
+
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+	s.Release("req-A")
+	assert.Nil(t, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_UntrackedAddOverwritesTracked(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.Add(keys, hintPodA)
+	s.Release("req-A")
+
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ReusedRequestIDAfterRelease(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-reuse", keys, hintPodA)
+	s.Release("req-reuse")
+	assert.Nil(t, s.Match(keys, nil))
+
+	s.AddForRequest("req-reuse", keys, hintPodA)
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+
+	s.Release("req-reuse")
+	assert.Nil(t, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ConcurrentMatchAndReleaseMultiLeaseChain(t *testing.T) {
+	const numLeases = 64
+	const numReaders = 8
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := make([]kvblock.BlockHash, 16)
+	for i := range keys {
+		keys[i] = kvblock.BlockHash(i + 1)
+	}
+
+	// Seed a multi-lease chain on the same prefix, keeping lease 0 live at the tail.
+	for i := range numLeases {
+		s.AddForRequest(fmt.Sprintf("chain-req-%d", i), keys, hintPodA)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range numReaders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 200 {
+				got := s.Match(keys, nil)
+				assert.Equal(t, map[string]int{hintPodA: len(keys)}, got)
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := numLeases - 1; i >= 1; i-- {
+			s.Release(fmt.Sprintf("chain-req-%d", i))
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+
+	// Tail lease 0 must still be live after concurrent path compression.
+	assert.Equal(t, map[string]int{hintPodA: len(keys)}, s.Match(keys, nil))
+	s.Release("chain-req-0")
+	assert.Nil(t, s.Match(keys, nil))
 }

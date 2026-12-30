@@ -37,6 +37,9 @@ const (
 	// AttributionSourceDerivedRoot means the fairness identity came from the
 	// derived program root published by an agent-lineage plugin.
 	AttributionSourceDerivedRoot = "derived_root"
+	// AttributionSourceTenantKey means the fairness identity came from a tenant
+	// a RequestHeaderProcessor produced through TenantKey.
+	AttributionSourceTenantKey = "tenant_key"
 	// AttributionSourceDefault means no fairness identity resolved.
 	AttributionSourceDefault = "default"
 )
@@ -73,7 +76,7 @@ func normalizeAttribution(id, source string) (string, string) {
 	}
 
 	switch source {
-	case AttributionSourceHeader, AttributionSourceAgentIdentity, AttributionSourceDerivedRoot, AttributionSourceDefault:
+	case AttributionSourceHeader, AttributionSourceAgentIdentity, AttributionSourceDerivedRoot, AttributionSourceTenantKey, AttributionSourceDefault:
 		return id, source
 	default:
 		return id, AttributionSourceDefault

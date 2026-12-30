@@ -17,6 +17,8 @@ limitations under the License.
 package steps
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -75,17 +77,22 @@ type parityCheck struct {
 
 // setupParity prepares the parity check for one leg whose request body is
 // about to be sent. It returns nil when the mode is off, no tokens were
-// rendered, or the client's stream_options is present but not an object: the
-// body is then forwarded byte for byte and the worker's own answer to it is
-// not something to compare. Otherwise it may add stream_options.include_usage
-// to body so a streamed chat or completions reply carries a usage frame to
-// compare, and reports that through injected so the response writer drops
-// that frame again.
+// rendered, a generate request carries content_parts (the worker expands their
+// placeholders, so its count differs from the client's token_ids), or the
+// client's stream_options is present but not an object: the body is then
+// forwarded byte for byte and the worker's own answer to it is not something to
+// compare. Otherwise it may add stream_options.include_usage to body so a
+// streamed chat, completions or vLLM generate reply carries a usage frame to
+// compare, and reports that through injected so the response writer drops that
+// frame again.
 func setupParity(step, mode string, logger logr.Logger, reqCtx *pipeline.RequestContext, body map[string]any) (check *parityCheck, injected bool) {
 	if mode == promptTokenParityOff || len(reqCtx.TokenIDs) == 0 {
 		return nil, false
 	}
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if apiType == reqcommon.APITypeVLLMGenerate && hasContentParts(body) {
+		return nil, false
+	}
 	injected, invalid := reqcommon.InjectIncludeUsage(body, reqCtx.Stream, apiType)
 	if invalid {
 		return nil, false
@@ -100,6 +107,21 @@ func setupParity(step, mode string, logger logr.Logger, reqCtx *pipeline.Request
 		idsForwarded: idsForwardedIn(body, apiType),
 		expected:     len(reqCtx.TokenIDs),
 	}, injected
+}
+
+// hasContentParts reports whether body carries any content_parts element. Raw
+// JSON is read only up to the first one, since it can hold large inline media.
+func hasContentParts(body map[string]any) bool {
+	switch parts := body["content_parts"].(type) {
+	case json.RawMessage:
+		dec := json.NewDecoder(bytes.NewReader(parts))
+		start, err := dec.Token()
+		return err == nil && start == json.Delim('[') && dec.More()
+	case []any:
+		return len(parts) > 0
+	default:
+		return false
+	}
 }
 
 // idsForwardedIn reports whether the leg's body carries the rendered token IDs,
@@ -120,40 +142,52 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 	return ok && kv[reqcommon.FieldPromptTokenIDs] != nil
 }
 
+// willScanSSEStream reports whether parityResponseWriter will wrap a streaming
+// response in an SSE-scanning usage.ResponseWriter.
+func willScanSSEStream(reqCtx *pipeline.RequestContext, check *parityCheck) bool {
+	return reqCtx.Stream && (reqCtx.PrefillCachedTokens != nil || reqCtx.PrefillCreatedCacheTokens != nil || check != nil)
+}
+
 // parityResponseWriter returns the writer a leg's response is streamed
 // through, and the function that flushes whatever it buffered. Without a
 // prefill count and without a parity check the client gets the worker's bytes
 // untouched; with only a check the writer is a passthrough that reads usage on
 // the side.
-func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
-	if reqCtx.PrefillCachedTokens == nil && check == nil {
+func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool, sseObs *usage.SSEResponseObserver) (http.ResponseWriter, func() error) {
+	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
 		return reqCtx.ResponseWriter, func() error { return nil }
 	}
+	opts := usageOptions(reqCtx, check, injected)
+	if reqCtx.Stream {
+		opts.SSEObserver = sseObs
+	}
+	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
+}
+
+// usageOptions is what a leg's reply does with its usage blocks: report them to
+// the parity check, write the prefill cache-hit count into them, and, when the
+// step injected include_usage, drop the usage-only frame the client did not ask
+// for.
+func usageOptions(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) usage.Options {
 	opts := usage.Options{
 		CachedTokens:       reqCtx.PrefillCachedTokens,
+		CreatedCacheTokens: reqCtx.PrefillCreatedCacheTokens,
 		DropUsageOnlyFrame: injected,
 	}
 	if check != nil {
 		opts.OnUsage = check.onUsage
 	}
-	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
+	return opts
 }
 
 // applyForcedUsage does for a forced reply's usage block what
 // parityResponseWriter does for a pass-through reply's, in the same order: the
 // parity check reads the block as the pod reported it, then the cached-token
-// count is overwritten with prefill's. A forced reply is encoded from its
-// fold, so its block is read and rewritten in place before encoding.
+// and cache-write counts are overwritten with prefill's. A forced reply is
+// encoded from its fold, so its block is read and rewritten in place before
+// encoding.
 func applyForcedUsage(reqCtx *pipeline.RequestContext, check *parityCheck, block map[string]any) {
-	if block == nil {
-		return
-	}
-	if check != nil {
-		check.onUsage(block)
-	}
-	if reqCtx.PrefillCachedTokens != nil {
-		usage.SetCachedTokens(block, *reqCtx.PrefillCachedTokens)
-	}
+	usageOptions(reqCtx, check, false).Apply(block)
 }
 
 // onUsage is called for each usage block in the response. Only the first
@@ -176,8 +210,8 @@ func (p *parityCheck) onUsage(block map[string]any) {
 
 // recordPromptTokenMismatch compares got against expected and records the
 // prompt_token_mismatch_total metric and log entry when they differ. On HTTP
-// paths expected is the render step's token count; on gRPC P/D paths expected
-// is the prefill worker's reported prompt token count.
+// paths expected is the render step's token count. On gRPC legs it is the
+// number of token IDs in the client request, or the prefill worker's count.
 func recordPromptTokenMismatch(
 	logger logr.Logger,
 	mode, step, requestID, model string,
@@ -192,15 +226,15 @@ func recordPromptTokenMismatch(
 	keysAndValues := []any{
 		"request_id", requestID,
 		"step", step,
-		"rendered_tokens", expected,
+		"expected_tokens", expected,
 		"worker_prompt_tokens", got,
 		"api_type", apiType,
 		"ids_forwarded", idsForwarded,
 	}
 	if mode == promptTokenParityError {
 		coordmetrics.IncStepErrorTotal(step, coordmetrics.ErrorCodePromptTokenMismatch)
-		logger.Error(nil, "prompt token mismatch between render and worker", keysAndValues...)
+		logger.Error(nil, "prompt token mismatch", keysAndValues...)
 		return
 	}
-	logger.Info("prompt token mismatch between render and worker", keysAndValues...)
+	logger.Info("prompt token mismatch", keysAndValues...)
 }

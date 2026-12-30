@@ -16,8 +16,16 @@ limitations under the License.
 
 package request
 
+// MaxPrefillResponseBytes bounds buffered prefill and encoder responses.
+// The response only needs enough room for handoff metadata and usage.
+const MaxPrefillResponseBytes = 8 << 20 // 8 MiB
+
 const (
 	RequestIDHeaderKey = "x-request-id"
+	// TraceparentHeaderKey names the W3C Trace Context header that carries the
+	// trace a request belongs to, inbound and on the forwarded request, and back
+	// to the client when the EPP is configured to return it.
+	TraceparentHeaderKey = "traceparent"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
 	// request. The coordinator sets it on every phase call, Envoy routes on it,
 	// and the header-profile-handler reads it.
@@ -26,10 +34,9 @@ const (
 	// between phases of a disaggregated request.
 	DisaggregatedRevisionHeaderKey = "x-llm-d-disagg-revision"
 	// RevisionDecisionIDHeaderKey identifies requests that belong to the same
-	// rollout decision. This is needed only for roles such as encode that create
-	// several parallel subrequests from one user request (for example, one per
-	// image). The coordinator must give every subrequest the same value so they
-	// use the same revision.
+	// rollout decision. The coordinator gives every phase request of one user
+	// request the same value, including parallel subrequests such as one encode
+	// request per image.
 	RevisionDecisionIDHeaderKey = "x-llm-d-revision-decision-id"
 	// PeerTopologyHeaderKey carries the prefill endpoint's encoded topology
 	// from the prefill EPP's response, through the coordinator, to the decode
@@ -42,6 +49,20 @@ const (
 	// requests when it does not trust its own caller, because passthrough
 	// forwards bodies verbatim without parsing.
 	UnsanitizedBodyHeaderKey = "x-llm-d-unsanitized-body"
+	// TrustedCallerAuthHeaderKey carries a per-request HMAC-SHA256 signature
+	// from a trusted internal caller such as the Coordinator. The EPP verifies
+	// it before preserving router-owned body fields and removes it before
+	// forwarding the request upstream.
+	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases
+	// and MMPlaceholderSpansHeaderKey.
+	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
+
+	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
+	SGLangOverrideBootstrapPortHeaderKey       = "x-override-bootstrap-port"
+	SGLangOverrideBootstrapRoomHeaderKey       = "x-override-bootstrap-room"
+	SGLangOverrideRoutedDPRankHeaderKey        = "x-override-routed-dp-rank"
+	SGLangOverrideDisaggPrefillDPRankHeaderKey = "x-override-disagg-prefill-dp-rank"
 
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
@@ -56,6 +77,8 @@ const (
 
 	// HeaderContentType names the HTTP header that carries the media type of a body.
 	HeaderContentType = "content-type"
+	// HeaderContentEncoding names the HTTP header that lists content codings applied to a body.
+	HeaderContentEncoding = "content-encoding"
 	// ContentTypeJSON is the media type of JSON bodies.
 	ContentTypeJSON = "application/json"
 	// MediaTypeEventStream is the SSE media type without optional parameters.
@@ -68,6 +91,10 @@ const (
 	// status in. HeaderStatus is the bare name, which the EPP also accepts.
 	PseudoHeaderStatus = ":status"
 	HeaderStatus       = "status"
+	// HeaderEnvoyUpstreamServiceTime is set by Envoy on a response it received
+	// from the upstream, and is absent from one it wrote itself, such as the 503
+	// for a connection it could not open.
+	HeaderEnvoyUpstreamServiceTime = "x-envoy-upstream-service-time"
 
 	FieldKVTransferParams = "kv_transfer_params"
 	// FieldPromptTokenIDs is the kv_transfer_params field carrying
@@ -86,15 +113,21 @@ const (
 	FieldIncludeUsage         = "include_usage"          // stream_options field: emit a final usage-only frame
 	FieldContinuousUsageStats = "continuous_usage_stats" // stream_options field: vLLM emits usage on every frame
 	FieldEcho                 = "echo"
+	FieldSuffix               = "suffix"
 	FieldTruncatePromptTokens = "truncate_prompt_tokens" //#nosec G101 -- request field name, not a credential
+	FieldTruncationSide       = "truncation_side"
+	FieldAddSpecialTokens     = "add_special_tokens"
+	FieldPromptEmbeds         = "prompt_embeds"
 	FieldTools                = "tools"
 	FieldToolChoice           = "tool_choice"
 	FieldResponseFormat       = "response_format"
 	FieldSamplingParams       = "sampling_params"
-	FieldExtraArgs            = "extra_args" // sampling_params field: vLLM reads kv_transfer_params from it
-	FieldVLLMXArgs            = "vllm_xargs" // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldExtraArgs            = "extra_args"           // sampling_params field: vLLM reads kv_transfer_params from it
+	FieldVLLMXArgs            = "vllm_xargs"           // vllm-rs name of extra_args, also a top-level field of the OpenAI routes
+	FieldKVCacheReportMode    = "kv_cache_report_mode" // vllm_xargs / sampling_params extra_args field controlling KV event reporting mode
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
+	FieldExtraKey             = "extra_key"
 	FieldPriority             = "priority"
 	FieldDoRemotePrefill      = "do_remote_prefill"
 	FieldDoRemoteDecode       = "do_remote_decode"
@@ -137,15 +170,23 @@ const (
 	FieldOutput                = "output"
 	FieldFunctions             = "functions"
 	FieldLogprobs              = "logprobs"
+	FieldLogprobTokenIDs       = "logprob_token_ids" //#nosec G101 -- JSON field name, not a credential
+	FieldTopLogprobs           = "top_logprobs"
 	FieldReturnTokenIDs        = "return_token_ids"
 	FieldUseBeamSearch         = "use_beam_search"
 	FieldReturnPromptText      = "return_prompt_text"
 	FieldPromptLogprobTokenIDs = "prompt_logprob_token_ids" //#nosec G101 -- JSON field name, not a credential
 	FieldPromptLogprobs        = "prompt_logprobs"
+	FieldPromptLogprobStart    = "prompt_logprob_start"
 	FieldReasoningEffort       = "reasoning_effort"
 	FieldChatTemplateKwargs    = "chat_template_kwargs"
 	FieldEnableThinking        = "enable_thinking"
 	FieldThinking              = "thinking" // Anthropic Messages thinking config
+	FieldChatTemplateThinking  = "thinking" // chat_template_kwargs reasoning switch (DeepSeek, Granite templates)
+
+	// FieldSkipReadingPrefixCache is the vLLM sampling_params field that sets
+	// whether the engine reads its prefix cache and KV connector hits.
+	FieldSkipReadingPrefixCache = "skip_reading_prefix_cache"
 
 	// SGLang bootstrap coordination fields, carried inside kv_transfer_params.
 	// The prefill pod echoes them back so the decode pod can open the bootstrap
@@ -156,6 +197,8 @@ const (
 	// FieldRoutedDPRank is the SGLang request field naming the target
 	// data-parallel rank of a request leg.
 	FieldRoutedDPRank = "routed_dp_rank"
+	// FieldDataParallelRank is SGLang's deprecated alias for routed_dp_rank.
+	FieldDataParallelRank = "data_parallel_rank"
 	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
 	// rank of the prefill worker in a P/D pair.
 	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"
@@ -194,6 +237,8 @@ const (
 	FieldPromptTokensDetails      = "prompt_tokens_details"       //#nosec G101 -- JSON field name, not a credential
 	FieldInputTokensDetails       = "input_tokens_details"        //#nosec G101 -- JSON field name, not a credential
 	FieldCachedTokens             = "cached_tokens"               //#nosec G101 -- JSON field name, not a credential
+	FieldCreatedCacheTokens       = "created_cache_tokens"        //#nosec G101 -- JSON field name, not a credential
+	FieldCacheWriteTokens         = "cache_write_tokens"          //#nosec G101 -- JSON field name, not a credential
 	FieldCacheReadInputTokens     = "cache_read_input_tokens"     //#nosec G101 -- JSON field name, not a credential
 	FieldCacheCreationInputTokens = "cache_creation_input_tokens" //#nosec G101 -- JSON field name, not a credential
 )
@@ -263,6 +308,22 @@ const (
 const (
 	MessageEventStart = "message_start"
 	MessageEventDelta = "message_delta"
+)
+
+// Responses API stream event types, the values a data line's FieldType takes,
+// for the terminal events. Each carries the final response object, with its
+// usage, nested under FieldResponse.
+const (
+	ResponsesEventCompleted  = "response.completed"
+	ResponsesEventIncomplete = "response.incomplete"
+	ResponsesEventFailed     = "response.failed"
+)
+
+// Audio speech stream event types. Every event type starts with
+// SpeechAudioEventPrefix, and only SpeechAudioEventDone carries the final usage.
+const (
+	SpeechAudioEventPrefix = "speech.audio."
+	SpeechAudioEventDone   = "speech.audio.done"
 )
 
 // ThinkingTypeEnabled is the Messages thinking.type that carries a budget_tokens

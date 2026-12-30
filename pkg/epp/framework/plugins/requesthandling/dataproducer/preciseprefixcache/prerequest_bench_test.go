@@ -69,8 +69,8 @@ func BenchmarkRecordPrediction(b *testing.B) {
 	}
 }
 
-func newPredictionBenchmark(b *testing.B, candidates int) (*Producer, *scheduling.InferenceRequest, []scheduling.Endpoint, *scheduling.SchedulingResult) {
-	b.Helper()
+func newPredictionBenchmark(tb testing.TB, candidates int) (*Producer, *scheduling.InferenceRequest, []scheduling.Endpoint, *scheduling.SchedulingResult) {
+	tb.Helper()
 	endpoints := make([]scheduling.Endpoint, candidates)
 	matches := make(map[string]kvcache.PodMatch, candidates)
 	for i := range endpoints {
@@ -95,14 +95,14 @@ func newPredictionBenchmark(b *testing.B, candidates int) (*Producer, *schedulin
 			return matches, nil
 		},
 	}
-	p := newProducerForProduceAndPreRequest(b.Context(), "bench-prediction", idx)
+	p := newProducerForProduceAndPreRequest(tb.Context(), "bench-prediction", idx)
 	req := tokenizedRequest("bench", len(keys)*testBlockSize)
 	req.TargetModel = "bench-model"
 	result := primaryWithScored("default", endpoints[0], endpoints...)
-	if err := p.Produce(b.Context(), req, endpoints); err != nil {
-		b.Fatal(err)
+	if err := p.Produce(tb.Context(), req, endpoints); err != nil {
+		tb.Fatal(err)
 	}
 	// Exclude metric-series initialization from steady-state measurements.
-	p.recordPrediction(b.Context(), req, result)
+	p.recordPrediction(tb.Context(), req, result)
 	return p, req, endpoints, result
 }

@@ -21,11 +21,16 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,6 +40,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -55,6 +61,7 @@ import (
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/server"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/asyncbroker"
@@ -87,21 +94,67 @@ func startCoordinatorH2C(t *testing.T, cfg config.ServerConfig, p *pipeline.Pipe
 	return ln.Addr().String()
 }
 
+// sglangBootstrapPort is set in pipeline.kv_connector_params and must reach the
+// prefill request.
+const sglangBootstrapPort = 9177
+
+// newSGLangPDPipeline builds a kv-sglang prefill/decode pipeline from a
+// coordinator.yaml through the shipped config loader and builder.
 func newSGLangPDPipeline(t *testing.T, gw *gateway.Client) *pipeline.Pipeline {
 	t.Helper()
-	prefill, err := steps.NewPrefillStep(gw, map[string]any{"kv_connector": kv.SGLang})
-	if err != nil {
-		t.Fatalf("NewPrefillStep: %v", err)
+	path := filepath.Join(t.TempDir(), "coordinator.yaml")
+	yaml := "pipeline:\n  kv_connector: kv-sglang\n  kv_connector_params: {bootstrap_port: 9177}\n  steps:\n    - type: prefill\n    - type: decode\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	decode, err := steps.NewDecodeStep(gw, map[string]any{"kv_connector": kv.SGLang})
+	cfg, err := config.Load(path)
 	if err != nil {
-		t.Fatalf("NewDecodeStep: %v", err)
+		t.Fatalf("config.Load: %v", err)
 	}
-	p, err := pipeline.NewWithForwardResponseHeaders([]pipeline.Step{prefill, decode}, []string{reqcommon.DisaggregatedRevisionHeaderKey})
+	p, err := builder.Build(cfg, gw)
 	if err != nil {
-		t.Fatalf("NewWithForwardResponseHeaders: %v", err)
+		t.Fatalf("builder.Build: %v", err)
 	}
 	return p
+}
+
+// TestSGLangHTTP_ConfiguredBootstrapPortReachesPrefill sends one completions
+// request through the real server and checks prefill gets the configured
+// bootstrap_port and decode the same room.
+func TestSGLangHTTP_ConfiguredBootstrapPortReachesPrefill(t *testing.T) {
+	var mu sync.Mutex
+	kvByPhase := map[string]map[string]any{}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		kvParams, _ := body[reqcommon.FieldKVTransferParams].(map[string]any)
+		mu.Lock()
+		kvByPhase[r.Header.Get(reqcommon.EPPProfileHeaderKey)] = kvParams
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{reqcommon.FieldKVTransferParams: kvParams, "choices": []any{}})
+	}))
+	t.Cleanup(gw.Close)
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, newSGLangPDPipeline(t, gwClient), gwClient)
+
+	resp, err := http.Post("http://"+addr+reqcommon.PathCompletions, "application/json", strings.NewReader(`{"model":"m","prompt":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	prefill, decode := kvByPhase[gateway.PhasePrefill], kvByPhase[gateway.PhaseDecode]
+	if got := prefill[reqcommon.FieldBootstrapPort]; got != float64(sglangBootstrapPort) {
+		t.Errorf("prefill bootstrap_port = %v, want %d", got, sglangBootstrapPort)
+	}
+	if room := prefill[reqcommon.FieldBootstrapRoom]; room == nil || decode[reqcommon.FieldBootstrapRoom] != room {
+		t.Errorf("decode bootstrap_room = %v, want prefill room %v", decode[reqcommon.FieldBootstrapRoom], room)
+	}
 }
 
 func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *testing.T) {
@@ -304,8 +357,8 @@ func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *tes
 	}
 	room := prefillGenReq.GetBootstrapRoom().GetOne().GetValue()
 	port := prefillGenReq.GetBootstrapPort().GetOne().GetValue()
-	if room <= 0 || port <= 0 {
-		t.Fatalf("expected positive bootstrap room (%d) and port (%d)", room, port)
+	if room <= 0 || port != sglangBootstrapPort {
+		t.Fatalf("bootstrap room = %d, port = %d; want a positive room and port %d", room, port, sglangBootstrapPort)
 	}
 	if got := decodeGenReq.GetBootstrapHost().GetOne().GetValue(); got != "10.2.3.4" {
 		t.Fatalf("decode bootstrap_host = %q, want 10.2.3.4", got)
@@ -547,7 +600,7 @@ func TestSGLangGRPC_JSONOnlyStepsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewReplaceMediaURLsStep: %v", err)
 	}
-	renderStep, err := steps.NewRenderStep(coordGW, map[string]any{"service_address": "http://127.0.0.1:1"})
+	renderStep, err := steps.NewRenderStep(coordGW, map[string]any{"address": "http://127.0.0.1:1"})
 	if err != nil {
 		t.Fatalf("NewRenderStep: %v", err)
 	}
@@ -1635,6 +1688,170 @@ func TestSGLangGRPC_ForwardsPrefillDPRankToDecodeAndStripsClientHeaders(t *testi
 					t.Fatalf("decode disagg_prefill_dp_rank = %v, want %d", decodeGenReq.DisaggPrefillDpRank, *tt.wantDecodeRank)
 				}
 			}
+		})
+	}
+}
+
+// A decode worker uses the input_ids of a single text-only request as sent, so
+// the count that it reports must equal the number of IDs that the client sent.
+// The check also keeps the comparison with the prefill worker's count.
+func TestSGLangGRPC_PromptTokenParityAgainstIngressCount(t *testing.T) {
+	// Each token request below carries the IDs {1, 2, 3}.
+	const (
+		ingressTokens = 3
+		otherTokens   = 7
+
+		tokenPrompt = "token"
+		textPrompt  = "text"
+		// batchPrompt holds two token lists. A batch has one count for each
+		// item, and the check covers a single request only.
+		batchPrompt = "batch"
+		// mediaPrompt holds token IDs and an image. The worker pads the IDs of
+		// such a request, so its count is not the number of client IDs.
+		mediaPrompt = "media"
+	)
+	tokenIDs := &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3}}
+	oneTokenList := &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: tokenIDs}}
+	requests := map[string]*sglangapiv1.GenerateRequest{
+		tokenPrompt: {InputIds: oneTokenList},
+		textPrompt:  {Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "Hello"}}},
+		batchPrompt: {InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_Many{
+			Many: &sglangapiv1.TokenIdsList{Items: []*sglangapiv1.TokenIds{tokenIDs, tokenIDs}},
+		}}},
+		mediaPrompt: {
+			InputIds: oneTokenList,
+			ImageData: &sglangapiv1.MediaInput{Value: &sglangapiv1.MediaInput_Item{Item: &sglangapiv1.MediaItem{
+				Value: &sglangapiv1.MediaItem_Source{Source: "https://example.com/cat.png"},
+			}}},
+		},
+	}
+
+	tests := []struct {
+		name   string
+		prompt string
+		parity string
+		// withPrefill adds the prefill step in front of decode.
+		withPrefill bool
+		// firstFrameNoPromptTokens leaves PromptTokens at 0 on the first decode
+		// frame so the check must wait for a later frame that carries a count.
+		firstFrameNoPromptTokens    bool
+		prefillTokens, decodeTokens uint32
+		wantMismatches              float64
+		// wantIDsForwarded is the ids_forwarded label of the mismatch.
+		wantIDsForwarded bool
+	}{
+		{name: "decode_only_match", prompt: tokenPrompt, decodeTokens: ingressTokens},
+		{name: "decode_only_mismatch", prompt: tokenPrompt, decodeTokens: otherTokens, wantMismatches: 1, wantIDsForwarded: true},
+		{name: "decode_only_first_frame_without_prompt_tokens_then_match", prompt: tokenPrompt, firstFrameNoPromptTokens: true, decodeTokens: ingressTokens},
+		{name: "decode_only_first_frame_without_prompt_tokens_then_mismatch", prompt: tokenPrompt, firstFrameNoPromptTokens: true, decodeTokens: otherTokens, wantMismatches: 1, wantIDsForwarded: true},
+		// A worker that adds or drops one token, such as a start-of-sequence token.
+		{name: "decode_only_one_extra_token", prompt: tokenPrompt, decodeTokens: ingressTokens + 1, wantMismatches: 1, wantIDsForwarded: true},
+		{name: "decode_only_one_token_short", prompt: tokenPrompt, decodeTokens: ingressTokens - 1, wantMismatches: 1, wantIDsForwarded: true},
+		{name: "decode_only_mismatch_with_parity_off", prompt: tokenPrompt, parity: "off", decodeTokens: otherTokens},
+		{name: "decode_only_text_prompt_has_no_count", prompt: textPrompt, decodeTokens: otherTokens},
+		{name: "decode_only_batch_is_not_checked", prompt: batchPrompt, decodeTokens: otherTokens},
+		{name: "decode_only_media_is_not_checked", prompt: mediaPrompt, decodeTokens: otherTokens},
+		{
+			name: "prefill_and_decode_match", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: ingressTokens,
+		},
+		{
+			name: "prefill_and_decode_agree_and_differ_from_ingress", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "decode_matches_ingress_and_prefill_differs", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: ingressTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "decode_differs_from_ingress_and_from_prefill_once", prompt: tokenPrompt,
+			withPrefill: true, prefillTokens: 5, decodeTokens: otherTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "text_prompt_keeps_the_prefill_comparison", prompt: textPrompt,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+			wantMismatches: 1,
+		},
+		{
+			name: "media_keeps_the_prefill_comparison", prompt: mediaPrompt,
+			withPrefill: true, prefillTokens: ingressTokens, decodeTokens: otherTokens,
+			wantMismatches: 1, wantIDsForwarded: true,
+		},
+		{
+			name: "media_prefill_and_decode_agree", prompt: mediaPrompt,
+			withPrefill: true, prefillTokens: otherTokens, decodeTokens: otherTokens,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+
+			frame := func(text string, promptTokens uint32, finish *sglangapiv1.FinishReason) *sglangapiv1.GenerateStreamItem {
+				return &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{
+					Frame: &sglangapiv1.GenerateResponse{
+						Text:     text,
+						MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: promptTokens, CompletionTokens: 1, FinishReason: finish},
+					},
+				}}
+			}
+			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
+					w.Header().Set(routing.PrefillEndpointHeader, "10.2.3.4:30000")
+					grpctest.WriteFrames(t, w, frame("", tt.prefillTokens, &sglangapiv1.FinishReason{
+						Kind: &sglangapiv1.FinishReason_Length{Length: &sglangapiv1.FinishLength{Length: proto.Uint64(1)}},
+					}))
+					return
+				}
+				firstTokens := tt.decodeTokens
+				if tt.firstFrameNoPromptTokens {
+					firstTokens = 0
+				}
+				grpctest.WriteFrames(t, w,
+					frame("out", firstTokens, nil),
+					frame("out put", tt.decodeTokens, &sglangapiv1.FinishReason{
+						Kind: &sglangapiv1.FinishReason_Stop{Stop: &sglangapiv1.FinishStop{}},
+					}),
+				)
+			}))
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+			parity := tt.parity
+			if parity == "" {
+				parity = "error"
+			}
+			var pipelineSteps []pipeline.Step
+			if tt.withPrefill {
+				prefill, err := steps.NewPrefillStep(gwClient, map[string]any{steps.ParamKVConnector: kv.SGLang})
+				require.NoError(t, err)
+				pipelineSteps = append(pipelineSteps, prefill)
+			}
+			decode, err := steps.NewDecodeStep(gwClient, map[string]any{
+				steps.ParamKVConnector:       kv.SGLang,
+				steps.ParamPromptTokenParity: parity,
+			})
+			require.NoError(t, err)
+			pipelineSteps = append(pipelineSteps, decode)
+			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New(pipelineSteps), gwClient)
+
+			req, ok := requests[tt.prompt]
+			require.True(t, ok, "unknown prompt %q", tt.prompt)
+			stream, err := sglangapiv1.NewSglangServiceClient(grpctest.Dial(t, addr)).Generate(testCtx(t), req)
+			require.NoError(t, err)
+			for {
+				if _, err := stream.Recv(); err != nil {
+					require.ErrorIs(t, err, io.EOF)
+					break
+				}
+			}
+
+			apiType := reqcommon.APITypeSGLangGenerate.String()
+			require.Equal(t, tt.wantMismatches, promptMismatchCount(t, reg, apiType, tt.wantIDsForwarded))
+			require.Zero(t, promptMismatchCount(t, reg, apiType, !tt.wantIDsForwarded))
+			require.Equal(t, tt.wantMismatches, stepErrors(t, reg, steps.DecodeStepName))
+			require.Zero(t, stepErrors(t, reg, steps.PrefillStepName))
 		})
 	}
 }

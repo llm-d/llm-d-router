@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -101,6 +102,10 @@ type SchedulingContextState struct {
 	BestAvailableCachedTokens int
 	// BlockSize is the block size in tokens the hashes were derived at.
 	BlockSize int
+	// ScheduledEpoch is the producer's registration epoch when the request was
+	// scheduled. A write for the request is dropped for an endpoint that has
+	// since been deleted or registered again.
+	ScheduledEpoch uint64
 }
 
 // Clone creates a deep copy of the SchedulingContextState.
@@ -124,20 +129,20 @@ func (s *SchedulingContextState) Clone() plugin.StateData {
 		PrefixCacheServers:        prefixCacheServers,
 		PredictedCachedTokens:     predictedCachedTokens,
 		BestAvailableCachedTokens: s.BestAvailableCachedTokens,
+		BlockSize:                 s.BlockSize,
+		ScheduledEpoch:            s.ScheduledEpoch,
 	}
 }
 
-// updateCell coordinates the asynchronous indexer Add queued in PreRequest
-// with a rollback in ResponseBody that can run before the queued Add does.
+// updateCell orders the asynchronous indexer Add queued in PreRequest
+// against rollback by RequestAbandoned or ResponseBody.
 type updateCell struct {
 	mu         sync.Mutex
 	rolledBack bool
 }
 
-// indexUpdateRecord is the set of indexer entries PreRequest added for one
-// request: the prompt hashes and the servers they were recorded for. It
-// survives until the response reports whether the request ran, so a failed
-// response can remove entries no pod computed.
+// indexUpdateRecord tracks the prompt hashes and servers for one request
+// so the producer can undo its optimistic index update.
 type indexUpdateRecord struct {
 	servers         []server
 	perPromptHashes [][]blockHash
@@ -232,11 +237,13 @@ type config struct {
 	// SyncCrossReplicaState controls whether recent per-prompt prefix hashes are
 	// published through a configured CrossReplicaSyncer. Unset defaults to true.
 	SyncCrossReplicaState *bool `json:"syncCrossReplicaState,omitempty"`
-	// MaxSyncedTokens caps total tokens across prompts in each replica's
-	// per-endpoint recent window (converted to hashes via blockSizeTokens).
-	// Aggregate does not re-apply this cap to the union of replicas. Unset or
-	// <= 0 defaults to defaultMaxSyncedTokens.
+	// MaxSyncedTokens caps both the per-replica and merged recent windows
+	// for each endpoint. Non-positive values use defaultMaxSyncedTokens.
 	MaxSyncedTokens int `json:"maxSyncedTokens,omitempty"`
+	// CrossReplicaStateTTL extends the syncer's TTL for recent windows.
+	// redis-syncer applies it to published windows. Each p2p-syncer applies
+	// its local setting to received windows. A shorter TTL has no effect.
+	CrossReplicaStateTTL *metav1.Duration `json:"crossReplicaStateTTL,omitempty"`
 	// ExcludeDecodeWhenDisaggregated records a disaggregated request on the prefill endpoint only,
 	// for hybrid Mamba/GDN models whose decode endpoints cannot reuse KV received over the P/D
 	// transfer. It also removes decode-side prefix affinity for disaggregated requests.

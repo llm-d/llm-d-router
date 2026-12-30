@@ -41,10 +41,15 @@ func snapshotRegistries(t *testing.T) {
 	for k, v := range DefaultProducerRegistry {
 		origDefaults[k] = v
 	}
+	origDependencies := make(map[string]ConfigParserFunc, len(PluginsWithPluginDependencies))
+	for k, v := range PluginsWithPluginDependencies {
+		origDependencies[k] = v
+	}
 	t.Cleanup(func() {
 		Registry = origRegistry
 		RegistryMetadata = origMetadata
 		DefaultProducerRegistry = origDefaults
+		PluginsWithPluginDependencies = origDependencies
 	})
 }
 
@@ -150,6 +155,36 @@ func TestRegisterDeprecated(t *testing.T) {
 	assert.Equal(t, StabilityBeta, meta.Stability)
 }
 
+func TestRegisterKubernetesDiscovery(t *testing.T) {
+	snapshotRegistries(t)
+
+	RegisterKubernetesDiscovery("k8s-discovery", StabilityAlpha, dummyFactory)
+	Register("cluster-free-discovery", StabilityBeta, dummyFactory)
+
+	_, ok := Registry["k8s-discovery"]
+	assert.True(t, ok, "factory should be registered")
+	assert.Equal(t, StabilityAlpha, GetPluginStability("k8s-discovery"))
+	assert.True(t, IsKubernetesDiscovery("k8s-discovery"))
+	assert.False(t, IsKubernetesDiscovery("cluster-free-discovery"))
+	assert.False(t, IsKubernetesDiscovery("unregistered-plugin"))
+
+	// The other registration helpers keep the mark, whatever order they run in.
+	Register("k8s-discovery", StabilityBeta, dummyFactory)
+	assert.True(t, IsKubernetesDiscovery("k8s-discovery"), "Register cleared the mark")
+	assert.Equal(t, StabilityBeta, GetPluginStability("k8s-discovery"), "Register did not update the stability")
+	RegisterWithPluginDependencies("k8s-discovery", StabilityBeta, dummyFactory, nil)
+	assert.True(t, IsKubernetesDiscovery("k8s-discovery"), "RegisterWithPluginDependencies cleared the mark")
+	RegisterDeprecated("k8s-discovery", StabilityBeta, dummyFactory, "v1.2", "v1.4", "")
+	assert.True(t, IsKubernetesDiscovery("k8s-discovery"), "RegisterDeprecated cleared the mark")
+	assert.True(t, RegistryMetadata["k8s-discovery"].Deprecated)
+
+	// Marking a deprecated type keeps its deprecation.
+	RegisterDeprecated("old-k8s-discovery", StabilityBeta, dummyFactory, "v1.2", "v1.4", "k8s-discovery")
+	RegisterKubernetesDiscovery("old-k8s-discovery", StabilityBeta, dummyFactory)
+	assert.True(t, IsKubernetesDiscovery("old-k8s-discovery"))
+	assert.True(t, RegistryMetadata["old-k8s-discovery"].Deprecated, "RegisterKubernetesDiscovery cleared the deprecation")
+}
+
 func TestValidatePluginStability(t *testing.T) {
 	snapshotRegistries(t)
 
@@ -166,4 +201,91 @@ func TestValidatePluginStability(t *testing.T) {
 
 	err = ValidatePluginStability(handle, true)
 	assert.NoError(t, err)
+}
+
+func TestStrictDecoder_EmptyAndValid(t *testing.T) {
+	type sampleParams struct {
+		Name  string `json:"name"`
+		Count int    `json:"count"`
+	}
+
+	tests := []struct {
+		name string
+		raw  json.RawMessage
+		want sampleParams
+	}{
+		{
+			name: "nil_raw_decodes_empty_object",
+			raw:  nil,
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "empty_slice_decodes_empty_object",
+			raw:  json.RawMessage{},
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "whitespace_only_decodes_empty_object",
+			raw:  json.RawMessage(" \t\n "),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "json_null_preserves_defaults",
+			raw:  json.RawMessage("null"),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "padded_json_null_preserves_defaults",
+			raw:  json.RawMessage(" null "),
+			want: sampleParams{Name: "default", Count: 7},
+		},
+		{
+			name: "valid_json_populates_fields",
+			raw:  json.RawMessage(`{"name":"custom","count":3}`),
+			want: sampleParams{Name: "custom", Count: 3},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dec := StrictDecoder(tt.raw)
+			if !assert.NotNil(t, dec) {
+				return
+			}
+			got := sampleParams{Name: "default", Count: 7}
+			assert.NoError(t, dec.Decode(&got))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestStrictDecoder_Errors(t *testing.T) {
+	type sampleParams struct {
+		Name string `json:"name"`
+	}
+
+	tests := []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{
+			name: "unknown_field_rejected",
+			raw:  json.RawMessage(`{"unknown":1}`),
+		},
+		{
+			name: "malformed_json_rejected",
+			raw:  json.RawMessage(`{bad`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dec := StrictDecoder(tt.raw)
+			if !assert.NotNil(t, dec) {
+				return
+			}
+			var got sampleParams
+			assert.Error(t, dec.Decode(&got))
+		})
+	}
 }

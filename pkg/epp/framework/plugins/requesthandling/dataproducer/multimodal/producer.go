@@ -308,6 +308,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 	if request != nil && request.RequestID != "" {
 		p.pluginState.Write(request.RequestID, plugin.StateKey(ProducerType), &requestState{items: requestItems})
 	}
+	slot := fwkdl.NewSlot[*attrmm.EncoderCacheMatchInfo](p.dk)
 	for _, endpoint := range endpoints {
 		metadata := endpoint.GetMetadata()
 		if metadata == nil {
@@ -315,7 +316,7 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 		}
 		matchedItems := p.matchedItemsForPod(metadata.ID.String(), requestItems)
 		p.recordHitRatio(len(matchedItems), len(requestItems))
-		endpoint.Put(p.dk, attrmm.NewEncoderCacheMatchInfo(
+		slot.Put(endpoint, attrmm.NewEncoderCacheMatchInfo(
 			matchedItems,
 			requestItems,
 		))
@@ -355,6 +356,10 @@ func extractMMItems(request *scheduling.InferenceRequest) []attrmm.MatchItem {
 		return itemsFromChat(request.Body.ChatCompletions)
 	}
 
+	if request.Body.Embeddings != nil {
+		return itemsFromEmbeddings(request.Body.Embeddings)
+	}
+
 	return nil
 }
 
@@ -388,9 +393,21 @@ func itemsFromTokenizedFeatures(features []fwkrequest.MultiModalFeature) []attrm
 
 func itemsFromChat(request *fwkrequest.ChatCompletionsRequest) []attrmm.MatchItem {
 	collector := newItemCollector()
-	for _, message := range request.Messages {
+	for _, message := range request.Messages() {
 		for _, block := range message.Content.Structured {
 			addBlockItem(collector, block)
+		}
+	}
+	return collector.items
+}
+
+func itemsFromEmbeddings(request *fwkrequest.EmbeddingsRequest) []attrmm.MatchItem {
+	collector := newItemCollector()
+	for _, conversation := range request.Messages {
+		for _, message := range conversation {
+			for _, block := range message.Content.Structured {
+				addBlockItem(collector, block)
+			}
 		}
 	}
 	return collector.items

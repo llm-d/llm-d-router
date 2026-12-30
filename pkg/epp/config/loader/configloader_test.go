@@ -22,12 +22,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -60,12 +63,13 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/queuedepth"
 	sessionaffinityscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -176,39 +180,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 	kvCacheUtilizationScorerWeight := 2.0
 	prefixCacheScorerWeight := 3.0
 
-	// The deprecated v1alpha1 document must converge on this v1 configuration.
-	wantDeprecated := &configapiv1.EndpointPickerConfig{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "EndpointPickerConfig",
-			APIVersion: configapiv1.GroupVersion.String(),
-		},
-		Plugins: []configapiv1.PluginSpec{
-			{Name: "test1", Type: testPluginType, Parameters: json.RawMessage(`{"threshold":10}`)},
-			{Name: "profileHandler", Type: testProfileHandler},
-			{Name: testScorerType, Type: testScorerType, Parameters: json.RawMessage(`{"blockSize":32}`)},
-			{Name: "testPicker", Type: testPickerType},
-		},
-		SchedulingProfiles: []configapiv1.SchedulingProfile{
-			{
-				Name: "default",
-				Plugins: []configapiv1.SchedulingPlugin{
-					{PluginRef: "test1"},
-					{PluginRef: testScorerType, Weight: ptr.To(50.0)},
-					{PluginRef: "testPicker"},
-				},
-			},
-		},
-		FeatureGates: configapiv1.FeatureGates{
-			testFeatureGate,
-			flowcontrol.FeatureGate,
-		},
-		FlowControl: &configapiv1.FlowControlConfig{
-			SaturationDetector: &configapiv1.SaturationDetectorConfig{
-				PluginRef: "utilization-detector",
-			},
-		},
-	}
-
 	tests := []struct {
 		name         string
 		configText   string
@@ -216,7 +187,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 		wantFeatures map[string]bool
 		wantErr      bool
 		wantErrMsg   string
-		deprecated   bool
 	}{
 		{
 			name:       "Success - Full Configuration",
@@ -256,21 +226,19 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         true,
 				flowcontrol.FeatureGate: true,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
-			name:       "Error - already removed Groupname",
-			configText: errorRemovedGroupText,
+			name:       "Error - unregistered apiVersion",
+			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: other/v1\n", 1),
 			wantErr:    true,
-			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "inference.networking.x-k8s.io/v1alpha1"`,
+			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "other/v1"`,
 		},
 		{
-			name:       "Success - using deprecated API version v1alpha1",
-			configText: successDeprecatedV1alpha1Text,
-			want:       wantDeprecated,
-			wantErr:    false,
-			deprecated: true,
+			name:       "Error - v1alpha1 apiVersion",
+			configText: strings.Replace(successConfigText, "apiVersion: llm-d.ai/v1\n", "apiVersion: llm-d.ai/v1alpha1\n", 1),
+			wantErr:    true,
+			wantErrMsg: `no kind "EndpointPickerConfig" is registered for version "llm-d.ai/v1alpha1"`,
 		},
 		{
 			name:       "Success - No Profiles",
@@ -291,8 +259,7 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         false,
 				flowcontrol.FeatureGate: false,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
 			name:       "Success - Default configuration",
@@ -305,12 +272,18 @@ func TestLoadRawConfiguration(t *testing.T) {
 				FeatureGates: configapiv1.FeatureGates{}, // Empty means datalayer enabled (default behavior)
 				Plugins: []configapiv1.PluginSpec{
 					{
-						Name: queuedepth.QueueScorerType,
-						Type: queuedepth.QueueScorerType,
+						Name: endpointhealth.EndpointHealthFilterType,
+						Type: endpointhealth.EndpointHealthFilterType,
 					},
 					{
-						Name: kvcacheutilization.KvCacheUtilizationScorerType,
-						Type: kvcacheutilization.KvCacheUtilizationScorerType,
+						Name:       defaultQueueScorerName,
+						Type:       endpointattribute.EndpointAttributeScorerType,
+						Parameters: json.RawMessage(defaultQueueScorerParameters),
+					},
+					{
+						Name:       defaultKVCacheScorerName,
+						Type:       endpointattribute.EndpointAttributeScorerType,
+						Parameters: json.RawMessage(defaultKVCacheScorerParameters),
 					},
 					{
 						Name: prefix.PrefixCacheScorerPluginType,
@@ -330,11 +303,14 @@ func TestLoadRawConfiguration(t *testing.T) {
 						Name: "default",
 						Plugins: []configapiv1.SchedulingPlugin{
 							{
-								PluginRef: queuedepth.QueueScorerType,
+								PluginRef: endpointhealth.EndpointHealthFilterType,
+							},
+							{
+								PluginRef: defaultQueueScorerName,
 								Weight:    &queueScorerWeight,
 							},
 							{
-								PluginRef: kvcacheutilization.KvCacheUtilizationScorerType,
+								PluginRef: defaultKVCacheScorerName,
 								Weight:    &kvCacheUtilizationScorerWeight,
 							},
 							{
@@ -359,40 +335,42 @@ func TestLoadRawConfiguration(t *testing.T) {
 				testFeatureGate:         true,
 				flowcontrol.FeatureGate: false,
 			},
-			wantErr:    false,
-			deprecated: false,
+			wantErr: false,
 		},
 		{
-			name:       "Success - Deprecated discovery.pluginRef",
-			configText: successDeprecatedDiscoveryPluginRefText,
+			name:       "Success - Pinned v1 keys",
+			configText: successPinnedV1KeysText,
 			want: &configapiv1.EndpointPickerConfig{
 				TypeMeta: metav1.TypeMeta{
 					Kind:       "EndpointPickerConfig",
 					APIVersion: configapiv1.GroupVersion.String(),
 				},
-				Plugins: []configapiv1.PluginSpec{
-					{Name: "maxScore", Type: "max-score-picker"},
-					{Name: "my-disc", Type: "file-discovery"},
-				},
-				SchedulingProfiles: []configapiv1.SchedulingProfile{
-					{
-						Name: "default",
-						Plugins: []configapiv1.SchedulingPlugin{
-							{PluginRef: "maxScore"},
-						},
-					},
-				},
 				FeatureGates: configapiv1.FeatureGates{},
 				DataLayer: &configapiv1.DataLayerConfig{
 					Discovery: &configapiv1.DiscoveryConfig{
-						Endpoints: &configapiv1.EndpointDiscoveryConfig{
-							PluginRef: "my-disc",
-						},
+						Endpoints: &configapiv1.EndpointDiscoveryConfig{PluginRef: "endpoint-discovery"},
+						Peers:     &configapiv1.PeerDiscoveryConfig{PluginRef: "peer-discovery"},
+					},
+					CrossReplica: &configapiv1.CrossReplicaConfig{
+						SyncerPluginRef: "syncer",
+						SyncInterval:    &metav1.Duration{Duration: 500 * time.Millisecond},
+						PublishTimeout:  &metav1.Duration{Duration: 2 * time.Second},
 					},
 				},
+				FlowControl: &configapiv1.FlowControlConfig{
+					MaxRequests:                  ptr.To(resource.MustParse("100")),
+					EnableEviction:               true,
+					BandSelectionPolicyPluginRef: "band-selector",
+					UsageLimitPolicyPluginRef:    "usage-limit",
+					PriorityBands: []configapiv1.PriorityBandConfig{
+						{Priority: 1, MaxBytes: ptr.To(resource.MustParse("1Ki")), MaxRequests: ptr.To(resource.MustParse("10"))},
+					},
+				},
+				RequestHandler: &configapiv1.RequestHandlerConfig{
+					PropagatePriority: true,
+				},
 			},
-			wantErr:    false,
-			deprecated: true,
+			wantErr: false,
 		},
 		{
 			name:       "Error - Removed Top-level SaturationDetector",
@@ -410,27 +388,23 @@ func TestLoadRawConfiguration(t *testing.T) {
 			name:       "Error - Invalid YAML",
 			configText: errorBadYamlText,
 			wantErr:    true,
-			deprecated: false,
 		},
 		{
 			name:       "Error - Unknown Feature Gate",
 			configText: errorUnknownFeatureGateText,
 			wantErr:    true,
-			deprecated: false,
 		},
 		{
 			name:       "Error - Bad Feature Gate",
 			configText: errorBadFeatureGateText,
 			wantErr:    true,
-			deprecated: false,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			writer := &strings.Builder{}
-			logger := logging.NewTestLoggerWithWriter(writer)
+			logger := logging.NewTestLogger()
 
 			got, featureGates, err := LoadRawConfig([]byte(tc.configText), logger)
 
@@ -448,12 +422,6 @@ func TestLoadRawConfiguration(t *testing.T) {
 			if tc.wantFeatures != nil {
 				diff = cmp.Diff(tc.wantFeatures, featureGates)
 				require.Empty(t, diff, "Config feature gates mismatch (-want +got):\n%s", diff)
-			}
-
-			if strings.Contains(writer.String(), "deprecated") {
-				require.True(t, tc.deprecated, "Deprecated configuration wasn't marked as deprecated")
-			} else {
-				require.False(t, tc.deprecated, "Valid configuration was marked as deprecated")
 			}
 		})
 	}
@@ -775,6 +743,44 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "Success - httpAllowedPaths adds an exact path",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  httpAllowedPaths:\n  - /v1/custom\n",
+			validate: func(t *testing.T, _ fwkplugin.Handle, _ *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.True(t, cfg.ParserRegistry.AllowsHTTPPath("/v1/custom"))
+				require.False(t, cfg.ParserRegistry.AllowsHTTPPath("/v1/custom/other"))
+			},
+		},
+		{
+			name:       "Error - httpAllowedPaths contains a wildcard",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  httpAllowedPaths:\n  - /v1/*\n",
+			wantErr:    true,
+		},
+		{
+			name:       "Success - grpcAllowedMethods defaults to the health checks",
+			configText: successSchedulerConfigText,
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Empty(t, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/grpc.health.v1.Health/Check"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+			},
+		},
+		{
+			name:       "Success - grpcAllowedMethods adds a method",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - /vllm.Control/GetModelInfo\n",
+			wantErr:    false,
+			validate: func(t *testing.T, _ fwkplugin.Handle, rawCfg *configapiv1.EndpointPickerConfig, cfg *config.Config) {
+				require.Equal(t, []string{"/vllm.Control/GetModelInfo"}, rawCfg.RequestHandler.GRPCAllowedMethods)
+				require.True(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/GetModelInfo"))
+				require.False(t, cfg.ParserRegistry.AllowsGRPCMethod("/vllm.Control/Shutdown"))
+			},
+		},
+		{
+			name:       "Error - grpcAllowedMethods entry without a leading slash",
+			configText: successSchedulerConfigText + "\nrequestHandler:\n  grpcAllowedMethods:\n  - vllm.Control/GetModelInfo\n",
+			wantErr:    true,
+		},
+		{
 			name:       "Success - Default Scorer Weight",
 			configText: successWithNoWeightText,
 			wantErr:    false,
@@ -1044,6 +1050,11 @@ func TestInstantiateAndConfigure(t *testing.T) {
 			wantErr:    true,
 		},
 		{
+			name:       "Error (Scheduling) - Duplicate PluginRef in One Profile",
+			configText: errorDuplicatePluginRefInProfileText,
+			wantErr:    true,
+		},
+		{
 			name:       "Error (Scheduling) - Multiple Profile Handlers",
 			configText: errorTwoProfileHandlersText,
 			wantErr:    true,
@@ -1189,31 +1200,11 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	// package registers no real scorers. Swap in the production factories for the
 	// plugins the default profile depends on so the test exercises the same
 	// implementations the EPP runs, then restore the registry for the other tests.
-	realFactories := []struct {
-		pluginType string
-		factory    fwkplugin.FactoryFunc
-	}{
-		{utilization.UtilizationDetectorType, utilization.UtilizationDetectorFactory},
-		{queuedepth.QueueScorerType, queuedepth.QueueScorerFactory},
-		{kvcacheutilization.KvCacheUtilizationScorerType, kvcacheutilization.KvCacheUtilizationScorerFactory},
-	}
-	for _, rf := range realFactories {
-		previousFactory, hadFactory := fwkplugin.Registry[rf.pluginType]
-		previousMetadata, hadMetadata := fwkplugin.RegistryMetadata[rf.pluginType]
-		fwkplugin.Register(rf.pluginType, fwkplugin.StabilityBeta, rf.factory)
-		t.Cleanup(func() {
-			if hadFactory {
-				fwkplugin.Registry[rf.pluginType] = previousFactory
-			} else {
-				delete(fwkplugin.Registry, rf.pluginType)
-			}
-			if hadMetadata {
-				fwkplugin.RegistryMetadata[rf.pluginType] = previousMetadata
-			} else {
-				delete(fwkplugin.RegistryMetadata, rf.pluginType)
-			}
-		})
-	}
+	useRealFactories(t, map[string]fwkplugin.FactoryFunc{
+		endpointhealth.EndpointHealthFilterType:       endpointhealth.Factory,
+		utilization.UtilizationDetectorType:           utilization.UtilizationDetectorFactory,
+		endpointattribute.EndpointAttributeScorerType: endpointattribute.EndpointAttributeScorerFactory,
+	})
 
 	logger := logging.NewTestLogger()
 
@@ -1222,7 +1213,7 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	rawConfig, _, err := LoadRawConfig(nil, logger)
 	require.NoError(t, err, "the built-in default configuration must load")
 
-	handle := testutils.NewTestHandle(context.Background())
+	handle := testutils.NewTestHandle(t.Context())
 	cfg, err := InstantiateAndConfigure(rawConfig, handle, logger)
 	require.NoError(t, err, "the built-in default configuration must instantiate")
 
@@ -1238,15 +1229,16 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	require.Equal(t, utilization.UtilizationDetectorType,
 		rawConfig.FlowControl.SaturationDetector.PluginRef, "the utilization detector should be the configured saturation detector")
 
-	// The effective default profile: three weighted scorers, the max-score
-	// picker, and the utilization filter that the saturation detector injection
-	// appends.
+	// The effective default profile: the endpoint health filter, three weighted
+	// scorers, the max-score picker, and the utilization filter that the
+	// saturation detector injection appends.
 	require.Len(t, rawConfig.SchedulingProfiles, 1, "default configuration should have a single profile")
 	profile := rawConfig.SchedulingProfiles[0]
 	require.Equal(t, "default", profile.Name)
 	wantProfilePlugins := []configapiv1.SchedulingPlugin{
-		{PluginRef: queuedepth.QueueScorerType, Weight: ptr.To(2.0)},
-		{PluginRef: kvcacheutilization.KvCacheUtilizationScorerType, Weight: ptr.To(2.0)},
+		{PluginRef: endpointhealth.EndpointHealthFilterType},
+		{PluginRef: defaultQueueScorerName, Weight: ptr.To(2.0)},
+		{PluginRef: defaultKVCacheScorerName, Weight: ptr.To(2.0)},
 		{PluginRef: prefix.PrefixCacheScorerPluginType, Weight: ptr.To(3.0)},
 		{PluginRef: maxscore.MaxScorePickerType},
 		{PluginRef: utilization.UtilizationDetectorType},
@@ -1261,8 +1253,9 @@ func TestInstantiateAndConfigureDefaultConfig(t *testing.T) {
 	// classified into their roles.
 	schedulerConfig := cfg.SchedulerConfig.String()
 	for _, want := range []string{
-		queuedepth.QueueScorerType,
-		kvcacheutilization.KvCacheUtilizationScorerType,
+		endpointhealth.EndpointHealthFilterType,
+		defaultQueueScorerName,
+		defaultKVCacheScorerName,
 		prefix.PrefixCacheScorerPluginType,
 		maxscore.MaxScorePickerType,
 		utilization.UtilizationDetectorType,
@@ -1477,6 +1470,47 @@ schedulingProfiles:
 				require.Equal(t, []string{tc.wantPicker}, pickers, "profile %q", last.Name)
 			}
 		})
+	}
+}
+
+func TestDefaultProfileKeepsConfigOrder(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.Register(bylabel.DecodeRoleType, fwkplugin.StabilityStable, bylabel.DecodeRoleFactory)
+	fwkplugin.Register(bylabel.PrefillRoleType, fwkplugin.StabilityStable, bylabel.PrefillRoleFactory)
+
+	const configText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: profileHandler
+  type: test-profile-handler
+- name: first-filter
+  type: decode-filter
+- name: second-filter
+  type: prefill-filter
+- name: first-scorer
+  type: test-scorer
+- name: second-scorer
+  type: test-scorer
+- name: picker
+  type: test-picker
+`
+	want := []string{"first-filter", "second-filter", "first-scorer", "second-scorer", "picker"}
+
+	logger := logging.NewTestLogger()
+	// The loader keeps plugins in a map, so repeat to cover its iteration orders.
+	for range 20 {
+		rawConfig, _, err := LoadRawConfig([]byte(configText), logger)
+		require.NoError(t, err)
+		handle := testutils.NewTestHandle(t.Context())
+		_, err = InstantiateAndConfigure(rawConfig, handle, logger)
+		require.NoError(t, err)
+
+		require.Len(t, rawConfig.SchedulingProfiles, 1)
+		got := make([]string, 0, len(rawConfig.SchedulingProfiles[0].Plugins))
+		for _, ref := range rawConfig.SchedulingProfiles[0].Plugins {
+			got = append(got, ref.PluginRef)
+		}
+		require.Equal(t, want, got)
 	}
 }
 
@@ -1806,6 +1840,29 @@ func mockWithNestedDependenciesConfigParser(decoder *json.Decoder, _ fwkplugin.H
 	cfg := &mockWithNestedDependenciesConfig{}
 	err := decoder.Decode(cfg)
 	return cfg, err
+}
+
+// useRealFactories replaces registry entries with production factories and restores the registry
+// when the test ends.
+func useRealFactories(t *testing.T, factories map[string]fwkplugin.FactoryFunc) {
+	t.Helper()
+	for pluginType, factory := range factories {
+		previousFactory, hadFactory := fwkplugin.Registry[pluginType]
+		previousMetadata, hadMetadata := fwkplugin.RegistryMetadata[pluginType]
+		fwkplugin.Register(pluginType, fwkplugin.StabilityBeta, factory)
+		t.Cleanup(func() {
+			if hadFactory {
+				fwkplugin.Registry[pluginType] = previousFactory
+			} else {
+				delete(fwkplugin.Registry, pluginType)
+			}
+			if hadMetadata {
+				fwkplugin.RegistryMetadata[pluginType] = previousMetadata
+			} else {
+				delete(fwkplugin.RegistryMetadata, pluginType)
+			}
+		})
+	}
 }
 
 func registerTestPlugins(t *testing.T) {
@@ -2236,4 +2293,151 @@ func TestInstantiatePluginsDeprecationWarning(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, writer.String(), "DEPRECATION")
 	})
+}
+
+func TestLoadTrustedCallerAuth_Success(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const (
+		keyOne  = "test-epp-trusted-caller-key-0001"
+		keyTwo  = "test-epp-trusted-caller-key-0002"
+		fileKey = "test-epp-trusted-caller-file-001"
+	)
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SECRET", keyOne+"\n"+keyTwo+"\n")
+	secretFile := filepath.Join(t.TempDir(), "secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte(fileKey+"\n"), 0o600))
+
+	tests := []struct {
+		name         string
+		configSuffix string
+		wantSkew     time.Duration
+		verifyKey    []byte
+	}{
+		{
+			name:         "secret_env_default_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n",
+			wantSkew:     reqcommon.DefaultTrustedCallerAuthMaxSkew,
+			verifyKey:    []byte(keyTwo),
+		},
+		{
+			name:         "secret_env_custom_skew_with_reject",
+			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: reject\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SECRET\n    maxClockSkew: 30s\n",
+			wantSkew:     30 * time.Second,
+			verifyKey:    []byte(keyOne),
+		},
+		{
+			name:         "secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + secretFile + "\n    maxClockSkew: 90s\n",
+			wantSkew:     90 * time.Second,
+			verifyKey:    []byte(fileKey),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			rawCfg, _, err := LoadRawConfig([]byte(successSchedulerConfigText+tc.configSuffix), logger)
+			require.NoError(t, err)
+
+			handle := testutils.NewTestHandle(t.Context())
+			cfg, err := InstantiateAndConfigure(rawCfg, handle, logger)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.TrustedCallerAuth)
+			require.Equal(t, tc.wantSkew, cfg.TrustedCallerAuth.MaxClockSkew())
+
+			signer, err := reqcommon.NewTrustedCallerAuth([][]byte{tc.verifyKey}, tc.wantSkew)
+			require.NoError(t, err)
+			now := time.Unix(1764878400, 0)
+			sig := signer.SignAt("decode", now, []byte(`{"model":"m"}`))
+			require.NoError(t, cfg.TrustedCallerAuth.VerifyAt(sig, "decode", []byte(`{"model":"m"}`), now))
+		})
+	}
+}
+
+func TestLoadTrustedCallerAuth_Errors(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	const validKey = "test-epp-trusted-caller-valid-01"
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_VALID", validKey)
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_EMPTY", "   \n")
+	t.Setenv("TEST_EPP_TRUSTED_CALLER_SHORT", "too-short")
+	tmpDir := t.TempDir()
+	validFile := filepath.Join(tmpDir, "valid-secret")
+	require.NoError(t, os.WriteFile(validFile, []byte(validKey+"\n"), 0o600))
+	emptyFile := filepath.Join(tmpDir, "empty-secret")
+	require.NoError(t, os.WriteFile(emptyFile, []byte("\n"), 0o600))
+	missingFile := filepath.Join(tmpDir, "missing-secret")
+
+	tests := []struct {
+		name         string
+		configSuffix string
+		wantErr      string
+	}{
+		{
+			name:         "neither_secret_env_nor_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth: {}\n",
+			wantErr:      "requires secretEnv or secretFile",
+		},
+		{
+			name:         "both_secret_env_and_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    secretFile: " + validFile + "\n",
+			wantErr:      "mutually exclusive",
+		},
+		{
+			name:         "combined_with_trust_caller_policy",
+			configSuffix: "\nrequestHandler:\n  bodyFieldsSanitizationPolicy: trustCaller\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n",
+			wantErr:      "cannot be combined with bodyFieldsSanitizationPolicy: trustCaller",
+		},
+		{
+			name:         "zero_max_clock_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 0s\n",
+			wantErr:      "maxClockSkew must be at least",
+		},
+		{
+			name:         "sub_second_max_clock_skew",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_VALID\n    maxClockSkew: 500ms\n",
+			wantErr:      "maxClockSkew must be at least",
+		},
+		{
+			name:         "unset_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_UNSET_4824\n",
+			wantErr:      "is not set",
+		},
+		{
+			name:         "empty_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_EMPTY\n",
+			wantErr:      "secret is empty",
+		},
+		{
+			name:         "short_secret_env",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretEnv: TEST_EPP_TRUSTED_CALLER_SHORT\n",
+			wantErr:      "at least 32 bytes",
+		},
+		{
+			name:         "missing_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + missingFile + "\n",
+			wantErr:      "read trusted caller auth secret file",
+		},
+		{
+			name:         "empty_secret_file",
+			configSuffix: "\nrequestHandler:\n  trustedCallerAuth:\n    secretFile: " + emptyFile + "\n",
+			wantErr:      "secret is empty",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger()
+			rawCfg, _, err := LoadRawConfig([]byte(successSchedulerConfigText+tc.configSuffix), logger)
+			require.NoError(t, err)
+
+			handle := testutils.NewTestHandle(t.Context())
+			_, err = InstantiateAndConfigure(rawCfg, handle, logger)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

@@ -17,9 +17,11 @@ The parser automatically matches incoming requests based on the `:path` header s
 
 | gRPC Method Suffix | Protocol Message | Inner OpenAI Path | Description |
 | :--- | :--- | :--- | :--- |
-| `PredictionService/ChatCompletions` | `aiplatformpb.ChatCompletionsRequest` | `/chat/completions` | OpenAI-compatible Chat Completions service. |
-| `PredictionService/StreamRawPredict` | `aiplatformpb.StreamRawPredictRequest` | `/responses` | Streaming raw prediction service. |
-| `PredictionService/RawPredict` | `aiplatformpb.RawPredictRequest` | `/responses` | Non-streaming raw prediction service. |
+| `PredictionService/ChatCompletions` | `aiplatformpb.ChatCompletionsRequest` | `/v1/chat/completions` | OpenAI-compatible Chat Completions service. |
+| `PredictionService/StreamRawPredict` | `aiplatformpb.StreamRawPredictRequest` | `/v1/responses` | Streaming raw prediction service. |
+| `PredictionService/RawPredict` | `aiplatformpb.RawPredictRequest` | `/v1/responses` | Non-streaming raw prediction service. |
+
+The parser records the inner path on `InferenceRequestBody.ParsedPath` and leaves the wire `:path` header unchanged. Because `disagg-profile-handler` checks `ParsedPath` to select P/D routes, parsers must set `ParsedPath` only when a downstream proxy unwraps the envelope before P/D dispatch; without downstream unwrapping, `pd-sidecar` forwards the raw gRPC method to the decoder catch-all and ignores the prefill pick.
 
 ## Response Parsing
 

@@ -115,10 +115,7 @@ func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, 
 	podCount := len(podMetrics)
 	metrics.RecordInferencePoolReadyPods(pool.Name, float64(podCount))
 
-	if podCount == 0 {
-		return
-	}
-
+	// With no fresh pod the summary is all zeros, so the pool gauges drop to 0 instead of keeping stale values.
 	summary := calculateSummary(podMetrics)
 
 	metrics.RecordInferencePoolAvgKVCache(pool.Name, summary.kvCache.mean)

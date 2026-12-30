@@ -24,7 +24,11 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/k8s"
 	"github.com/llm-d/llm-d-router/test/e2e/utils/lifecycle"
@@ -33,22 +37,40 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
+// fastDeploymentOverrides bounds pod shutdown and probe intervals on
+// Deployments created by this suite without editing shared dev manifests.
+func fastDeploymentOverrides() testutils.DeploymentOverrides {
+	return testutils.DeploymentOverrides{
+		TerminationGracePeriodSeconds: ptr.To(int64(1)),
+		ProbePeriodSeconds:            1,
+	}
+}
+
 // standaloneConfig passes the suite's per-process settings to the standalone
 // router helpers.
 func standaloneConfig() standalone.Config {
 	return standalone.Config{
-		TestConfig:      testConfig,
-		Namespace:       getNamespace(),
-		EPPImage:        eppImage,
-		HTTPPort:        getPort(),
-		MetricsPort:     getMetricsPort(),
-		HTTPNodePort:    getNodePort(),
-		MetricsNodePort: getMetricsNodePort(),
-		K8sContext:      k8sContext,
-		PodSelector:     podSelector,
-		ReleaseName:     poolName,
-		KeepOnFailure:   keepClusterOnFailure,
+		TestConfig:          testConfig,
+		Namespace:           getNamespace(),
+		EPPImage:            eppImage,
+		HTTPPort:            getPort(),
+		MetricsPort:         getMetricsPort(),
+		HTTPNodePort:        getNodePort(),
+		MetricsNodePort:     getMetricsNodePort(),
+		K8sContext:          k8sContext,
+		PodSelector:         podSelector,
+		ReleaseName:         poolName,
+		KeepOnFailure:       keepClusterOnFailure,
+		DeploymentOverrides: fastDeploymentOverrides(),
 	}
+}
+
+// rankLoggingConfig is standaloneConfig with the EPP logging the endpoints each
+// profile picked, which eppPickedRanks reads.
+func rankLoggingConfig() standalone.Config {
+	cfg := standaloneConfig()
+	cfg.EPPVerbosity = logging.VERBOSE
+	return cfg
 }
 
 func createModelServersFromKustomize(kustomizeDir string, extra map[string]string, edits ...func(*unstructured.Unstructured)) []string {
@@ -83,10 +105,13 @@ func createModelServersFromKustomize(kustomizeDir string, extra map[string]strin
 	manifests = manifest.RemoveEmptyArgs(manifests)
 	objects, err := manifest.DecodeCaseObjects([]byte(strings.Join(manifests, "\n---\n")), nsName)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	overrides := fastDeploymentOverrides()
 	for _, obj := range objects {
 		for _, edit := range edits {
 			edit(obj)
 		}
+		gomega.Expect(testutils.ApplyDeploymentOverrides(obj, overrides)).To(gomega.Succeed(),
+			"applying deployment overrides to %s/%s", obj.GetKind(), obj.GetName())
 	}
 	resources := &lifecycle.CaseResources{Client: testConfig.K8sClient}
 	lifecycle.DeferCaseCleanup(testConfig, keepClusterOnFailure, resources, nsName, nil)
@@ -133,12 +158,77 @@ func createModelServersDecodeKV(replicas int) {
 	})
 }
 
+// createModelServersDecodeSGLang runs the simulator as SGLang. Each pod binds the KV-event socket that the EPP dials.
+func createModelServersDecodeSGLang(replicas int) {
+	createModelServersFromKustomize("artifacts/components/vllm-decode", map[string]string{
+		"${VLLM_REPLICA_COUNT_D}": strconv.Itoa(replicas),
+		"${DECODE_ROLE}":          "decode",
+		"${VLLM_EXTRA_ARGS_D}": testutils.VLLMExtraArgs("--engine=sglang", "--mode=echo", "--enable-metrics",
+			"--enable-kvcache", "--page-size=16",
+			`'--kv-events-config={"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv@`+simModelName+`"}'`),
+	}, func(obj *unstructured.Unstructured) {
+		if obj.GetKind() == "Deployment" {
+			gomega.Expect(unstructured.SetNestedField(obj.Object, "sglang",
+				"spec", "template", "metadata", "labels", "llm-d.ai/engine-type")).To(gomega.Succeed())
+		}
+	})
+}
+
 func createModelServersDecodeDP(replicas int) []string {
 	return createModelServersFromKustomize("artifacts/components/vllm-decode", map[string]string{
 		"${VLLM_REPLICA_COUNT_D}":    strconv.Itoa(replicas),
 		"${VLLM_DATA_PARALLEL_SIZE}": "2",
 		"${DECODE_ROLE}":             "decode",
 		"${VLLM_EXTRA_ARGS_D}":       testutils.VLLMExtraArgs("--mode=echo", testutils.VLLMStrictArg),
+	})
+}
+
+// createModelServersDecodeDPSinglePort creates decode pods whose model servers
+// each serve two data-parallel ranks on one port, annotated so that the EPP
+// splits every pod into two rank endpoints. The model servers are SGLang when
+// sglang is set and vLLM otherwise.
+func createModelServersDecodeDPSinglePort(replicas int, sglang bool) []string {
+	args := []string{"--mode=echo", "--data-parallel-size=2", "--data-parallel-single-port"}
+	if sglang {
+		// SGLang takes the rank header on /generate only with header overrides on.
+		args = append(args, "--engine=sglang", "--enable-metrics", "--enable-request-header-overrides")
+	} else {
+		args = append(args, testutils.VLLMStrictArg)
+	}
+	return createModelServersFromKustomize("artifacts/components/vllm-decode", map[string]string{
+		"${VLLM_REPLICA_COUNT_D}": strconv.Itoa(replicas),
+		"${DECODE_ROLE}":          "decode",
+		"${VLLM_EXTRA_ARGS_D}":    testutils.VLLMExtraArgs(args...),
+	}, func(obj *unstructured.Unstructured) {
+		if obj.GetKind() != "Deployment" {
+			return
+		}
+		gomega.Expect(unstructured.SetNestedField(obj.Object, "2", "spec", "template", "metadata", "annotations",
+			fwkdl.DataParallelSizeLocalAnnotation)).To(gomega.Succeed())
+		if sglang {
+			gomega.Expect(unstructured.SetNestedField(obj.Object, "sglang", "spec", "template", "metadata", "labels",
+				plugins.EngineTypeLabelKey)).To(gomega.Succeed())
+		}
+	})
+}
+
+// createModelServersPDPrefillDPSinglePort creates one decode pod and one
+// prefill pod whose model server serves two data-parallel ranks on one port,
+// annotated so that the EPP splits the prefill pod into two rank endpoints.
+func createModelServersPDPrefillDPSinglePort() {
+	createModelServersFromKustomize(pdDisaggDir, map[string]string{
+		"${KV_CACHE_ENABLED}":     "false",
+		"${CONNECTOR_TYPE}":       constants.KVConnectorNIXLV2,
+		"${VLLM_REPLICA_COUNT_D}": "1",
+		"${VLLM_REPLICA_COUNT_P}": "1",
+		"${VLLM_EXTRA_ARGS_P}": testutils.VLLMExtraArgs("--data-parallel-size=2",
+			"--data-parallel-single-port", testutils.VLLMStrictArg),
+	}, func(obj *unstructured.Unstructured) {
+		if obj.GetKind() != "Deployment" || obj.GetName() != "vllm-p" {
+			return
+		}
+		gomega.Expect(unstructured.SetNestedField(obj.Object, "2", "spec", "template", "metadata", "annotations",
+			fwkdl.DataParallelSizeLocalAnnotation)).To(gomega.Succeed())
 	})
 }
 
@@ -214,7 +304,13 @@ func createRender(nsName string) []string {
 			"${VLLM_RENDER_IMAGE}": vllmRenderImage,
 			"${VLLM_RENDER_PORT}":  vllmRenderPort,
 		})
-	objects := testutils.CreateObjsFromYaml(testConfig, renderYamls, nsName)
+	objs := testutils.CreateUnstructuredObjs(testConfig, renderYamls)
+	overrides := fastDeploymentOverrides()
+	for _, obj := range objs {
+		gomega.Expect(testutils.ApplyDeploymentOverrides(obj, overrides)).To(gomega.Succeed(),
+			"applying deployment overrides to %s/%s", obj.GetKind(), obj.GetName())
+	}
+	objects := testutils.CreateAndVerifyObjs(testConfig, objs, nsName)
 	k8s.PodsInDeploymentsReady(testConfig, nsName, objects)
 	return objects
 }

@@ -37,9 +37,10 @@ const (
 
 // TestResolveDecodeDPRank covers rank propagation from the prefill response:
 // a valid in-range returned rank is used; an omitted, non-numeric, or
-// out-of-range value falls back to the deterministic hash. This guards against
-// the header and decode body targeting different DP ranks (which hangs the
-// MoRI-IO KV transfer).
+// out-of-range value falls back to the rank the caller passes, the
+// deterministic hash with dpSize > 1. This guards against the header and
+// decode body targeting different DP ranks (which hangs the MoRI-IO KV
+// transfer). With dpSize <= 1 any non-negative whole rank is in range.
 func TestResolveDecodeDPRank(t *testing.T) {
 	const dpSize = 8
 	const rid = "cmpl-rank-test"
@@ -61,16 +62,19 @@ func TestResolveDecodeDPRank(t *testing.T) {
 		{name: "fractional falls back to hash (no truncation)", prefillKV: map[string]any{requestFieldRemoteDPRank: float64(3.5)}, dpSize: dpSize, wantRank: hashFallback, wantReturned: false},
 		{name: "out-of-range high falls back to hash", prefillKV: map[string]any{requestFieldRemoteDPRank: float64(8)}, dpSize: dpSize, wantRank: hashFallback, wantReturned: false},
 		{name: "negative falls back to hash", prefillKV: map[string]any{requestFieldRemoteDPRank: float64(-1)}, dpSize: dpSize, wantRank: hashFallback, wantReturned: false},
-		{name: "single-DP always rank 0", prefillKV: map[string]any{requestFieldRemoteDPRank: float64(0)}, dpSize: 1, wantRank: 0, wantReturned: false},
+		{name: "single_dp_keeps_returned_rank_0", prefillKV: map[string]any{requestFieldRemoteDPRank: float64(0)}, dpSize: 1, wantRank: 0, wantReturned: true},
+		{name: "single_dp_keeps_returned_rank_above_0", prefillKV: map[string]any{requestFieldRemoteDPRank: float64(3)}, dpSize: 1, wantRank: 3, wantReturned: true},
+		{name: "single_dp_omitted_falls_back", prefillKV: map[string]any{}, dpSize: 1, wantRank: hashFallback, wantReturned: false},
+		{name: "single_dp_negative_falls_back", prefillKV: map[string]any{requestFieldRemoteDPRank: float64(-1)}, dpSize: 1, wantRank: hashFallback, wantReturned: false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			gotRank, gotReturned := resolveDecodeDPRank(c.prefillKV, rid, c.dpSize)
+			gotRank, gotReturned := resolveDecodeDPRank(c.prefillKV, hashFallback, c.dpSize)
 			if gotRank != c.wantRank || gotReturned != c.wantReturned {
-				t.Errorf("resolveDecodeDPRank(%v, %q, %d) = (%d, %t); want (%d, %t)",
-					c.prefillKV, rid, c.dpSize, gotRank, gotReturned, c.wantRank, c.wantReturned)
+				t.Errorf("resolveDecodeDPRank(%v, %d, %d) = (%d, %t); want (%d, %t)",
+					c.prefillKV, hashFallback, c.dpSize, gotRank, gotReturned, c.wantRank, c.wantReturned)
 			}
-			if gotRank < 0 || gotRank >= max(c.dpSize, 1) {
+			if c.dpSize > 1 && (gotRank < 0 || gotRank >= c.dpSize) {
 				t.Errorf("resolveDecodeDPRank returned out-of-range rank %d for dpSize %d", gotRank, c.dpSize)
 			}
 		})

@@ -91,6 +91,83 @@ func TestInMemoryIndexSize(t *testing.T) {
 	assert.Contains(t, podsPerKey[requestKey3], PodEntry{PodIdentifier: "pod3", DeviceTier: "cpu"})
 }
 
+func TestInMemoryIndexEvictsChainFromTail(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 6, PodCacheSize: 1})
+	require.NoError(t, err)
+
+	first := []BlockHash{11, 12, 13, 14}
+	second := []BlockHash{21, 22, 23, 24}
+	require.NoError(t, index.Add(ctx, nil, first, []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}))
+	// The second chain needs two slots, which come from the first chain.
+	require.NoError(t, index.Add(ctx, nil, second, []PodEntry{{PodIdentifier: "pod2", DeviceTier: "gpu"}}))
+
+	podsPerKey, err := index.Lookup(ctx, first, nil)
+	require.NoError(t, err)
+	assert.Len(t, podsPerKey, 2, "the first chain keeps its first two keys")
+	assert.Contains(t, podsPerKey, first[0])
+	assert.Contains(t, podsPerKey, first[1])
+
+	podsPerKey, err = index.Lookup(ctx, second, nil)
+	require.NoError(t, err)
+	assert.Len(t, podsPerKey, len(second))
+}
+
+func TestInMemoryIndexTailEvictionKeepsEngineMappings(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 6, PodCacheSize: 1})
+	require.NoError(t, err)
+
+	pod1 := []PodEntry{{PodIdentifier: "pod1", DeviceTier: "gpu"}}
+	first := []BlockHash{11, 12, 13, 14}
+	require.NoError(t, index.Add(ctx, []BlockHash{111, 112, 113, 114}, first, pod1))
+	require.NoError(t, index.Add(ctx, []BlockHash{121, 122, 123, 124}, []BlockHash{21, 22, 23, 24},
+		[]PodEntry{{PodIdentifier: "pod2", DeviceTier: "gpu"}}))
+
+	// The engine removes the blocks of the first chain's retained keys: their
+	// engine keys must still resolve.
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{111, 112}, pod1))
+	podsPerKey, err := index.Lookup(ctx, first, nil)
+	require.NoError(t, err)
+	assert.Empty(t, podsPerKey)
+}
+
+func TestInMemoryIndexAddKeepsResidentPrefixEntries(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 2, PodCacheSize: 2})
+	require.NoError(t, err)
+
+	podA := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu"}
+	podB := PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{1}, []PodEntry{podA}))
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{9}, []PodEntry{{PodIdentifier: "pod-x", DeviceTier: "gpu"}}))
+	// Key 2 takes the slot of key 9, not of key 1, which this chain shares.
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{1, 2}, []PodEntry{podB}))
+
+	podsPerKey, err := index.Lookup(ctx, []BlockHash{1, 2}, nil)
+	require.NoError(t, err)
+	assert.Contains(t, podsPerKey[1], podA, "pod-a's entry on the shared key survives")
+	assert.Contains(t, podsPerKey[1], podB)
+	assert.Contains(t, podsPerKey[2], podB)
+}
+
+func TestInMemoryIndexAddLooksUpAgainAfterEviction(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(t.Context())
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 2, PodCacheSize: 2})
+	require.NoError(t, err)
+
+	podB := PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{1}, []PodEntry{{PodIdentifier: "pod-a", DeviceTier: "gpu"}}))
+	// The chain is longer than the index, so inserting key 2 evicts key 1
+	// although it was peeked as present: key 1 must be inserted again, not
+	// written to the cache the eviction dropped.
+	require.NoError(t, index.Add(ctx, nil, []BlockHash{1, 2, 3}, []PodEntry{podB}))
+
+	podsPerKey, err := index.Lookup(ctx, []BlockHash{1}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []PodEntry{podB}, podsPerKey[1])
+}
+
 func TestInMemoryIndexPodCacheSize(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 

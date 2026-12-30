@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
@@ -38,6 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/version"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -69,6 +71,7 @@ func main() {
 	certPath := pflag.String("cert-path", "", "Directory with tls.crt and tls.key for secure serving. Empty generates a self-signed certificate, which is only suitable for testing. Overrides server.cert_path.")
 	tlsMinVersion := pflag.String("tls-min-version", "", "Minimum TLS version for secure serving (e.g., VersionTLS12, VersionTLS13). Empty uses VersionTLS12. Overrides server.tls_min_version.")
 	tlsCipherSuites := pflag.StringSlice("tls-cipher-suites", nil, "Comma-separated list of TLS cipher suites for secure serving (Go crypto/tls names, e.g., TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). Empty uses the crypto/tls default. Only effective for TLS 1.2 and below; TLS 1.3 cipher suites are not configurable. Overrides server.tls_cipher_suites.")
+	validateConfig := pflag.Bool("validate-config", false, "Validate the configuration and exit, without starting any server.")
 	tracingEnabled := pflag.Bool("tracing", false, "Export OpenTelemetry spans. Exporter, sampler, and endpoint come from the standard OTEL_* environment variables. Overrides tracing.")
 
 	logOpts := logutil.NewOptions()
@@ -149,7 +152,15 @@ func main() {
 	}
 	coordmetrics.RecordBuildInfo(version.CommitSHA, version.BuildRef)
 
-	gwClient := gateway.New(cfg.Gateway)
+	if *validateConfig {
+		// The secret comes from the pod, so a check elsewhere can't read it.
+		cfg.Gateway.AuthSecretEnv, cfg.Gateway.AuthSecretFile = "", ""
+	}
+	gwClient, err := newGatewayClient(cfg.Gateway, log)
+	if err != nil {
+		log.Error(err, "failed to create gateway client")
+		os.Exit(1)
+	}
 
 	p, err := builder.Build(cfg, gwClient)
 	if err != nil {
@@ -160,6 +171,11 @@ func main() {
 	if err != nil {
 		log.Error(err, "failed to create server")
 		os.Exit(1)
+	}
+
+	if *validateConfig {
+		log.Info("configuration is valid")
+		return
 	}
 
 	log.Info("starting coordinator",
@@ -189,6 +205,9 @@ func main() {
 
 	err = run(ctx, srv, cfg.Server, nil)
 	stop()
+	if closeErr := p.Close(); closeErr != nil {
+		log.Error(closeErr, "failed to close pipeline steps")
+	}
 	if shutdownTracing != nil {
 		flushCtx, cancel := context.WithTimeout(context.Background(), tracingShutdownTimeout)
 		if flushErr := shutdownTracing(flushCtx); flushErr != nil {
@@ -202,20 +221,44 @@ func main() {
 	}
 }
 
+// newGatewayClient constructs the gateway HTTP client and wires shared-secret
+// caller signing when gateway.auth_secret_env or gateway.auth_secret_file is
+// configured.
+func newGatewayClient(cfg config.GatewayConfig, logger logr.Logger) (*gateway.Client, error) {
+	var gwOpts []gateway.Option
+	if cfg.AuthSecretEnv != "" || cfg.AuthSecretFile != "" {
+		callerAuth, err := reqcommon.NewTrustedCallerAuthFromConfig(cfg.AuthSecretEnv, cfg.AuthSecretFile, 0)
+		if err != nil {
+			return nil, fmt.Errorf("load gateway caller authentication secret: %w", err)
+		}
+		gwOpts = append(gwOpts, gateway.WithTrustedCallerAuth(callerAuth))
+		logger.Info("gateway trusted caller authentication enabled",
+			"auth_secret_env", cfg.AuthSecretEnv,
+			"auth_secret_file", cfg.AuthSecretFile)
+	} else {
+		logger.Info("gateway trusted caller authentication disabled")
+	}
+	return gateway.New(cfg, gwOpts...), nil
+}
+
 // run starts the coordinator server and, when cfg.MetricsPort > 0, the
 // Prometheus /metrics server alongside it. It blocks until ctx is cancelled
 // or either server exits. When ctx is cancelled and cfg.DrainTimeout > 0, the
 // coordinator server first serves for cfg.DrainTimeout with /readyz failing
 // and every response closing its connection. On any exit condition both
 // servers are drained before run returns: the coordinator server bounded by
-// cfg.ShutdownTimeout, the metrics server by metricsShutdownTimeout. A
+// cfg.ShutdownTimeout, then the metrics server by metricsShutdownTimeout, so
+// /metrics stays up while the coordinator server handles requests. A
 // non-positive MetricsPort disables the metrics endpoint entirely. lis, when
 // non-nil, is an already bound listener the coordinator server serves on
 // instead of binding cfg.ListenAddr itself; production passes nil.
 func run(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis net.Listener) error {
 	g, gctx := errgroup.WithContext(ctx)
+	// metricsCtx outlives gctx: it ends once the coordinator server has stopped.
+	metricsCtx, stopMetrics := context.WithCancel(context.WithoutCancel(ctx))
 
 	g.Go(func() error {
+		defer stopMetrics()
 		errCh := make(chan error, 1)
 		go func() {
 			if lis != nil {
@@ -251,7 +294,7 @@ func run(ctx context.Context, srv *server.Server, cfg config.ServerConfig, lis n
 
 	if cfg.MetricsPort > 0 {
 		g.Go(func() error {
-			return serveMetrics(gctx, cfg.MetricsPort, cfg.MetricsCertDir, nil)
+			return serveMetrics(metricsCtx, cfg.MetricsPort, cfg.MetricsCertDir, nil)
 		})
 	}
 

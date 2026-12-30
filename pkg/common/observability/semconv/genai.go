@@ -29,6 +29,15 @@ const (
 
 	// GenAIRequestIDKey is the unique identifier for the GenAI inference request.
 	GenAIRequestIDKey = attribute.Key("gen_ai.request.id")
+
+	// GenAIUsageInputTokensKey is the number of input tokens, including cached ones.
+	GenAIUsageInputTokensKey = otelsemconv.GenAIUsageInputTokensKey
+
+	// GenAIUsageOutputTokensKey is the number of output tokens.
+	GenAIUsageOutputTokensKey = otelsemconv.GenAIUsageOutputTokensKey
+
+	// GenAIUsageCacheReadInputTokensKey is the number of input tokens served from the cache.
+	GenAIUsageCacheReadInputTokensKey = otelsemconv.GenAIUsageCacheReadInputTokensKey
 )
 
 // Typed helper functions for building GenAI KeyValues safely without hardcoded strings.
@@ -41,4 +50,19 @@ func GenAIRequestModel(model string) attribute.KeyValue {
 // GenAIRequestID returns an attribute for the GenAI request ID.
 func GenAIRequestID(requestID string) attribute.KeyValue {
 	return GenAIRequestIDKey.String(requestID)
+}
+
+// GenAIUsageInputTokens returns an attribute for the number of input tokens.
+func GenAIUsageInputTokens(tokens int) attribute.KeyValue {
+	return otelsemconv.GenAIUsageInputTokens(tokens)
+}
+
+// GenAIUsageOutputTokens returns an attribute for the number of output tokens.
+func GenAIUsageOutputTokens(tokens int) attribute.KeyValue {
+	return otelsemconv.GenAIUsageOutputTokens(tokens)
+}
+
+// GenAIUsageCacheReadInputTokens returns an attribute for the number of cached input tokens.
+func GenAIUsageCacheReadInputTokens(tokens int) attribute.KeyValue {
+	return otelsemconv.GenAIUsageCacheReadInputTokens(tokens)
 }

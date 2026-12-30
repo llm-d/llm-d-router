@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 )
 
 // OpenAIErrorResponse is the error envelope of the OpenAI-compatible APIs.
@@ -163,8 +164,41 @@ const ReadRequestBodyErrorMessage = "failed to read request body"
 // give for an internal error that hides upstream detail, carrying the request
 // ID for correlation. The ID is omitted when there is none.
 func InternalErrorMessage(requestID string) string {
+	return WithRequestID("internal error", requestID)
+}
+
+// WithRequestID appends the request ID to a client-facing error message for
+// correlation. The message is returned unchanged when there is no ID, or when
+// it already ends with this ID, as a relayed upstream error message does.
+func WithRequestID(msg, requestID string) string {
 	if requestID == "" {
-		return "internal error"
+		return msg
 	}
-	return fmt.Sprintf("internal error (request_id: %s)", requestID)
+	suffix := fmt.Sprintf(" (request_id: %s)", requestID)
+	if strings.HasSuffix(msg, suffix) {
+		return msg
+	}
+	return msg + suffix
+}
+
+// maxRequestIDLen bounds a client-supplied x-request-id.
+const maxRequestIDLen = 128
+
+// ValidRequestID reports whether a client-supplied x-request-id may appear in
+// error responses and on responses to the client, which keeps attacker-controlled
+// content out of them: alphanumerics and dashes, at most maxRequestIDLen bytes.
+// The check runs on every request, so it walks the bytes rather than taking a
+// matcher from regexp's pool.
+func ValidRequestID(id string) bool {
+	if len(id) == 0 || len(id) > maxRequestIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }

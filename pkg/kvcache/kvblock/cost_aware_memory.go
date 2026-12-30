@@ -274,7 +274,9 @@ func (m *CostAwareMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys 
 		cost := podCache.CalculateByteSize(keyStr)
 		m.data.Set(keyStr, podCache, cost)
 		m.addKeyIndex(keyStr)
-		traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
+		if traceLogger.Enabled() {
+			traceLogger.Info("added pods to key", "requestKey", requestKey, "pods", entries, "cost-bytes", cost)
+		}
 	}
 	m.data.Wait()
 	return nil
@@ -360,7 +362,9 @@ func (m *CostAwareMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys 
 		for _, key := range keys {
 			rks, found := m.requestKeys.Get(key)
 			if !found {
-				traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				if traceLogger.Enabled() {
+					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
+				}
 				continue
 			}
 			for _, rk := range rks {
@@ -398,7 +402,9 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 	keyStr := requestKey.String()
 	podCache, found := m.data.Get(keyStr)
 	if !found || podCache == nil {
-		traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("requestKey not found in index, nothing to evict", "requestKey", requestKey, "engineKey", engineKey)
+		}
 		return
 	}
 
@@ -411,14 +417,19 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 	if podCache.Len() == 0 {
 		m.data.Del(keyStr)
 		m.removeKeyIndex(keyStr)
-		traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
+		if traceLogger.Enabled() {
+			traceLogger.Info("removed requestKey from index as no pods remain", "requestKey", requestKey)
+		}
 	} else if podCacheLenBefore != podCache.Len() {
 		m.data.Set(keyStr, podCache, podCache.CalculateByteSize(keyStr))
-		traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+		if traceLogger.Enabled() {
+			traceLogger.Info("evicted pods from key", "requestKey", requestKey, "engineKey", engineKey, "pods", entries)
+		}
 	}
 }
 
-// Clear removes every entry for the pod from the index, across all device tiers.
+// Clear removes the pod's entries on deviceTiers, or on every device tier when
+// none is given.
 // It is O(N) over the index but runs off the Lookup/Add hot path at a coarse
 // cadence. The scan is chunked: it snapshots the request keys, then processes them
 // in fixed-size chunks, each taking mu only briefly, so a Clear never blocks
@@ -432,7 +443,7 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 // stale mapping resolves to an emptied request key that correctly breaks the
 // prefix chain in Lookup. Reverse-pruning it would need an O(M) scan for no
 // correctness gain.
-func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
+func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.CostAwareMemoryIndex.Clear")
 
 	keys := m.snapshotKeyIndex()
@@ -440,17 +451,17 @@ func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string) 
 	const clearChunkSize = 1024
 	for start := 0; start < len(keys); start += clearChunkSize {
 		end := min(start+clearChunkSize, len(keys))
-		m.clearChunk(podIdentifier, keys[start:end])
+		m.clearChunk(podIdentifier, deviceTiers, keys[start:end])
 	}
 
 	m.data.Wait()
-	traceLogger.Info("cleared pod from index", "pod", podIdentifier, "scanned", len(keys))
+	traceLogger.Info("cleared pod from index", "pod", podIdentifier, "deviceTiers", deviceTiers, "scanned", len(keys))
 	return nil
 }
 
-// clearChunk removes the pod's entries from one chunk of request keys under a
-// single mu hold, bounding how long Clear blocks the Lookup/Add path.
-func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, keys []string) {
+// clearChunk removes the pod's entries on deviceTiers from one chunk of request
+// keys under a single mu hold, bounding how long Clear blocks the Lookup/Add path.
+func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, deviceTiers, keys []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -465,7 +476,7 @@ func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, keys []string) {
 		// first keeps the deletion explicit and the iteration simple.
 		var matched []PodEntry
 		podCache.cache.Range(func(k, _ any) bool {
-			if entry, ok := k.(PodEntry); ok && entry.PodIdentifier == podIdentifier {
+			if entry, ok := k.(PodEntry); ok && entry.PodIdentifier == podIdentifier && entry.onTiers(deviceTiers) {
 				matched = append(matched, entry)
 			}
 			return true
@@ -500,4 +511,18 @@ func (m *CostAwareMemoryIndex) GetRequestKey(ctx context.Context, engineKey Bloc
 		return EmptyBlockHash, fmt.Errorf("engine key %s ends inside a canonical block", engineKey.String())
 	}
 	return rks[len(rks)-1], nil
+}
+
+// GetRequestKeys resolves each engine key on its own and does not take mu, so
+// a result can hold mappings from before and after a concurrent Add.
+func (m *CostAwareMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	if len(engineKeys) == 0 {
+		return nil, nil
+	}
+	groups := make([][]BlockHash, len(engineKeys))
+	for i, engineKey := range engineKeys {
+		rks, _ := m.requestKeys.Get(engineKey)
+		groups[i] = trimInteriorMark(rks)
+	}
+	return groups, nil
 }

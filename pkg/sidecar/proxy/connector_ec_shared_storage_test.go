@@ -849,7 +849,7 @@ func TestFanoutEncoderPath(t *testing.T) {
 			srv := NewProxy(Config{Port: "0", DecoderURL: encoderURL})
 			srv.logger = log.Log
 
-			_, err = srv.fanoutEncoderPrimer(context.Background(), tt.request, []string{encoderURL.Host}, "test-req-id", tt.apiType)
+			_, err = srv.fanoutEncoderPrimer(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), tt.request, []string{encoderURL.Host}, "test-req-id", tt.apiType)
 			require.NoError(t, err)
 
 			mu.Lock()
@@ -899,7 +899,7 @@ func TestFanoutEncoderMessagesPrimingBody(t *testing.T) {
 		"messages":            json.RawMessage(messages),
 	}
 
-	_, err = srv.fanoutEncoderPrimer(context.Background(), request, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeMessages)
+	_, err = srv.fanoutEncoderPrimer(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), request, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeMessages)
 	require.NoError(t, err)
 
 	mu.Lock()
@@ -1018,7 +1018,7 @@ func TestFanoutEncoderPrimerOnePerPart(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			requestCount.Store(0)
-			total, err := srv.fanoutEncoderPrimer(context.Background(), tt.request, []string{encoderHostPort}, "test-req-id", tt.apiType)
+			total, err := srv.fanoutEncoderPrimer(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), tt.request, []string{encoderHostPort}, "test-req-id", tt.apiType)
 			assert.NoError(t, err)
 			assert.Equal(t, int(tt.expectedCalls), total)
 			assert.Equal(t, tt.expectedCalls, requestCount.Load())
@@ -1073,7 +1073,7 @@ func TestFanoutEncoderForwardsMMProcessorKwargs(t *testing.T) {
 			parsed, err := decodeRequestBody([]byte(tt.body))
 			require.NoError(t, err)
 
-			_, err = srv.fanoutEncoderPrimer(context.Background(), parsed,
+			_, err = srv.fanoutEncoderPrimer(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), parsed,
 				[]string{encoderURL.Host}, "test-req-id", tt.apiType)
 			require.NoError(t, err)
 

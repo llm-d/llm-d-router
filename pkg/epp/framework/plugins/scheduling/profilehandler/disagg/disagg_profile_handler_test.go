@@ -41,6 +41,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/test/utils"
@@ -128,9 +129,7 @@ func chatRequest(hasImage, hasVideo, hasAudio bool) *scheduling.InferenceRequest
 		features = append(features, fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage})
 	}
 	body := &fwkrequest.InferenceRequestBody{
-		ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-			Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}},
-		},
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: blocks}}}),
 	}
 	if len(features) > 0 {
 		body.TokenizedRequest = &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{MultiModalFeatures: features}}}
@@ -756,6 +755,64 @@ func TestHandler_PD_PrefillRequiredButUnavailable(t *testing.T) {
 	})
 }
 
+// The decider sees the prefill endpoint only after the prefill profile ran. If
+// it declines the endpoint, the request completes decode-only like any other
+// declined prefill, also when the decider is wrapped by another one.
+func TestHandler_PD_BusyPrefillPickServesDecodeOnly(t *testing.T) {
+	prefixDecider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 4, PrefillBusyTokens: 1000})
+	require.NoError(t, err)
+	nixlHealth, err := NewNixlHealthPDDecider(prefixDecider, NixlHealthPDDeciderConfig{})
+	require.NoError(t, err)
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+
+	for _, decider := range []struct {
+		name string
+		deciderPlugin
+	}{
+		{"prefix", prefixDecider},
+		{"nixl_health", nixlHealth},
+		{"kv_compat", newKVCompatDecider(t, prefixDecider, KVCompatPDDeciderParameters{})},
+	} {
+		for _, tt := range []struct {
+			name          string
+			prefillTokens int64
+			wantPath      string
+		}{
+			{"busy", 1000, metricsutil.DisaggPathDecodeOnly},
+			{"not_busy", 999, metricsutil.DisaggPathPrefillDecode},
+		} {
+			t.Run(decider.name+"_"+tt.name, func(t *testing.T) {
+				ctx := t.Context()
+				req := completionsRequest(testLongPrompt)
+				h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", decider.deciderPlugin, nil)
+				results := map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: makeProfileRunResult("decode")}
+				injectPrefixCache(results, 0, len(testLongPrompt)/averageCharactersPerToken)
+
+				require.Equal(t, []string{DefaultPrefillProfile}, profileNames(h.Pick(ctx, req, profiles, results)))
+				results[DefaultPrefillProfile] = makeProfileRunResult("prefill")
+				results[DefaultPrefillProfile].TargetEndpoints[0].Put(attrconcurrency.InFlightLoadDataKey, inFlight(tt.prefillTokens))
+				LlmdDisaggDecisionCount.Reset()
+				assert.Empty(t, h.Pick(ctx, req, profiles, results))
+				assert.InDelta(t, 1, testutil.ToFloat64(LlmdDisaggDecisionCount.WithLabelValues(
+					"", DisaggProfileHandlerType, "unknown", tt.wantPath)), 0)
+
+				res, err := h.ProcessResults(ctx, req, results)
+				require.NoError(t, err)
+				if tt.wantPath == metricsutil.DisaggPathDecodeOnly {
+					assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+					assert.True(t, res.PrefillDeclined)
+				} else {
+					assert.Contains(t, res.ProfileResults, DefaultPrefillProfile)
+					assert.False(t, res.PrefillDeclined)
+				}
+			})
+		}
+	}
+}
+
 func TestHandler_PrefillFirst_PrefillUnavailableNotCounted(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	req := completionsRequest(testLongPrompt)
@@ -1246,7 +1303,7 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			if tt.req.Body.Completions != nil {
 				inputTokens = len(tt.req.Body.Completions.Prompt.Raw) / averageCharactersPerToken
 			} else if tt.req.Body.ChatCompletions != nil {
-				b, _ := json.Marshal(tt.req.Body.ChatCompletions.Messages)
+				b, _ := json.Marshal(tt.req.Body.ChatCompletions.Messages())
 				inputTokens = len(b) / averageCharactersPerToken
 			}
 			injectPrefixCache(tt.results, tt.cachedTokens, inputTokens)
@@ -1704,7 +1761,7 @@ func TestHandler_PreRequest_PrefillDataParallelRank(t *testing.T) {
 	t.Run("reportPrefillRank sends multi-port prefill rank including rank 0", func(t *testing.T) {
 		parsed, err := DisaggProfileHandlerConfigParser(
 			json.NewDecoder(strings.NewReader(`{"reportPrefillRank":true}`)),
-			nil,
+			plugin.NewEppHandle(ctx, nil),
 		)
 		assert.NoError(t, err)
 		params, ok := parsed.(DisaggProfileHandlerParameters)
@@ -2130,4 +2187,106 @@ func TestHandler_ProcessResults_PrefillFirst(t *testing.T) {
 	assert.Equal(t, defaultDecodeProfile, res.PrimaryProfileName)
 	assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
 	assert.Contains(t, res.ProfileResults, DefaultPrefillProfile)
+}
+
+func TestHandler_Pick_EnvelopeParsedPath(t *testing.T) {
+	ctx := t.Context()
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+
+	tests := []struct {
+		name        string
+		headers     map[string]string
+		body        *fwkrequest.InferenceRequestBody
+		wantPrefill bool
+	}{
+		{
+			name:        "vertex_chat_completions_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathChatCompletions},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_stream_raw_predict_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1beta1.PredictionService/StreamRawPredict"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathResponses},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_raw_predict_grpc",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/RawPredict"},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathResponses},
+			wantPrefill: true,
+		},
+		{
+			name:        "vertex_unsupported_method_decode_only",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/Predict"},
+			body:        &fwkrequest.InferenceRequestBody{},
+			wantPrefill: false,
+		},
+		{
+			name:        "vertex_nil_body_decode_only",
+			headers:     map[string]string{":path": "/google.cloud.aiplatform.v1.PredictionService/ChatCompletions"},
+			body:        nil,
+			wantPrefill: false,
+		},
+		{
+			name:        "non_pd_parsed_path_overrides_empty_wire_path",
+			headers:     map[string]string{},
+			body:        &fwkrequest.InferenceRequestBody{ParsedPath: reqcommon.PathEmbeddings},
+			wantPrefill: false,
+		},
+	}
+
+	for _, tt := range tests {
+		newReq := func() *scheduling.InferenceRequest {
+			return &scheduling.InferenceRequest{
+				RequestID: "req-vertex-pd",
+				Headers:   tt.headers,
+				Body:      tt.body,
+			}
+		}
+
+		t.Run("decode_first_"+tt.name, func(t *testing.T) {
+			req := newReq()
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "",
+				newAlwaysDisaggPDDecider(), nil)
+			results := map[string]*scheduling.ProfileRunResult{
+				defaultDecodeProfile: makeProfileRunResult("decode-pod"),
+			}
+
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.Empty(t, got)
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err)
+			assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+
+		t.Run("prefill_first_"+tt.name, func(t *testing.T) {
+			req := newReq()
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", nil, nil).
+				WithStageOrder(StageOrderPrefillFirst)
+			results := map[string]*scheduling.ProfileRunResult{}
+
+			got := h.Pick(ctx, req, profiles, results)
+			if tt.wantPrefill {
+				assert.ElementsMatch(t, []string{DefaultPrefillProfile}, profileNames(got))
+				return
+			}
+			assert.ElementsMatch(t, []string{defaultDecodeProfile}, profileNames(got))
+			results[defaultDecodeProfile] = makeProfileRunResult("decode-pod")
+			assert.Empty(t, h.Pick(ctx, req, profiles, results))
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err)
+			assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+	}
 }

@@ -62,6 +62,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
 
       - name: Sync to the newest upstream schemas
         id: sync

@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
@@ -96,14 +97,18 @@ func (s *LoadAware) Category() scheduling.ScorerCategory {
 // Pod with empty waiting requests queue is scored with 0.5
 // Pod with requests in the queue will get score between 0.5 and 0.
 // Score 0 will get pod with number of requests in the queue equal to the threshold used in load-based filter
-// Pods with no written metrics are left unscored
+// Pods whose latest scrape did not report the waiting queue are left unscored
 // In the future, pods with additional capacity will get score higher than 0.5
 func (s *LoadAware) Score(_ context.Context, _ *scheduling.InferenceRequest, endpoints []scheduling.Endpoint) map[scheduling.Endpoint]float64 {
 	scoredEndpoints := make(map[scheduling.Endpoint]float64)
 
 	for _, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if !podMetrics.Updated() {
+		// A scrape without the queue metric still advances UpdateTime and leaves
+		// WaitingQueueSize at zero or its last value, so require a queue sample
+		// from the latest scrape.
+		queue, ok := podMetrics.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+		if !ok || !queue.ScrapeTime.Equal(podMetrics.UpdateTime) {
 			continue
 		}
 		waitingRequests := float64(podMetrics.WaitingQueueSize)
