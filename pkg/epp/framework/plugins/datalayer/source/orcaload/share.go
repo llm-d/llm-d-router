@@ -42,6 +42,8 @@ const (
 	peerRunTTL = time.Minute
 	// The clocks of two replicas drift apart by less than one part in maxDrift.
 	maxDrift = 10_000
+	// peerMargin is more than the quickest delivery between two replicas takes.
+	peerMargin = 10 * time.Millisecond
 )
 
 // errEndpointNotReady is returned by ImportCrossReplica for an endpoint whose add event
@@ -166,11 +168,11 @@ func (s *Source) runOf(report sharedReport, next bool, now time.Time) peerRun {
 	return run
 }
 
-// ImportCrossReplica makes a peer's report the endpoint's LoadSnapshot when it is
-// newer than the one there. The time of the response follows from the start of the
-// peer's run, so a report that arrives late does not look newer than it is. The first
-// reports of a run can be late without a sign of it, and do not replace a fresh one of
-// this replica. An endpoint that this source does not read is skipped.
+// ImportCrossReplica offers a peer's report as the endpoint's LoadSnapshot. The time
+// of the response follows from the start of the peer's run, so a report that arrives
+// late does not look newer than it is. The first reports of a run can be late without a
+// sign of it, and do not replace a fresh one of this replica. An endpoint that this
+// source does not read is skipped.
 func (s *Source) ImportCrossReplica(_ context.Context, endpointID string, peer any) error {
 	in, ok := peer.(*sharedReports)
 	if !ok {
@@ -196,7 +198,7 @@ func (s *Source) ImportCrossReplica(_ context.Context, endpointID string, peer a
 		if !run.timed && cur.own.Load().FreshAt(now) {
 			continue
 		}
-		offer(&cur.latest, &attrloadsnapshot.LoadSnapshot{
+		offer(&cur.peer, &attrloadsnapshot.LoadSnapshot{
 			ObservedAt: run.started.Add(report.Read), StalenessTTL: s.ttl,
 			Present: report.Present, RunningReqs: report.RunningReqs, WaitingReqs: report.WaitingReqs, KVCacheUsage: report.KVCacheUsage,
 		})

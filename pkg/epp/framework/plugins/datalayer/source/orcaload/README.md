@@ -11,7 +11,8 @@ stream. It opens no connection and needs no flag on the engine.
 
 - `PreRequest` adds `endpoint-load-metrics-format: TEXT` to a request. A client
   that sends this header itself keeps its format.
-- `ResponseHeader` reads `endpoint-load-metrics` from the response:
+- `ResponseHeader` reads `endpoint-load-metrics` from the response, unless the proxy
+  went on to another endpoint than the picked one:
 
   ```text
   endpoint-load-metrics: TEXT named_metrics.num_requests_running=4, named_metrics.num_requests_waiting=3, named_metrics.kv_cache_usage_perc=0.25
@@ -33,7 +34,8 @@ leaves the exchange when its `stalenessTTL` has passed. The clocks of the replic
 need not agree. A report that arrives late, as after a reconnect, keeps the time of its
 response. Only the first ones from a replica can look newer than they are, by a second or
 half of the `stalenessTTL`, whichever is more. So they do not replace a fresh report that the
-receiving replica read itself.
+receiving replica read itself. A later one replaces it when it is more than 10 ms newer,
+because its time is late by the quickest delivery between the two replicas.
 
 ## Limits
 

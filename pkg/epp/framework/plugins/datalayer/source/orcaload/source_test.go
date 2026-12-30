@@ -37,6 +37,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrloadsnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/loadsnapshot"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/orcaload"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 const (
@@ -177,6 +178,26 @@ func TestSourcePublishesTheReportOfTheEndpointThatAnswered(t *testing.T) {
 		assert.Zero(t, latest(s, first).WaitingReqs)
 		assert.True(t, latest(s, first).FreshAt(time.Now()))
 	})
+}
+
+// When the picked endpoint refuses the connection, the proxy goes on to the next
+// one, and the hook still gets the picked endpoint.
+func TestSourceIgnoresTheReportOfAnotherEndpoint(t *testing.T) {
+	s, endpoint := newSource(t, `{}`), fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: k8stypes.NamespacedName{Namespace: "default", Name: "picked"}, Address: "10.0.0.1", Port: "8000",
+	}, &fwkdl.Metrics{KVCacheUsageSeries: 1})
+	add(t, s, endpoint)
+	serve := func(address string) {
+		s.ResponseHeader(t.Context(), nil, &fwkrh.Response{
+			Headers:     map[string]string{reportHeader: rustReport},
+			ReqMetadata: map[string]any{metadata.DestinationEndpointNamespace: map[string]any{metadata.DestinationEndpointServedKey: address}},
+		}, endpoint.GetMetadata())
+	}
+
+	serve("10.0.0.2:8000")
+	assert.Nil(t, latest(s, endpoint))
+	serve("10.0.0.1:8000")
+	assert.EqualValues(t, 3, latest(s, endpoint).WaitingReqs)
 }
 
 func TestSourceAsksOnlyWhereItReads(t *testing.T) {
@@ -406,6 +427,32 @@ func TestLateReportDoesNotReplaceANewerOne(t *testing.T) {
 		share(t, own, peer)
 		assert.EqualValues(t, 40, load().RunningReqs)
 		assert.WithinDuration(t, answered, load().ObservedAt, 2*time.Millisecond)
+	})
+}
+
+// The time of a peer's report is late by the quickest delivery, which takes 5 ms here.
+func TestReplicaPrefersItsOwnReportOfAboutTheSameTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sources, endpoints := replicas(t, 2, `{}`)
+		peer, own := sources[0], sources[1]
+		share5msLater := func() {
+			encoded(t, peer)
+			time.Sleep(5 * time.Millisecond)
+			share(t, own, peer)
+		}
+		answer(t, peer, endpoints[0], running(1))
+		share5msLater()
+
+		time.Sleep(100 * time.Millisecond)
+		answer(t, peer, endpoints[0], running(2))
+		answer(t, own, endpoints[1], running(3))
+		share5msLater()
+		assert.EqualValues(t, 3, latest(own, endpoints[1]).RunningReqs)
+
+		time.Sleep(6 * time.Millisecond)
+		answer(t, peer, endpoints[0], running(4))
+		share5msLater()
+		assert.EqualValues(t, 4, latest(own, endpoints[1]).RunningReqs)
 	})
 }
 

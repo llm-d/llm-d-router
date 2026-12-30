@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrloadsnapshot "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/loadsnapshot"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 const (
@@ -106,10 +108,10 @@ type endpointLoad struct {
 	endpoint fwkdl.Endpoint
 	// gone is set when the source stops following the endpoint.
 	gone atomic.Bool
-	// latest is the newest report of all replicas, and own the newest one that this
-	// replica read. published is own as the peers get it.
-	latest, own atomic.Pointer[attrloadsnapshot.LoadSnapshot]
-	published   atomic.Pointer[sharedReports]
+	// own is the newest report that this replica read, and peer the newest one of the
+	// other replicas. published is own as the peers get it.
+	own, peer atomic.Pointer[attrloadsnapshot.LoadSnapshot]
+	published atomic.Pointer[sharedReports]
 
 	importMu sync.Mutex
 	// imported holds sharedReport.Read of the last report from each peer.
@@ -123,14 +125,25 @@ func (l *endpointLoad) oneEngine() bool {
 	return l.endpoint.GetMetrics().KVCacheUsageSeries == 1
 }
 
+// latest returns the newest report of all replicas. The time of a peer's report is an
+// estimate that is late by the quickest delivery, so it counts as newer when it leads by
+// more than peerMargin.
+func (l *endpointLoad) latest() *attrloadsnapshot.LoadSnapshot {
+	own, peer := l.own.Load(), l.peer.Load()
+	if own == nil || peer != nil && peer.ObservedAt.Sub(own.ObservedAt) > peerMargin {
+		return peer
+	}
+	return own
+}
+
 // offer stores snapshot if it is newer than the one there.
-func offer(latest *atomic.Pointer[attrloadsnapshot.LoadSnapshot], snapshot *attrloadsnapshot.LoadSnapshot) {
+func offer(newest *atomic.Pointer[attrloadsnapshot.LoadSnapshot], snapshot *attrloadsnapshot.LoadSnapshot) {
 	for {
-		cur := latest.Load()
+		cur := newest.Load()
 		if cur != nil && !snapshot.ObservedAt.After(cur.ObservedAt) {
 			return
 		}
-		if latest.CompareAndSwap(cur, snapshot) {
+		if newest.CompareAndSwap(cur, snapshot) {
 			return
 		}
 	}
@@ -226,7 +239,7 @@ func (s *Source) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
 		}
 		next := &endpointLoad{endpoint: event.Endpoint, imported: make(map[string]time.Duration)}
 		s.slot.Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable {
-			snapshot := next.latest.Load()
+			snapshot := next.latest()
 			if snapshot == nil || next.gone.Load() {
 				return nil
 			}
@@ -283,13 +296,17 @@ func (s *Source) targets(result *fwksched.SchedulingResult) bool {
 	return ok
 }
 
-// ResponseHeader publishes the report of the endpoint that answered.
+// ResponseHeader publishes the report of the picked endpoint. When the proxy
+// went on to another one, the report is not about this endpoint.
 func (s *Source) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, endpoint *fwkdl.EndpointMetadata) {
 	if response == nil || endpoint == nil {
 		return
 	}
 	header := response.Headers[reportHeader]
 	if header == "" {
+		return
+	}
+	if served, ok := metadata.ServedEndpoint(response.ReqMetadata); ok && served != net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort()) {
 		return
 	}
 	cur, ok := s.loadOfEngine(endpoint.ID)
@@ -301,6 +318,5 @@ func (s *Source) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest,
 		return
 	}
 	snapshot.ObservedAt, snapshot.StalenessTTL = time.Now(), s.ttl
-	offer(&cur.latest, snapshot)
 	offer(&cur.own, snapshot)
 }
