@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -33,9 +34,11 @@ import (
 	"time"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -99,9 +102,9 @@ func TestFanoutEncoderCollectAggregates(t *testing.T) {
 		imageURLItem("https://example.com/img2.jpg"),
 	)
 
-	params, contributed, total, err := srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
+	params, contributed, items, err := srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
 	assert.NoError(t, err)
-	assert.Equal(t, 2, total, "total item count")
+	assert.Len(t, items, 2, "total item count")
 	assert.Equal(t, 2, contributed, "both encoder responses carried ec_transfer_params")
 	assert.Len(t, params, 2, "one flat-map entry per distinct hash")
 	for k, v := range params {
@@ -178,10 +181,10 @@ func TestFanoutEncoderCollectPrimesEachItem(t *testing.T) {
 			srv := NewProxy(Config{Port: "0", DecoderURL: encoderURL})
 			srv.logger = log.Log
 
-			params, contributed, total, err := srv.fanoutEncoderCollect(
+			params, contributed, items, err := srv.fanoutEncoderCollect(
 				context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), tt.request, []string{encoderURL.Host}, "test-req-id", tt.apiType)
 			assert.NoError(t, err)
-			assert.Equal(t, len(tt.wantParts), total, "one encoder request per extracted part")
+			assert.Len(t, items, len(tt.wantParts), "one encoder request per extracted part")
 			assert.Equal(t, len(tt.wantParts), contributed)
 
 			mu.Lock()
@@ -257,9 +260,9 @@ func TestFanoutEncoderCollectMissingField(t *testing.T) {
 	srv.logger = log.Log
 
 	req := userMessageRequest(imageURLItem("https://example.com/img.jpg"))
-	params, contributed, total, err := srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
+	params, contributed, items, err := srv.fanoutEncoderCollect(context.Background(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{encoderURL.Host}, "test-req-id", reqcommon.APITypeChatCompletions)
 	assert.NoError(t, err, "missing ec_transfer_params must not fail the request")
-	assert.Equal(t, 1, total, "one item processed")
+	assert.Len(t, items, 1, "one item processed")
 	assert.Equal(t, 0, contributed, "no encoder response carried ec_transfer_params")
 	assert.Empty(t, params, "no entries merged into the flat map")
 }
@@ -1047,4 +1050,177 @@ func TestECEPDDecodeBody(t *testing.T) {
 			assert.Equal(t, []string{testInboundRequestID}, <-decodeIDs, "decode x-request-id values")
 		})
 	}
+}
+
+// runECNIXLMetadataOnly runs handleECNIXL with --ec-nixl-metadata-only against
+// a fake encoder and returns the parts the encoder saw, by media URL, and the
+// body handed to the P/D connector. respond returns the ec_transfer_params JSON
+// for an encoder request's part.
+func runECNIXLMetadataOnly(t *testing.T, path string, apiType reqcommon.APIType, body string, respond func(part map[string]any) string) (map[string]map[string]any, map[string]any) {
+	t.Helper()
+	var mu sync.Mutex
+	encoded := make(map[string]map[string]any)
+	encoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		part := primedPart(t, req, apiType)
+		mu.Lock()
+		encoded[reqcommon.MediaPartURL(part)] = part
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":""}}],"ec_transfer_params":` + respond(part) + `}`))
+	}))
+	t.Cleanup(encoder.Close)
+	encoderURL, err := url.Parse(encoder.URL)
+	require.NoError(t, err)
+
+	srv := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECConnector: constants.ECConnectorNIXL, ECNIXLMetadataOnly: true})
+	srv.logger = log.Log
+	var prefillBody map[string]any
+	srv.handlePDConnector = func(_ http.ResponseWriter, r *http.Request, _ string, _ p2pRouting, _ reqcommon.APIType) {
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&prefillBody))
+	}
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.handleECNIXL(rec, req, "prefiller:8000", []string{encoderURL.Host}, p2pRouting{}, apiType)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotNil(t, prefillBody)
+	return encoded, prefillBody
+}
+
+func TestHandleECNIXLMetadataOnly(t *testing.T) {
+	const img, img2, audio, video = "https://example.com/a.jpg", "https://example.com/b.jpg", "https://example.com/a.wav", "https://example.com/a.mp4"
+	const metadata = `"metadata":{"image_grid_thw":[[1,4,6]]}`
+	const published = `"peer_host":"10.0.0.1","peer_port":5500`
+	withUUID := func(part map[string]any) map[string]any {
+		out := maps.Clone(part)
+		out[reqcommon.FieldUUID] = ecContentUUID(part)
+		return out
+	}
+	embeds := func(uuid string) map[string]any {
+		return map[string]any{
+			"type":         "image_embeds",
+			"image_embeds": map[string]any{"image_grid_thw": []any{float64(1), float64(4), float64(6)}},
+			"uuid":         uuid,
+		}
+	}
+	videoItem := map[string]any{"type": "video_url", "video_url": map[string]any{"url": video}}
+
+	tests := []struct {
+		name    string
+		content string
+		// respond returns the encoder's ec_transfer_params for the part with url.
+		respond     func(url, uuid string) string
+		wantContent []any
+	}{
+		{
+			// The engine folds processing options into the hash, so it reports
+			// a key other than the uuid it was sent.
+			name: "published_media_is_replaced",
+			content: `{"type":"text","text":"compare"},{"type":"image_url","image_url":{"url":"` + img + `"}},` +
+				`{"type":"image_url","image_url":{"url":"` + img2 + `"},"uuid":"client-uuid"}`,
+			respond: func(_, uuid string) string {
+				return `{"engine-` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{
+				map[string]any{"type": "text", "text": "compare"},
+				embeds(ecContentUUID(imageURLItem(img))),
+				embeds("client-uuid"),
+			},
+		},
+		{
+			name:    "unavailable_embedding_keeps_media_as_sent",
+			content: `{"type":"image_url","image_url":{"url":"` + img + `"}},{"type":"image_url","image_url":{"url":"` + img2 + `"}}`,
+			respond: func(url, uuid string) string {
+				if url == img {
+					return `{"` + uuid + `":{"metadata":{},"unavailable":true}}`
+				}
+				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{imageURLItem(img), embeds(ecContentUUID(imageURLItem(img2)))},
+		},
+		{
+			name:        "embedding_without_metadata_keeps_media_with_uuid",
+			content:     `{"type":"image_url","image_url":{"url":"` + img + `"}}`,
+			respond:     func(_, uuid string) string { return `{"` + uuid + `":{"metadata":{},` + published + `}}` },
+			wantContent: []any{withUUID(imageURLItem(img))},
+		},
+		{
+			name:    "audio_and_a_missing_item_keep_all_media",
+			content: `{"type":"image_url","image_url":{"url":"` + img + `"}},{"type":"audio_url","audio_url":{"url":"` + audio + `"}}`,
+			respond: func(url, uuid string) string {
+				if url == audio {
+					return `{"` + uuid + `":{"metadata":{},` + published + `}}`
+				}
+				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{withUUID(imageURLItem(img)), withUUID(audioURLItem(audio))},
+		},
+		{
+			name:    "video_with_an_audio_track_keeps_all_media",
+			content: `{"type":"image_url","image_url":{"url":"` + img + `"}},{"type":"video_url","video_url":{"url":"` + video + `"}}`,
+			respond: func(url, uuid string) string {
+				if url == video {
+					return `{"v":{"metadata":{"video_grid_thw":[[2,4,6]]},` + published + `},"a":{"metadata":{"audio_num_tokens":[5]},` + published + `}}`
+				}
+				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{withUUID(imageURLItem(img)), withUUID(videoItem)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reported := make(map[string]any)
+			var mu sync.Mutex
+			encoded, prefillBody := runECNIXLMetadataOnly(t, reqcommon.PathChatCompletions, reqcommon.APITypeChatCompletions,
+				`{"model":"m","messages":[{"role":"user","content":[`+tt.content+`]}]}`,
+				func(part map[string]any) string {
+					uuid, _ := part[reqcommon.FieldUUID].(string)
+					assert.NotEmpty(t, uuid, "the encoder keys the item by the uuid")
+					params := tt.respond(reqcommon.MediaPartURL(part), uuid)
+					mu.Lock()
+					defer mu.Unlock()
+					assert.NoError(t, json.Unmarshal([]byte(params), &reported))
+					return params
+				})
+			assert.Equal(t, tt.wantContent, prefillContent(t, prefillBody))
+			assert.Equal(t, reported, prefillBody[reqcommon.FieldECTransferParams], "every descriptor is forwarded")
+			assert.NotEmpty(t, encoded)
+		})
+	}
+}
+
+// TestHandleECNIXLMetadataOnlyResponses pins that a Responses request keeps its
+// media: no uuid is sent to the encoder, so both sides hash the content.
+func TestHandleECNIXLMetadataOnlyResponses(t *testing.T) {
+	const img = "https://example.com/a.jpg"
+	encoded, prefillBody := runECNIXLMetadataOnly(t, reqcommon.PathResponses, reqcommon.APITypeResponses,
+		`{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"`+img+`"}]}]}`,
+		func(_ map[string]any) string {
+			return `{"content-hash":{"metadata":{"image_grid_thw":[[1,4,6]]},"peer_host":"10.0.0.1"}}`
+		})
+	assert.NotContains(t, encoded[img], reqcommon.FieldUUID)
+	input := prefillBody[reqcommon.FieldInput].([]any)
+	assert.Equal(t, []any{inputImageItem(img)}, input[0].(map[string]any)[reqcommon.FieldContent])
+}
+
+// TestRewriteECNIXLMessagesRepeatedImage pins that the merged descriptor
+// decides: for a repeated image the entry of an encoder that could not publish
+// it can take the place of a usable one.
+func TestRewriteECNIXLMessagesRepeatedImage(t *testing.T) {
+	const img = "https://example.com/a.jpg"
+	body := userMessageRequest(imageURLItem(img), imageURLItem(img))
+	metadata := map[string]any{"image_grid_thw": []any{[]any{1, 4, 6}}}
+	items := []ecNIXLItem{
+		{partType: "image_url", uuid: "u", mmHash: "u", metadata: metadata},
+		{partType: "image_url", uuid: "u", mmHash: "u"},
+	}
+	before, err := json.Marshal(body)
+	require.NoError(t, err)
+	rewritten, err := rewriteECNIXLMessages(body, map[string]any{"u": map[string]any{"unavailable": true}}, items)
+	require.NoError(t, err)
+	assert.Zero(t, rewritten)
+	after, err := json.Marshal(body)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(before), string(after))
 }

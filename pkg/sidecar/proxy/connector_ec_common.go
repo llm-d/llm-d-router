@@ -26,6 +26,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -318,6 +320,140 @@ func (s *Server) fanoutEncoder(
 		})
 	}
 	return grp.Wait()
+}
+
+// ecEmbedsTypes maps each chat media part type to the metadata-only embeds part
+// that can replace it once an encoder has published its embedding.
+var ecEmbedsTypes = map[string]string{
+	reqcommon.PartTypeImageURL:   "image_embeds",
+	reqcommon.PartTypeAudioURL:   "audio_embeds",
+	reqcommon.PartTypeInputAudio: "audio_embeds",
+	reqcommon.PartTypeVideoURL:   "video_embeds",
+}
+
+// ecPartUUID returns the uuid that keys part on the encoder and the consumer,
+// and sets it on a part the client sent without one. It returns "" for a part
+// that cannot become an embeds part; both sides hash the content of that one.
+func ecPartUUID(part map[string]any, apiType reqcommon.APIType) string {
+	partType, _ := part[reqcommon.FieldType].(string)
+	if _, ok := ecEmbedsTypes[partType]; !ok || apiType != reqcommon.APITypeChatCompletions {
+		return ""
+	}
+	id, _ := part[reqcommon.FieldUUID].(string)
+	if id == "" {
+		id = ecContentUUID(part)
+		part[reqcommon.FieldUUID] = id
+	}
+	return id
+}
+
+// ecContentUUID derives an item's cache key from its content, so a repeat of
+// the same media across requests still hits the consumer's cache.
+func ecContentUUID(part map[string]any) string {
+	payload := []byte(reqcommon.MediaPartURL(part))
+	if len(payload) == 0 {
+		payload, _ = json.Marshal(part) // decoded from JSON, so it re-encodes
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
+// ecEmbedsPart returns the part that takes the place of a media part of type
+// partType. The consumer sizes the placeholder range with metadata and loads
+// the embedding that the encoder keyed by uuid.
+func ecEmbedsPart(partType, uuid string, metadata map[string]any) map[string]any {
+	embedsType := ecEmbedsTypes[partType]
+	return map[string]any{
+		reqcommon.FieldType: embedsType,
+		embedsType:          flattenECMetadata(metadata),
+		reqcommon.FieldUUID: uuid,
+	}
+}
+
+// replaceMediaParts calls replace for each media part of a chat request, with
+// the index extractMMItems gave the part, and puts the result in its place. A
+// nil result leaves the part as sent. count is the number of extracted items.
+func replaceMediaParts(body map[string]any, count int, replace func(idx int, part map[string]any) map[string]any) error {
+	messages, err := requestMessages(body)
+	if err != nil {
+		return err
+	}
+	idx := 0
+	changed := false
+	out := make([]json.RawMessage, len(messages))
+	for m, raw := range messages {
+		out[m] = raw
+		var turn map[string]any
+		// Same decoding as extractMMItems, so the walk visits the parts it
+		// extracted, in the same order.
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&turn) != nil {
+			continue
+		}
+		turnChanged := false
+		for _, array := range reqcommon.ItemPartArrays(turn, reqcommon.APITypeChatCompletions) {
+			for j, part := range array.Parts {
+				partMap, ok := part.(map[string]any)
+				if !ok || !isFanoutMediaPart(partMap) {
+					continue
+				}
+				if idx >= count {
+					return fmt.Errorf("request has more media parts than the %d encoded items", count)
+				}
+				if replaced := replace(idx, partMap); replaced != nil {
+					array.Parts[j] = replaced
+					turnChanged = true
+				}
+				idx++
+			}
+		}
+		if turnChanged {
+			b, err := json.Marshal(turn)
+			if err != nil {
+				return err
+			}
+			out[m] = b
+			changed = true
+		}
+	}
+	if changed {
+		body[reqcommon.FieldMessages] = out
+	}
+	return nil
+}
+
+// isFanoutMediaPart applies extractMMItems' chat-completions rule for which
+// parts become encoder items.
+func isFanoutMediaPart(part map[string]any) bool {
+	partType := reqcommon.NormalizeChatPart(part)
+	if _, isMedia := reqcommon.PartModality(partType); !isMedia {
+		return false
+	}
+	return partType != reqcommon.PartTypeInputImage || reqcommon.MediaPartURL(part) != ""
+}
+
+// flattenECMetadata flattens each reported per-item list one level, keeping
+// the per-item vector shape the consumer stacks.
+func flattenECMetadata(md map[string]any) map[string]any {
+	out := make(map[string]any, len(md))
+	for k, v := range md {
+		list, ok := v.([]any)
+		if !ok {
+			out[k] = v
+			continue
+		}
+		flat := make([]any, 0, len(list))
+		for _, x := range list {
+			if inner, ok := x.([]any); ok {
+				flat = append(flat, inner...)
+			} else {
+				flat = append(flat, x)
+			}
+		}
+		out[k] = flat
+	}
+	return out
 }
 
 // encodeRanKey marks a request whose encoder stage ran, so the P/D connector

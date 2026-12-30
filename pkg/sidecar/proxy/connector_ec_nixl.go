@@ -31,10 +31,46 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
+// ecNIXLFieldPeerHost names the host that serves an embedding. vLLM leaves it
+// out of the descriptor when the encoder cannot serve the embedding.
+const ecNIXLFieldPeerHost = "peer_host"
+
+// ecNIXLItem is one multimodal item and what its encoder reported for it.
+type ecNIXLItem struct {
+	partType string
+	// uuid is set only for an item whose media may be replaced by metadata. It
+	// is sent to the encoder so both sides key the item the same way.
+	uuid string
+	// mmHash and metadata are the encoder's ec_transfer_params entry for an
+	// item with a uuid.
+	mmHash   string
+	metadata map[string]any
+	// split is true when the encoder reported several features for the item, as
+	// for a video with an audio track.
+	split bool
+}
+
+// setReported records the item's entry in an encoder's ec_transfer_params. The
+// engine may fold processing options into the hash, so a single entry is the
+// item's under any key.
+func (it *ecNIXLItem) setReported(params map[string]any) {
+	it.mmHash = it.uuid
+	if _, ok := params[it.uuid]; !ok {
+		if it.split = len(params) != 1; it.split {
+			return
+		}
+		for key := range params {
+			it.mmHash = key
+		}
+	}
+	desc, _ := params[it.mmHash].(map[string]any)
+	it.metadata, _ = desc[reqcommon.FieldECDescriptorMetadata].(map[string]any)
+}
+
 // fanoutEncoderCollect fans out per-image encoder requests and merges
 // each response's ec_transfer_params into a flat hash-keyed map. Returns
 // the merged map, the count of items that contributed metadata, and the
-// total item count.
+// items.
 //
 // Missing/non-object/empty ec_transfer_params is warn-and-skip.
 func (s *Server) fanoutEncoderCollect(
@@ -44,12 +80,19 @@ func (s *Server) fanoutEncoderCollect(
 	encoderHostPorts []string,
 	requestID string,
 	apiType reqcommon.APIType,
-) (map[string]any, int, int, error) {
+) (map[string]any, int, []ecNIXLItem, error) {
 	logger := log.FromContext(ctx)
-	items := s.mmItemsForFanout(ctx, originalRequest, requestID, apiType)
-	if len(items) == 0 {
+	parts := s.mmItemsForFanout(ctx, originalRequest, requestID, apiType)
+	if len(parts) == 0 {
 		logger.V(logging.DEBUG).Info("no multimodal items, skipping encoder", "requestID", requestID)
-		return nil, 0, 0, nil
+		return nil, 0, nil, nil
+	}
+	items := make([]ecNIXLItem, len(parts))
+	for idx, part := range parts {
+		items[idx].partType, _ = part[reqcommon.FieldType].(string)
+		if s.config.ECNIXLMetadataOnly {
+			items[idx].uuid = ecPartUUID(part, apiType)
+		}
 	}
 
 	var (
@@ -57,7 +100,7 @@ func (s *Server) fanoutEncoderCollect(
 		paramsMu    sync.Mutex
 		contributed int
 	)
-	err := s.fanoutEncoder(ctx, baseReq, originalRequest, items, encoderHostPorts, requestID, apiType, nil, func(idx int, pw *bufferedResponseWriter) error {
+	err := s.fanoutEncoder(ctx, baseReq, originalRequest, parts, encoderHostPorts, requestID, apiType, nil, func(idx int, pw *bufferedResponseWriter) error {
 		var encoderResponse struct {
 			ECTransferParams any `json:"ec_transfer_params"`
 		}
@@ -87,6 +130,9 @@ func (s *Server) fanoutEncoderCollect(
 				"item", idx, "requestID", requestID)
 			return nil
 		}
+		if items[idx].uuid != "" {
+			items[idx].setReported(ecMap)
+		}
 		paramsMu.Lock()
 		defer paramsMu.Unlock()
 		for k, v := range ecMap {
@@ -100,9 +146,45 @@ func (s *Server) fanoutEncoderCollect(
 		return nil
 	})
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, nil, err
 	}
-	return params, contributed, len(items), nil
+	return params, contributed, items, nil
+}
+
+// rewriteECNIXLMessages replaces the media of each item whose embedding the
+// consumer can load with a metadata-only embeds part, and returns the number of
+// replaced parts. A part that keeps its media gets the uuid its embedding is
+// keyed by, so the consumer still finds it. Audio processors may consume
+// placeholders from other modalities, so when a request has audio and any item
+// lacks an embedding or metadata, every part keeps its media.
+func rewriteECNIXLMessages(body, params map[string]any, items []ecNIXLItem) (int, error) {
+	published := func(it *ecNIXLItem) bool {
+		desc, _ := params[it.mmHash].(map[string]any)
+		host, _ := desc[ecNIXLFieldPeerHost].(string)
+		return host != ""
+	}
+	hasAudio, anyMissing := false, false
+	for i := range items {
+		modality, _ := reqcommon.PartModality(items[i].partType)
+		hasAudio = hasAudio || items[i].split || modality == reqcommon.ModalityAudio
+		anyMissing = anyMissing || !published(&items[i]) || len(items[i].metadata) == 0
+	}
+	keepMedia := hasAudio && anyMissing
+
+	rewritten := 0
+	err := replaceMediaParts(body, len(items), func(idx int, part map[string]any) map[string]any {
+		it := &items[idx]
+		switch {
+		case it.uuid == "" || !it.split && !published(it):
+			return nil
+		case keepMedia || len(it.metadata) == 0:
+			part[reqcommon.FieldUUID] = it.uuid
+			return part
+		}
+		rewritten++
+		return ecEmbedsPart(it.partType, it.uuid, it.metadata)
+	})
+	return rewritten, err
 }
 
 // handleECNIXL fans out per-image encoder requests, aggregates each
@@ -135,7 +217,11 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 	// Step 1: fan out to encoders, collect per-image ec_transfer_params.
 	if len(encodeEndPoints) > 0 {
 		encodeStart := time.Now()
-		params, contributed, total, err := s.fanoutEncoderCollect(r.Context(), r, body, encodeEndPoints, requestID, apiType)
+		params, contributed, items, err := s.fanoutEncoderCollect(r.Context(), r, body, encodeEndPoints, requestID, apiType)
+		rewritten := 0
+		if err == nil && len(params) > 0 && s.config.ECNIXLMetadataOnly && apiType == reqcommon.APITypeChatCompletions {
+			rewritten, err = rewriteECNIXLMessages(body, params, items)
+		}
 		if err != nil {
 			// A client that disconnects during encode fails it without an
 			// encoder failure: the encoder proxy answers 502 itself before the
@@ -151,9 +237,9 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 			}
 			return
 		}
-		// total == 0 means there was no multimodal input to encode, so no
+		// No items means there was no multimodal input to encode, so no
 		// encoder was invoked and the duration is not sampled.
-		if total > 0 {
+		if total := len(items); total > 0 {
 			p2p.encodeRan = true
 			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 			// All-missing degrades silently to primer-mode; warn so the
@@ -168,6 +254,8 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 						"requestID", requestID, "contributed", contributed, "items", total)
 				}
 			}
+			logger.V(logging.DEBUG).Info("ec-nixl encoder stage complete",
+				"requestID", requestID, "items", total, "contributed", contributed, "rewritten", rewritten)
 		}
 	}
 

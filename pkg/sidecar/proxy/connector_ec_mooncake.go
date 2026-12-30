@@ -25,8 +25,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,15 +47,6 @@ const (
 	ecMooncakeFieldTransferID  = "transfer_id"
 	ecMooncakeFieldMMHash      = "mm_hash"
 )
-
-// ecMooncakeEmbedsTypes maps each chat media part type to the metadata-only
-// embeds part it is rewritten to once the encoder has pushed its embedding.
-var ecMooncakeEmbedsTypes = map[string]string{
-	reqcommon.PartTypeImageURL:   "image_embeds",
-	reqcommon.PartTypeAudioURL:   "audio_embeds",
-	reqcommon.PartTypeInputAudio: "audio_embeds",
-	reqcommon.PartTypeVideoURL:   "video_embeds",
-}
 
 // ecMooncakeItem is one multimodal item's state across the encoder fan-out.
 type ecMooncakeItem struct {
@@ -95,17 +84,6 @@ func (s *Server) ecMooncakeConsumerZMQ(prefillEndPoint string) (string, error) {
 	return "tcp://" + net.JoinHostPort(host, strconv.Itoa(s.config.ECMooncakePort)), nil
 }
 
-// ecMooncakeContentUUID derives an item's cache key from its content, so a
-// repeat of the same media across requests still hits the consumer's cache.
-func ecMooncakeContentUUID(part map[string]any) string {
-	payload := []byte(reqcommon.MediaPartURL(part))
-	if len(payload) == 0 {
-		payload, _ = json.Marshal(part) // decoded from JSON, so it re-encodes
-	}
-	sum := sha256.Sum256(payload)
-	return hex.EncodeToString(sum[:])
-}
-
 // fanoutEncoderMooncake sends one encoder request per multimodal item, naming
 // the consumer for prefillEndPoint as the push destination, and records what
 // each encoder reported.
@@ -133,18 +111,9 @@ func (s *Server) fanoutEncoderMooncake(
 
 	items := make([]ecMooncakeItem, len(parts))
 	for idx, part := range parts {
-		partType, _ := part[reqcommon.FieldType].(string)
-		items[idx].partType = partType
+		items[idx].partType, _ = part[reqcommon.FieldType].(string)
 		items[idx].transferID = newUUID()
-		if _, ok := ecMooncakeEmbedsTypes[partType]; !ok || apiType != reqcommon.APITypeChatCompletions {
-			continue
-		}
-		id, _ := part[reqcommon.FieldUUID].(string)
-		if id == "" {
-			id = ecMooncakeContentUUID(part)
-			part[reqcommon.FieldUUID] = id
-		}
-		items[idx].uuid = id
+		items[idx].uuid = ecPartUUID(part, apiType)
 	}
 
 	prepare := func(idx int, body map[string]any) {
@@ -252,110 +221,31 @@ func rewriteECMooncakeMessages(body map[string]any, items []ecMooncakeItem) ([]m
 	}
 	rawAudio := hasAudio && anyMissing
 
-	messages, err := requestMessages(body)
+	var transferItems []map[string]any
+	rewritten := 0
+	err := replaceMediaParts(body, len(items), func(idx int, part map[string]any) map[string]any {
+		it := &items[idx]
+		switch {
+		case it.ecMMHash == "":
+			return nil
+		case it.uuid == "":
+			transferItems = append(transferItems, it.transferItem())
+			return nil
+		case rawAudio:
+			transferItems = append(transferItems, it.transferItem())
+			part[reqcommon.FieldUUID] = it.uuid
+			return part
+		case len(it.metadata()) == 0:
+			return nil
+		}
+		transferItems = append(transferItems, it.transferItem())
+		rewritten++
+		return ecEmbedsPart(it.partType, it.uuid, it.metadata())
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-
-	var transferItems []map[string]any
-	rewritten, idx := 0, 0
-	changed := false
-	out := make([]json.RawMessage, len(messages))
-	for m, raw := range messages {
-		out[m] = raw
-		var turn map[string]any
-		// Same decoding as extractMMItems, so the walk visits the parts it
-		// extracted, in the same order.
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		if dec.Decode(&turn) != nil {
-			continue
-		}
-		turnChanged := false
-		for _, array := range reqcommon.ItemPartArrays(turn, reqcommon.APITypeChatCompletions) {
-			for j, part := range array.Parts {
-				partMap, ok := part.(map[string]any)
-				if !ok || !isFanoutMediaPart(partMap) {
-					continue
-				}
-				if idx >= len(items) {
-					return nil, 0, fmt.Errorf("request has more media parts than the %d encoded items", len(items))
-				}
-				it := &items[idx]
-				idx++
-				if it.ecMMHash == "" || it.uuid == "" {
-					if it.ecMMHash != "" {
-						transferItems = append(transferItems, it.transferItem())
-					}
-					continue
-				}
-				if rawAudio {
-					partMap[reqcommon.FieldUUID] = it.uuid
-					transferItems = append(transferItems, it.transferItem())
-					turnChanged = true
-					continue
-				}
-				md := it.metadata()
-				if len(md) == 0 {
-					continue
-				}
-				embedsType := ecMooncakeEmbedsTypes[it.partType]
-				array.Parts[j] = map[string]any{
-					reqcommon.FieldType: embedsType,
-					embedsType:          flattenECMetadata(md),
-					reqcommon.FieldUUID: it.uuid,
-				}
-				transferItems = append(transferItems, it.transferItem())
-				rewritten++
-				turnChanged = true
-			}
-		}
-		if turnChanged {
-			b, err := json.Marshal(turn)
-			if err != nil {
-				return nil, 0, err
-			}
-			out[m] = b
-			changed = true
-		}
-	}
-	if changed {
-		body[reqcommon.FieldMessages] = out
-	}
 	return transferItems, rewritten, nil
-}
-
-// isFanoutMediaPart applies extractMMItems' chat-completions rule for which
-// parts become encoder items.
-func isFanoutMediaPart(part map[string]any) bool {
-	partType := reqcommon.NormalizeChatPart(part)
-	if _, isMedia := reqcommon.PartModality(partType); !isMedia {
-		return false
-	}
-	return partType != reqcommon.PartTypeInputImage || reqcommon.MediaPartURL(part) != ""
-}
-
-// flattenECMetadata flattens each reported per-item list one level, keeping
-// the per-item vector shape the consumer stacks.
-func flattenECMetadata(md map[string]any) map[string]any {
-	out := make(map[string]any, len(md))
-	for k, v := range md {
-		list, ok := v.([]any)
-		if !ok {
-			out[k] = v
-			continue
-		}
-		flat := make([]any, 0, len(list))
-		for _, x := range list {
-			if inner, ok := x.([]any); ok {
-				flat = append(flat, inner...)
-			} else {
-				flat = append(flat, x)
-			}
-		}
-		out[k] = flat
-	}
-	return out
 }
 
 // handleECMooncake fans out per-item encoder requests that push embeddings to

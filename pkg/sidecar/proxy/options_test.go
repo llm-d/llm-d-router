@@ -822,6 +822,40 @@ func TestValidateEnableP2PPull(t *testing.T) {
 	})
 }
 
+func TestECNIXLMetadataOnly(t *testing.T) {
+	const inlineYAML = "{ec-connector: ec-nixl, ec-nixl-metadata-only: true}"
+	tests := []struct {
+		name    string
+		args    []string
+		want    bool
+		wantErr string
+	}{
+		{name: "off_by_default", args: []string{"--ec-connector=ec-nixl"}},
+		{name: "flag", args: []string{"--ec-connector=ec-nixl", "--ec-nixl-metadata-only"}, want: true},
+		{name: "yaml", args: []string{"--configuration=" + inlineYAML}, want: true},
+		{name: "flag_overrides_yaml", args: []string{"--configuration=" + inlineYAML, "--ec-nixl-metadata-only=false"}},
+		{
+			name: "other_connector", args: []string{"--ec-connector=ec-mooncake", "--ec-nixl-metadata-only"}, want: true,
+			wantErr: "--ec-nixl-metadata-only requires --ec-connector=ec-nixl",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := NewOptions()
+			fs := pflag.NewFlagSet(tt.name, pflag.ContinueOnError)
+			opts.AddFlags(fs)
+			require.NoError(t, fs.Parse(tt.args))
+			require.NoError(t, opts.Complete())
+			require.Equal(t, tt.want, opts.ECNIXLMetadataOnly)
+			if err := opts.Validate(); tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestValidateConnector(t *testing.T) {
 	tests := []struct {
 		name      string
