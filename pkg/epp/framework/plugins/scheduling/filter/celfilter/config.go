@@ -127,13 +127,15 @@ func (p *parameters) validate() error {
 }
 
 // witness returns the Go value the attribute's declared type produces, the type witness the
-// framework compares a producer's declaration against.
+// framework compares a producer's declaration against. The framework compares the types exactly,
+// so the witness is the Go type a producer of such an attribute declares: the request-store
+// integers are Go ints.
 func (a attributeSpec) witness() any {
 	switch a.Type {
 	case typeString:
 		return ""
 	case typeInt:
-		return int64(0)
+		return int(0)
 	case typeDouble:
 		return float64(0)
 	case typeBool:

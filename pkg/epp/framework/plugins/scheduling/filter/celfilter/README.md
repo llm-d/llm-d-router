@@ -95,32 +95,32 @@ The expression text is never a metric label or a log field.
 **Configuration example:**
 ```yaml
 plugins:
-  # The qos-contract plugin publishes the served class name under
-  # request-qos-class, in report-only mode as well as in enforce-limits mode.
-  - name: qos
-    type: qos-contract
-    parameters:
-      mode: enforce-limits
-      classes:
-        - { name: standard, priority: 10 }
-        - { name: batch, priority: -10 }
-      defaultTeam:
-        class: standard
-      teams:
-        - { id: team-a, class: batch }
-  - name: shed-batch-from-hot-kv
+  # The agent-identity plugin publishes the session and the thread of a request
+  # as the request attributes agent-identity and thread-id.
+  - name: identity
+    type: agent-identity
+  - name: shed-subagents-from-hot-kv
     type: cel-filter
     parameters:
-      when: request.qosClass == 'batch'
+      # A sub-agent's request carries a thread that differs from the session.
+      when: request.threadId != request.agentId
       expression: endpoint.metricsAgeSeconds < 30 && endpoint.kvCacheUsage <= 0.7
       onError: fail
       fallbackOnEmpty: true
       attributes:
-        - { name: qosClass, key: request-qos-class, type: string }
+        - { name: threadId, key: thread-id, type: string }
+        - { name: agentId, key: agent-identity, type: string }
 schedulingProfiles:
   - name: default
     plugins:
-      - pluginRef: shed-batch-from-hot-kv
+      - pluginRef: shed-subagents-from-hot-kv
+```
+
+The `qos-contract` plugin publishes the service class a request is served at under `request-qos-class`, so a configuration that conditions on the class maps that key instead:
+
+```yaml
+      attributes:
+        - { name: qosClass, key: request-qos-class, type: string }
 ```
 
 A predicate that drops every endpoint needs `onError: fail` together with `fallbackOnEmpty: true`, or a request the predicate rejects becomes unroutable.

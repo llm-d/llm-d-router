@@ -126,8 +126,8 @@ func readAttribute(request *fwksched.InferenceRequest, a attributeSpec) any {
 		value, _ := fwksched.ReadRequestAttribute[string](request, key)
 		return value
 	case typeInt:
-		value, _ := fwksched.ReadRequestAttribute[int64](request, key)
-		return value
+		value, _ := fwksched.ReadRequestAttribute[int](request, key)
+		return int64(value)
 	case typeDouble:
 		value, _ := fwksched.ReadRequestAttribute[float64](request, key)
 		return value

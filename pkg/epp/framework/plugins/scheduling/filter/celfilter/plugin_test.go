@@ -131,7 +131,7 @@ func TestConsumes(t *testing.T) {
 	assert.Equal(t, fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
 			fwkplugin.NewDataKey("request-team", ""):   "",
-			fwkplugin.NewDataKey("request-tokens", ""): int64(0),
+			fwkplugin.NewDataKey("request-tokens", ""): int(0),
 			fwkplugin.NewDataKey("request-ratio", ""):  float64(0),
 			fwkplugin.NewDataKey("request-flag", ""):   false,
 		},
@@ -209,11 +209,15 @@ func TestFilter_ReadsTheRequestVariables(t *testing.T) {
 
 func TestFilter_ReadsAnAttribute(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		Expression: "request.team == 'team-a'",
-		Attributes: []attributeSpec{{Name: "team", Key: "request-team", Type: typeString}},
+		Expression: "request.team == 'team-a' && request.tokens == 42",
+		Attributes: []attributeSpec{
+			{Name: "team", Key: "request-team", Type: typeString},
+			{Name: "tokens", Key: "request-tokens", Type: typeInt},
+		},
 	})
 	request := newTestRequest(nil)
 	request.PutAttribute(fwkplugin.NewDataKey("request-team", ""), "team-a")
+	request.PutAttribute(fwkplugin.NewDataKey("request-tokens", ""), 42)
 	endpoints := []fwksched.Endpoint{newTestEndpoint("a", nil, scrapedMetrics(0.1))}
 	kept := p.Filter(t.Context(), request, endpoints)
 	assert.Equal(t, []string{"a"}, endpointNames(kept))
