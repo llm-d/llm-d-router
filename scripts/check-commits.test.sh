@@ -115,6 +115,10 @@ git -C "$r" commit -q --allow-empty -m "bump deps" -m "Signed-off-by: dependabot
 assert_pass "dependabot trailer matched by name" "$r" 1
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: dependabot[bot] <support@github.com>"
 assert_fail_contains "dependabot trailer on a human commit" "$r" "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
+r=$(new_repo dependabot-folded)
+git -C "$r" commit -q --allow-empty -m "bump deps" -m $'Signed-off-by:\n dependabot[bot] <support@github.com>' \
+  --author 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
+assert_pass "dependabot name on a continuation line" "$r" 1
 # CI's name match is case-sensitive.
 r=$(new_repo dependabot-case)
 git -C "$r" commit -q --allow-empty -m "bump deps" -m "Signed-off-by: Dependabot[bot] <support@github.com>" \
@@ -144,7 +148,9 @@ assert_pass "matching sign-off can be first or last" "$r" 2
 r=$(new_repo folded-trailer)
 git -C "$r" commit -q --allow-empty -m "feature work" \
   -m $'Signed-off-by : Other <other@example.com>\n Dev <dev@example.com>'
-assert_pass "address on a continuation line counts" "$r" 1
+git -C "$r" commit -q --allow-empty -m "feature work" \
+  -m $'Signed-off-by: Other <other@example.com>\n Third <third@example.com>\n\tDev <dev@example.com>'
+assert_pass "address on a continuation line counts" "$r" 2
 git -C "$r" commit -q --allow-empty -m "feature work" \
   -m $'Signed-off-by: Other <other@example.com>\nReviewed-by: Other <other@example.com>\n Dev <dev@example.com>'
 assert_fail_contains "continuation of another trailer does not count" "$r" \
@@ -153,6 +159,9 @@ assert_fail_contains "continuation of another trailer does not count" "$r" \
 r=$(new_repo similar-key)
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Not-signed-off-by: Dev <dev@example.com>"
 assert_fail_contains "a longer key is not a sign-off" "$r" "(author email: dev@example.com)"
+r=$(new_repo similar-key-suffix)
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by-extra: Dev <dev@example.com>"
+assert_fail_contains "a key with a suffix is not a sign-off" "$r" "(author email: dev@example.com)"
 
 r=$(new_repo similar-bot-name)
 git -C "$r" commit -q --allow-empty -m "bump deps" -m "Signed-off-by: not-dependabot[bot] <support@github.com>" \
@@ -242,5 +251,35 @@ r=$(new_repo trailer-alias-to-sign-off)
 git -C "$r" config trailer.co-authored-by.key 'Signed-off-by: '
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Co-authored-by: Dev <dev@example.com>"
 assert_fail_contains "alias that renames another trailer does not add a sign-off" "$r" "(author email: dev@example.com)"
+
+r=$(new_repo divider)
+git -C "$r" commit -q --allow-empty -m "feature work" -m "---" -m "Signed-off-by: Dev <dev@example.com>"
+assert_pass "a --- line does not hide a sign-off" "$r" 1
+
+r=$(new_repo comment-char)
+git -C "$r" commit -q --allow-empty -s -m "feature work"
+git -C "$r" config core.commentChar S
+assert_pass "local core.commentChar does not hide a sign-off" "$r" 1
+
+r=$(new_repo mixed-paragraph)
+git -C "$r" config trailer.sob.key 'Signed-off-by: '
+git -C "$r" commit -q --allow-empty -m "feature work" -m $'some prose\nmore prose\nsigned-off-by: Dev <dev@example.com>'
+assert_fail_contains "local trailer alias does not turn prose into trailers" "$r" "(author email: dev@example.com)"
+
+# A git wrapper that prints the real result and then fails one subcommand.
+real_git=$(command -v git)
+mkdir "${TMP_DIR}/bin"
+cat >"${TMP_DIR}/bin/git" <<EOF
+#!/bin/sh
+"${real_git}" "\$@" || exit
+case " \$* " in *" \${FAIL_GIT} "*) echo "git \${FAIL_GIT} failed" >&2; exit 128 ;; esac
+EOF
+chmod +x "${TMP_DIR}/bin/git"
+r=$(new_repo git-failure)
+git -C "$r" commit -q -s --allow-empty -m "feature work"
+for step in --is-shallow-repository --format=%B interpret-trailers; do
+  export FAIL_GIT="${step}"
+  PATH="${TMP_DIR}/bin:${PATH}" assert_fail_contains "git ${step} fails" "$r" "git ${step} failed"
+done
 
 exit "${FAILED}"

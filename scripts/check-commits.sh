@@ -21,7 +21,7 @@ set -e
 # Use the first argument as the base, default to upstream/main
 BASE_BRANCH=${1:-upstream/main}
 
-# Mirrors the DCO step in .github/workflows/ci-signed-commits.yaml.
+# Applies the per-commit DCO rules in .github/workflows/ci-signed-commits.yaml.
 # Merge commits are skipped; the commits they bring in are checked.
 RANGE="$BASE_BRANCH..HEAD"
 # A shallow clone can cut off a commit that belongs to the range.
@@ -48,14 +48,16 @@ for commit in $COMMITS; do
     author_email=$(git show -s --no-show-signature --format='%ae' "$commit")
     author_email_lc=$(printf '%s' "$author_email" | tr '[:upper:]' '[:lower:]')
     author_name=$(git show -s --no-show-signature --format='%an' "$commit")
-    # Local trailer.separators and trailer.<name>.key settings change what
-    # key=Signed-off-by selects, so pin the first and read the trailers as
-    # written. A line that starts with a space continues the one above it.
-    trailers=$(git -c trailer.separators=: show -s --no-show-signature --format='%(trailers)' "$commit")
+    # CI reads trailers without a contributor's git settings, so parse the
+    # message outside the repository and without system or global settings.
+    message=$(git show -s --no-show-signature --format='%B' "$commit")
+    trailers=$(GIT_DIR=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        git interpret-trailers --only-trailers --only-input --no-divider <<<"$message")
+    # A line that starts with a space continues the trailer above it.
     signoffs=$(printf '%s\n' "$trailers" | LC_ALL=C awk '
         /^[ \t]/ { if (keep) print; next }
-        { keep = tolower($0) ~ /^signed-off-by[ \t]*:/ }
-        keep { sub(/^[^:]*:[ \t]*/, ""); print }')
+        { keep = tolower($0) ~ /^signed-off-by:/ }
+        keep { sub(/^[^:]*: */, ""); print }')
 
     # A Signed-off-by trailer must carry the author email, compared without
     # regard to case. dependabot signs off with an address other than its
