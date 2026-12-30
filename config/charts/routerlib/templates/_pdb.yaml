@@ -19,7 +19,7 @@
 {{- else if not $autoscaling.enabled -}}
 {{- $replicas = .Values.router.epp.replicas | default 1 -}}
 {{- end -}}
-{{- if and (hasKey $pdb "minAvailable") (or (kindIs "int" $pdb.minAvailable) (kindIs "int64" $pdb.minAvailable) (kindIs "float64" $pdb.minAvailable)) (lt ($replicas | int) 2) -}}
+{{- if and (hasKey $pdb "minAvailable") (or (kindIs "int" $pdb.minAvailable) (kindIs "int64" $pdb.minAvailable) (kindIs "float64" $pdb.minAvailable)) (ge (int $pdb.minAvailable) 1) (lt ($replicas | int) 2) -}}
 {{- fail (printf ".Values.router.epp.podDisruptionBudget: minAvailable %d requires at least 2 effective replicas (got %d); with a single replica the budget blocks all voluntary disruptions, including node drains" (int $pdb.minAvailable) ($replicas | int)) -}}
 {{- end -}}
 ---
