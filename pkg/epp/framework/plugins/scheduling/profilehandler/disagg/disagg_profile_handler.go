@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -99,9 +100,10 @@ var prefillDeclinedAttributeKey = plugin.NewDataKey("prefill-declined", DisaggPr
 // ── Factory & constructor ────────────────────────────────────────────────────
 
 type disaggProfilesParameters struct {
-	Decode  string `json:"decode,omitempty"`
-	Prefill string `json:"prefill,omitempty"`
-	Encode  string `json:"encode,omitempty"`
+	Decode   string  `json:"decode,omitempty"`
+	Prefill  string  `json:"prefill,omitempty"`
+	Encode   string  `json:"encode,omitempty"`
+	Fallback *string `json:"fallback,omitempty"`
 }
 
 type disaggDecidersParameters struct {
@@ -171,6 +173,9 @@ func HandlerFactory(name string, rawParameters *json.Decoder, handle plugin.Hand
 		parameters.Profiles.Decode, parameters.Profiles.Prefill, parameters.Profiles.Encode,
 		pdDecider, encodeDecider,
 	).WithStageOrder(parameters.StageOrder).WithReportPrefillRank(parameters.ReportPrefillRank)
+	if parameters.Profiles.Fallback != nil {
+		handler.WithFallbackProfile(*parameters.Profiles.Fallback)
+	}
 	return handler.WithName(name), nil
 }
 
@@ -216,6 +221,24 @@ func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, handle plugin
 		parameters.Profiles.Encode = defaultEncodeProfile
 	}
 
+	if profiles := parameters.Profiles; profiles.Fallback != nil {
+		fallback := *profiles.Fallback
+		if strings.TrimSpace(fallback) == "" {
+			return nil, errors.New("profiles.fallback must name a non-empty scheduling profile")
+		}
+		if parameters.StageOrder != StageOrderDecodeFirst {
+			return nil, fmt.Errorf("profiles.fallback requires %s stage order", StageOrderDecodeFirst)
+		}
+		// Consumers treat the default prefill name as a remote stage even with custom profiles.
+		switch fallback {
+		case scheduling.DefaultPrefillProfile, profiles.Decode, profiles.Prefill, profiles.Encode:
+			return nil, fmt.Errorf("profiles.fallback cannot use the stage name %q", fallback)
+		}
+		if err := plugin.ValidateProfileName(handle, fallback); err != nil {
+			return nil, fmt.Errorf("invalid profiles.fallback of the '%s' profile handler - %w", DisaggProfileHandlerType, err)
+		}
+	}
+
 	return parameters, nil
 }
 
@@ -257,6 +280,7 @@ type Handler struct {
 	decodeProfile     string
 	prefillProfile    string
 	encodeProfile     string
+	fallbackProfile   string
 	pdDecider         deciderPlugin
 	encodeDecider     deciderPlugin
 	reportPrefillRank bool
@@ -281,6 +305,12 @@ func (h *Handler) WithStageOrder(stageOrder StageOrder) *Handler {
 // x-llm-d-prefiller-data-parallel-rank for multi-port prefill endpoints.
 func (h *Handler) WithReportPrefillRank(enabled bool) *Handler {
 	h.reportPrefillRank = enabled
+	return h
+}
+
+// WithFallbackProfile sets the aggregated fallback profile for the handler.
+func (h *Handler) WithFallbackProfile(name string) *Handler {
+	h.fallbackProfile = name
 	return h
 }
 
@@ -397,7 +427,8 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 	profiles map[string]scheduling.SchedulerProfile, profileResults map[string]*scheduling.ProfileRunResult,
 ) map[string]scheduling.SchedulerProfile {
 	// ── Stage 1: Decode ────────────────────────────────────────────────────
-	if _, executed := profileResults[h.decodeProfile]; !executed {
+	decodeRes, executed := profileResults[h.decodeProfile]
+	if !executed {
 		decodeProfile, ok := profiles[h.decodeProfile]
 		if !ok {
 			span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("error_missing_decode_profile"))
@@ -407,7 +438,27 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 		return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
 	}
 
-	decodeRes := profileResults[h.decodeProfile]
+	if h.fallbackProfile != "" {
+		// Fallback runs at most once.
+		if res, ran := profileResults[h.fallbackProfile]; ran {
+			if res.FirstEndpoint() != nil {
+				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("complete_" + DisaggPathFallback))
+			} else {
+				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("complete"))
+			}
+			return map[string]scheduling.SchedulerProfile{}
+		}
+		stageFailed := decodeRes.FirstEndpoint() == nil || h.prefillRequiredButFailed(request, profileResults)
+		if stageFailed && ctx.Err() == nil {
+			if fallback, ok := profiles[h.fallbackProfile]; ok {
+				// The aggregated target must not inherit affinity to an abandoned stage.
+				request.PutAttribute(PeerEndpointAttributeKey, nil)
+				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_aggregated_fallback"))
+				return map[string]scheduling.SchedulerProfile{h.fallbackProfile: fallback}
+			}
+		}
+	}
+
 	if decodeRes == nil || len(decodeRes.TargetEndpoints) == 0 {
 		span.SetAttributes(
 			semconv.LLMDEPPProfileHandlerDecision("complete"),
@@ -548,8 +599,11 @@ func inferencePath(request *scheduling.InferenceRequest) string {
 // run and found no endpoint, as opposed to the PD decider declining it.
 func (h *Handler) prefillRequiredButFailed(request *scheduling.InferenceRequest, profileResults map[string]*scheduling.ProfileRunResult) bool {
 	prefillRes, ok := profileResults[h.prefillProfile]
-	if !ok || prefillRes != nil {
+	if !ok {
 		return false
+	}
+	if prefillRes != nil {
+		return h.fallbackProfile != "" && prefillRes.FirstEndpoint() == nil
 	}
 	declined, _ := scheduling.ReadRequestAttribute[bool](request, prefillDeclinedAttributeKey)
 	return !declined
@@ -576,12 +630,25 @@ func (h *Handler) recordDecision(span trace.Span, request *scheduling.InferenceR
 // ProcessResults implements scheduling.ProfileHandler.
 // Builds the final SchedulingResult from whichever stages ran successfully.
 func (h *Handler) ProcessResults(
-	_ context.Context,
+	ctx context.Context,
 	request *scheduling.InferenceRequest,
 	profileResults map[string]*scheduling.ProfileRunResult,
 ) (*scheduling.SchedulingResult, error) {
 	if request == nil {
 		return nil, errors.New("request is nil")
+	}
+
+	if fallback, ran := profileResults[h.fallbackProfile]; h.fallbackProfile != "" && ran {
+		if fallback.FirstEndpoint() == nil {
+			return nil, fmt.Errorf("fallback profile %q produced no target", h.fallbackProfile)
+		}
+		RecordDisaggDecision(h.typedName.Name, h.typedName.Type, request.TargetModel, DisaggPathFallback)
+		log.FromContext(ctx).V(logging.VERBOSE).Info("Routing request to fallback profile", "profile", h.fallbackProfile)
+		// Without stage results, PreRequest sets no Prefill or Encode headers.
+		return &scheduling.SchedulingResult{
+			PrimaryProfileName: h.fallbackProfile,
+			ProfileResults:     map[string]*scheduling.ProfileRunResult{h.fallbackProfile: fallback},
+		}, nil
 	}
 
 	decodeRunResults := profileResults[h.decodeProfile]

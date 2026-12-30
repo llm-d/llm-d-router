@@ -274,6 +274,14 @@ func TestHandlerFactory(t *testing.T) {
 		// decode-only (no prefill, no encode)
 		{"decode only defaults", map[string]any{}, false},
 
+		{"empty_fallback", map[string]any{"profiles": map[string]string{"fallback": ""}}, true},
+		{"blank_fallback", map[string]any{"profiles": map[string]string{"fallback": " "}}, true},
+		{"fallback_decode", map[string]any{"profiles": map[string]string{"fallback": "decode"}}, true},
+		{"fallback_encode", map[string]any{"profiles": map[string]string{"fallback": "encode"}}, true},
+		{"fallback_custom_prefill", map[string]any{"profiles": map[string]string{"prefill": "remote", "fallback": "remote"}}, true},
+		{"fallback_reserved_prefill", map[string]any{"profiles": map[string]string{"prefill": "remote", "fallback": "prefill"}}, true},
+		{"fallback_prefill_first", map[string]any{"stageOrder": "prefill-first", "profiles": map[string]string{"fallback": "backup"}}, true},
+
 		// P/D style (prefill + decode)
 		{"PD style", map[string]any{
 			"deciders": map[string]any{"prefill": AlwaysDisaggPDDeciderPluginType},
@@ -754,6 +762,29 @@ func TestHandler_PD_PrefillRequiredButUnavailable(t *testing.T) {
 
 		_, err := h.ProcessResults(ctx, req, failedResults)
 		assert.Error(t, err, "a required prefill stage that found no endpoint must fail the request")
+	})
+
+	t.Run("empty_prefill_result_without_fallback", func(t *testing.T) {
+		h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", newAlwaysDisaggPDDecider(), nil)
+		results := newDecodeResults()
+		results[DefaultPrefillProfile] = &scheduling.ProfileRunResult{}
+		got, err := h.ProcessResults(ctx, completionsRequest(testLongPrompt), results)
+		require.NoError(t, err)
+		assert.Equal(t, defaultDecodeProfile, got.PrimaryProfileName)
+	})
+
+	t.Run("required_prefill_without_target_uses_fallback", func(t *testing.T) {
+		req := completionsRequest(testLongPrompt)
+		results := newDecodeResults()
+		h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", newAlwaysDisaggPDDecider(), nil).WithFallbackProfile("backup")
+		profiles["backup"] = &mockProfile{}
+		require.Contains(t, h.Pick(ctx, req, profiles, results), DefaultPrefillProfile)
+		results[DefaultPrefillProfile] = &scheduling.ProfileRunResult{}
+		require.Contains(t, h.Pick(ctx, req, profiles, results), "backup")
+		results["backup"] = makeProfileRunResult("backup-pod")
+		got, err := h.ProcessResults(ctx, req, results)
+		require.NoError(t, err)
+		assert.Equal(t, "backup", got.PrimaryProfileName)
 	})
 }
 

@@ -26,16 +26,20 @@ import (
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/endpointattribute"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
@@ -188,4 +192,67 @@ func scrapedMetrics(m *fwkdl.Metrics) *fwkdl.Metrics {
 	samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, m.KVCacheUsagePercent)
 	m.ScalarSamples = samples.Result()
 	return m
+}
+
+func TestScheduleFallbackWithSaturationDetector(t *testing.T) {
+	registerTestPlugins(t)
+	fwkplugin.Register(bylabel.LabelSelectorFilterType, fwkplugin.StabilityStable, bylabel.SelectorFactory)
+	fwkplugin.RegisterWithPluginDependencies(disagg.DisaggProfileHandlerType, fwkplugin.StabilityBeta,
+		disagg.HandlerFactory, disagg.DisaggProfileHandlerConfigParser)
+
+	const configText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: dedicated-decode
+  type: label-selector-filter
+  parameters: {matchLabels: {llm-d.ai/role: decode}}
+- name: aggregated-worker
+  type: label-selector-filter
+  parameters: {matchLabels: {llm-d.ai/role: prefill-decode}}
+- type: disagg-profile-handler
+  parameters: {profiles: {fallback: fallback}}
+- type: concurrency-detector
+  parameters: {maxConcurrency: 1, failOpen: false}
+flowControl:
+  saturationDetector: {pluginRef: concurrency-detector}
+schedulingProfiles:
+- name: decode
+  plugins: [{pluginRef: dedicated-decode}]
+- name: fallback
+  plugins: [{pluginRef: aggregated-worker}]
+`
+	logger := logging.NewTestLogger()
+	raw, _, err := LoadRawConfig([]byte(configText), logger)
+	require.NoError(t, err)
+	handle := testutils.NewTestHandleWithSchedulingProfiles(t.Context(), SchedulingProfileNames(raw))
+	cfg, err := InstantiateAndConfigure(raw, handle, logger)
+	require.NoError(t, err)
+	scheduler := scheduling.NewSchedulerWithConfig(cfg.SchedulerConfig)
+	pod := func(role string, requests int64) fwksched.Endpoint {
+		endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: k8stypes.NamespacedName{Name: role}, Labels: map[string]string{bylabel.RoleLabel: role},
+		}, &fwkdl.Metrics{UpdateTime: time.Now()}, fwkdl.NewAttributes())
+		endpoint.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: requests})
+		return endpoint
+	}
+	newRequest := func() *fwksched.InferenceRequest {
+		return &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model"}
+	}
+	busyDecode := pod(bylabel.RoleDecode, 1)
+	busyBackup := pod(bylabel.RolePrefillDecode, 1)
+	result, err := scheduler.Schedule(t.Context(), newRequest(), []fwksched.Endpoint{busyDecode, pod(bylabel.RolePrefillDecode, 0)})
+	require.NoError(t, err)
+	assert.Equal(t, "fallback", result.PrimaryProfileName)
+
+	_, err = scheduler.Schedule(t.Context(), newRequest(), []fwksched.Endpoint{busyDecode, busyBackup})
+	var rejection errcommon.Error
+	require.ErrorAs(t, err, &rejection)
+	assert.Equal(t, errcommon.ResourceExhausted, rejection.Code)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonSaturated), rejection.Headers[errcommon.RequestDroppedReasonHeaderKey])
+
+	// Decode has no matching worker and the backup is saturated.
+	_, err = scheduler.Schedule(t.Context(), newRequest(), []fwksched.Endpoint{busyBackup})
+	require.ErrorAs(t, err, &rejection)
+	assert.Equal(t, errcommon.ServiceUnavailable, rejection.Code)
+	assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints), rejection.Headers[errcommon.RequestDroppedReasonHeaderKey])
 }
