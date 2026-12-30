@@ -18,6 +18,7 @@ package steps
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
 func TestParamInt(t *testing.T) {
@@ -222,6 +224,29 @@ func TestNewReplaceMediaURLsStep_FloatFormattedLimit(t *testing.T) {
 	rs := step.(*ReplaceMediaURLsStep)
 	if rs.maxDownloadSize != 5*config.BytesPerMB {
 		t.Fatalf("maxDownloadSize = %d, want %d", rs.maxDownloadSize, 5*config.BytesPerMB)
+	}
+}
+
+// Every step fails config load on params that it does not read, and names them.
+func TestNewStep_UnknownParams(t *testing.T) {
+	for name, newStep := range map[string]pipeline.StepFactory{
+		ReplaceMediaURLsStepName:  NewReplaceMediaURLsStep,
+		RenderStepName:            NewRenderStep,
+		EncodeStepName:            NewEncodeStep,
+		PrefillStepName:           NewPrefillStep,
+		ConditionalDecodeStepName: NewConditionalDecodeStep,
+		DecodeStepName:            NewDecodeStep,
+		OmniStageStepName:         NewOmniStageStep,
+	} {
+		t.Run(strings.ReplaceAll(name, "-", "_"), func(t *testing.T) {
+			_, err := newStep(gateway.New(config.GatewayConfig{}), map[string]any{
+				"timeouts":       "5s",
+				"allowed_domain": []any{"example.com"},
+			})
+			if want := name + ": unknown params: allowed_domain, timeouts"; err == nil || err.Error() != want {
+				t.Fatalf("error = %v, want %q", err, want)
+			}
+		})
 	}
 }
 

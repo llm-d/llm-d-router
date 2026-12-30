@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -46,6 +47,74 @@ func splitJSONObject(data []byte) (map[string]json.RawMessage, bool) {
 		return make(map[string]json.RawMessage), true
 	}
 	return fields, true
+}
+
+func TestVisitJSONObjectNumbersFieldScanner(t *testing.T) {
+	cases := []struct {
+		name     string
+		data     string
+		rejected string // key whose value the scanner refuses
+		wantOK   bool
+		wantSafe bool
+		want     map[string]string
+	}{
+		{
+			name:     "numbers_in_scanned_values_are_not_checked",
+			data:     ` {"heavy":[1e999],"n":1,"s":"x"} `,
+			wantOK:   true,
+			wantSafe: true,
+			want:     map[string]string{"heavy": `[1e999]`, "n": `1`, "s": `"x"`},
+		},
+		{
+			name:   "numbers_in_other_values_are_checked",
+			data:   `{"n":1e999,"heavy":[1]}`,
+			wantOK: true,
+			want:   map[string]string{"heavy": `[1]`, "n": `1e999`},
+		},
+		{
+			name:     "escaped_key",
+			data:     `{"he\u0061vy":"x"}`,
+			wantOK:   true,
+			wantSafe: true,
+			want:     map[string]string{"heavy": `"x"`},
+		},
+		{
+			name:     "scanner_refuses_the_value",
+			data:     `{"n":1,"heavy":{}}`,
+			rejected: "heavy",
+			wantSafe: true,
+			want:     map[string]string{"n": `1`},
+		},
+		{
+			name:     "value_is_missing",
+			data:     `{"heavy": `,
+			wantSafe: true,
+			want:     map[string]string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.data)
+			scan := func(key []byte, i int) (int, bool) {
+				if string(key) != "heavy" {
+					return i, true
+				}
+				end, _, ok := ScanJSONValue(data, i, 1)
+				return end, ok && string(key) != tc.rejected
+			}
+			got := map[string]string{}
+			ok, safe, err := VisitJSONObjectNumbers(data, scan, func(key []byte, raw json.RawMessage, _ bool) error {
+				got[string(key)] = string(raw)
+				return nil
+			})
+			if ok != tc.wantOK || safe != tc.wantSafe || err != nil {
+				t.Errorf("VisitJSONObjectNumbers() = (%v, %v, %v), want (%v, %v, nil)", ok, safe, err, tc.wantOK, tc.wantSafe)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("visited members mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestVisitJSONObjectBytes(t *testing.T) {
@@ -421,4 +490,178 @@ func TestScanJSONString_BytePairsAtEveryOffset(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestDecodeValidJSONString_MatchesStdlib(t *testing.T) {
+	t.Parallel()
+
+	cases := []string{
+		`""`,
+		`"plain ascii"`,
+		`"\"\\\/\b\f\n\r\t"`,
+		`"line1\nline2\t\"quoted\"\\end"`,
+		`"trailing\\"`,
+		`"路由器把请求发送到负载最低的节点。"`,
+		`"mixed 路由器\n\"ok\" 日本語"`,
+		`"\u0000\u001f\u003cdiv\u003e\u0026\u007f"`,
+		`"\u4e2d\u6587\u00e9\u00E9\ufffd"`,
+		`"\uD83D\uDE00"`,
+		`"\ud83d\ude00-\uD800\uDC00-\uDBFF\uDFFF"`,
+		`"\uD800"`,
+		`"\uDC00"`,
+		`"\uD800abc"`,
+		`"\uD83D\u0041"`,
+		`"\uDC00\uD800"`,
+		`"\uD800\uD83D\uDE00"`,
+		`"\uD83D\uD83D\uDE00\uDC00"`,
+		`"a` + "\xff" + `b"`,
+		`"a` + "\xff" + `\nb\u003c"`,
+		`"` + "\xed\xa0\x80" + `"`,
+		`"` + "\xc0\xaf\xe0\x80\xaf\xf5\x80\x80\x80" + `"`,
+		// Inputs the direct decoder rejects use the json.Unmarshal fallback.
+		``,
+		`"`,
+		`"\"`,
+		`ab`,
+		`"\x"`,
+		`"\u123"`,
+		`"\uD83D\u"`,
+		`"\uD83D\u12"`,
+		`"\uD83D\uZZZZ"`,
+	}
+
+	for _, tc := range cases {
+		raw := []byte(tc)
+		var want string
+		_ = json.Unmarshal(raw, &want)
+		if got := DecodeValidJSONString(raw, false); got != want {
+			t.Errorf("DecodeValidJSONString(%q, false) = %q, want %q", tc, got, want)
+		}
+		if end, plain, ok := ScanJSONString(raw, 0); ok && end == len(raw) {
+			if got := DecodeValidJSONString(raw, plain); got != want {
+				t.Errorf("DecodeValidJSONString(%q, %v) = %q, want %q", tc, plain, got, want)
+			}
+		}
+	}
+
+	// Cover every BMP code unit, including control chars and all lone surrogates.
+	for cp := range 1 << 16 {
+		raw := fmt.Appendf(nil, `"\u%04x"`, cp)
+		var want string
+		_ = json.Unmarshal(raw, &want)
+		if got := DecodeValidJSONString(raw, false); got != want {
+			t.Fatalf("DecodeValidJSONString(%q, false) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestDecodeValidJSONString_OneAlloc(t *testing.T) {
+	escaped, err := json.Marshal(strings.Repeat("{\"k\":\"v\",\"t\":\"a\nb\"}\n", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cjk, err := json.Marshal(strings.Repeat("路由器把请求发送到负载最低的节点。", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := strings.Repeat("a", 64)
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "escaped_json", raw: escaped},
+		{name: "raw_cjk", raw: cjk},
+		{name: "quote", raw: []byte(`"` + pad + `\""`)},
+		{name: "backslash", raw: []byte(`"` + pad + `\\"`)},
+		{name: "slash", raw: []byte(`"` + pad + `\/"`)},
+		{name: "backspace", raw: []byte(`"` + pad + `\b"`)},
+		{name: "formfeed", raw: []byte(`"` + pad + `\f"`)},
+		{name: "carriage_return", raw: []byte(`"` + pad + `\r"`)},
+		{name: "newline", raw: []byte(`"` + pad + `\n"`)},
+		{name: "tab", raw: []byte(`"` + pad + `\t"`)},
+		{name: "unicode_lower_hex", raw: []byte(`"` + pad + `\u003c\u00e9"`)},
+		{name: "unicode_upper_hex", raw: []byte(`"` + pad + `\u003C\u00E9"`)},
+		{name: "surrogate_pair", raw: []byte(`"` + pad + `\uD83D\uDE00"`)},
+		{name: "lone_surrogate", raw: []byte(`"` + pad + `\uD800"`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var want string
+			if err := json.Unmarshal(tc.raw, &want); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if _, ok := unescapeValidUTF8JSON(tc.raw[1 : len(tc.raw)-1]); !ok {
+				t.Fatal("unescapeValidUTF8JSON returned ok=false, expected direct decode")
+			}
+			var got string
+			allocs := testing.AllocsPerRun(50, func() {
+				got = DecodeValidJSONString(tc.raw, false)
+			})
+			if got != want {
+				t.Errorf("DecodeValidJSONString = %q, want %q", got, want)
+			}
+			if allocs != 1 {
+				t.Errorf("DecodeValidJSONString allocs = %v, want 1", allocs)
+			}
+		})
+	}
+}
+
+func TestDecodeValidJSONString_TrimsEscapeHeavy(t *testing.T) {
+	htmlEscaped, err := json.Marshal(strings.Repeat("<div>a < b && c > d</div>", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "escaped_cjk", raw: []byte(`"` + strings.Repeat(`\u4e2d`, 1024) + `"`)},
+		{name: "html_escaped", raw: htmlEscaped},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var want string
+			if err := json.Unmarshal(tc.raw, &want); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if _, ok := unescapeValidUTF8JSON(tc.raw[1 : len(tc.raw)-1]); !ok {
+				t.Fatal("unescapeValidUTF8JSON returned ok=false, expected direct decode")
+			}
+			var got string
+			allocs := testing.AllocsPerRun(50, func() {
+				got = DecodeValidJSONString(tc.raw, false)
+			})
+			if got != want {
+				t.Errorf("DecodeValidJSONString = %q, want %q", got, want)
+			}
+			if allocs != 2 {
+				t.Errorf("DecodeValidJSONString allocs = %v, want 2", allocs)
+			}
+		})
+	}
+}
+
+func FuzzDecodeValidJSONString(f *testing.F) {
+	for _, seed := range []string{
+		`""`, `"hello"`, `"a\nb\"c\\d\/e\bf\fg\rh\ti"`,
+		`"\u003c\u003e\u0026"`, `"\uD83D\uDE00"`, `"\uD800\uD83D\uDE00"`,
+		`"日本語\n测试"`, "\"a\xffb\"", "\"a\xff\\nb\"",
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		end, plain, ok := ScanJSONString(data, 0)
+		if !ok || end != len(data) {
+			return
+		}
+		var want string
+		_ = json.Unmarshal(data, &want)
+		if got := DecodeValidJSONString(data, plain); got != want {
+			t.Fatalf("DecodeValidJSONString(%q, %v) = %q, want %q", data, plain, got, want)
+		}
+		if got := DecodeValidJSONString(data, false); got != want {
+			t.Fatalf("DecodeValidJSONString(%q, false) = %q, want %q", data, got, want)
+		}
+	})
 }

@@ -17,14 +17,19 @@ limitations under the License.
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/viper"
+	"sigs.k8s.io/yaml"
 
 	"github.com/llm-d/llm-d-router/pkg/common/request"
 )
@@ -212,6 +217,9 @@ type PipelineConfig struct {
 	// KVConnectorParams configures KVConnector; the connector decodes it, so
 	// unknown keys fail the pipeline build at startup.
 	KVConnectorParams map[string]any `mapstructure:"kv_connector_params"`
+	// DecodeHeaderTimeout bounds the wait for the response headers of an HTTP
+	// decode call that streams its reply. Zero leaves it to gateway.timeout.
+	DecodeHeaderTimeout time.Duration `mapstructure:"decode_header_timeout"`
 	// UseOpenAIFormat maps true to WorkerFormatPassthrough and false to
 	// WorkerFormatTokens.
 	//
@@ -279,7 +287,52 @@ func PrepareSections(v *viper.Viper, sections ...string) error {
 	return nil
 }
 
-func Load(path string) (*Config, error) {
+// CheckKeys returns an error that names the keys of the YAML file data that
+// result has no field for, other than the known ones. It parses the file itself,
+// because viper leaves out keys without a value ("gateways:").
+func CheckKeys(data []byte, result any, known ...string) error {
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("reading config: %w", err)
+	}
+	var decoded mapstructure.Metadata
+	dec, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		Metadata:         &decoded,
+		Result:           result,
+		WeaklyTypedInput: true,
+		DecodeHook: mapstructure.ComposeDecodeHookFunc(
+			mapstructure.StringToTimeDurationHookFunc(),
+			mapstructure.StringToSliceHookFunc(","),
+		),
+	})
+	if err != nil {
+		return fmt.Errorf("unmarshalling config: %w", err)
+	}
+	if err := dec.Decode(raw); err != nil {
+		return fmt.Errorf("unmarshalling config: %w", err)
+	}
+	unknown := slices.DeleteFunc(decoded.Unused, func(key string) bool {
+		return slices.Contains(known, strings.ToLower(key))
+	})
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return fmt.Errorf("unknown config keys: %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+// Load reads the configuration file at path. A key that nothing reads is an
+// error, so a misspelled key cannot leave its setting on the default without
+// notice. callerKeys names the sections ("backend") and keys
+// ("server.enable_pprof") of the file that the caller reads itself.
+func Load(path string, callerKeys ...string) (*Config, error) {
+	// writeTimeoutKey is a server key that no longer has an effect.
+	const writeTimeoutKey = "server.write_timeout"
+
+	data, err := os.ReadFile(path) //#nosec G304 -- operator-configured path
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
 	v := viper.New()
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
@@ -324,9 +377,10 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("pipeline.force_stream_buffer_size", "")
 	v.SetDefault("pipeline.force_stream_max_request_size", "")
 	v.SetDefault("pipeline.force_stream_delivery", "")
+	v.SetDefault("pipeline.decode_header_timeout", 0)
 	v.SetDefault("pipeline.max_step_reruns", 0)
 
-	if err := v.ReadInConfig(); err != nil {
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
 	if err := PrepareSections(v, "server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"); err != nil {
@@ -343,8 +397,11 @@ func Load(path string) (*Config, error) {
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
-	if v.IsSet("server.write_timeout") {
-		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, "server.write_timeout")
+	if err := CheckKeys(data, &Config{}, slices.Concat(callerKeys, []string{writeTimeoutKey})...); err != nil {
+		return nil, err
+	}
+	if v.IsSet(writeTimeoutKey) {
+		cfg.DeprecatedKeys = append(cfg.DeprecatedKeys, writeTimeoutKey)
 	}
 
 	if cfg.Server.DrainTimeout < 0 {

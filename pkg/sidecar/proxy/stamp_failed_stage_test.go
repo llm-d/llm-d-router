@@ -61,15 +61,24 @@ func TestStampFailedStage(t *testing.T) {
 			want:   routing.StagePrefill,
 		},
 		{
-			name:        "a response written before any stage ran carries none",
-			stages:      func(context.Context) {},
+			name:        "a decoder response with no failed stage carries none",
+			stages:      markDecoderCalled,
 			writeStatus: true,
 			want:        routing.StageNone,
 		},
 		{
-			name: "a response written after prefill completed carries none-prefilled",
+			name: "a response written before the decoder was called is unattributed",
 			stages: func(ctx context.Context) {
 				observeStageDuration(ctx, routing.StagePrefill, time.Millisecond)
+			},
+			writeStatus: true,
+			want:        routing.StageUnattributed,
+		},
+		{
+			name: "a decoder response after prefill completed carries none-prefilled",
+			stages: func(ctx context.Context) {
+				observeStageDuration(ctx, routing.StagePrefill, time.Millisecond)
+				markDecoderCalled(ctx)
 			},
 			writeStatus: true,
 			want:        routing.StageNonePrefilled,
@@ -85,7 +94,7 @@ func TestStampFailedStage(t *testing.T) {
 		},
 		{
 			name:        "a value set before the sidecar wrote the response is dropped",
-			stages:      func(context.Context) {},
+			stages:      markDecoderCalled,
 			preset:      routing.StageDecode,
 			writeStatus: true,
 			want:        routing.StageNone,
@@ -125,7 +134,8 @@ func TestStampFailedStageInformationalStatus(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, summary := withRequestSummary(context.Background())
+			ctx, summary := withRequestSummary(context.Background())
+			markDecoderCalled(ctx)
 			recorder := httptest.NewRecorder()
 			recorder.Header().Set(routing.FailedStageHeader, routing.StageDecode)
 			w := stampFailedStage(recorder, summary)
@@ -172,7 +182,8 @@ func TestStampFailedStageThroughHandler(t *testing.T) {
 		srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage})
 		srv.logger = log.Log
 		srv.allowlistValidator = &AllowlistValidator{}
-		srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			markDecoderCalled(r.Context())
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop"}]}`))
 		})
@@ -196,7 +207,8 @@ func TestStampFailedStageThroughHandler(t *testing.T) {
 		srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSharedStorage})
 		srv.logger = log.Log
 		srv.allowlistValidator = &AllowlistValidator{}
-		srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			markDecoderCalled(r.Context())
 			// A value the decoder set must not survive the sidecar's stamp.
 			w.Header().Set(routing.FailedStageHeader, routing.StagePrefill)
 			w.Header().Set("Content-Type", "application/json")
@@ -212,6 +224,72 @@ func TestStampFailedStageThroughHandler(t *testing.T) {
 		require.Equal(t, http.StatusOK, recorder.Code)
 		assert.Equal(t, routing.StageNone, recorder.Header().Get(routing.FailedStageHeader))
 	})
+}
+
+// TestStampFailedStageRank covers which stages stay attributed when
+// --moriio-dp-size above 1 makes the sidecar pick the data-parallel ranks.
+func TestStampFailedStageRank(t *testing.T) {
+	const ok, down = http.StatusOK, http.StatusServiceUnavailable
+	tests := []struct {
+		name                    string
+		dpSize                  int
+		readMode, parallel      bool
+		prefillRank, decodeRank string // the EPP's rank headers; "" sends none
+		prefill, decode         int    // response statuses; 0 refuses the connection
+		want                    string
+	}{
+		{"single_dp_keeps_the_picked_ranks", 1, false, false, "1", "1", down, ok, routing.StagePrefill},
+		{"write_prefill_failure", 2, false, false, "1", "1", down, ok, routing.StageUnattributed},
+		{"write_decode_failure", 2, false, false, "1", "1", ok, down, routing.StageUnattributed},
+		{"write_success", 2, false, false, "1", "1", ok, ok, routing.StageUnattributed},
+		{"write_parallel_prefill_failure", 2, false, true, "1", "1", down, ok, routing.StageUnattributed},
+		{"write_parallel_decode_failure", 2, false, true, "1", "1", ok, down, routing.StageUnattributed},
+		{"read_prefill_failure", 2, true, false, "1", "1", down, ok, routing.StageUnattributed},
+		{"read_keeps_the_picked_decode_rank", 2, true, false, "1", "1", ok, down, routing.StageNone},
+		{"read_prefill_failure_decode_rank_only", 2, true, false, routing.NoDataParallelRank, "1", down, ok, routing.StagePrefill},
+		{"read_success_decode_rank_only", 2, true, false, routing.NoDataParallelRank, "1", ok, ok, routing.StageNonePrefilled},
+		{"write_prefill_failure_decode_rank_only", 2, false, false, routing.NoDataParallelRank, "1", down, ok, routing.StageUnattributed},
+		{"write_decode_failure_prefill_rank_only", 2, false, false, "1", "", ok, down, routing.StageNone},
+		{"no_rank_endpoint_client_sets_a_rank", 2, false, false, "", "1", down, ok, routing.StagePrefill},
+		{"unreachable_decoder", 1, false, false, "", "", ok, 0, routing.StageNonePrefilled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := func(status int) *httptest.Server {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{}`))
+				}))
+				if status == 0 {
+					srv.Close()
+				}
+				t.Cleanup(srv.Close)
+				return srv
+			}
+			decodeURL, err := url.Parse(backend(tt.decode).URL)
+			require.NoError(t, err)
+			srv := NewProxy(Config{
+				DecoderURL: decodeURL, KVConnector: constants.KVConnectorNIXLV2,
+				MoRIIOWriteMode: !tt.readMode, MoRIIOParallelDispatch: tt.parallel, MoRIIODPSize: tt.dpSize,
+			})
+			srv.logger = log.Log
+			srv.allowlistValidator = &AllowlistValidator{}
+			srv.decoderProxy = srv.createDecoderProxyHandler(decodeURL, false)
+
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions,
+				strings.NewReader(chatCompletionsRequestBody))
+			req.Header.Set(routing.PrefillEndpointHeader, strings.TrimPrefix(backend(tt.prefill).URL, "http://"))
+			if tt.prefillRank != "" {
+				req.Header.Set(routing.PrefillDataParallelRankHeader, tt.prefillRank)
+			}
+			if tt.decodeRank != "" {
+				req.Header.Set(routing.DataParallelRankHeader, tt.decodeRank)
+			}
+			recorder := httptest.NewRecorder()
+			srv.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(recorder, req)
+			assert.Equal(t, tt.want, recorder.Header().Get(routing.FailedStageHeader), "status %d", recorder.Code)
+		})
+	}
 }
 
 // TestStampFailedStageAfterInformationalStatus covers a decoder that sends a

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -53,6 +54,7 @@ const (
 // Runtime manages data sources, extractors, their mapping, and endpoint lifecycle.
 type Runtime struct {
 	pollingInterval time.Duration
+	peers           scrapePeers
 
 	dispatchers  *pollingDispatchers
 	notification *notificationManager
@@ -61,6 +63,8 @@ type Runtime struct {
 
 	crossReplicaSyncer fwkdl.CrossReplicaSyncer
 	crossReplicaPub    *crossReplicaPublisher
+	// sharded holds the sources that EPP replicas can split. Written only by Configure.
+	sharded []ShardedSource
 
 	notificationSyncMu sync.RWMutex
 	// notificationSyncs remains nil until Start has registered every source.
@@ -92,6 +96,7 @@ func NewRuntime(pollingInterval time.Duration) *Runtime {
 	}
 	return &Runtime{
 		pollingInterval: interval,
+		peers:           scrapePeers{epoch: time.Now(), groups: map[scrapePeer]*peerGroup{}},
 		dispatchers:     newPollingDispatchers(),
 		notification:    newNotificationManager(),
 		endpoint:        newEndpointManager(),
@@ -171,6 +176,7 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		boundTypes[srcName][extType] = struct{}{}
 	}
 
+	var polled []polledSource
 	gvk := newGvk()
 	if cfg != nil {
 		for _, srcCfg := range cfg.Sources {
@@ -187,14 +193,13 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 				if err != nil {
 					return fmt.Errorf("source %s: %w", srcName, err)
 				}
-				if requested := disp.Interval(); requested > 0 {
-					effective := time.Duration(period) * r.pollingInterval
-					if effective != requested {
-						logger.Info("source interval rounded to nearest base-tick multiple",
-							"source", srcName, "requested", requested, "effective", effective)
-					}
+				effective := time.Duration(period) * r.pollingInterval
+				if requested := disp.Interval(); requested > 0 && effective != requested {
+					logger.Info("source interval rounded to nearest base-tick multiple",
+						"source", srcName, "requested", requested, "effective", effective)
 				}
 				src = newIntervalDispatcher(disp, period)
+				polled = append(polled, polledSource{name: srcName, interval: effective, extractors: slices.Clone(srcCfg.Extractors)})
 			}
 
 			if err := r.registerSource(src, gvk); err != nil {
@@ -275,6 +280,12 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 				return fmt.Errorf("dispatcher %s rejected pending extractor %s: %w",
 					matchedSrc.TypedName(), pending.Extractor.TypedName(), err)
 			}
+			i := slices.IndexFunc(polled, func(src polledSource) bool { return src.name == srcName })
+			if i < 0 {
+				// A default source is polled on every tick.
+				i, polled = len(polled), append(polled, polledSource{name: srcName, interval: r.pollingInterval})
+			}
+			polled[i].extractors = append(polled[i].extractors, pending.Extractor)
 		} else {
 			r.extractors.Append(srcName, pending.Extractor)
 			if _, ok := matchedSrc.(fwkdl.NotificationSource); ok {
@@ -286,9 +297,16 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 	if cfg != nil {
 		r.crossReplicaSyncer = cfg.Syncer
 		r.crossReplicaPub = newCrossReplicaPublisher(cfg.Syncer, r.extractors, cfg.SyncInterval, cfg.PublishTimeout)
+		r.sharded = shardedSources(cfg, polled)
+		for _, src := range r.sharded {
+			for _, ext := range src.extractors {
+				ext.SetScrapeTiming(src.Interval, src.Fallback())
+			}
+		}
 	} else {
 		r.crossReplicaSyncer = nil
 		r.crossReplicaPub = nil
+		r.sharded = nil
 	}
 
 	logger.Info("Datalayer runtime configured",
@@ -546,12 +564,16 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 
 	endpoint := fwkdl.NewEndpoint(endpointMetadata, nil)
 
-	dispatchers := make([]fwkdl.PollingDispatcher, 0, r.dispatchers.Count())
-	for _, d := range r.dispatchers.Dispatchers() {
-		if id, ok := d.(*intervalDispatcher); ok {
-			d = newIntervalDispatcher(id.PollingDispatcher, id.period)
+	registered := r.dispatchers.Dispatchers()
+	dispatchers, ticker := r.alignDispatchers(endpoint, registered)
+	if len(dispatchers) == 0 {
+		dispatchers = make([]fwkdl.PollingDispatcher, 0, len(registered))
+		for _, d := range registered {
+			if id, ok := d.(*intervalDispatcher); ok {
+				d = newIntervalDispatcher(id.PollingDispatcher, id.period)
+			}
+			dispatchers = append(dispatchers, d)
 		}
-		dispatchers = append(dispatchers, d)
 	}
 	key := endpointMetadata.GetID()
 	// The collector is registered before the cross-replica publisher: a
@@ -565,7 +587,9 @@ func (r *Runtime) NewEndpoint(ctx context.Context, endpointMetadata *fwkdl.Endpo
 			logger.V(logging.DEFAULT).Info("collector already running for endpoint", "endpoint", key)
 			return nil
 		}
-		ticker := NewTimeTicker(r.pollingInterval)
+		if ticker == nil {
+			ticker = NewTimeTicker(r.pollingInterval)
+		}
 		if err := collector.Start(ctx, ticker, endpoint, dispatchers); err != nil {
 			logger.Error(err, "failed to start collector for endpoint", "endpoint", key)
 			r.collectors.Remove(key)

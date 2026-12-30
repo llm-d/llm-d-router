@@ -49,6 +49,7 @@ var bodylessTestParameters = map[string]string{
 	"cross-band-fairness-policy":        `{"activationThreshold": 0.5}`,
 	"disagg-profile-handler":            `{"deciders": {"prefill": "prefix-based-pd-decider", "encode": "always-disagg-multimodal-decider"}}`,
 	"disaggregatedset-rollout-screener": `{"revisionGating": {"mode": "disabled"}}`,
+	"dns-peer-discovery":                `{"hostname": "epp-peers.default.svc", "port": "9000"}`,
 	"endpoint-attribute-filter":         `{"attributeKey": "WaitingQueueSize", "algorithm": {"type": "threshold", "threshold": {"operator": "LessThan", "value": 10}}}`,
 	"endpoint-attribute-scorer":         `{"attributeKey": "WaitingQueueSize", "algorithm": {"type": "linear_lower_is_better"}}`,
 	"endpoint-attribute-weight-scorer":  `{"attributeKey": "model", "producer": "attributes-producer", "weights": {"llama": 1}}`,

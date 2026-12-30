@@ -185,7 +185,7 @@ The EPP config of the engine comes from the same values as in the other charts: 
 `router.linked` configures the router Deployment. The chart does not read `router.epp.image` and `router.epp.resources`: set `router.linked.image` and `router.linked.resources`. The chart rejects these values, which have no effect on `cmd/router`:
 
 *   Each `router.epp.flags` key other than `allow-experimental-plugins` and `feature-gates`.
-*   The other `router.epp.*` values of the EPP Deployment: `replicas`, `haMode`, `autoscaling`, `podDisruptionBudget`, `env`, `podSecurityContext`, `securityContext`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `lifecycle`, `terminationGracePeriodSeconds`, `volumes`, `volumeMounts`, `extraContainerPorts`, `deploymentStrategy` and `minReadySeconds`. The error message names the `router.linked` value to use, when there is one.
+*   The other `router.epp.*` values for the EPP workload: `replicas`, `haMode`, `autoscaling`, `podDisruptionBudget`, `env`, `podSecurityContext`, `securityContext`, `nodeSelector`, `affinity`, `tolerations`, `topologySpreadConstraints`, `priorityClassName`, `podLabels`, `podAnnotations`, `lifecycle`, `terminationGracePeriodSeconds`, `volumes`, `volumeMounts`, `extraContainerPorts`, `annotations`, `deploymentStrategy` and `minReadySeconds`. The error message names the `router.linked` value to use, when there is one.
 *   `router.proxy`, `router.coordinator.enabled`, `router.coordinator.eppTopology=perRole`, `router.coordinator.roles.<role>.epp`, `router.callerAuth`, `router.latencyPredictor`, `router.tokenizer`, `router.inferenceObjectives` and `router.inferencePool.create=true`.
 
 The replicas of the router (`router.linked.replicas`) are all active. With more than one replica, set `router.epp.crossReplica` to share the endpoint state:
@@ -246,6 +246,8 @@ Entries are literal absolute paths of up to 1024 bytes. Queries, wildcards,
 percent escapes and dot segments are invalid. For a custom EPP config, set
 `requestHandler.httpAllowedPaths` in the selected file. If the Coordinator
 proxies the same path, include it in `server.http_allowed_paths` too.
+Before downgrading to an EPP version without this field, see
+[Rolling back the EPP image and configuration](#rolling-back-the-epp-image-and-configuration).
 
 The generated `HTTPRoute` supports up to 64 matches per rule. The chart takes
 gRPC generation methods from the selected parsers and adds methods listed in
@@ -477,6 +479,24 @@ kubectl wait --for=jsonpath='{.subsets[0].addresses[0].ip}' \
   endpoints/<release>-epp -n <namespace> --timeout=5m
 ```
 
+**3. Exclude the EPP Deployment from Argo CD Application health** (multi-replica EPP with leader election)
+
+Argo CD counts the standby replicas when assessing the EPP Deployment. Its health
+is `Progressing` until the rollout exceeds `progressDeadlineSeconds`, then
+`Degraded`. Set the annotation below to exclude the EPP Deployment from the
+Application's aggregate health status. See [Ignoring child resource health checks in Applications](https://argo-cd.readthedocs.io/en/stable/operator-manual/health/#ignoring-child-resource-health-check-in-applications).
+
+```yaml
+router:
+  epp:
+    replicas: 2
+    haMode: leader-elected
+    annotations:
+      argocd.argoproj.io/ignore-healthcheck: "true"
+```
+
+The Application can report `Healthy` with zero ready EPP replicas if its
+other resources are healthy.
 
 #### EPP Core Configuration Parameters
 
@@ -553,6 +573,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.tolerations` | Tolerations for EPP pods. | `[]` |
 | `router.epp.topologySpreadConstraints` | Topology spread constraints for EPP pods. Each entry needs a `labelSelector` matching the EPP pod labels. | `[]` |
 | `router.epp.priorityClassName` | PriorityClass for EPP pods. | `""` |
+| `router.epp.annotations` | String-valued annotations added to `metadata.annotations` on the EPP Deployment or StatefulSet. | `{}` |
 | `router.epp.podLabels` | Extra labels added to the EPP pod template. | `{}` |
 | `router.epp.podSecurityContext` | Pod-level `securityContext` for EPP pods, inherited by the EPP, proxy sidecar, and sidecar-mode latency predictor containers. | `{}` |
 | `router.epp.securityContext` | Container-level `securityContext` for the EPP container. | `{}` |
@@ -748,6 +769,34 @@ dependency resolves the producer by its default name, the plugin type, unless a
 consumer parameter such as `inFlightLoadProducerName` names it. Key a shared
 producer whose consumers take no such parameter by its type, as `token-producer`
 is above.
+
+#### Rolling back the EPP image and configuration
+
+EPP strictly decodes `EndpointPickerConfig` at startup. For example, EPP
+v1.1.0 rejects `requestHandler.httpAllowedPaths` with
+`unknown field "requestHandler.httpAllowedPaths"`. Check the EPP container
+logs for the field name if a replacement pod fails to start.
+
+Use `helm history RELEASE` to find a working revision, then
+`helm rollback RELEASE REVISION --wait` to restore its rendered image and
+ConfigMap together. Helm uses the stored manifests even if your local values
+file still contains the newer field. Update that file before the next upgrade.
+
+An image-only downgrade can leave newer fields in the ConfigMap. Before
+changing `router.epp.image`, render the chart with the intended values.
+Check the file selected by `router.epp.pluginsConfigFile`, including
+fields from `router.epp.pluginsConfig`, `router.epp.pluginsCustomConfig` and
+chart defaults. For example, `router.clientHTTPAdditionalPaths` sets
+`requestHandler.httpAllowedPaths` in built-in configs. See
+[Hot reload scheduling profiles](#hot-reload-scheduling-profiles) for the
+`helm template` and `yq` commands to extract the selected config file and the
+validation flags for cross-replica scheduling. Validate the rendered file with
+the target EPP binary and the deployment's applicable flags, for example
+`epp --validate-config --config-file epp-config.yaml --pool-name my-router`.
+If `router.epp.crossReplica.enabled` is `true`, also pass
+`--allow-experimental-plugins=true`.
+If the target rejects a field, restore a compatible chart and values. Check
+the target version's route restrictions before removing an allowlist.
 
 #### Hot reload scheduling profiles
 
@@ -1410,8 +1459,8 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
 | `router.coordinator.eppTopology` | Which EPP takes a call: `single` or `perRole`; see [Roles and the EPP config](#roles-and-the-epp-config). | `single` |
 | `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). The built-in EPP config and the `perRole` topology require `decode`. | `false` for `encode`, `true` for `prefill` and `decode` |
-| `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `queue-scorer` |
-| `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. | `queue-scorer` |
+| `router.coordinator.roles.<role>.plugins` | Plugins that the role declares in the built-in EPP config, as `name: {type, parameters}`. A plugin that two roles declare must be equal in both. Set a name to `null` to drop a default. | `endpoint-health-filter`, `queue-scorer` |
+| `router.coordinator.roles.<role>.profile` | The scheduling profile of the role: a list of `{pluginRef, weight}` that names filters, scorers and a picker from `plugins` or `router.epp.sharedPlugins`. A list replaces the default one. | `endpoint-health-filter`, `queue-scorer` |
 | `router.coordinator.roles.<role>.matchLabels` | `perRole`: labels that select the pods of the role. A key set to `null` drops the default label. | `llm-d.ai/role: <role>` |
 | `router.coordinator.roles.<role>.epp` | `perRole`: a map merged over `router.epp` for the EPP of the role, for example `replicas`, `resources` or `pluginsConfig`. Maps merge; lists and scalars are replaced. Rejected in the `single` topology and for a role that is not enabled. | unset |
 | `router.coordinator.renderService.enabled` | Render a Service `<release>-render` over the model server pods, for the `render` step of the coordinator. A `render` step without `params.address` gets the address of this Service. Without the Service, the chart rejects such a step. | `false` |
@@ -1444,7 +1493,7 @@ In the two topologies, each profile of the built-in EPP config keeps the pods wh
 
 The built-in decode profile also accepts pods labeled `prefill-decode` or `encode-prefill-decode`, and pods without the label, but the default `perRole` decode pool holds only pods labeled `decode`. Before you switch such a release to `perRole`, label these pods `decode`, or set `llm-d.ai/role: null` in `roles.decode.matchLabels`. The `null` puts every pod that matches `router.modelServers.matchLabels` in the decode pool, and the built-in decode profile then keeps the pods that fit the role.
 
-Each per-role EPP renders as the EPP of a release named `<release>-<role>`, with the `router` values of the release and the `epp` map of the role. The chart cuts the `<release>` part so that this name has 40 characters or fewer. The proxy resolves the EPP pods through a headless Service, `<release>-<role>-epp-discovery`. The `perRole` topology requires the role of each `encode` or `prefill` step, also with a custom EPP config. It is supported only in the standalone chart. It does not support an `omni-stage` step, `router.proxy.priorityRouting`, `provider.gke.preferredBackends` or `router.monitoring.prometheus.auth.secretName`. With `router.inferencePool.create=true`, each role has an `InferencePool` named `<release>-<role>`, and each `router.inferenceObjectives` entry renders one `llm-d.ai/v1` `InferenceObjective` whose `poolRefs` name these pools.
+Each per-role EPP renders as the EPP of a release named `<release>-<role>`, with the `router` values of the release and the `epp` map of the role. The chart cuts the `<release>` part so that this name has 40 characters or fewer. In the standalone chart, the proxy resolves the EPP pods through a headless Service, `<release>-<role>-epp-discovery`. The `perRole` topology requires the role of each `encode` or `prefill` step, also with a custom EPP config. It does not support an `omni-stage` step, `router.proxy.priorityRouting`, `provider.gke.preferredBackends`, `provider.istio.destinationRule.host` or `router.monitoring.prometheus.auth.secretName`. With `router.inferencePool.create=true`, each role has an `InferencePool` named `<release>-<role>`, and each `router.inferenceObjectives` entry renders one `llm-d.ai/v1` `InferenceObjective` whose `poolRefs` name these pools.
 
 A change of the topology on an installed release deletes the EPPs of the old topology and creates the new ones, which interrupts traffic.
 
@@ -1476,6 +1525,7 @@ router:
           prefix-cache-scorer:
             type: prefix-cache-scorer
         profile:
+          - pluginRef: endpoint-health-filter
           - pluginRef: prefix-cache-scorer
             weight: 3
           - pluginRef: queue-scorer
@@ -1499,14 +1549,14 @@ In the `llm-d-router-gateway` chart, `router.coordinator.enabled: true` deploys 
 - The `<release>-coordinator` Service has a cluster IP.
 - `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
 
-With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all with the same path matches and the same `httpRoute.headerMatches`:
+With `httpRoute.create: true`, the chart renders these `HTTPRoute` objects, all with the same `httpRoute.headerMatches`. The path matches come from the EPP config of the release, and with `eppTopology: perRole` those of a route to a role pool come from the EPP config of that role:
 
 | `HTTPRoute` | Requests | Backend |
 | :--- | :--- | :--- |
 | `<release>` | Client requests. | The `<release>-coordinator` Service |
-| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step, which must be valid in an object name. | The `InferencePool` of the release |
+| `<release>-<profile>` | Calls of the coordinator, matched by the `x-llm-d-epp-profile` header. One route for each role, and one for the `profile` of each `omni-stage` step, which must be valid in an object name. | The `InferencePool` of the release. With `eppTopology: perRole`, the pool of the role, and the decode pool for a role that is not enabled. |
 
-Without `httpRoute.create`, create equal routes. A call whose profile has no route matches the client route and goes back to the coordinator.
+Without `httpRoute.create`, create equal routes. With `eppTopology: perRole`, the pool of a role is named `<base>-<role>`: `<base>` is `router.fullnameOverride`, or the release name without it, cut so that the pool name has 40 characters or fewer. With `router.inferencePool.create: false`, create an `InferencePool` with that name for each enabled role. A call whose profile has no route matches the client route and goes back to the coordinator.
 
 In the two charts, an `omni-stage` step adds its path, `/v1/run`, to the built-in EPP config and to the generated routes. With a custom EPP config, add the path to `requestHandler.httpAllowedPaths`.
 

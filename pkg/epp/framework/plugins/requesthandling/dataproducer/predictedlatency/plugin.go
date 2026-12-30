@@ -397,7 +397,7 @@ type predictedLatencyCtx struct {
 
 	// encoderInputSize is the request's total multimodal encoder item size;
 	// encoderMatchedSizeForEndpoints is the per-endpoint portion likely present
-	// in that endpoint's encoder cache, keyed by endpoint name. Both stay 0
+	// in that endpoint's encoder cache, keyed by NamespacedName.String(). Both stay 0
 	// when encoder-cache features are disabled or the request is text-only.
 	encoderInputSize               int
 	encoderMatchedSizeForEndpoints map[string]int
