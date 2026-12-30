@@ -304,7 +304,7 @@ func (b *eppResponseBody) Close() error {
 	}
 	err := b.upstream.Close()
 	if b.err == nil || b.err == io.EOF {
-		// The pod did not fail, so a call that is still open was given up by its caller.
+		// No read from the pod failed, so a call still open here was given up by its caller.
 		b.c.abandon()
 	} else {
 		b.c.end()
@@ -318,7 +318,7 @@ func (b *eppResponseBody) drain() {
 	for total := 0; total < drainLimit; {
 		n, err := b.upstream.Read(b.drainBuf[:])
 		if err != nil && err != io.EOF && context.Cause(b.c.ctx) != errDrainTimeout {
-			// The pod broke off. One that only sent nothing for drainTimeout did not fail.
+			// A read that drainTimeout cut short is not a pod failure.
 			b.err = err
 		}
 		data := b.drainBuf[:n]

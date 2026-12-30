@@ -629,10 +629,9 @@ func (c *call) setCorrelationHeaders(h http.Header) {
 	}
 }
 
-// end closes the session, then frees the buffered body and the call context.
-// Session cleanup hooks run while the body is still reserved. The session sees
-// the caller context, so a timeout or drain cancel of c.ctx does not read as a
-// client disconnect.
+// end ends a call whose response finished or failed. The session sees the
+// caller context, so a header timeout of c.ctx does not read as a client
+// disconnect.
 func (c *call) end() {
 	c.endWith(false)
 }
@@ -643,6 +642,8 @@ func (c *call) abandon() {
 	c.endWith(true)
 }
 
+// endWith closes the session, then frees the buffered body and the call context.
+// Session cleanup hooks run while the body is still reserved.
 func (c *call) endWith(abandoned bool) {
 	c.endOnce.Do(func() {
 		c.stopTimer()

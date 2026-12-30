@@ -36,6 +36,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -406,17 +407,17 @@ func TestResponseBody_CloseBeforePayloadEndsIsIncomplete(t *testing.T) {
 
 const streamEvent = "data: {\"choices\":[]}\n\n"
 
-// silentReader sends nothing until ctx ends.
+// silentReader sends nothing until ctx ends. It returns the cancel cause, as the HTTP/1.1 transport does.
 type silentReader struct{ ctx context.Context }
 
 func (r silentReader) Read([]byte) (int, error) {
 	<-r.ctx.Done()
-	return 0, r.ctx.Err()
+	return 0, context.Cause(r.ctx)
 }
 
 // readFirstEvent calls a pod that streams streamEvent and then rest, and reads that event. A nil rest stands for a pod
-// that is silent after the event.
-func readFirstEvent(t *testing.T, model string, rest io.Reader) (*director, *http.Response) {
+// that is silent after the event. A non-nil obs makes the call one of the Coordinator in this process.
+func readFirstEvent(t *testing.T, model string, rest io.Reader, obs *usage.SSEResponseObserver) (*director, *http.Response) {
 	t.Helper()
 	d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, incoming: model, target: model}
 	pod := podFunc(func(req *http.Request) (*http.Response, error) {
@@ -429,8 +430,16 @@ func readFirstEvent(t *testing.T, model string, rest io.Reader) (*director, *htt
 			Body:       io.NopCloser(io.MultiReader(strings.NewReader(streamEvent), rest)),
 		}, nil
 	})
-	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod})
-	resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod, TrustToken: trustToken})
+	ctx := t.Context()
+	if obs != nil {
+		ctx = usage.WithSSEResponseObserver(ctx, obs)
+	}
+	req := newRequest(ctx, t, http.MethodPost, chatPath, chatBody)
+	if obs != nil {
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+	}
+	resp, err := rt.RoundTrip(req)
 	require.NoError(t, err)
 	_, err = io.ReadFull(resp.Body, make([]byte, len(streamEvent)))
 	require.NoError(t, err)
@@ -457,7 +466,7 @@ func TestResponseBody_CloseOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				model := "close-" + tc.name
-				d, resp := readFirstEvent(t, model, tc.rest)
+				d, resp := readFirstEvent(t, model, tc.rest, nil)
 				require.NoError(t, resp.Body.Close())
 
 				ends, cause := d.ended()
@@ -469,10 +478,48 @@ func TestResponseBody_CloseOutcome(t *testing.T) {
 	}
 }
 
+// TestResponseBody_ForceStreamCloseOutcome closes a stream that the Coordinator scans in this process for force_stream.
+// Its response completes on Close, and a scan that stops early marks the observer aborted.
+func TestResponseBody_ForceStreamCloseOutcome(t *testing.T) {
+	metrics.Register()
+	broken := iotest.ErrReader(io.ErrUnexpectedEOF)
+	for _, tc := range []struct {
+		name        string
+		rest        io.Reader
+		readAll     bool
+		abort       bool
+		wantCause   fwkrh.TerminationCause
+		wantOutcome string
+	}{
+		{name: "scan_gives_up", rest: strings.NewReader(streamEvent), abort: true, wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeCancelled},
+		{name: "pod_breaks_off_in_the_scan", rest: broken, readAll: true, abort: true, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
+		{name: "pod_breaks_off_in_the_drain", rest: broken, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := "force-stream-close-" + tc.name
+			obs := usage.NewSSEResponseObserver()
+			d, resp := readFirstEvent(t, model, tc.rest, obs)
+			if tc.readAll {
+				_, err := io.ReadAll(resp.Body)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			}
+			if tc.abort {
+				obs.MarkAborted()
+			}
+			require.NoError(t, resp.Body.Close())
+
+			ends, cause := d.ended()
+			assert.Equal(t, 1, ends)
+			assert.Equal(t, tc.wantCause, cause)
+			assert.Equal(t, []string{tc.wantOutcome}, outcomesOf(t, model))
+		})
+	}
+}
+
 func TestResponseBody_ReadErrorIsFailed(t *testing.T) {
 	metrics.Register()
 	const model = "read-error"
-	d, resp := readFirstEvent(t, model, iotest.ErrReader(io.ErrUnexpectedEOF))
+	d, resp := readFirstEvent(t, model, iotest.ErrReader(io.ErrUnexpectedEOF), nil)
 	_, err := io.ReadAll(resp.Body)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.NoError(t, resp.Body.Close())
