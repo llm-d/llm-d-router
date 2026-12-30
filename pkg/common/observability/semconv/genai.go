@@ -30,6 +30,9 @@ const (
 	// GenAIRequestIDKey is the unique identifier for the GenAI inference request.
 	GenAIRequestIDKey = attribute.Key("gen_ai.request.id")
 
+	// GenAIRequestStreamKey reports whether the request asks for a streamed response.
+	GenAIRequestStreamKey = otelsemconv.GenAIRequestStreamKey
+
 	// GenAIUsageInputTokensKey is the number of input tokens, including cached ones.
 	GenAIUsageInputTokensKey = otelsemconv.GenAIUsageInputTokensKey
 
@@ -50,6 +53,11 @@ func GenAIRequestModel(model string) attribute.KeyValue {
 // GenAIRequestID returns an attribute for the GenAI request ID.
 func GenAIRequestID(requestID string) attribute.KeyValue {
 	return GenAIRequestIDKey.String(requestID)
+}
+
+// GenAIRequestStream returns an attribute for whether the request asks for a streamed response.
+func GenAIRequestStream(stream bool) attribute.KeyValue {
+	return otelsemconv.GenAIRequestStream(stream)
 }
 
 // GenAIUsageInputTokens returns an attribute for the number of input tokens.
