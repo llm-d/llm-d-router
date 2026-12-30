@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -354,12 +355,20 @@ func (s *Server) runConcurrentPD(
 		// trailers-only response or in the trailers the writer buffers. SGLang
 		// sends an error in the event stream of a 200 instead. Decode has finished
 		// every item of a batch here, so an error with an index counts too.
+		decodeStreamDone := false
 		if connector == constants.KVConnectorSGLang && reqcommon.IsEventStream(decodeStatus.header.Get(reqcommon.HeaderContentType)) {
-			held := deferred.heldBody()
+			held := bytes.TrimSpace(deferred.heldBody())
 			decodeStreamError = reqcommon.SSEChunkErrorStatus(held) != 0 || reqcommon.SGLangGenerateAbortStatus(held) != 0
+			last, ok := reqcommon.SSEDataPayload(held[bytes.LastIndexByte(held, '\n')+1:])
+			decodeStreamDone = ok && reqcommon.SSEIsDone(last)
 		}
 		decodeError := decodeStreamError || decodeStatus.statusCode >= http.StatusBadRequest ||
 			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
+		// SGLang decode starts only once it has prefill's KV, so a stream that ends
+		// with [DONE] goes out without waiting for the prefill reply.
+		if decodeStreamDone && !decodeError {
+			deferred.commit(w)
+		}
 		if decodeError && deferred.commit(w) {
 			cancelPrefill()
 		} else if !deferred.responseStarted() {

@@ -586,9 +586,10 @@ func TestRunConcurrentPDDecodeFailureCancelsPrefill(t *testing.T) {
 	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, delta)
 }
 
-// SGLang ends a stream that decode rejected with status 200, so only the error
-// in it tells the sidecar to stop waiting for prefill.
-func TestRunConcurrentPDDecodeStreamErrorCancelsPrefill(t *testing.T) {
+// SGLang decode finishes a stream only once it has prefill's KV or has failed,
+// so a finished stream does not wait for a prefill reply that stays open. A
+// rejected stream has status 200, and only the error in it charges decode.
+func TestRunConcurrentPDFinishedDecodeStreamDoesNotWaitForPrefill(t *testing.T) {
 	previous := concurrentPrefillGrace
 	concurrentPrefillGrace = 100 * time.Millisecond
 	t.Cleanup(func() { concurrentPrefillGrace = previous })
@@ -596,34 +597,29 @@ func TestRunConcurrentPDDecodeStreamErrorCancelsPrefill(t *testing.T) {
 	const done = "data: [DONE]\n\n"
 	decodeFailed := stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}
 	for _, tt := range []struct {
-		name       string
-		body       string
-		wantStatus int
-		wantDelta  stageMetrics
+		name      string
+		body      string
+		wantDelta stageMetrics
 	}{
 		{
-			name:       "error_event",
-			body:       `data: {"error":{"message":"input too long","code":400}}` + "\n\n" + done,
-			wantStatus: http.StatusOK,
-			wantDelta:  decodeFailed,
+			name:      "error_event",
+			body:      `data: {"error":{"message":"input too long","code":400}}` + "\n\n" + done,
+			wantDelta: decodeFailed,
 		},
 		{
-			name:       "abort_chunk",
-			body:       `data: {"text":"","meta_info":{"finish_reason":{"type":"abort","message":"input too long","status_code":400}}}` + "\n\n" + done,
-			wantStatus: http.StatusOK,
-			wantDelta:  decodeFailed,
+			name:      "abort_chunk",
+			body:      `data: {"text":"","meta_info":{"finish_reason":{"type":"abort","message":"input too long","status_code":400}}}` + "\n\n" + done,
+			wantDelta: decodeFailed,
 		},
 		{
-			name:       "batch_item_error_event",
-			body:       `data: {"error":{"message":"input too long","code":400},"index":0}` + "\n\n" + done,
-			wantStatus: http.StatusOK,
-			wantDelta:  decodeFailed,
+			name:      "batch_item_error_event",
+			body:      `data: {"error":{"message":"input too long","code":400},"index":0}` + "\n\n" + done,
+			wantDelta: decodeFailed,
 		},
 		{
-			name:       "success_waits_for_prefill",
-			body:       `data: {"text":"error","meta_info":{"finish_reason":{"type":"stop"}}}` + "\n\n" + done,
-			wantStatus: http.StatusGatewayTimeout,
-			wantDelta:  stageMetrics{prefillCount: 1, prefillErrors: 1, decodeCount: 1},
+			name:      "success",
+			body:      `data: {"text":"error","meta_info":{"finish_reason":{"type":"stop"}}}` + "\n\n" + done,
+			wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -643,12 +639,12 @@ func TestRunConcurrentPDDecodeStreamErrorCancelsPrefill(t *testing.T) {
 			before := snapshotStageMetrics(t)
 			s.runConcurrentPD(rec, req, body, body, prefill.host(), constants.KVConnectorSGLang, true, nil, nil, false)
 
-			assert.Equal(t, tt.wantStatus, rec.Code)
-			if tt.wantStatus == http.StatusOK {
-				assert.Equal(t, tt.body, rec.Body.String())
-			}
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, tt.body, rec.Body.String())
 			prefill.requireCancelled(t)
-			assert.Equal(t, tt.wantDelta, snapshotStageMetrics(t).delta(before))
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.Equal(c, tt.wantDelta, snapshotStageMetrics(t).delta(before))
+			}, concurrentPDTestWait, 10*time.Millisecond)
 		})
 	}
 }
