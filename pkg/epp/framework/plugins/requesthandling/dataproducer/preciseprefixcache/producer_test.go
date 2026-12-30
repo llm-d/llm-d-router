@@ -2433,3 +2433,54 @@ func TestProduce_EagleTrailingBlockDrop(t *testing.T) {
 		})
 	}
 }
+
+// Without pod discovery the ranks behind one port share one index entry, so
+// the trailing engine block must come off it once, not once per rank.
+func TestProduce_EagleTrailingBlockDrop_SharedPodID(t *testing.T) {
+	const addr = "10.0.0.1:8080"
+	const engineBlock = 4 * testBlockSize // 4 keys per engine block
+
+	for _, tt := range []struct {
+		name             string
+		rankEngineBlocks []int
+	}{
+		{"both_ranks_report_a_block_size", []int{engineBlock, engineBlock}},
+		{"first_rank_reports_no_block_size", []int{0, engineBlock}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(_ context.Context, tokens []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return make([]kvblock.BlockHash, len(tokens)/testBlockSize), nil
+				},
+				matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						addr: {WeightedScore: 12, MatchedBlocks: 12, ConfirmedBlocks: 12, BlocksByTier: map[string]int{"gpu": 12}},
+					}, nil
+				},
+			}
+			p := newProducerWithIndexer(ctx, idx)
+			p.eagleTrailingBlockDrop = true
+			var endpoints []scheduling.Endpoint
+			for rank, size := range tt.rankEngineBlocks {
+				endpoints = append(endpoints, endpointWithMetrics(fmt.Sprintf("pod-a-rank-%d", rank), "10.0.0.1", &fwkdl.Metrics{CacheBlockSize: size}))
+			}
+			request := &scheduling.InferenceRequest{
+				RequestID: "drop-shared", TargetModel: "test-model",
+				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 12*testBlockSize+1)}},
+				}},
+			}
+
+			require.NoError(t, p.Produce(ctx, request, endpoints))
+
+			for _, endpoint := range endpoints {
+				value, ok := endpoint.Get(p.dk)
+				require.True(t, ok)
+				info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+				require.True(t, ok)
+				assert.Equal(t, 8, info.CachedBlockCount())
+			}
+		})
+	}
+}
