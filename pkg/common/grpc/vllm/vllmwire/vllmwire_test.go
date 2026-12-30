@@ -218,6 +218,13 @@ func TestScanGenerateRequestAccessors(t *testing.T) {
 	require.True(t, req.HasMedia())
 	require.Equal(t, 3, req.media.count)
 	require.True(t, req.HasTruncatePromptTokens())
+	require.False(t, req.HasMediaIOKwargs())
+
+	kwargs, err := structpb.NewStruct(map[string]any{"video": map[string]any{"fps": 1}})
+	require.NoError(t, err)
+	kwargsReq, err := ScanGenerateRequest(mustMarshal(t, &vllmpb.GenerateRequest{MediaIoKwargs: kwargs}))
+	require.NoError(t, err)
+	require.True(t, kwargsReq.HasMediaIOKwargs())
 
 	// Text prompt: Text aliases the payload, TokenIDs is nil.
 	textReq, err := ScanGenerateRequest(mustMarshal(t, &vllmpb.GenerateRequest{
@@ -675,6 +682,7 @@ func TestScanGenerateRequestMalformed(t *testing.T) {
 		"media varint":            protowire.AppendVarint(protowire.AppendTag(nil, reqMedia, protowire.VarintType), 1),
 		"sampling varint":         protowire.AppendVarint(protowire.AppendTag(nil, reqSampling, protowire.VarintType), 1),
 		"lora varint":             protowire.AppendVarint(protowire.AppendTag(nil, reqLoraName, protowire.VarintType), 1),
+		"media_io_kwargs varint":  protowire.AppendVarint(protowire.AppendTag(nil, reqMediaIOKwargs, protowire.VarintType), 1),
 		"priority bytes":          protowire.AppendString(protowire.AppendTag(nil, reqPriority, protowire.BytesType), "x"),
 		"truncated kv body":       append(protowire.AppendTag(nil, reqKV, protowire.BytesType), 5, 0x08),
 		"max_new_tokens type":     wrapStopping(protowire.AppendString(protowire.AppendTag(nil, stopMaxNewTokens, protowire.BytesType), "bad")),

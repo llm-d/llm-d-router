@@ -361,14 +361,14 @@ it only with a frontend build that accepts images
 ([vllm#73098](https://github.com/vllm-project/vllm/pull/73098)). The frontend
 sends each image on the generation callback as `MediaItem.expanded` (raw
 bytes, placeholder range and `mm_hash`), and the callback runs the configured
-`pipeline.steps`. `encode` receives those images unchanged. When the EC
-connector covers every image, the EC consumer (`prefill`, or `decode` without
-`prefill`) receives the encoder's metadata-only media and no image bytes; when
-it covers only some, the consumer receives every image. After `prefill`,
-`decode` receives metadata-only media only with `kv-nixl` remote blocks that
-leave the last prompt token outside the images. EPP prefix scoring does not
-hash expanded images
-([#3988](https://github.com/llm-d/llm-d-router/issues/3988) item 8).
+`pipeline.steps`. `encode` receives those images unchanged. The EC consumer
+(`prefill`, or `decode` without `prefill`) receives the encoder's
+metadata-only media for every image the EC connector covers. With `ec-nixl`,
+it receives the expanded image, bytes included, for each image without a
+descriptor, and every image when none has one. After `prefill`, `decode`
+receives metadata-only media only with `kv-nixl` remote blocks that leave the
+last prompt token outside the images. EPP prefix scoring keys each expanded
+image by its `mm_hash`.
 
 ```yaml
 server:
@@ -926,8 +926,12 @@ without `media_io_kwargs`, except as listed below. Otherwise they receive the
 client prompt and full media. Each fallback logs at `V(DEFAULT)`.
 
 - The leg that loads the encoder cache (`prefill`, or `decode` without
-  prefill) falls back with `ec-nixl` when a media item has no descriptor under
-  its `features.identifier`, and still sends the descriptors it has.
+  prefill) uses `ec-nixl` descriptors keyed by each item's
+  `features.identifier`. When only some items have one and the client sent
+  every item as `MediaItem.expanded` at the prepared placeholder ranges, it
+  receives the prepared prompt with each item that has no descriptor replaced
+  by the client's expanded item. Otherwise it falls back, and it still sends
+  the descriptors it has.
 - After prefill, `decode` loads KV and never receives `ec_transfer_params`.
   With `kv-shared-storage` and `kv-offloading`, which transfer whole blocks
   only and leave the prompt tail for decode to compute, it receives the client

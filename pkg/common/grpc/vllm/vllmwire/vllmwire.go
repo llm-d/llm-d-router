@@ -223,6 +223,7 @@ type Request struct {
 	tokenIDsCached bool
 
 	truncatePromptTokens uint32
+	hasMediaIOKwargs     bool
 
 	hasNumSequences bool
 	numSequences    uint32
@@ -436,6 +437,9 @@ func totalLen(bufs [][]byte) int {
 // HasMedia reports whether the request carries at least one media item.
 func (r *Request) HasMedia() bool { return r.media.count > 0 }
 
+// HasMediaIOKwargs reports whether the request sets media_io_kwargs.
+func (r *Request) HasMediaIOKwargs() bool { return r.hasMediaIOKwargs }
+
 // HasTruncatePromptTokens reports whether GenerateRequest.truncate_prompt_tokens
 // is non-zero (0 means no truncation).
 func (r *Request) HasTruncatePromptTokens() bool { return r.truncatePromptTokens > 0 }
@@ -593,6 +597,11 @@ func (r *Request) scanBaseField(num protowire.Number, wt protowire.Type, value [
 		}
 		v, _ := protowire.ConsumeVarint(value)
 		r.truncatePromptTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
+	case reqMediaIOKwargs:
+		if wt != protowire.BytesType {
+			return ErrMalformed
+		}
+		r.hasMediaIOKwargs = true
 	}
 	return nil
 }

@@ -61,9 +61,10 @@ func preparedImage(offset, length uint64, hash string) *vllmpb.MediaItem {
 }
 
 // An image request forwarded with forward_media comes back on the vLLM
-// generation callback with its images expanded. Encode receives them unchanged;
-// when the EC connector covers every image, prefill and decode receive the
-// encoder's metadata-only items and no image bytes.
+// generation callback with its images expanded. Encode receives them unchanged.
+// Prefill receives the encoder's metadata-only item for every image the EC
+// connector covers and the expanded image for the others. Decode, after
+// kv-nixl prefill, receives metadata-only items and no image bytes.
 func TestLoopbackImageCallbackThroughEncodePrefillDecode(t *testing.T) {
 	const hashA, hashB = "content:aaaa", "content:bbbb"
 	tokenIDs := []uint32{1, 32000, 32000, 32000, 2}
@@ -75,20 +76,31 @@ func TestLoopbackImageCallbackThroughEncodePrefillDecode(t *testing.T) {
 		Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 16},
 	}
 	prepared := []*vllmpb.MediaItem{preparedImage(1, 2, hashA), preparedImage(3, 1, hashB)}
+	mixed := []*vllmpb.MediaItem{prepared[0], callback.GetMedia()[1]}
 	desc := map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555}
 	ecDescriptors, err := structpb.NewStruct(map[string]any{hashA: desc, hashB: desc})
+	require.NoError(t, err)
+	// vLLM ECCPUConnector marks an encoding it cannot serve unavailable.
+	ecPartial, err := structpb.NewStruct(map[string]any{hashA: desc, hashB: map[string]any{
+		"modality": "image", "item_indices": []any{1}, "metadata": map[string]any{}, "unavailable": true,
+	}})
+	require.NoError(t, err)
+	ecPartialSent, err := structpb.NewStruct(map[string]any{hashA: desc})
 	require.NoError(t, err)
 	kvBlocks, err := structpb.NewStruct(map[string]any{"remote_block_ids": []any{[]any{1}}})
 	require.NoError(t, err)
 	frame := grpctest.Frame(t, callback)
 
 	for _, tc := range []struct {
-		name          string
-		ecConnector   string
-		wantPrefillEC *structpb.Struct
+		name             string
+		ecConnector      string
+		encoderEC        *structpb.Struct
+		wantPrefillEC    *structpb.Struct
+		wantPrefillMedia []*vllmpb.MediaItem
 	}{
-		{"ec_nixl", ec.NIXL, ecDescriptors},
-		{"ec_shared_storage", ec.SharedStorage, nil},
+		{"ec_nixl", ec.NIXL, ecDescriptors, ecDescriptors, prepared},
+		{"ec_nixl_partial", ec.NIXL, ecPartial, ecPartialSent, mixed},
+		{"ec_shared_storage", ec.SharedStorage, ecDescriptors, nil, prepared},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := newMetricsRegistry(t)
@@ -97,7 +109,7 @@ func TestLoopbackImageCallbackThroughEncodePrefillDecode(t *testing.T) {
 				switch call.Header.Get(reqcommon.EPPProfileHeaderKey) {
 				case gateway.PhaseEncode:
 					resp.PromptInfo = &vllmpb.PromptInfo{NumPromptTokens: 5, TokenIds: tokenIDs, Media: prepared}
-					resp.Outputs.FinishInfo.EcTransferParams = ecDescriptors
+					resp.Outputs.FinishInfo.EcTransferParams = tc.encoderEC
 				case gateway.PhasePrefill:
 					resp.Outputs.FinishInfo.KvTransferParams = kvBlocks
 				}
@@ -166,10 +178,11 @@ func TestLoopbackImageCallbackThroughEncodePrefillDecode(t *testing.T) {
 			require.True(t, enc.GetResponse().GetPromptMedia())
 			require.True(t, enc.GetResponse().GetPromptTokenIds())
 
-			for _, leg := range []*vllmpb.GenerateRequest{legs[gateway.PhasePrefill][0], legs[gateway.PhaseDecode][0]} {
-				require.Equal(t, tokenIDs, leg.GetTokenIds().GetIds())
-				require.Empty(t, cmp.Diff(prepared, leg.GetMedia(), protocmp.Transform()), "metadata only, no image bytes")
-			}
+			pre, dec := legs[gateway.PhasePrefill][0], legs[gateway.PhaseDecode][0]
+			require.Equal(t, tokenIDs, pre.GetTokenIds().GetIds())
+			require.Empty(t, cmp.Diff(tc.wantPrefillMedia, pre.GetMedia(), protocmp.Transform()))
+			require.Equal(t, tokenIDs, dec.GetTokenIds().GetIds())
+			require.Empty(t, cmp.Diff(prepared, dec.GetMedia(), protocmp.Transform()), "metadata only, no image bytes")
 			require.Empty(t, cmp.Diff(tc.wantPrefillEC, legs[gateway.PhasePrefill][0].GetKv().GetEcTransferParams(), protocmp.Transform()))
 
 			// replace-media-urls ran once, for the prefetch before the forward,
