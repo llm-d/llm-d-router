@@ -92,10 +92,11 @@ func createPromptsRequest(promptLengths ...int) *scheduling.InferenceRequest {
 
 func TestFactory(t *testing.T) {
 	tests := []struct {
-		name       string
-		pluginName string
-		jsonParams string
-		expectErr  bool
+		name              string
+		pluginName        string
+		jsonParams        string
+		expectErr         bool
+		expectErrContains string
 	}{
 		{
 			name:       "valid configuration with defaults",
@@ -145,6 +146,52 @@ func TestFactory(t *testing.T) {
 			jsonParams: `{"label": "test"`,
 			expectErr:  true,
 		},
+		{
+			name:       "always escape",
+			pluginName: "ctx-aware",
+			jsonParams: `{"enableFiltering": true, "escapeProbability": 1}`,
+			expectErr:  false,
+		},
+		{
+			name:       "disabled escape",
+			pluginName: "ctx-aware",
+			jsonParams: `{"enableFiltering": true, "escapeProbability": 0}`,
+			expectErr:  false,
+		},
+		{
+			name:       "fractional escape",
+			pluginName: "ctx-aware",
+			jsonParams: `{"enableFiltering": true, "escapeProbability": 0.25}`,
+			expectErr:  false,
+		},
+		{
+			name:              "escape probability without filtering should error",
+			pluginName:        "ctx-aware",
+			jsonParams:        `{"escapeProbability": 1}`,
+			expectErr:         true,
+			expectErrContains: "'escapeProbability' requires 'enableFiltering'",
+		},
+		{
+			name:              "explicitly disabled filtering with escape probability should error",
+			pluginName:        "ctx-aware",
+			jsonParams:        `{"enableFiltering": false, "escapeProbability": 1}`,
+			expectErr:         true,
+			expectErrContains: "'escapeProbability' requires 'enableFiltering'",
+		},
+		{
+			name:              "negative escape probability should error",
+			pluginName:        "ctx-aware",
+			jsonParams:        `{"enableFiltering": true, "escapeProbability": -0.1}`,
+			expectErr:         true,
+			expectErrContains: "invalid configuration for 'context-length-aware' plugin: 'escapeProbability' must be in [0, 1], got -0.1",
+		},
+		{
+			name:              "escape probability above one should error",
+			pluginName:        "ctx-aware",
+			jsonParams:        `{"enableFiltering": true, "escapeProbability": 1.0000001}`,
+			expectErr:         true,
+			expectErrContains: "invalid configuration for 'context-length-aware' plugin: 'escapeProbability' must be in [0, 1], got 1.0000001",
+		},
 	}
 
 	for _, tt := range tests {
@@ -158,6 +205,9 @@ func TestFactory(t *testing.T) {
 			if tt.expectErr {
 				assert.Error(t, err)
 				assert.Nil(t, plugin)
+				if tt.expectErrContains != "" {
+					assert.ErrorContains(t, err, tt.expectErrContains)
+				}
 			} else {
 				assert.NoError(t, err)
 				assert.NotNil(t, plugin)
@@ -549,6 +599,39 @@ func TestContextLengthAwareFilter(t *testing.T) {
 
 	expectedEndpoints := []string{"short-range", "wide-range", "no-label"}
 	assert.ElementsMatch(t, expectedEndpoints, gotNames)
+}
+
+func TestContextLengthAwareFilterDisabledPassesThrough(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+
+	endpoints := []scheduling.Endpoint{
+		createEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "matching-range"},
+			"10.0.0.1",
+			map[string]string{DefaultContextLengthLabel: "0-128"}),
+		createEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "shorter-range"},
+			"10.0.0.2",
+			map[string]string{DefaultContextLengthLabel: "0-64"}),
+		createEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "longer-range"},
+			"10.0.0.3",
+			map[string]string{DefaultContextLengthLabel: "129-256"}),
+		createEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "no-label"},
+			"10.0.0.4",
+			nil),
+		scheduling.NewEndpoint(nil, nil, nil),
+	}
+
+	params := &contextLengthAwareParameters{
+		Label:           DefaultContextLengthLabel,
+		EnableFiltering: false,
+	}
+	plugin := NewContextLengthAware("test-filter-disabled", params)
+	request := createHundredTokenRequest()
+
+	got := plugin.Filter(ctx, request, endpoints)
+
+	assert.Equal(t, endpoints, got)
+	require.NotEmpty(t, got)
+	assert.True(t, &got[0] == &endpoints[0], "Filter should return the input slice unchanged when filtering is disabled")
 }
 
 func TestContextLengthAwareScore(t *testing.T) {
