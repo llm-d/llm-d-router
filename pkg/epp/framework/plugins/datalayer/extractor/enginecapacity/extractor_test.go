@@ -755,7 +755,9 @@ func BenchmarkPodEvent(b *testing.B) {
 		b.Run(fmt.Sprintf("ranks_%d", ranks), func(b *testing.B) {
 			_, epH, podH := getHandlers(b)
 			for rank := range ranks {
-				if err := epH.Extract(b.Context(), epEvent(fwkdl.EventAddOrUpdate, newRankEndpoint("bench-pod", rank))); err != nil {
+				ep := newRankEndpoint("bench-pod", rank)
+				ep.GetMetadata().RankByHeader = ranks > 1
+				if err := epH.Extract(b.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
 					b.Fatalf("epH.Extract: %v", err)
 				}
 			}
@@ -780,7 +782,9 @@ func BenchmarkEndpointEvent(b *testing.B) {
 	_, epH, podH := getHandlers(b)
 	events := make([]fwkdl.EndpointEvent, 8)
 	for rank := range events {
-		events[rank] = epEvent(fwkdl.EventAddOrUpdate, newRankEndpoint("bench-pod", rank))
+		ep := newRankEndpoint("bench-pod", rank)
+		ep.GetMetadata().RankByHeader = true
+		events[rank] = epEvent(fwkdl.EventAddOrUpdate, ep)
 		if err := epH.Extract(b.Context(), events[rank]); err != nil {
 			b.Fatalf("epH.Extract: %v", err)
 		}
