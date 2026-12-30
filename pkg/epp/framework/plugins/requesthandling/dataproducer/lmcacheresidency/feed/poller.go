@@ -36,6 +36,12 @@ type Source interface {
 	Instances(ctx context.Context) ([]coord.Instance, error)
 }
 
+// UsageSource is the optional part of the coordinator read API that tells
+// which backends each server has.
+type UsageSource interface {
+	Usage(ctx context.Context) ([]coord.InstanceUsage, error)
+}
+
 // Poller loads GET /directory/keys and GET /instances into the index at a
 // fixed interval. Each load replaces the placements of the index.
 type Poller struct {
@@ -73,6 +79,13 @@ func (p *Poller) LoadOnce(ctx context.Context) error {
 	}
 	p.ix.SetInstances(in)
 	p.ix.ApplySnapshot(snap.Keys)
+	// The usage data tells which servers read each shared backend. Without
+	// it the index keeps the data of the last answer.
+	if us, ok := p.src.(UsageSource); ok {
+		if usage, err := us.Usage(ctx); err == nil {
+			p.ix.SetUsage(usage)
+		}
+	}
 	p.loads.Add(1)
 	p.lastOK.Store(p.now().UnixNano())
 	if p.OnLoad != nil {

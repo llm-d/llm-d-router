@@ -18,6 +18,8 @@ package index
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,14 +76,26 @@ func (ix *Index) placements(k Key) ([]Placement, bool) {
 	return ps, len(ps) > 0
 }
 
-// tiers is LookupByTier with no time limit. The test fails on an error.
-func (ix *Index) tiers(t *testing.T, q Query) map[string]TierMatch {
+// read is LookupPlacements with no time limit. The test fails on an error.
+func (ix *Index) read(t *testing.T, q Query) *Readable {
 	t.Helper()
-	m, err := ix.LookupByTier(context.Background(), q)
+	r, err := ix.LookupPlacements(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m
+	return r
+}
+
+// runs gives the runs of a location as text, for example "0-2 3-4": the
+// chunks 0 and 1, and the chunk 3.
+func (r *Readable) runs(location string) string {
+	var out []string
+	for _, run := range r.Runs {
+		if run.Location == location {
+			out = append(out, fmt.Sprintf("%d-%d", run.Start, run.End))
+		}
+	}
+	return strings.Join(out, " ")
 }
 
 // getMany returns the placements of every key, in the order of keys. It
@@ -89,7 +103,7 @@ func (ix *Index) tiers(t *testing.T, q Query) map[string]TierMatch {
 func (s *sharedStore) getMany(keys []Key) [][]Placement {
 	out := make([][]Placement, len(keys))
 	for i, k := range keys {
-		ps, err := s.getPrefix(context.Background(), []Key{k})
+		ps, err := s.getAll(context.Background(), []Key{k})
 		if err != nil {
 			panic(err)
 		}
@@ -107,11 +121,11 @@ func TestLookupNeedsEveryRankAndGroup(t *testing.T) {
 	r1 := coord.KeyPlacements{Key: coord.ObjectKey{ChunkHashHex: digest(0).Hex(), ModelName: model, KVRank: k0r1.KVRank}, Placements: []coord.Placement{onL1(s)}}
 	ix.ApplySnapshot([]coord.KeyPlacements{r0})
 	q := Query{Keys: [][]Key{{k0r0, k0r1}}, Servers: []string{s}}
-	if got := ix.tiers(t, q)[s]; got.Chunks["node_cpu"] != 0 || got.ReadOrder != 0 {
+	if got := ix.read(t, q); len(got.Runs) != 0 || len(got.Servers[s].Order) != 0 {
 		t.Fatalf("one rank missing: chunk must not count, got %+v", got)
 	}
 	ix.ApplySnapshot([]coord.KeyPlacements{r0, r1})
-	if got := ix.tiers(t, q)[s]; got.Chunks["node_cpu"] != 1 || got.ReadOrder != 1 {
+	if got := ix.read(t, q); got.runs(l1Location(s)) != "0-1" || len(got.Servers[s].Order) != 1 {
 		t.Fatalf("both ranks present: chunk must count, got %+v", got)
 	}
 }
@@ -150,12 +164,12 @@ func TestStaleServer(t *testing.T) {
 	s := "ns:eng:node1"
 	ix.ApplySnapshot([]coord.KeyPlacements{held(0, onL1(s))})
 	q := Query{Keys: [][]Key{{key(0)}}, Servers: []string{s}, StaleAfter: 30 * time.Second}
-	if m := ix.tiers(t, q)[s]; m.Unknown || m.Chunks["node_cpu"] != 1 {
-		t.Fatalf("fresh server: %+v", m)
+	if r := ix.read(t, q); r.Servers[s].Unknown || r.runs(l1Location(s)) != "0-1" {
+		t.Fatalf("fresh server: %+v", r)
 	}
 	*now = now.Add(time.Minute)
-	if m := ix.tiers(t, q)[s]; !m.Unknown || len(m.Chunks) != 0 {
-		t.Fatalf("stale server must be unknown with no tiers: %+v", m)
+	if r := ix.read(t, q); !r.Servers[s].Unknown || len(r.Runs) != 0 {
+		t.Fatalf("stale server must be unknown with no runs: %+v", r)
 	}
 }
 

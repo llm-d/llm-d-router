@@ -358,13 +358,13 @@ func (s *sharedStore) replaceAll(fresh map[Key][]Placement) {
 	s.mu.Unlock()
 }
 
-// getPrefix returns the placements of each key, in the order of keys. It
-// makes one call of the index for the first page of all keys. The index
-// stops at the first key that has no entry: that key and each key after it
-// have no placements in the result. This is correct for a prefix lookup,
-// which also stops there. A key whose page is full has more calls, one for
-// each more page.
-func (s *sharedStore) getPrefix(ctx context.Context, keys []Key) ([][]Placement, error) {
+// getAll returns the placements of each key, in the order of keys. A key
+// with no entry has no placements, and the keys after it are read: the
+// result is sparse. The index stops a lookup at the first key that has no
+// entry, so getAll makes one call of the index for each storeBatch keys and
+// one more call for each key with no entry. A key whose page is full has
+// more calls, one for each more page.
+func (s *sharedStore) getAll(ctx context.Context, keys []Key) ([][]Placement, error) {
 	out := make([][]Placement, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -373,7 +373,7 @@ func (s *sharedStore) getPrefix(ctx context.Context, keys []Key) ([][]Placement,
 	for i, k := range keys {
 		hashes[i] = chunkKeyHash(k, 0)
 	}
-	found, err := s.kv.Lookup(ctx, hashes, noPodFilter)
+	found, err := s.lookupAll(ctx, hashes)
 	if err != nil {
 		return nil, err
 	}

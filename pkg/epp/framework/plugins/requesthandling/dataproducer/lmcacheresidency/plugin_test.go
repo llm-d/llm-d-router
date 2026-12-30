@@ -19,8 +19,11 @@ package lmcacheresidency
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/coord"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/lmcacheresidency/hash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
@@ -120,9 +124,26 @@ func fakeCoordinator(t *testing.T, toks []uint32) *httptest.Server {
 	}))
 }
 
+// ranges gives the token ranges of a location as text, for example "0-256".
+func ranges(res *preciseprefixcache.TierPlacements, location string) string {
+	var out []string
+	for _, pl := range res.Placements {
+		if pl.LocationID == location {
+			out = append(out, fmt.Sprintf("%d-%d", pl.StartToken, pl.EndToken))
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, " ")
+}
+
+const (
+	l1OfA = "lmcache/ns:eng:nodeA/l1"
+	pool  = "lmcache/shared/fs_native"
+)
+
 // The coordinator of fakeCoordinator: chunk 0 is in L1 of nodeA and in the
 // shared L2, chunk 1 is in the shared L2 only.
-func TestTierPrefixTokens(t *testing.T) {
+func TestTierPlacements(t *testing.T) {
 	toks := tokens(600)
 	srv := fakeCoordinator(t, toks)
 	defer srv.Close()
@@ -142,32 +163,81 @@ func TestTierPrefixTokens(t *testing.T) {
 	eps := []fwksched.Endpoint{a1, a2, b1, c, d}
 
 	// before the first snapshot: no data
-	if got := p.TierPrefixTokens(t.Context(), request(toks), eps); got != nil {
+	if got := p.TierPlacements(t.Context(), request(toks), eps); got != nil {
 		t.Fatalf("before the first snapshot: %v", got)
 	}
 	if err := p.LoadOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
-	got := p.TierPrefixTokens(t.Context(), request(toks), eps)
+	got := p.TierPlacements(t.Context(), request(toks), eps)
+	if ranges(got, l1OfA) != "0-256" || ranges(got, pool) != "0-512" || len(got.Placements) != 2 {
+		t.Errorf("placements = %+v, want tokens 0-256 in L1 of nodeA and 0-512 in the shared L2", got.Placements)
+	}
+	for _, pl := range got.Placements {
+		switch pl.LocationID {
+		case l1OfA:
+			if pl.Tier != "node_cpu" || pl.Generation != "1" {
+				t.Errorf("L1 placement = %+v, want tier node_cpu and generation 1", pl)
+			}
+		case pool:
+			if pl.Tier != "shared_storage" || pl.Generation != "" {
+				t.Errorf("shared placement = %+v, want tier shared_storage and no generation", pl)
+			}
+		}
+	}
 	for _, ep := range []fwksched.Endpoint{a1, a2} { // both pods on nodeA read the same server
-		tiers := got[ep.GetMetadata().ID]
-		if tiers["node_cpu"] != 256 || tiers["shared_storage"] != 512 || tiers["storage"] != 0 {
-			t.Errorf("%s: %v, want cpu 256, shared_storage 512", ep.GetMetadata().ID.Name, tiers)
+		if o := got.Readers[ep.GetMetadata().ID]; !slices.Equal(o, []string{l1OfA, pool}) {
+			t.Errorf("%s reads %v, want L1 of nodeA and then the shared L2", ep.GetMetadata().ID.Name, o)
 		}
 	}
 	for _, ep := range []fwksched.Endpoint{b1, d} {
-		if tiers := got[ep.GetMetadata().ID]; tiers["node_cpu"] != 0 || tiers["shared_storage"] != 512 {
-			t.Errorf("%s: %v, want cpu 0, shared_storage 512", ep.GetMetadata().ID.Name, tiers)
+		if o := got.Readers[ep.GetMetadata().ID]; !slices.Equal(o, []string{pool}) {
+			t.Errorf("%s reads %v, want only the shared L2", ep.GetMetadata().ID.Name, o)
 		}
 	}
-	if _, ok := got[c.GetMetadata().ID]; ok {
-		t.Errorf("an endpoint on a node with no server has an entry: %v", got[c.GetMetadata().ID])
+	if _, ok := got.Readers[c.GetMetadata().ID]; ok {
+		t.Errorf("an endpoint on a node with no server is a reader: %v", got.Readers[c.GetMetadata().ID])
 	}
 
 	// a short prompt has no complete chunk
-	if got := p.TierPrefixTokens(t.Context(), request(tokens(100)), eps); got != nil {
+	if got := p.TierPlacements(t.Context(), request(tokens(100)), eps); got != nil {
 		t.Errorf("short prompt: %v", got)
+	}
+}
+
+// A chunk is in the result when the chunk before it is in no location.
+func TestTierPlacementsAreSparse(t *testing.T) {
+	toks := tokens(600)
+	srv := fakeCoordinator(t, toks)
+	defer srv.Close()
+	host := newFakeHost(t)
+	cfg := testConfig(srv.URL)
+	cfg.L2Order = []string{"other"} // the shared L2 of the coordinator does not count
+	p, err := New(t.Context(), "res", cfg, nil, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.LoadOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The first chunk leaves the L1 of nodeA: a chunk of a longer prompt
+	// with the same first chunk is then in no location.
+	long := append(tokens(600)[:256:256], tokens(900)[300:900]...)
+	h := hash.New(256).ChunkHashes(long)
+	if len(h) != 3 {
+		t.Fatalf("test prompt must have 3 chunks, got %d", len(h))
+	}
+	p.ix.ApplySnapshot([]coord.KeyPlacements{{
+		Key:        coord.ObjectKey{ChunkHashHex: h[1].Hex(), ModelName: modelPath, KVRank: 16777472},
+		Placements: []coord.Placement{{InstanceID: "ns:eng:nodeA", Incarnation: 4, Tier: coord.TierL1}},
+	}})
+	got := p.TierPlacements(t.Context(), request(long), []fwksched.Endpoint{endpoint("a1", "nodeA")})
+	if got == nil || ranges(got, l1OfA) != "256-512" || len(got.Placements) != 1 {
+		t.Fatalf("placements = %+v, want only tokens 256-512 in L1 of nodeA", got)
+	}
+	if got.Placements[0].Generation != "4" {
+		t.Errorf("generation = %q, want the incarnation 4", got.Placements[0].Generation)
 	}
 }
 
@@ -190,11 +260,9 @@ func TestPlacementsAreInTheIndexOfTheHost(t *testing.T) {
 	if err := host.kv.Clear(t.Context(), kvblock.ScopedIdentifier(kvblock.ScopeNode, "ns:eng:nodeA", "")); err != nil {
 		t.Fatal(err)
 	}
-	got := p.TierPrefixTokens(t.Context(), request(toks), []fwksched.Endpoint{endpoint("a1", "nodeA")})
-	for _, tiers := range got {
-		if tiers["node_cpu"] != 0 || tiers["shared_storage"] != 512 {
-			t.Errorf("after a clear of the L1 entries in the index of the host: %v, want cpu 0, shared_storage 512", tiers)
-		}
+	got := p.TierPlacements(t.Context(), request(toks), []fwksched.Endpoint{endpoint("a1", "nodeA")})
+	if ranges(got, l1OfA) != "" || ranges(got, pool) != "0-512" {
+		t.Errorf("after a clear of the L1 entries in the index of the host: %+v, want only tokens 0-512 in the shared L2", got.Placements)
 	}
 }
 
@@ -285,7 +353,7 @@ func (h *hangingKV) Lookup(ctx context.Context, keys []kvblock.BlockHash, pods s
 
 // A lookup that does not end within lookupTimeout gives no tier data. A tier
 // with the value 0 would replace the value that the host has for the tier.
-func TestTierPrefixTokensGivesNoDataAfterTheTimeLimit(t *testing.T) {
+func TestTierPlacementsGivesNoDataAfterTheTimeLimit(t *testing.T) {
 	toks := tokens(600)
 	srv := fakeCoordinator(t, toks)
 	defer srv.Close()
@@ -302,12 +370,12 @@ func TestTierPrefixTokensGivesNoDataAfterTheTimeLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	eps := []fwksched.Endpoint{endpoint("a1", "nodeA")}
-	if got := p.TierPrefixTokens(t.Context(), request(toks), eps); len(got) != 1 {
+	if got := p.TierPlacements(t.Context(), request(toks), eps); got == nil || len(got.Readers) != 1 {
 		t.Fatalf("before the index hangs: %v, want data for 1 endpoint", got)
 	}
 	kv.hang = true
 	start := time.Now()
-	if got := p.TierPrefixTokens(t.Context(), request(toks), eps); got != nil {
+	if got := p.TierPlacements(t.Context(), request(toks), eps); got != nil {
 		t.Fatalf("with an index that hangs: %v, want no data", got)
 	}
 	if d := time.Since(start); d > time.Second {

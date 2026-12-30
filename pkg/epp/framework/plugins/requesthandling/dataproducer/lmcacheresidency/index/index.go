@@ -18,13 +18,15 @@ limitations under the License.
 // chunk on which tier. The placements are entries of a kvblock.Index that
 // other producers also use. The package keeps the state of the LMCache
 // servers. It is fed by snapshots of the coordinator directory, and it answers
-// prefix lookups with one prefix for each tier.
+// a lookup with the chunks of the prompt that each location holds.
 package index
 
 import (
 	"context"
 	"encoding/hex"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,9 +73,12 @@ type ServerState struct {
 	IP       string
 	P2P      bool
 	LastSeen time.Time
+	// Incarnation is the incarnation of the server in the last snapshot that
+	// had a placement of the server. 0 is unknown.
+	Incarnation int64
 }
 
-// Query is one prefix lookup: the keys of each chunk (one per rank and
+// Query is one lookup: the keys of each chunk (one per rank and
 // object group), the candidate servers, the L2 adapters in the server's
 // --l2-adapter order, and the age after which a server counts as unknown.
 type Query struct {
@@ -102,6 +107,10 @@ type Index struct {
 	// the last snapshot, for checking the configuration against the data.
 	models     map[string]struct{}
 	l2Backends map[string]struct{}
+	// sharedBackends has, for each server that the coordinator reports the
+	// modules of, the shared L2 backends that the server has. A server that
+	// is absent has no data.
+	sharedBackends map[string]map[string]struct{}
 }
 
 // New returns an index that keeps its placements in kv, an index that other
@@ -245,7 +254,7 @@ func (ix *Index) ServerForIP(ip string) string {
 // the next snapshot and does not stop the lookups.
 func (ix *Index) ApplySnapshot(keys []coord.KeyPlacements) {
 	fresh := make(map[Key][]Placement, len(keys))
-	seen := map[string]struct{}{}
+	seen := map[string]int64{}
 	models := map[string]struct{}{}
 	l2Backends := map[string]struct{}{}
 	for _, kp := range keys {
@@ -260,7 +269,7 @@ func (ix *Index) ApplySnapshot(keys []coord.KeyPlacements) {
 				l2Backends[p.Backend] = struct{}{}
 			}
 			ps = append(ps, Placement{Server: p.InstanceID, Tier: p.Tier, Backend: p.Backend, Shared: p.Shared})
-			seen[p.InstanceID] = struct{}{}
+			seen[p.InstanceID] = max(seen[p.InstanceID], p.Incarnation)
 		}
 		fresh[k] = ps
 	}
@@ -274,9 +283,33 @@ func (ix *Index) ApplySnapshot(keys []coord.KeyPlacements) {
 	now := ix.now()
 	ix.models = models
 	ix.l2Backends = l2Backends
-	for id := range seen {
-		ix.server(id).LastSeen = now
+	for id, incarnation := range seen {
+		srv := ix.server(id)
+		srv.LastSeen = now
+		srv.Incarnation = incarnation
 	}
+}
+
+// SetUsage records which shared L2 backends each server has, from GET
+// /instances/usage. A server with no module in the answer keeps no data, and
+// the index then takes it as a reader of every shared backend.
+func (ix *Index) SetUsage(usage []coord.InstanceUsage) {
+	shared := make(map[string]map[string]struct{}, len(usage))
+	for _, u := range usage {
+		if len(u.Modules) == 0 {
+			continue
+		}
+		set := map[string]struct{}{}
+		for _, m := range u.Modules {
+			if m.Tier == coord.TierL2 && m.Shared {
+				set[m.Backend] = struct{}{}
+			}
+		}
+		shared[u.InstanceID] = set
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.sharedBackends = shared
 }
 
 // Models returns the model names seen in the last snapshot, sorted.
@@ -318,41 +351,98 @@ func (ix *Index) Stats() Stats {
 // TierNames returns the device tier names of this index.
 func (ix *Index) TierNames() TierNames { return ix.names }
 
-// TierMatch is the cached prefix of one server, tier by tier.
-type TierMatch struct {
-	// Chunks is, for each tier name, the number of chunks from the first
-	// chunk until the first chunk that the server cannot read from that tier.
-	// A chunk that is in two tiers counts in both.
-	Chunks map[string]int
-	// ReadOrder is the number of chunks from the first chunk until the first
-	// chunk that the server can read from no tier. It is the prefix that
-	// LMCache loads. It is larger than each value of Chunks when the prefix
-	// changes tier in the middle.
-	ReadOrder int
-	Unknown   bool // not seen within StaleAfter: placements not trusted
+// Location is one place that holds chunks: the memory of a server, an L2
+// backend of one server, or an L2 backend that many servers read.
+type Location struct {
+	// ID is "lmcache/<server>/l1", "lmcache/<server>/l2/<backend>" or
+	// "lmcache/shared/<backend>".
+	ID string
+	// Tier is the device tier name.
+	Tier string
+	// Generation is the incarnation of the server, for its memory and for
+	// its own L2 backends. It is empty when the incarnation is unknown. It
+	// is also empty for a shared backend: the contents of a shared backend
+	// stay when a server starts again, and the directory has no signal for a
+	// backend that was emptied or replaced.
+	Generation string
 }
 
-// LookupByTier answers the query for every server in Query.Servers, with one
-// prefix for each tier. The tiers are the L1 of the server, its own L2
-// backends and the shared L2 backends (limited to L2Order when it is set).
-// A chunk counts for a tier only when every key of the chunk (all ranks and
-// object groups) is in that tier. The P2P tier is not included.
+// Run is a sequence of chunks of the query that one location holds: the
+// chunks [Start, End), counted from the first chunk of the prompt.
+type Run struct {
+	Location string
+	Start    int
+	End      int
+}
+
+// ServerRead is what one server can read.
+type ServerRead struct {
+	// Order has the IDs of the locations that the server reads and that
+	// hold a chunk of the query, in the read order of the server: its
+	// memory, then the L2 backends.
+	Order []string
+	// Unknown is true for a server that no snapshot of the last StaleAfter
+	// has: its placements are not trusted.
+	Unknown bool
+}
+
+// Readable is the answer to a query.
+type Readable struct {
+	Locations map[string]Location
+	// Runs are sparse: a location can hold the second chunk of the prompt
+	// and not the first.
+	Runs    []Run
+	Servers map[string]ServerRead
+}
+
+func l1Location(server string) string          { return "lmcache/" + server + "/l1" }
+func l2Location(server, backend string) string { return "lmcache/" + server + "/l2/" + backend }
+func sharedLocation(backend string) string     { return "lmcache/shared/" + backend }
+
+// samePlace tells if two placements are in the same location.
+func samePlace(a, b Placement) bool {
+	if a.Tier != b.Tier || a.Shared != b.Shared || a.Backend != b.Backend {
+		return false
+	}
+	return a.Shared || a.Server == b.Server
+}
+
+// LookupPlacements answers the query for every server in Query.Servers. The
+// result has the chunks that each location holds, as runs, and the locations
+// that each server reads. The locations are the L1 of each server, its own
+// L2 backends and the shared L2 backends (limited to L2Order when it is
+// set). A chunk is in a location only when every key of the chunk (all ranks
+// and object groups) is in that location. A chunk is in the result also when
+// the chunk before it is in no location. The P2P tier is not included.
 //
-// It copies the state of the servers under the lock, and then makes one call
-// of the store with ctx and with no lock held. It returns the error of that
-// call, which includes the end of ctx.
-func (ix *Index) LookupByTier(ctx context.Context, q Query) (map[string]TierMatch, error) {
+// A server reads a shared backend when the usage data of the coordinator
+// lists the backend for the server, or when the coordinator gave no usage
+// data for the server.
+//
+// It copies the state of the servers under the lock, and then reads the
+// store with ctx and with no lock held. It returns the error of the store,
+// which includes the end of ctx.
+func (ix *Index) LookupPlacements(ctx context.Context, q Query) (*Readable, error) {
+	type serverView struct {
+		generation string
+		// shared is nil when the coordinator gave no usage data.
+		shared map[string]struct{}
+	}
 	ix.mu.RLock()
 	now := ix.now()
-	usable := make(map[string]struct{}, len(q.Servers))
+	usable := make(map[string]serverView, len(q.Servers))
 	for _, sid := range q.Servers {
 		if s, ok := ix.servers[sid]; ok && (q.StaleAfter <= 0 || now.Sub(s.LastSeen) <= q.StaleAfter) {
-			usable[sid] = struct{}{}
+			v := serverView{shared: ix.sharedBackends[sid]}
+			if s.Incarnation != 0 {
+				v.generation = strconv.FormatInt(s.Incarnation, 10)
+			}
+			usable[sid] = v
 		}
 	}
 	ix.mu.RUnlock()
 
-	out := make(map[string]TierMatch, len(q.Servers))
+	out := &Readable{Locations: map[string]Location{}, Servers: make(map[string]ServerRead, len(q.Servers))}
 	var placements [][]Placement
 	if len(usable) > 0 {
 		flat := make([]Key, 0, len(q.Keys))
@@ -360,82 +450,98 @@ func (ix *Index) LookupByTier(ctx context.Context, q Query) (map[string]TierMatc
 			flat = append(flat, ks...)
 		}
 		var err error
-		if placements, err = ix.st.getPrefix(ctx, flat); err != nil {
+		if placements, err = ix.st.getAll(ctx, flat); err != nil {
 			return nil, err
 		}
 	}
 	backendOK := func(b string) bool {
-		if len(q.L2Order) == 0 {
-			return true
-		}
-		for _, a := range q.L2Order {
-			if a == b {
-				return true
-			}
-		}
-		return false
+		return len(q.L2Order) == 0 || slices.Contains(q.L2Order, b)
 	}
-	for _, sid := range q.Servers {
-		if _, ok := usable[sid]; !ok {
-			out[sid] = TierMatch{Unknown: true}
+	// locationOf gives the location of a placement. ok is false for a
+	// placement that no server of the query reads.
+	locationOf := func(p Placement) (Location, bool) {
+		switch {
+		case p.Tier == coord.TierL1:
+			v, ok := usable[p.Server]
+			return Location{ID: l1Location(p.Server), Tier: ix.names.L1, Generation: v.generation}, ok
+		case p.Tier == coord.TierL2 && p.Shared:
+			return Location{ID: sharedLocation(p.Backend), Tier: ix.names.SharedL2}, backendOK(p.Backend)
+		case p.Tier == coord.TierL2:
+			v, ok := usable[p.Server]
+			return Location{ID: l2Location(p.Server, p.Backend), Tier: ix.names.L2, Generation: v.generation}, ok && backendOK(p.Backend)
+		}
+		return Location{}, false
+	}
+	// open has, for each location, the position in out.Runs of its last run.
+	open := map[string]int{}
+	l2Seen := map[string]struct{}{}
+	pos := 0
+	for i, chunkKeys := range q.Keys {
+		if len(placements) == 0 {
+			break
+		}
+		chunk := placements[pos : pos+len(chunkKeys)]
+		pos += len(chunkKeys)
+		if len(chunk) == 0 {
 			continue
 		}
-		preds := [3]func(Placement) bool{
-			func(p Placement) bool { return p.Tier == coord.TierL1 && p.Server == sid },
-			func(p Placement) bool {
-				return p.Tier == coord.TierL2 && !p.Shared && p.Server == sid && backendOK(p.Backend)
-			},
-			func(p Placement) bool { return p.Tier == coord.TierL2 && p.Shared && backendOK(p.Backend) },
-		}
-		names := [3]string{ix.names.L1, ix.names.L2, ix.names.SharedL2}
-		open := [3]bool{true, true, true}
-		count := [3]int{}
-		m := TierMatch{Chunks: map[string]int{}}
-		readOpen := true
-		pos := 0
-		for _, chunkKeys := range q.Keys {
-			chunk := placements[pos : pos+len(chunkKeys)]
-			pos += len(chunkKeys)
-			any := false
-			for t := range preds {
-				in := len(chunk) > 0
-				for _, ps := range chunk {
-					found := false
-					for _, p := range ps {
-						if preds[t](p) {
-							found = true
-							break
-						}
-					}
-					if !found {
-						in = false
-						break
-					}
-				}
-				if in {
-					any = true
-					if open[t] {
-						count[t]++
-					}
-				} else {
-					open[t] = false
+		for n, p := range chunk[0] {
+			if slices.ContainsFunc(chunk[0][:n], func(o Placement) bool { return samePlace(o, p) }) {
+				continue
+			}
+			loc, ok := locationOf(p)
+			if !ok {
+				continue
+			}
+			inAll := true
+			for _, ps := range chunk[1:] {
+				if !slices.ContainsFunc(ps, func(o Placement) bool { return samePlace(o, p) }) {
+					inAll = false
+					break
 				}
 			}
-			if readOpen && any {
-				m.ReadOrder++
-			} else {
-				readOpen = false
+			if !inAll {
+				continue
 			}
-			if !readOpen && !open[0] && !open[1] && !open[2] {
-				break
+			out.Locations[loc.ID] = loc
+			if p.Tier == coord.TierL2 {
+				l2Seen[p.Backend] = struct{}{}
+			}
+			if r, ok := open[loc.ID]; ok && out.Runs[r].End == i {
+				out.Runs[r].End = i + 1
+				continue
+			}
+			open[loc.ID] = len(out.Runs)
+			out.Runs = append(out.Runs, Run{Location: loc.ID, Start: i, End: i + 1})
+		}
+	}
+
+	// The L2 backends in the read order. Without L2Order the order of the
+	// server is not known, and the backends are in the order of their names.
+	backends := q.L2Order
+	if len(backends) == 0 {
+		backends = sortedKeys(l2Seen)
+	}
+	for _, sid := range q.Servers {
+		v, ok := usable[sid]
+		if !ok {
+			out.Servers[sid] = ServerRead{Unknown: true}
+			continue
+		}
+		var order []string
+		add := func(id string) {
+			if _, ok := out.Locations[id]; ok {
+				order = append(order, id)
 			}
 		}
-		for t, n := range count {
-			if n > m.Chunks[names[t]] {
-				m.Chunks[names[t]] = n
+		add(l1Location(sid))
+		for _, b := range backends {
+			add(l2Location(sid, b))
+			if _, reads := v.shared[b]; reads || v.shared == nil {
+				add(sharedLocation(b))
 			}
 		}
-		out[sid] = m
+		out.Servers[sid] = ServerRead{Order: order}
 	}
 	return out, nil
 }

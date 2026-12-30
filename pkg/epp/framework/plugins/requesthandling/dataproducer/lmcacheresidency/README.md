@@ -2,9 +2,9 @@
 
 **Type:** `lmcache-residency-producer`
 
-Gives `precise-prefix-cache-producer` the prefix of the prompt that
-[LMCache](https://github.com/LMCache/LMCache) can supply to each candidate endpoint, tier by
-tier. The plugin is for LMCache in multiprocess mode: one LMCache server on each node,
+Gives `precise-prefix-cache-producer` the chunks of the prompt that each
+[LMCache](https://github.com/LMCache/LMCache) location holds, and the locations that each
+candidate endpoint reads. The plugin is for LMCache in multiprocess mode: one LMCache server on each node,
 shared by the vLLM pods of the node, and one coordinator that holds the directory of all
 chunk keys.
 
@@ -38,18 +38,64 @@ these steps:
    that registered for that node. `precise-prefix-cache-producer` declares the attribute as
    an optional input. Without a `Topology` attribute the plugin uses the server whose IP is
    the node address of the endpoint.
-4. It reads the keys in the index. For each tier, it counts the chunks from the first chunk
-   until the first chunk that the endpoint cannot read from that tier.
-5. It returns the count of each tier in tokens. `precise-prefix-cache-producer` writes
-   them into `PrefixCacheMatchInfo.CachedBlocksByTier`, in blocks of its own block size.
+4. It reads the keys in the index. A chunk is in a location when the location has the keys
+   of all ranks and all object groups of the chunk.
+5. It returns the placements and the readers (see the next section).
+
+An endpoint with no LMCache server, or with a server that is stale, is not a reader and
+gets no value from the plugin.
+
+## Placements and readers
+
+The result of the plugin has two parts.
+
+**Placements.** A placement is a range of prompt tokens in one location. The list is
+sparse: a chunk is in the result when a location holds it, also when no location holds the
+chunk before it. Each placement has these fields:
+
+| Field | Value |
+|---|---|
+| Location ID | `lmcache/<server>/l1`, `lmcache/<server>/l2/<backend>` or `lmcache/shared/<backend>` |
+| Generation | The `incarnation` of the server, for its memory and for its own L2 backends. Empty for a shared backend. |
+| Tier | The device tier name of the location |
+| Token range | Start and end, in tokens of the prompt. Chunks that follow each other in one location make one range. |
+
+The contents of a shared backend stay when a server starts again, so its generation does
+not follow the server. The directory has no signal for a shared backend that was emptied
+or replaced, so the plugin gives no generation for it.
+
+**Readers.** For each endpoint, the plugin gives the locations that the LMCache server of
+its node reads, in the read order of the server: the memory, then the L2 backends in the
+order of `l2Order`. Without `l2Order` the plugin does not know the order of the server and
+uses the order of the backend names. A server reads a shared backend when `GET
+/instances/usage` lists the backend for the server. A server for which the coordinator
+gives no modules reads every shared backend.
+
+`precise-prefix-cache-producer` matches the placements for each endpoint:
+
+1. It starts at the end of the prefix that the endpoint has on GPU.
+2. It takes the first location of the read order that holds the token at this position, and
+   moves the position to the end of that placement.
+3. It stops at the first token that no location of the endpoint holds.
+
+Example: the prompt has 512 tokens, the endpoint has 272 tokens on GPU, and the memory of
+the server holds only the second chunk (tokens 256 to 512). The position starts at 272,
+which is in the placement, and moves to 512. With nothing on GPU, the position starts at 0,
+which no location holds, and the endpoint gets no value.
+
+For each tier, the value in `PrefixCacheMatchInfo.CachedBlocksByTier` is the number of
+blocks from the first block of the prompt until the position that the tier reached. With
+a prefix that goes from GPU (to token 272) to the memory (to token 512) to a shared L2 (to
+token 1024), `node_cpu` gets the blocks of 512 tokens and `shared_storage` the blocks of
+1024 tokens.
 
 `precise-prefix-cache-producer` can have a value for the same tier name of the same
 endpoint, from the KV events of the engine. It keeps the larger of the two values, so the
-plugin does not decrease or erase a value from a different source. An endpoint with no
-LMCache server, or with a server that is stale, gets no value from the plugin.
+plugin does not decrease or erase a value from a different source.
 
-The plugin makes one call of the index for each request, and it holds no lock during that
-call. A snapshot makes its calls of the index in batches of keys, and it does not stop the
+The plugin makes one call of the index for each request, plus one call for each chunk key
+that has no entry, because a lookup of the index stops at the first key with no entry. It
+holds no lock during these calls. A snapshot makes its calls of the index in batches of keys, and it does not stop the
 lookups of the requests.
 
 The lookup cost does not depend on the number of keys in the index. It depends on the
@@ -58,7 +104,8 @@ number of chunks in the prompt and on the number of LMCache servers.
 ## Feed
 
 The index has one feed: the directory snapshot. `GET /directory/keys` and `GET /instances`
-on the coordinator give all keys and all registered servers. The plugin reads the first
+on the coordinator give all keys and all registered servers. `GET /instances/usage` gives
+the backends of each server, and the plugin keeps the last answer when this call fails. The plugin reads the first
 snapshot in the background at start, and then one snapshot at each `pollInterval`. After a
 snapshot, the index has the placements of that snapshot. The plugin writes only the
 changes: it adds the placements that are new and removes the placements that are gone. A
@@ -145,9 +192,11 @@ The plugin is `Alpha`.
 - The chunk keys use the size limit and the eviction of the index of
   `precise-prefix-cache-producer`. An entry that the index evicts comes back with the next
   full write (`fullWriteInterval`).
-- A prefix that changes tier in the middle is longer than the prefix of each tier. The
-  counter `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total` counts the chunks
-  that no tier prefix covers.
+- The match needs the GPU prefix of the endpoint, which `precise-prefix-cache-producer`
+  has from the KV events of the engine. Without it, the match starts at the first token.
+- The match does not apply a minimum number of tokens to a load.
+- The router does not check the cache salt, the chunk size and the hash algorithm of each
+  engine against its server. They come from the configuration of the plugin.
 - The memory of an LMCache server on a different node (P2P) is not a tier.
 - A server that is not in the registry and has no placement for 10 minutes is removed from
   the state of the plugin. When two servers are on one node, the plugin uses the server
@@ -165,10 +214,9 @@ servers and up to 50,000 keys.
   the index, per request.
 - `llm_d_epp_lmcache_residency_tier_prefix_requests_total`: requests by `result` (`hit`,
   `miss`, `no_data`, `error`).
-- `llm_d_epp_lmcache_residency_tier_prefix_read_chunks_total`,
-  `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total`,
-  `llm_d_epp_lmcache_residency_tier_prefix_lost_endpoints_total`: chunks that LMCache can
-  read, and the part of them that no tier prefix covers.
+- `llm_d_epp_lmcache_residency_placement_chunks_total`,
+  `llm_d_epp_lmcache_residency_placement_sparse_chunks_total`: chunks in the placements,
+  and the part of them in a run that does not start at the first chunk of the prompt.
 - `llm_d_epp_lmcache_residency_skips_total`: lookups with no result, by `reason`
   (`no_model`, `no_server`, `unknown_server`).
 - `llm_d_epp_lmcache_residency_index_keys`, `llm_d_epp_lmcache_residency_index_servers`:

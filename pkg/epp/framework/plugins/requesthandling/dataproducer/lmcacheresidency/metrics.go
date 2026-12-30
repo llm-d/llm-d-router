@@ -89,25 +89,19 @@ var (
 	tierRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 		Name:      "lmcache_residency_tier_prefix_requests_total",
-		Help:      help("Requests by result: hit (an endpoint can read a chunk of the prompt), miss, no_data (no snapshot yet) or error (the index lookup failed or did not end within lookupTimeout)."),
+		Help:      help("Requests by result: hit (a location holds a chunk of the prompt), miss, no_data (no snapshot yet) or error (the index lookup failed or did not end within lookupTimeout)."),
 	}, []string{pluginNameLabel, "result"})
 
-	tierReadChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	placementChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
-		Name:      "lmcache_residency_tier_prefix_read_chunks_total",
-		Help:      help("Chunks that LMCache can read in its read order, summed over the endpoints of each request."),
+		Name:      "lmcache_residency_placement_chunks_total",
+		Help:      help("Chunks in the placements that the plugin returns, summed over the locations of each request."),
 	}, []string{pluginNameLabel})
 
-	tierLostChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	sparseChunksTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
-		Name:      "lmcache_residency_tier_prefix_lost_chunks_total",
-		Help:      help("Chunks that LMCache can read and that the prefix of no tier covers, summed over the endpoints of each request. The prefix changes tier in the middle."),
-	}, []string{pluginNameLabel})
-
-	tierLostEndpointsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
-		Name:      "lmcache_residency_tier_prefix_lost_endpoints_total",
-		Help:      help("Endpoint evaluations with one lost chunk or more."),
+		Name:      "lmcache_residency_placement_sparse_chunks_total",
+		Help:      help("The part of the placement chunks that is in a run that does not start at the first chunk of the prompt."),
 	}, []string{pluginNameLabel})
 )
 
@@ -121,15 +115,14 @@ type metrics struct {
 	indexServers  prometheus.Gauge
 	configMissing *prometheus.GaugeVec
 
-	tierRequests      *prometheus.CounterVec
-	tierReadChunks    prometheus.Counter
-	tierLostChunks    prometheus.Counter
-	tierLostEndpoints prometheus.Counter
+	tierRequests    *prometheus.CounterVec
+	placementChunks prometheus.Counter
+	sparseChunks    prometheus.Counter
 }
 
 func newMetrics(registerer prometheus.Registerer, pluginName string) (*metrics, error) {
 	if err := register(registerer, produceSeconds, skipsTotal, indexKeys, indexServers, configMissing,
-		tierRequestsTotal, tierReadChunksTotal, tierLostChunksTotal, tierLostEndpointsTotal); err != nil {
+		tierRequestsTotal, placementChunksTotal, sparseChunksTotal); err != nil {
 		return nil, err
 	}
 	name := prometheus.Labels{pluginNameLabel: pluginName}
@@ -142,9 +135,8 @@ func newMetrics(registerer prometheus.Registerer, pluginName string) (*metrics, 
 		indexServers:  indexServers.WithLabelValues(pluginName),
 		configMissing: configMissing.MustCurryWith(name),
 
-		tierRequests:      tierRequestsTotal.MustCurryWith(name),
-		tierReadChunks:    tierReadChunksTotal.WithLabelValues(pluginName),
-		tierLostChunks:    tierLostChunksTotal.WithLabelValues(pluginName),
-		tierLostEndpoints: tierLostEndpointsTotal.WithLabelValues(pluginName),
+		tierRequests:    tierRequestsTotal.MustCurryWith(name),
+		placementChunks: placementChunksTotal.WithLabelValues(pluginName),
+		sparseChunks:    sparseChunksTotal.WithLabelValues(pluginName),
 	}, nil
 }

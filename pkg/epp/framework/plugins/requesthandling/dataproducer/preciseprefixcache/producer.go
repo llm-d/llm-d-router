@@ -784,13 +784,13 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 	capacityHint := min(len(agg.matches), len(endpoints))
 	totalBlocks, maxMatch, maxMMMatch := 0, 0, 0
 	mmTracked := false
-	var bySource []map[datalayer.ID]map[string]int
+	var bySource []*tierPlacementSet
 	if len(p.tierSources) > 0 {
 		eps := make([]scheduling.Endpoint, len(endpoints))
 		for i := range endpoints {
 			eps[i] = endpoints[i].endpoint
 		}
-		bySource = p.tierSourceTokens(ctx, request, eps)
+		bySource = p.tierSourcePlacements(ctx, request, eps)
 	}
 	var scratch attrprefix.PrefixCacheMatchInfo
 	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)

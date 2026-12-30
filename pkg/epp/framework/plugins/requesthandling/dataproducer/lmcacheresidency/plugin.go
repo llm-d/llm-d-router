@@ -17,12 +17,13 @@ limitations under the License.
 // Package lmcacheresidency implements lmcache-residency-producer. The plugin
 // keeps the chunks that each LMCache server holds, and their tier, in the
 // kvblock index of a precise-prefix-cache-producer. For each request that
-// producer asks this plugin for the prefix of the prompt that each endpoint
-// can read through the LMCache server of its node, tier by tier, and writes
-// it into PrefixCacheMatchInfo.CachedBlocksByTier.
+// producer asks this plugin for the chunks of the prompt that each LMCache
+// location holds, and for the locations that each endpoint reads through the
+// LMCache server of its node. That producer matches them and writes the
+// result into PrefixCacheMatchInfo.CachedBlocksByTier.
 //
 // The index has one feed. A snapshot of the coordinator directory (GET
-// /directory/keys, GET /instances) gives the full state. The producer reads
+// /directory/keys, GET /instances, GET /instances/usage) gives the full state. The producer reads
 // the directory at each pollInterval.
 package lmcacheresidency
 
@@ -326,14 +327,15 @@ func (p *Producer) serverFor(ep fwksched.Endpoint) string {
 	return ""
 }
 
-// TierPrefixTokens implements preciseprefixcache.TierSource. For each
-// endpoint whose node has a known LMCache server, it returns the cached
-// prefix in tokens for each tier in which it can read a chunk. The host
-// keeps, for each tier, the larger of this value and the value that it
-// already has. An endpoint with no server, or with a server that no snapshot of the last
-// staleAfter has, is absent. The result is nil when the index lookup fails
-// or does not end within lookupTimeout.
-func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwkdl.ID]map[string]int {
+// TierPlacements implements preciseprefixcache.TierSource. It returns the
+// chunks of the prompt that each LMCache location holds, as token ranges,
+// and for each endpoint whose node has a known LMCache server the locations
+// that the server reads, in its read order. A chunk is in the result when a
+// location has the keys of all its ranks and object groups, also when the
+// chunk before it is in no location. An endpoint with no server, or with a
+// server that no snapshot of the last staleAfter has, is absent. The result
+// is nil when the index lookup fails or does not end within lookupTimeout.
+func (p *Producer) TierPlacements(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) *preciseprefixcache.TierPlacements {
 	start := time.Now()
 	defer func() { p.metrics.produce.Observe(time.Since(start).Seconds()) }()
 
@@ -382,15 +384,29 @@ func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.Infer
 	// The lookup holds no lock of the index. It ends with the request or
 	// after lookupTimeout. A lookup that fails gives no data.
 	lookupCtx, cancel := context.WithTimeout(ctx, p.res.lookup)
-	matches, err := p.ix.LookupByTier(lookupCtx, index.Query{Keys: keys, Servers: servers, L2Order: p.cfg.L2Order, StaleAfter: p.res.stale})
+	found, err := p.ix.LookupPlacements(lookupCtx, index.Query{Keys: keys, Servers: servers, L2Order: p.cfg.L2Order, StaleAfter: p.res.stale})
 	cancel()
 	if err != nil || ctx.Err() != nil {
 		p.metrics.tierRequests.WithLabelValues("error").Inc()
 		return nil
 	}
 	chunk := p.cfg.ChunkSize
-	out := make(map[fwkdl.ID]map[string]int, len(endpoints))
-	hit := false
+	out := &preciseprefixcache.TierPlacements{
+		Placements: make([]preciseprefixcache.TierPlacement, 0, len(found.Runs)),
+		Readers:    make(map[fwkdl.ID][]string, len(endpoints)),
+	}
+	chunks, afterGap := 0, 0
+	for _, run := range found.Runs {
+		loc := found.Locations[run.Location]
+		out.Placements = append(out.Placements, preciseprefixcache.TierPlacement{
+			LocationID: loc.ID, Generation: loc.Generation, Tier: loc.Tier,
+			StartToken: run.Start * chunk, EndToken: run.End * chunk,
+		})
+		chunks += run.End - run.Start
+		if run.Start > 0 {
+			afterGap += run.End - run.Start
+		}
+	}
 	for _, ep := range endpoints {
 		md := ep.GetMetadata()
 		if md == nil {
@@ -401,36 +417,21 @@ func (p *Producer) TierPrefixTokens(ctx context.Context, request *fwksched.Infer
 			p.metrics.noServer.Inc()
 			continue
 		}
-		m := matches[server]
-		if m.Unknown {
+		read := found.Servers[server]
+		if read.Unknown {
 			p.metrics.unknownServer.Inc()
 			continue
 		}
-		tiers := make(map[string]int, len(m.Chunks))
-		longest := 0
-		for tier, n := range m.Chunks {
-			if n > 0 {
-				tiers[tier] = n * chunk
-			}
-			longest = max(longest, n)
-		}
-		if m.ReadOrder > 0 {
-			hit = true
-		}
-		// The chunks that LMCache reads and that no tier prefix covers: the
-		// prefix changes tier in the middle, and a prefix for each tier
-		// cannot say this.
-		p.metrics.tierReadChunks.Add(float64(m.ReadOrder))
-		p.metrics.tierLostChunks.Add(float64(m.ReadOrder - longest))
-		if m.ReadOrder > longest {
-			p.metrics.tierLostEndpoints.Inc()
-		}
-		out[md.ID] = tiers
+		out.Readers[md.ID] = read.Order
 	}
+	// The chunks of the placements, and the part of them that is in a run
+	// that does not start at the first chunk of the prompt.
+	p.metrics.placementChunks.Add(float64(chunks))
+	p.metrics.sparseChunks.Add(float64(afterGap))
 	st := p.ix.Stats()
 	p.metrics.indexKeys.Set(float64(st.Keys))
 	p.metrics.indexServers.Set(float64(st.Servers))
-	if hit {
+	if chunks > 0 {
 		p.metrics.tierRequests.WithLabelValues("hit").Inc()
 	} else {
 		p.metrics.tierRequests.WithLabelValues("miss").Inc()

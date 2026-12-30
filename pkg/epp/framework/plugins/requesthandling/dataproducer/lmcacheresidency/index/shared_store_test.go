@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -143,7 +144,7 @@ func TestSharedStoreNoCollisionWithBlockKeys(t *testing.T) {
 	}
 }
 
-func TestLookupByTier(t *testing.T) {
+func TestLookupPlacements(t *testing.T) {
 	ix, _ := newTestIndex(t)
 	a, b := "ns:e:a", "ns:e:b"
 	shared := onL2(a, "fs_native", true)
@@ -152,42 +153,79 @@ func TestLookupByTier(t *testing.T) {
 		held(1, onL1(a), shared), held(2, onL1(a), shared), held(3, onL1(a), shared),
 		// prompt 2: chunks 11,12 only in L1 of a; chunks 13,14 only in the shared L2
 		held(11, onL1(a)), held(12, onL1(a)), held(13, shared), held(14, shared),
+		// prompt 3: chunk 21 in no location; chunk 22 in L1 of a; chunk 23
+		// in no location; chunk 24 in the shared L2
+		held(22, onL1(a)), held(24, shared),
 		held(99, onL1(b)),
 	})
+	l1a, pool := l1Location(a), sharedLocation("fs_native")
 
 	q := Query{Keys: [][]Key{{key(1)}, {key(2)}, {key(3)}, {key(4)}}, Servers: []string{a, b}, L2Order: []string{"fs_native"}}
-	got := ix.tiers(t, q)
-	if m := got[a]; m.Chunks["node_cpu"] != 3 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
-		t.Errorf("prompt 1, server a: %+v", m)
+	got := ix.read(t, q)
+	if got.runs(l1a) != "0-3" || got.runs(pool) != "0-3" {
+		t.Errorf("prompt 1: runs = %+v", got.Runs)
 	}
-	if m := got[b]; m.Chunks["node_cpu"] != 0 || m.Chunks["shared_storage"] != 3 || m.ReadOrder != 3 {
-		t.Errorf("prompt 1, server b: %+v", m)
+	if o := got.Servers[a].Order; !slices.Equal(o, []string{l1a, pool}) {
+		t.Errorf("prompt 1, server a reads %v, want its L1 and then the shared L2", o)
+	}
+	if o := got.Servers[b].Order; !slices.Equal(o, []string{pool}) {
+		t.Errorf("prompt 1, server b reads %v, want only the shared L2", o)
+	}
+	if l := got.Locations[l1a]; l.Tier != "node_cpu" || l.Generation != "1" {
+		t.Errorf("L1 location = %+v, want tier node_cpu and the incarnation 1 as generation", l)
+	}
+	if l := got.Locations[pool]; l.Tier != "shared_storage" || l.Generation != "" {
+		t.Errorf("shared location = %+v, want tier shared_storage and no generation", l)
 	}
 
+	// the prefix changes location in the middle
 	q.Keys = [][]Key{{key(11)}, {key(12)}, {key(13)}, {key(14)}}
-	got = ix.tiers(t, q)
-	if m := got[a]; m.Chunks["node_cpu"] != 2 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 4 {
-		t.Errorf("prompt 2, server a: %+v", m)
+	got = ix.read(t, q)
+	if got.runs(l1a) != "0-2" || got.runs(pool) != "2-4" {
+		t.Errorf("prompt 2: runs = %+v", got.Runs)
 	}
-	if m := got[b]; m.Chunks["node_cpu"] != 0 || m.Chunks["shared_storage"] != 0 || m.ReadOrder != 0 {
-		t.Errorf("prompt 2, server b: %+v", m)
+
+	// a chunk is in the result when the chunk before it is in no location
+	q.Keys = [][]Key{{key(21)}, {key(22)}, {key(23)}, {key(24)}}
+	got = ix.read(t, q)
+	if got.runs(l1a) != "1-2" || got.runs(pool) != "3-4" {
+		t.Errorf("prompt 3: runs = %+v, want chunk 1 in L1 of a and chunk 3 in the shared L2", got.Runs)
 	}
 
 	// an L2 backend that is not in the order does not count
 	q.Keys = [][]Key{{key(1)}}
 	q.L2Order = []string{"other"}
-	if m := ix.tiers(t, q)[b]; m.Chunks["shared_storage"] != 0 {
-		t.Errorf("backend not in L2Order: %+v", m)
+	if got := ix.read(t, q); got.runs(pool) != "" || len(got.Servers[b].Order) != 0 {
+		t.Errorf("backend not in L2Order: %+v", got)
+	}
+
+	// the usage data of the coordinator limits the readers of a shared backend
+	q.L2Order = nil
+	ix.SetUsage([]coord.InstanceUsage{
+		{InstanceID: a, Modules: []coord.UsageModule{{Tier: coord.TierL1}, {Tier: coord.TierL2, Backend: "fs_native", Shared: true}}},
+		{InstanceID: b, Modules: []coord.UsageModule{{Tier: coord.TierL1}}},
+	})
+	got = ix.read(t, q)
+	if !slices.Equal(got.Servers[a].Order, []string{l1a, pool}) || len(got.Servers[b].Order) != 0 {
+		t.Errorf("with usage data: a reads %v, b reads %v, want the shared L2 only for a", got.Servers[a].Order, got.Servers[b].Order)
+	}
+	ix.SetUsage(nil)
+
+	// a new incarnation of the server is a new generation of its locations
+	next := onL1(a)
+	next.Incarnation = 2
+	ix.ApplySnapshot([]coord.KeyPlacements{held(1, next)})
+	if l := ix.read(t, q).Locations[l1a]; l.Generation != "2" {
+		t.Errorf("after a new incarnation: %+v, want generation 2", l)
 	}
 
 	// a server that no snapshot had within StaleAfter is unknown
-	q.L2Order = nil
 	q.StaleAfter = time.Second
 	ix.now = func() time.Time { return time.Unix(2000, 0) }
-	if m := ix.tiers(t, q)[a]; !m.Unknown {
+	if m := ix.read(t, q).Servers[a]; !m.Unknown {
 		t.Errorf("stale server: %+v", m)
 	}
-	if m := ix.tiers(t, Query{Keys: q.Keys, Servers: []string{"ns:e:none"}})["ns:e:none"]; !m.Unknown {
+	if m := ix.read(t, Query{Keys: q.Keys, Servers: []string{"ns:e:none"}}).Servers["ns:e:none"]; !m.Unknown {
 		t.Errorf("server that is not known: %+v", m)
 	}
 }
@@ -253,13 +291,13 @@ func TestSharedStoreKeepsMorePlacementsThanTheKeyLimit(t *testing.T) {
 	if s.len() != 2 {
 		t.Errorf("len = %d, want 2", s.len())
 	}
-	// a prefix lookup reads the pages of all keys
-	pre, err := s.getPrefix(context.Background(), []Key{key(1), key(2), key(9)})
+	// a lookup reads the pages of all keys, also after a key with no entry
+	pre, err := s.getAll(context.Background(), []Key{key(1), key(9), key(2)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pre[0]) != len(ps) || len(pre[1]) != 3 || pre[2] != nil {
-		t.Errorf("getPrefix = %d, %d, %v placements", len(pre[0]), len(pre[1]), pre[2])
+	if len(pre[0]) != len(ps) || pre[1] != nil || len(pre[2]) != 3 {
+		t.Errorf("getAll = %d, %v, %d placements", len(pre[0]), pre[1], len(pre[2]))
 	}
 	// fewer placements: the pages that are not necessary go
 	s.replaceAll(map[Key][]Placement{key(1): ps[:2]})

@@ -899,10 +899,9 @@ The `lmcache-residency-producer` emits these metrics, labelled by the producer i
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_lmcache_residency_produce_duration_seconds` | Histogram | `plugin_name` | Time to hash the prompt and read the index, per request. |
-| `llm_d_epp_lmcache_residency_tier_prefix_requests_total` | Counter | `plugin_name`, `result` | Requests by result: `hit` (an endpoint can read a chunk of the prompt), `miss`, `no_data` (no snapshot yet) or `error` (the index lookup failed or did not end within `lookupTimeout`). |
-| `llm_d_epp_lmcache_residency_tier_prefix_read_chunks_total` | Counter | `plugin_name` | Chunks that LMCache can read in its read order, summed over the endpoints of each request. |
-| `llm_d_epp_lmcache_residency_tier_prefix_lost_chunks_total` | Counter | `plugin_name` | Chunks that LMCache can read and that the prefix of no tier covers, summed over the endpoints of each request. The prefix changes tier in the middle. |
-| `llm_d_epp_lmcache_residency_tier_prefix_lost_endpoints_total` | Counter | `plugin_name` | Endpoint evaluations with one lost chunk or more. |
+| `llm_d_epp_lmcache_residency_tier_prefix_requests_total` | Counter | `plugin_name`, `result` | Requests by result: `hit` (a location holds a chunk of the prompt), `miss`, `no_data` (no snapshot yet) or `error` (the index lookup failed or did not end within `lookupTimeout`). |
+| `llm_d_epp_lmcache_residency_placement_chunks_total` | Counter | `plugin_name` | Chunks in the placements that the plugin returns, summed over the locations of each request. |
+| `llm_d_epp_lmcache_residency_placement_sparse_chunks_total` | Counter | `plugin_name` | The part of the placement chunks that is in a run that does not start at the first chunk of the prompt. |
 | `llm_d_epp_lmcache_residency_skips_total` | Counter | `plugin_name`, `reason` | Lookups with no result: `no_model` (the target model has no LMCache model name), `no_server` (the node of the endpoint has no registered LMCache server) or `unknown_server` (no snapshot had the server for longer than `staleAfter`). |
 | `llm_d_epp_lmcache_residency_index_keys` | Gauge | `plugin_name` | Keys in the residency index. |
 | `llm_d_epp_lmcache_residency_index_servers` | Gauge | `plugin_name` | LMCache servers in the residency index. |

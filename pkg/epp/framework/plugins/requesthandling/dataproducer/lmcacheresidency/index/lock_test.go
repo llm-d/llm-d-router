@@ -135,7 +135,7 @@ func TestLookupHoldsNoLockDuringTheStoreCall(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, err := ix.LookupByTier(ctx, Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}})
+		_, err := ix.LookupPlacements(ctx, Query{Keys: [][]Key{{key(1)}}, Servers: []string{a}})
 		result <- err
 	}()
 	<-kv.entered // the lookup waits in the store
@@ -169,17 +169,17 @@ func TestWriteHoldsNoLockThatALookupTakes(t *testing.T) {
 	}()
 	<-kv.entered // the snapshot waits in the store
 
-	within(t, "LookupByTier", func() {
-		m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}})
-		if m[a].Chunks["node_cpu"] != 1 {
-			t.Errorf("lookup during the write = %+v, want 1 chunk in cpu", m[a])
+	within(t, "LookupPlacements", func() {
+		r := ix.read(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}})
+		if r.runs(l1Location(a)) != "0-1" {
+			t.Errorf("lookup during the write = %+v, want 1 chunk in cpu", r)
 		}
 	})
 
 	close(kv.holdAdd)
 	<-applied
-	if m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}}); m[a].Chunks["node_cpu"] != 2 {
-		t.Errorf("lookup after the write = %+v, want 2 chunks in cpu", m[a])
+	if r := ix.read(t, Query{Keys: [][]Key{{key(1)}, {key(2)}}, Servers: []string{a}}); r.runs(l1Location(a)) != "0-2" {
+		t.Errorf("lookup after the write = %+v, want 2 chunks in cpu", r.Runs)
 	}
 }
 
@@ -204,8 +204,8 @@ func TestStoreCallsAreBatched(t *testing.T) {
 		chunks[i] = []Key{keys[i]}
 	}
 	kv.lookups.Store(0)
-	if m := ix.tiers(t, Query{Keys: chunks, Servers: []string{a}}); m[a].Chunks["node_cpu"] != 100 {
-		t.Fatalf("lookup = %+v, want 100 chunks", m[a])
+	if r := ix.read(t, Query{Keys: chunks, Servers: []string{a}}); r.runs(l1Location(a)) != "0-100" {
+		t.Fatalf("lookup = %+v, want 100 chunks", r.Runs)
 	}
 	if got := kv.lookups.Load(); got != 1 {
 		t.Fatalf("a request made %d Lookup calls, want 1", got)
@@ -230,16 +230,16 @@ func TestStoreCallsAreBatched(t *testing.T) {
 	if st := ix.Stats(); st.Keys != n-1000 {
 		t.Fatalf("keys = %d after the smaller snapshot, want %d", st.Keys, n-1000)
 	}
-	if m := ix.tiers(t, Query{Keys: [][]Key{{keys[0]}}, Servers: []string{a}}); m[a].Chunks["node_cpu"] != 0 {
-		t.Fatalf("a key that the snapshot does not have stays: %+v", m[a])
+	if r := ix.read(t, Query{Keys: [][]Key{{keys[0]}}, Servers: []string{a}}); len(r.Runs) != 0 {
+		t.Fatalf("a key that the snapshot does not have stays: %+v", r.Runs)
 	}
 }
 
 // A lookup with no usable server makes no call of the store.
 func TestLookupWithNoUsableServerMakesNoStoreCall(t *testing.T) {
 	ix, kv := newSlowIndex(t)
-	m := ix.tiers(t, Query{Keys: [][]Key{{key(1)}}, Servers: []string{"ns:e:none"}})
-	if !m["ns:e:none"].Unknown || kv.lookups.Load() != 0 {
-		t.Fatalf("match = %+v, Lookup calls = %d", m, kv.lookups.Load())
+	r := ix.read(t, Query{Keys: [][]Key{{key(1)}}, Servers: []string{"ns:e:none"}})
+	if !r.Servers["ns:e:none"].Unknown || kv.lookups.Load() != 0 {
+		t.Fatalf("result = %+v, Lookup calls = %d", r, kv.lookups.Load())
 	}
 }
