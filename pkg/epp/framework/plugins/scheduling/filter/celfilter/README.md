@@ -124,7 +124,7 @@ Under a disaggregated profile handler the filter runs once per scheduling profil
 
 The built-in filters cover the common cases and report their own metrics:
 
-- The [`label-selector-filter`](../../bylabel/README.md) selects endpoints by their labels.
+- The [`label-selector-filter`](../bylabel/README.md) selects endpoints by their labels.
 - The [`utilization-filter`](../utilization/README.md) caps the utilization metrics of an endpoint.
 - The [`endpoint-attribute-filter`](../endpointattribute/README.md) filters by a numeric endpoint attribute from the metrics extraction layer.
 - The [`endpoint-health-filter`](../endpointhealth/README.md) drops the endpoints whose polls or responses fail.
