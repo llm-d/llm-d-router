@@ -19,39 +19,6 @@ package loader
 
 // --- Valid Configurations ---
 
-// successDeprecatedV1alpha1Text represents a fully populated, valid configuration
-// in the deprecated v1alpha1 version of the Pseudo CRD config structure.
-// It uses a mix of explicit names and type-derived names.
-const successDeprecatedV1alpha1Text = `
-apiVersion: llm-d.ai/v1alpha1
-kind: EndpointPickerConfig
-plugins:
-- name: test1
-  type: test-plugin
-  parameters:
-    threshold: 10
-- name: profileHandler
-  type: test-profile-handler
-- type: test-scorer
-  parameters:
-    blockSize: 32
-- name: testPicker
-  type: test-picker
-schedulingProfiles:
-- name: default
-  plugins:
-  - pluginRef: test1
-  - pluginRef: test-scorer
-    weight: 50
-  - pluginRef: testPicker
-featureGates:
-- test-feature-gate
-- flowControl
-flowControl:
-  saturationDetector:
-    pluginRef: utilization-detector
-`
-
 // successConfigText represents a fully populated, valid configuration.
 // It uses a mix of explicit names and type-derived names.
 const successConfigText = `
@@ -113,7 +80,7 @@ plugins:
 // maxSaturationDetectorSortsBeforeChildrenText represents a valid config with a composite
 // saturation detector whose name sorts before the names of the detectors it references
 const maxSaturationDetectorSortsBeforeChildrenText = `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: decode-concurrency
@@ -129,7 +96,7 @@ plugins:
 // cacheAwareAdmitterBeforeDetectorText lists the prefix-cache-aware admitter before the detector it
 // references; the loader must instantiate the detector first.
 const cacheAwareAdmitterBeforeDetectorText = `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: shed
@@ -148,7 +115,7 @@ plugins:
 
 // cacheAwareAdmitterMissingDetectorText references a detector that is not configured.
 const cacheAwareAdmitterMissingDetectorText = `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: shed
@@ -162,7 +129,7 @@ plugins:
 // maxSaturationDetectorStageScopedText represents a valid config with a composite saturation
 // detector whose children are restricted to pipeline stages
 const maxSaturationDetectorStageScopedText = `
-apiVersion: llm-d.ai/v1alpha1
+apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
 - name: decode-concurrency
@@ -234,6 +201,31 @@ plugins:
     threshold: 10
 featureGates:
 - test-feature-gate=false
+`
+
+// successPinnedV1KeysText pins the v1 JSON names of the fields it sets.
+const successPinnedV1KeysText = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: endpoint-discovery
+    peers:
+      pluginRef: peer-discovery
+  crossReplica:
+    syncerPluginRef: syncer
+    syncInterval: 500ms
+    publishTimeout: 2s
+flowControl:
+  maxRequests: 100
+  enableEviction: true
+  bandSelectionPolicyPluginRef: band-selector
+  usageLimitPolicyPluginRef: usage-limit
+  priorityBands:
+  - {priority: 1, maxBytes: 1Ki, maxRequests: 10}
+requestHandler:
+  propagatePriority: true
 `
 
 // successSchedulerConfigText represents a complex scheduler setup.
@@ -604,38 +596,6 @@ dataLayer:
 `
 
 // --- Invalid Configurations (Syntax/Structure) ---
-
-// errorRemovedGroupText is successDeprecatedV1alpha1Text under the removed
-// inference.networking.x-k8s.io group. The group alone makes it unloadable.
-const errorRemovedGroupText = `
-apiVersion: inference.networking.x-k8s.io/v1alpha1
-kind: EndpointPickerConfig
-plugins:
-- name: test1
-  type: test-plugin
-  parameters:
-    threshold: 10
-- name: profileHandler
-  type: test-profile-handler
-- type: test-scorer
-  parameters:
-    blockSize: 32
-- name: testPicker
-  type: test-picker
-schedulingProfiles:
-- name: default
-  plugins:
-  - pluginRef: test1
-  - pluginRef: test-scorer
-    weight: 50
-  - pluginRef: testPicker
-featureGates:
-- test-feature-gate
-- flowControl
-flowControl:
-  saturationDetector:
-    pluginRef: utilization-detector
-`
 
 // errorBadYamlText contains invalid YAML syntax.
 const errorBadYamlText = `
@@ -1121,25 +1081,6 @@ schedulingProfiles:
   - pluginRef: scorer-Y
     weight: 20
   - pluginRef: maxScorePicker
-`
-
-// successDeprecatedDiscoveryPluginRefText tests that the deprecated bare
-// discovery.pluginRef is migrated to discovery.endpoints.pluginRef.
-const successDeprecatedDiscoveryPluginRefText = `
-apiVersion: llm-d.ai/v1alpha1
-kind: EndpointPickerConfig
-plugins:
-- name: maxScore
-  type: max-score-picker
-- name: my-disc
-  type: file-discovery
-schedulingProfiles:
-- name: default
-  plugins:
-  - pluginRef: maxScore
-dataLayer:
-  discovery:
-    pluginRef: my-disc
 `
 
 // errorRemovedTopLevelSaturationDetectorText tests that the removed top-level saturationDetector field is rejected.

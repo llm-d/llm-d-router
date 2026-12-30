@@ -19,6 +19,8 @@ package coordinate2e
 import (
 	"fmt"
 	"strings"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 )
 
 // coordinatorConfigNIXL is the coordinator pipeline config for the e-p-d-pools topology.
@@ -73,6 +75,99 @@ var coordinatorConfigNIXLGenerate = mustReplace(
 var coordinatorConfigNIXLGenerateMMPayload = mustReplace(
 	coordinatorConfigNIXLGenerate, "timeout: 60s\n    - type: encode",
 	"timeout: 60s\n        mm_payload: none\n    - type: encode")
+
+// coordinatorConfigTokenizeOnce is the non-disaggregated tokenize-once
+// pipeline: render tokenizes the request and decode sends the rendered token
+// IDs to one pod with no KV transfer.
+var coordinatorConfigTokenizeOnce = withPipeline(`  kv_connector: kv-none
+  steps:
+    - type: render
+      params:
+        address: "http://vllm-render.${RENDER_NAMESPACE}.svc:${VLLM_RENDER_PORT}"
+        timeout: 60s
+    - type: decode
+      params:
+        forward_prompt_token_ids: true
+`)
+
+// coordinatorConfigPassthrough has no steps, so the coordinator registers no
+// inference route and forwards every request to a decode pod.
+var coordinatorConfigPassthrough = withPipeline("  steps: []\n")
+
+// coordinatorConfigGRPCPassthrough adds vllm.Inference/Generate to the
+// passthrough allowlist for standalone coordinator topologies. With no steps,
+// cmd/router adds that method itself.
+var coordinatorConfigGRPCPassthrough = mustReplace(
+	coordinatorConfigPassthrough,
+	"  shutdown_timeout: 1s\n",
+	"  shutdown_timeout: 1s\n  grpc_allowed_methods:\n    - "+vllmpb.Inference_Generate_FullMethodName+"\n",
+)
+
+// coordinatorConfigGRPCRerun runs prefill and decode over vllm.Inference gRPC
+// and allows one step re-run per request.
+var coordinatorConfigGRPCRerun = withPipeline(`  kv_connector: kv-nixl
+  worker_protocol: grpc
+  max_step_reruns: 1
+  steps:
+    - type: prefill
+    - type: decode
+`)
+
+// withPipeline returns coordinatorConfigNIXL with its pipeline section
+// replaced by body.
+func withPipeline(body string) string {
+	head, _, found := strings.Cut(coordinatorConfigNIXL, "pipeline:\n")
+	if !found {
+		panic("coordinator config: base no longer contains a pipeline section")
+	}
+	return head + "pipeline:\n" + body
+}
+
+// routerEPPBlock is the cmd/router epp block. The engine reads routerEPPConfig
+// from the router-config ConfigMap that createRouter builds.
+const routerEPPBlock = `epp:
+  config_file: /etc/router/epp-config.yaml
+  pool_name: ` + poolNameBase + `
+  pool_namespace: "${NAMESPACE}"
+  allow_experimental_plugins: true
+  # log_level 5 also runs the engine at TRACE, which logs every endpoint's
+  # metrics on each refresh. 250ms keeps the router log readable and still
+  # refreshes several times within the 2s metrics staleness threshold.
+  refresh_metrics_interval: 250ms
+`
+
+// routerConfigFor converts a coordinator config into a cmd/router config. It
+// removes the gateway block, which cmd/router rejects because it dials the
+// worker pods itself, and adds routerEPPBlock. The router serves plain HTTP
+// with an unauthenticated metrics endpoint, as the gateway and the EPP of the
+// other topologies do.
+func routerConfigFor(coordinatorConfig string) string {
+	head, rest, found := strings.Cut(coordinatorConfig, "\ngateway:\n")
+	if !found {
+		panic("coordinator config: no gateway section")
+	}
+	_, pipeline, found := strings.Cut(rest, "\npipeline:\n")
+	if !found {
+		panic("coordinator config: no pipeline section after the gateway section")
+	}
+	head = mustReplace(head, "server:\n", "server:\n  secure_serving: false\n  metrics_endpoint_auth: false\n  enable_endpoints_api: true\n")
+	return head + "\n" + routerEPPBlock + "\npipeline:\n" + pipeline
+}
+
+var routerConfigSelector = mustReplace(routerConfigFor(coordinatorConfigPassthrough),
+	"  pool_name: "+poolNameBase, `  endpoint_selector: backend=blue
+  endpoint_target_ports: [8000]`)
+
+// Converting every spec config at initialization makes a base-config edit
+// that breaks routerConfigFor fail every E2E_GATEWAY lane, not only the router.
+var _ = []string{
+	routerConfigFor(coordinatorConfigNIXL),
+	routerConfigFor(coordinatorConfigNIXLGenerate),
+	routerConfigFor(coordinatorConfigNIXLGenerateMMPayload),
+	routerConfigFor(coordinatorConfigTokenizeOnce),
+	routerConfigFor(coordinatorConfigPassthrough),
+	routerConfigFor(coordinatorConfigGRPCRerun),
+}
 
 // mustReplace is strings.Replace that fails at initialization when old is
 // absent from s, so a base-config edit cannot silently turn a derived config
@@ -144,6 +239,35 @@ schedulingProfiles:
     weight: 1
   - pluginRef: max-score-picker
 `
+
+// routerEPPConfig is eppConfig with the default strip sanitization policy. Under
+// strip, the transfer params and the rendered token IDs reach the workers only
+// when the engine accepts the trust token that cmd/router stamps on every
+// pipeline call.
+var routerEPPConfig = mustReplace(eppConfig, "  bodyFieldsSanitizationPolicy: trustCaller\n", "")
+
+// withGRPCParsers replaces the HTTP inference parsers in an EPP config with
+// vllminference-parser and passthrough-parser. The fallback parser forwards
+// default gRPC health checks and does not widen the gRPC allowlist.
+func withGRPCParsers(cfg string) string {
+	cfg = mustReplace(cfg,
+		"- type: openai-parser\n- type: vllmhttp-parser\n",
+		"- type: vllminference-parser\n- type: passthrough-parser\n",
+	)
+	return mustReplace(cfg,
+		"  - pluginRef: openai-parser\n  - pluginRef: vllmhttp-parser\n",
+		"  - pluginRef: vllminference-parser\n  - pluginRef: passthrough-parser\n",
+	)
+}
+
+// Convert every EPP config at initialization so a base-config edit that breaks
+// withGRPCParsers fails every E2E_GATEWAY and E2E_EPP_TOPOLOGY lane.
+var _ = []string{
+	withGRPCParsers(eppConfig),
+	withGRPCParsers(routerEPPConfig),
+	withGRPCParsers(eppConfigLeastBusy),
+	withGRPCParsers(eppConfigPrefill),
+}
 
 // The 3-EPP topology (E2E_EPP_TOPOLOGY=3epp) runs one role-scoped EPP per phase,
 // each backing its own role-scoped InferencePool. Because a role-scoped EPP only

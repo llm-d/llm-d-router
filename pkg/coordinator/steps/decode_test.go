@@ -900,9 +900,24 @@ func TestDecodeStep_GenerateFormat_ToplevelKV(t *testing.T) {
 	}
 }
 
+func TestDecodeStep_SGLangGenerate_RejectsNonSGLangConnector(t *testing.T) {
+	step, err := NewDecodeStep(gateway.New(config.GatewayConfig{}), map[string]any{ParamKVConnector: kv.NIXL})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathSGLangGenerate,
+		Body:         map[string]any{"model": testModelName},
+	}
+	if err := step.(*DecodeStep).prepareDecodeBody(t.Context(), reqCtx); err == nil {
+		t.Fatal("expected an error for SGLang HTTP Generate with a NIXL connector")
+	}
+}
+
 // TestDecodeStep_UnreachableFormat_ReturnsError verifies that a request path
 // for a format prepareDecodeBody's switch does not handle explicitly
-// (APITypeSGLangGenerate) fails through its default case, reporting an error
+// (APITypeAudioSpeech) fails through its default case, reporting an error
 // instead of sending an unprepared body upstream.
 func TestDecodeStep_UnreachableFormat_ReturnsError(t *testing.T) {
 	step, err := NewDecodeStep(gateway.New(config.GatewayConfig{}), map[string]any{ParamKVConnector: kv.NIXL})
@@ -911,7 +926,7 @@ func TestDecodeStep_UnreachableFormat_ReturnsError(t *testing.T) {
 	}
 
 	reqCtx := &pipeline.RequestContext{
-		OriginalPath:     reqcommon.PathSGLangGenerate,
+		OriginalPath:     reqcommon.PathAudioSpeech,
 		Body:             map[string]any{"model": testModelName},
 		KVTransferParams: map[string]any{"block_id": "block-1"},
 	}

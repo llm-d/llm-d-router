@@ -2234,7 +2234,7 @@ func TestScanForcedResponse_CRLFFraming(t *testing.T) {
 		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n" +
 		"data: [DONE]\r\n\r\n"
 	r := newSSEReassembler(sseShapeChat, 1)
-	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, forceStreamSizes{ceiling: 1 << 20}, nil))
+	require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, forceStreamSizes{ceiling: 1 << 20}, nil, nil))
 
 	choices := decodedReply(t, r)["choices"].([]any)
 	require.Len(t, choices, 1)
@@ -2323,7 +2323,7 @@ func TestScanForcedResponse_TerminalMarker(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(tc.shape, 1)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{ceiling: 1 << 20}, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{ceiling: 1 << 20}, nil, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {
@@ -2355,7 +2355,7 @@ func TestScanForcedResponse_TerminalMarker_MultipleChoices(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newSSEReassembler(sseShapeChat, 2)
-			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{ceiling: 1 << 20}, nil)
+			err := scanForcedResponse(strings.NewReader(tc.stream), r, forceStreamSizes{ceiling: 1 << 20}, nil, nil)
 			if tc.truncated {
 				require.ErrorIs(t, err, errForceStreamTruncated)
 			} else {

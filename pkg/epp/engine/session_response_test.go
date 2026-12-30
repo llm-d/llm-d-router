@@ -600,12 +600,20 @@ func TestSessionBatchPrefillDisconnect(t *testing.T) {
 	require.Nil(t, sess.ObserveBatchPrefill)
 }
 
+// TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks covers body frames
+// that carry no bytes, or only the SSE comment lines a stream opens with: the
+// plugins see a chunk only when it delivers response content, so the first
+// chunk they see is the first response byte, and they always see the end of
+// the stream.
 func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 	t.Parallel()
 	type frame struct {
 		body        []byte
 		endOfStream bool
 	}
+	// respStreamingBodyWithUsage ends in a partial line, which joins the next
+	// chunk. A row that sends a chunk after the data needs whole lines.
+	wholeLines := strings.TrimRight(respStreamingBodyWithUsage, "\t")
 	tests := []struct {
 		name          string
 		chunks        []frame
@@ -630,6 +638,90 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			},
 			wantBodyCalls: []bool{true},
 		},
+		{
+			name: "keepalives_before_data",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_split_across_frames",
+			chunks: []frame{
+				{body: []byte(": keep")},
+				{body: []byte("alive\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_ended_by_carriage_returns",
+			chunks: []frame{
+				{body: []byte(": keepalive\r\r")},
+				{body: []byte("data: {}\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "keepalive_and_data_in_one_frame",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n" + respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "data_line_split_across_frames",
+			chunks: []frame{
+				{body: []byte(respStreamingBodyWithUsage[:10])},
+				{body: []byte(respStreamingBodyWithUsage[10:])},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "comment_after_data",
+			chunks: []frame{
+				{body: []byte(wholeLines)},
+				{body: []byte(": keepalive\n\n")},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line_split",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n" + wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line_whole",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes) + "\n\n")},
+				{body: []byte(wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_opening_comment_split",
+			chunks: []frame{
+				{body: []byte(": " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n\n")},
+				{body: []byte(wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
 	}
 
 	for _, tc := range tests {
@@ -651,6 +743,50 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			assert.Equal(t, 10, sess.Usage.CompletionTokens)
 		})
 	}
+}
+
+// A stream that ends while it holds only keepalives, as when prefill fails,
+// still reaches the plugins, which release the request's load at its end.
+func TestSessionHandleResponseBody_EndsStreamOfOnlyComments(t *testing.T) {
+	t.Parallel()
+	director := &recordingSessionDirector{}
+	sess := NewSession(t.Context(), SessionDeps{
+		ParserRegistry: newTestParserRegistry(),
+		Director:       director,
+	})
+	sess.ModelServerStreaming = true
+	sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), true)
+
+	assert.Equal(t, []bool{true}, director.bodyCalls)
+	assert.True(t, sess.FirstTokenTimestamp.IsZero())
+}
+
+// The keepalives a stream opens with set neither the first token time nor an
+// inter-token latency sample: TTFT is the time of the first event.
+func TestSessionHandleResponseBody_TimesFirstTokenPastOpeningComments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sess := NewSession(t.Context(), SessionDeps{
+			ParserRegistry: newTestParserRegistry(),
+			Director:       &recordingSessionDirector{},
+		})
+		sess.ModelServerStreaming = true
+		sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+		sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		dataReceived := time.Now()
+		sess.OnResponseBodyChunk(t.Context(), []byte(respStreamingBodyWithUsage), false)
+
+		assert.True(t, dataReceived.Equal(sess.FirstTokenTimestamp), "FirstTokenTimestamp = %v, want %v", sess.FirstTokenTimestamp, dataReceived)
+		assert.Nil(t, sess.itlObserver, "no inter-token latency is observed before the second event chunk")
+	})
 }
 
 func TestSessionHandleResponseBody_AnthropicCacheReadAcrossChunks(t *testing.T) {
@@ -1603,7 +1739,7 @@ func TestSessionHandleResponseBody_Completion(t *testing.T) {
 	}
 }
 
-func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing.T) {
+func TestSessionOnResponseHeaders_EmitsOnlyChangedHeaders(t *testing.T) {
 	t.Parallel()
 
 	t.Run("emits_only_changed_headers", func(t *testing.T) {
@@ -1669,7 +1805,7 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 		assert.Equal(t, "100", second.Mutations.Set[reqcommon.PseudoHeaderStatus])
 	})
 
-	t.Run("duplicate_inbound_header_reemitted_and_repopulate_clears_stale", func(t *testing.T) {
+	t.Run("duplicate_inbound_header_left_alone_and_repopulate_clears_stale", func(t *testing.T) {
 		t.Parallel()
 		sess := NewSession(t.Context(), SessionDeps{Director: &noopDirector{}})
 		action := sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
@@ -1681,7 +1817,7 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 			},
 			Duplicates: sets.New("x-dup"),
 		})
-		assert.Equal(t, "second", action.Mutations.Set["x-dup"])
+		assert.NotContains(t, action.Mutations.Set, "x-dup")
 		assert.NotContains(t, action.Mutations.Set, "x-unique")
 		assert.Equal(t, "stale", sess.Response.Headers["x-first-only"])
 
@@ -1799,6 +1935,71 @@ func TestSessionOnResponseBodyChunk_ModesAndTrailers(t *testing.T) {
 		assert.Equal(t, errcommon.ModelServerError, sess.responseStatusCode)
 		assert.Equal(t, fwkrh.TerminationCauseError, sess.TerminationCause)
 	})
+}
+
+// Both transports pass the trailers before the final body call, so a buffered
+// body is scanned for an SGLang error item after a non-OK grpc-status set the
+// response status.
+func TestSessionSGLangGRPCErrorItemWithTrailers(t *testing.T) {
+	t.Parallel()
+	frame := func(item *sglangapiv1.GenerateStreamItem) []byte {
+		framed, err := grpcframe.MarshalProto(item)
+		require.NoError(t, err)
+		return framed
+	}
+	output := frame(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
+		Text: "hi",
+		MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: 3, CompletionTokens: 1,
+			FinishReason: &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{Length: &sglangapiv1.FinishLength{Length: proto.Uint64(1)}}}},
+	}}})
+	clientError := frame(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+		Error: &sglangapiv1.ErrorBody{Code: 400, Message: "bad request"},
+	}}})
+
+	tests := []struct {
+		name       string
+		status     string
+		streaming  bool
+		body       []byte
+		grpcStatus string
+		evict      bool
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "buffered_error_item", status: "200", body: clientError, grpcStatus: "13", wantStatus: 400, wantCode: errcommon.ModelServerClientError},
+		{name: "streamed_error_item", status: "200", streaming: true, body: clientError, grpcStatus: "13", wantStatus: 400, wantCode: errcommon.ModelServerClientError},
+		{name: "buffered_without_error_item", status: "200", body: output, grpcStatus: "13", wantCode: errcommon.ModelServerError},
+		{name: "buffered_ok_trailers", status: "200", body: output, grpcStatus: grpcframe.StatusOK},
+		{name: "error_header_status_kept", status: "503", body: clientError, grpcStatus: "13", wantCode: errcommon.ModelServerError},
+		{name: "evicted_after_trailers", status: "200", body: clientError, grpcStatus: "13", evict: true, wantCode: errcommon.ModelServerError},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			sess := NewSession(ctx, SessionDeps{
+				Director:       &noopDirector{},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{sglanggrpc.NewSGLangGRPCParser()}, logr.Discard()),
+			})
+			sess.Request.Headers = map[string]string{":path": sglangapiv1.SglangService_Generate_FullMethodName}
+			sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+			sess.ModelServerStreaming = tc.streaming
+			sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: tc.status,
+				reqcommon.HeaderContentType:  grpcframe.MediaType,
+			}})
+
+			sess.OnResponseBodyChunk(ctx, tc.body, false)
+			sess.OnResponseTrailers(ctx, map[string]string{grpcframe.HeaderStatus: tc.grpcStatus})
+			if tc.evict {
+				sess.evicted = true
+			}
+			sess.OnResponseBodyChunk(ctx, nil, true)
+
+			assert.Equal(t, tc.wantStatus, sess.ResponseStreamErrorStatus)
+			assert.Equal(t, tc.wantCode, sess.responseStatusCode)
+		})
+	}
 }
 
 func TestSession_ForwardedToolCallingObservation(t *testing.T) {

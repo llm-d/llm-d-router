@@ -304,7 +304,6 @@ func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *tes
 	callCtx := metadata.NewOutgoingContext(testCtx(t), metadata.Pairs(
 		routing.PrefillEndpointHeader, "spoofed:9999",
 		reqcommon.PeerTopologyHeaderKey, "host=spoofed",
-		reqcommon.RenderFingerprintHeaderKey, "spoofed",
 	))
 	var respHeaders metadata.MD
 	stream, err := client.Generate(callCtx, &sglangapiv1.GenerateRequest{
@@ -375,9 +374,6 @@ func TestSGLangGRPC_ConcurrentPrefillDecodeStreamsAndRewritesCachedTokens(t *tes
 	}
 	if got := decodeHeaders.Get(reqcommon.DisaggregatedRevisionHeaderKey); got != "rev-7" {
 		t.Fatalf("decode disagg revision = %q, want rev-7", got)
-	}
-	if got := decodeHeaders.Values(reqcommon.RenderFingerprintHeaderKey); len(got) != 0 {
-		t.Fatalf("client x-render-fingerprint reached decode: %q", got)
 	}
 }
 
@@ -604,7 +600,7 @@ func TestSGLangGRPC_JSONOnlyStepsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewReplaceMediaURLsStep: %v", err)
 	}
-	renderStep, err := steps.NewRenderStep(coordGW, map[string]any{"service_address": "http://127.0.0.1:1"})
+	renderStep, err := steps.NewRenderStep(coordGW, map[string]any{"address": "http://127.0.0.1:1"})
 	if err != nil {
 		t.Fatalf("NewRenderStep: %v", err)
 	}

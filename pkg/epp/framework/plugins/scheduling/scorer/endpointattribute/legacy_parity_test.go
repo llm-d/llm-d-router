@@ -52,6 +52,16 @@ import (
 // customMetrics duplication) through datalayer.ValidateAndOrderDataDependencies
 // and datalayer.Scope.
 
+// scrapedMetrics returns m as a scrape at m.UpdateTime that reported the queue, running requests and KV cache usage.
+func scrapedMetrics(m *fwkdl.Metrics) *fwkdl.Metrics {
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", m.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(m.WaitingQueueSize))
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, float64(m.RunningRequestsSize))
+	samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, m.KVCacheUsagePercent)
+	m.ScalarSamples = samples.Result()
+	return m
+}
+
 func endpointWith(queue int, kvUsage float64) fwksched.Endpoint {
 	return endpointWithAll(queue, 0, kvUsage)
 }
@@ -66,12 +76,12 @@ func endpointWithAll(queue, running int, kvUsage float64) fwksched.Endpoint {
 		attrmetrics.ScalarMetricValue(kvUsage))
 	return fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{},
-		&fwkdl.Metrics{
+		scrapedMetrics(&fwkdl.Metrics{
 			WaitingQueueSize:    queue,
 			RunningRequestsSize: running,
 			KVCacheUsagePercent: kvUsage,
 			UpdateTime:          time.Now(),
-		},
+		}),
 		attrs,
 	)
 }
@@ -150,7 +160,7 @@ func TestParityRunningRequestsScorer(t *testing.T) {
 func TestDivergenceWhenAttributeAbsent(t *testing.T) {
 	noAttr := fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{},
-		&fwkdl.Metrics{WaitingQueueSize: 0, KVCacheUsagePercent: 0.0, UpdateTime: time.Now()},
+		scrapedMetrics(&fwkdl.Metrics{WaitingQueueSize: 0, KVCacheUsagePercent: 0.0, UpdateTime: time.Now()}),
 		fwkdl.NewAttributes(),
 	)
 	endpoints := []fwksched.Endpoint{noAttr}

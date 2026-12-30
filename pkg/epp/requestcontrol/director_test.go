@@ -44,6 +44,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genproto/googleapis/api/httpbody"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
@@ -1039,6 +1040,23 @@ func TestDirector_HandleRequest(t *testing.T) {
 				"stream_options": map[string]any{"include_usage": true},
 			},
 			inferenceObjectiveName: objectiveName,
+		},
+		{
+			name:                    "streamed vLLM generate request asks for usage when requestStreamUsage is enabled",
+			reqBodyMap:              map[string]any{"token_ids": []any{1, 2, 3}, "stream": true},
+			requestPath:             "/inference/v1/generate",
+			parser:                  vllmhttp.NewVllmHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			requestStreamUsage: true,
+			wantUsageRequested: true,
+			wantMutatedBody: map[string]any{
+				"token_ids":      []any{float64(1), float64(2), float64(3)},
+				"stream":         true,
+				"stream_options": map[string]any{"include_usage": true},
+			},
 		},
 		{
 			name: "streamed chat request is forwarded unchanged when requestStreamUsage is disabled",
@@ -4134,6 +4152,7 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 	tests := []struct {
 		name           string
 		flowControlErr error
+		producerPanic  bool
 		admitError     error
 		scheduleError  error
 		preRequestErr  error
@@ -4144,6 +4163,11 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 			name:           "flow-control rejection releases state through RequestAbandoned",
 			flowControlErr: errors.New("request rejected by flow control"),
 			wantAbandoned:  1,
+		},
+		{
+			name:          "producer panic releases state through RequestAbandoned",
+			producerPanic: true,
+			wantAbandoned: 1,
 		},
 		{
 			name:          "admission denial releases state through RequestAbandoned",
@@ -4177,13 +4201,17 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 				dir.admissionController = &mockAdmissionController{admitErr: tt.flowControlErr}
 			}
 			producer := newRequestStateProducer("state")
+			producers := []fwkrh.DataProducer{producer}
+			if tt.producerPanic {
+				producers = append(producers, &panickingPlugin{})
+			}
 			preRequest := []fwkrh.PreRequest{producer}
 			if tt.preRequestErr != nil {
 				preRequest = append(preRequest, &mockPreRequestPlugin{name: "fail-pre-request", err: tt.preRequestErr})
 			}
 			dir.requestControlPlugins = *NewConfig().
 				WithAdmissionPlugins(newMockAdmissionPlugin("admit", tt.admitError)).
-				WithDataProducerPlugins(producer).
+				WithDataProducerPlugins(producers...).
 				WithPreRequestPlugins(preRequest...)
 
 			body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
@@ -4203,7 +4231,7 @@ func TestDirector_ReleasesProducerStateOnEarlyReturn(t *testing.T) {
 			require.NoError(t, err)
 
 			_, handleErr := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
-			if tt.flowControlErr != nil || tt.admitError != nil || tt.scheduleError != nil || tt.preRequestErr != nil {
+			if tt.flowControlErr != nil || tt.producerPanic || tt.admitError != nil || tt.scheduleError != nil || tt.preRequestErr != nil {
 				require.Error(t, handleErr)
 			} else {
 				require.NoError(t, handleErr)
@@ -4559,6 +4587,63 @@ func TestDirector_AgentIdentityPublishIdentity(t *testing.T) {
 	}
 }
 
+func TestDirector_SpanKind(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		set  trace.SpanKind
+		want trace.SpanKind
+	}{
+		{name: "unset_is_server", want: trace.SpanKindServer},
+		{name: "internal", set: trace.SpanKindInternal, want: trace.SpanKindInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, ctx := newSinglePodDirector(t, &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+				},
+			})
+			dir.requestControlPlugins = *NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
+			dir.SetSpanKind(tc.set)
+
+			recorder := tracetest.NewSpanRecorder()
+			previousProvider := otel.GetTracerProvider()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() { otel.SetTracerProvider(previousProvider); _ = provider.Shutdown(context.Background()) })
+
+			reqCtx := &RequestContext{
+				Request: &Request{
+					ID:      "req-" + tc.name,
+					Headers: map[string]string{":path": "/v1/completions"},
+					RawBody: body,
+				},
+				Parser: openai.NewOpenAIParser(),
+			}
+			parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+			require.NoError(t, err)
+			_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+			require.NoError(t, err)
+
+			var kinds []trace.SpanKind
+			for _, span := range recorder.Ended() {
+				if span.Name() == "request_orchestration" {
+					kinds = append(kinds, span.SpanKind())
+				}
+			}
+			assert.Equal(t, []trace.SpanKind{tc.want}, kinds)
+		})
+	}
+}
+
 // TestRunPreRequestPlugins_NoPlugins verifies that runPreRequestPlugins returns
 // nil when no PreRequest plugins are registered.
 func TestRunPreRequestPlugins_NoPlugins(t *testing.T) {
@@ -4845,6 +4930,184 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 			assert.Equal(t, tt.wantErrCode, e.Code)
 		})
 	}
+}
+
+type immediateHeaderStubPlugin struct {
+	name             string
+	headerKey        string
+	headerValue      string
+	responseCalls    int
+	immediateCalls   int
+	seenTargetLabels map[string]string
+}
+
+func (p *immediateHeaderStubPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "immediate-header-stub", Name: p.name}
+}
+
+func (p *immediateHeaderStubPlugin) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.responseCalls++
+	if response != nil && response.Headers != nil && p.headerKey != "" {
+		response.Headers[p.headerKey] = p.headerValue
+	}
+}
+
+func (p *immediateHeaderStubPlugin) ImmediateResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, headers map[string]string, target *fwkdl.EndpointMetadata) {
+	p.immediateCalls++
+	if target != nil {
+		p.seenTargetLabels = target.Labels
+	}
+	if p.headerKey != "" {
+		headers[p.headerKey] = p.headerValue
+	}
+}
+
+type plainResponseHeaderStubPlugin struct {
+	name          string
+	responseCalls int
+}
+
+func (p *plainResponseHeaderStubPlugin) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "plain-response-header-stub", Name: p.name}
+}
+
+func (p *plainResponseHeaderStubPlugin) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, _ *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
+	p.responseCalls++
+}
+
+func TestDirector_ImmediateResponseHeaders(t *testing.T) {
+	ctx := logutil.NewTestLoggerIntoContext(context.Background())
+
+	const revisionHeader = "x-llm-d-disagg-revision"
+	scheduleResult := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {
+				TargetEndpoints: []fwksched.Endpoint{
+					&fwksched.ScoredEndpoint{
+						Endpoint: fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+							Address: "192.168.1.100",
+							Port:    "8000",
+							ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+							Labels:  map[string]string{"llm-d.ai/revision": "rev-b"},
+						}, nil, nil),
+					},
+				},
+			},
+		},
+	}
+
+	gatePlugin := func(decision fwkrh.ConditionalDecodeDecision) *mockPreRequestPlugin {
+		return &mockPreRequestPlugin{
+			name: "gate",
+			modifyFn: func(r *fwksched.InferenceRequest) {
+				fwkrh.PutConditionalDecodeDecision(r, decision)
+			},
+			produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+		}
+	}
+
+	t.Run("204_conditional_decode_miss_stamps_opt_in_only", func(t *testing.T) {
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		plain := &plainResponseHeaderStubPlugin{name: "session-affinity"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithPreRequestPlugins(gatePlugin(fwkrh.ConditionalDecodeMiss)).
+				WithResponseReceivedPlugins(optIn, plain),
+		}
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-204", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, reqCtx.AnswerStatus)
+		assert.Equal(t, AnswerReasonCacheMiss, reqCtx.AnswerReason)
+		assert.Equal(t, map[string]string{revisionHeader: "rev-b"}, reqCtx.AnswerHeaders)
+		assert.Equal(t, 1, optIn.immediateCalls)
+		assert.Equal(t, "rev-b", optIn.seenTargetLabels["llm-d.ai/revision"])
+		assert.Zero(t, optIn.responseCalls)
+		assert.Zero(t, plain.responseCalls)
+	})
+
+	t.Run("412_default_deny_stamps_opt_in_only", func(t *testing.T) {
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		plain := &plainResponseHeaderStubPlugin{name: "session-affinity"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithResponseReceivedPlugins(optIn, plain),
+		}
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-412-default-deny", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		var e errcommon.Error
+		require.ErrorAs(t, err, &e)
+		assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+		assert.Equal(t, map[string]string{revisionHeader: "rev-b"}, e.Headers)
+		assert.Equal(t, 1, optIn.immediateCalls)
+		assert.Zero(t, optIn.responseCalls)
+		assert.Zero(t, plain.responseCalls)
+	})
+
+	t.Run("pre_request_error_preserves_own_headers_and_does_not_mutate_sentinel", func(t *testing.T) {
+		sharedHeaders := map[string]string{
+			errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated),
+			"x-conflict":                            "from-error",
+		}
+		sentinelErr := errcommon.Error{
+			Code:    errcommon.PreconditionFailed,
+			Msg:     "cache miss",
+			Headers: sharedHeaders,
+		}
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		conflict := &immediateHeaderStubPlugin{name: "conflict", headerKey: "x-conflict", headerValue: "from-plugin"}
+		plain := &plainResponseHeaderStubPlugin{name: "session-affinity"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithPreRequestPlugins(&mockPreRequestPlugin{name: "reject", err: sentinelErr}).
+				WithResponseReceivedPlugins(optIn, conflict, plain),
+		}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: map[string]string{}},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-412-plugin", Headers: map[string]string{}},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		var e errcommon.Error
+		require.ErrorAs(t, err, &e)
+		assert.Equal(t, errcommon.PreconditionFailed, e.Code)
+		assert.Equal(t, "rev-b", e.Headers[revisionHeader])
+		assert.Equal(t, string(errcommon.RequestDroppedReasonSaturated), e.Headers[errcommon.RequestDroppedReasonHeaderKey])
+		assert.Equal(t, "from-error", e.Headers["x-conflict"], "error's own header must take precedence over stamped header")
+		assert.NotContains(t, sharedHeaders, revisionHeader, "original error Headers map must not be mutated")
+		assert.Zero(t, plain.responseCalls)
+	})
+
+	t.Run("forward_path_does_not_invoke_immediate_hook", func(t *testing.T) {
+		optIn := &immediateHeaderStubPlugin{name: "rollout", headerKey: revisionHeader, headerValue: "rev-b"}
+		dir := &Director{
+			requestControlPlugins: *NewConfig().
+				WithPreRequestPlugins(gatePlugin(fwkrh.ConditionalDecodeForward)).
+				WithResponseReceivedPlugins(optIn),
+		}
+		headers := map[string]string{routing.PreferHeader: routing.PreferIfAvailable}
+		reqCtx := &RequestContext{
+			Request:           &Request{Headers: headers},
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req-forward", Headers: headers},
+		}
+
+		_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
+		require.NoError(t, err)
+		assert.Zero(t, reqCtx.AnswerStatus)
+		assert.Nil(t, reqCtx.AnswerHeaders)
+		assert.Zero(t, optIn.immediateCalls)
+	})
 }
 
 func TestBoundFairnessID(t *testing.T) {

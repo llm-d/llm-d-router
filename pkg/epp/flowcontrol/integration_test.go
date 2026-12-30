@@ -20,12 +20,15 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -40,6 +43,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -54,6 +58,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -64,6 +69,47 @@ import (
 // ============================================================================
 // Saturation Data Path Tests (producer + detector contracts)
 // ============================================================================
+
+func TestUtilizationGatesDispatchUntilPlacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := datalayer.NewMetrics()
+		m.UpdateTime = time.Now()
+		ep := datalayer.NewEndpoint(&datalayer.EndpointMetadata{}, m)
+		h := newHarness(t, harnessOpts{
+			detector: utilization.NewDetector("util", utilization.Config{
+				QueueDepthThreshold: 1, KVCacheUtilThreshold: 0.8, MetricsStalenessThreshold: time.Minute,
+			}, logr.Discard()),
+			endpointCandidates: &contractmocks.MockEndpointCandidates{Candidates: []datalayer.Endpoint{ep}},
+		})
+		defer h.cancel()
+
+		key := flowcontrol.FlowKey{ID: "batch"}
+		first, err := h.fc.EnqueueAndWait(h.ctx, &testRequest{id: "first", key: key, byteSize: 1})
+		require.NoError(t, err)
+		require.Equal(t, fcTypes.QueueOutcomeDispatched, first)
+
+		second := make(chan dispatchResult, 1)
+		go func() {
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, &testRequest{id: "second", key: key, byteSize: 1})
+			second <- dispatchResult{outcome: outcome, err: err}
+		}()
+		select {
+		case result := <-second:
+			t.Fatalf("second request left the queue before the first reached placement: %+v", result)
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		h.fc.ReleaseDispatchReservation("first")
+		select {
+		case result := <-second:
+			require.NoError(t, result.err)
+			require.Equal(t, fcTypes.QueueOutcomeDispatched, result.outcome)
+			h.fc.ReleaseDispatchReservation("second")
+		case <-time.After(time.Second):
+			t.Fatal("second request stayed queued after the first released its reservation")
+		}
+	})
+}
 
 // TestConcurrentSaturationReads verifies no data races when multiple goroutines
 // read saturation while requests are being tracked and released concurrently.
@@ -1431,6 +1477,61 @@ func globalCapacityUtilizationGauge(t *testing.T, family string) float64 {
 	return -1
 }
 
+// TestFlowControlOldestQueuedRequestAge verifies the gauge for a request the ordering policy keeps passing over:
+// under slo-deadline ordering a request without an SLO header stays queued while later requests that carry one
+// dispatch.
+//
+// Not parallel: the gauge is keyed by (priority, inference_pool), which every harness in this package shares.
+func TestFlowControlOldestQueuedRequestAge(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+
+	sloPlugin, err := slodeadline.SLODeadlineOrderingPolicyFactory("slo", nil, testutils.NewTestHandle(t.Context()))
+	require.NoError(t, err)
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{ordering: sloPlugin.(flowcontrol.OrderingPolicy), detector: detector})
+
+	key := flowcontrol.FlowKey{ID: "age-flow", Priority: 0}
+	enqueue := func(id string, headers map[string]string) <-chan dispatchResult {
+		results := make(chan dispatchResult, 1)
+		go func() {
+			req := &testRequest{
+				id: id, key: key, byteSize: 100, ttl: 5 * time.Minute,
+				infReq: &fwksched.InferenceRequest{RequestID: id, Headers: headers},
+			}
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, req)
+			results <- dispatchResult{id: id, outcome: outcome, err: err}
+		}()
+		return results
+	}
+
+	start := time.Now()
+	withoutSLO := enqueue("without-slo", nil)
+	require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == 1 }, time.Second, time.Millisecond,
+		"the request without an SLO should be queued")
+
+	for i := range 3 {
+		withSLO := enqueue(fmt.Sprintf("with-slo-%d", i), map[string]string{metadata.TTFTSLOHeaderKey: "2000"})
+		require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == 2 }, time.Second, time.Millisecond,
+			"the request with an SLO should be queued behind the one without")
+		// No request is released, so raising the limit by one admits exactly one more dispatch.
+		detector.Unblock(int64(i + 1))
+		select {
+		case r := <-withSLO:
+			require.Equal(t, fcTypes.QueueOutcomeDispatched, r.outcome, "the request with an SLO should dispatch first")
+		case <-time.After(5 * time.Second):
+			t.Fatalf("request %d with an SLO was not dispatched", i)
+		}
+	}
+
+	waited := time.Since(start).Seconds()
+	require.Eventually(t, func() bool {
+		age := capacityUtilizationGauge(t, "llm_d_epp_flow_control_oldest_queued_request_age_seconds", strconv.Itoa(key.Priority))
+		return age >= waited
+	}, time.Second, time.Millisecond, "the gauge should report the wait of the request that is still queued")
+	require.Empty(t, withoutSLO, "the request without an SLO should not have been dispatched")
+}
+
 // ============================================================================
 // Agentic Churn and Stress Tests
 // ============================================================================
@@ -1776,6 +1877,58 @@ func TestScaleFromZeroOutlivesSaturationBudget(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("request did not dispatch after the pool scaled up")
 	}
+}
+
+// TestOrderingPolicyPanicFailsComparedRequests queues two requests that the ordering policy panics on. Both fail with an
+// error that names the policy, and the requests after them are dispatched in order.
+func TestOrderingPolicyPanicFailsComparedRequests(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	detector := newBlockedDetector()
+	h := newHarness(t, harnessOpts{
+		detector: detector,
+		ordering: &fwkfcmocks.MockOrderingPolicy{
+			TypedNameV: fwkplugin.TypedName{Type: "deadline", Name: "panicking"},
+			LessFunc: func(a, b flowcontrol.QueueItemAccessor) bool {
+				if a.OriginalRequest().ID() == "bad" || b.OriginalRequest().ID() == "bad" {
+					panic("no deadline")
+				}
+				return a.EnqueueTime().Before(b.EnqueueTime())
+			},
+		},
+	})
+	results := make(chan dispatchResult, 4)
+	enqueue := func(id string, wantLen uint64) {
+		go func() {
+			req := &testRequest{id: id, key: flowcontrol.FlowKey{ID: "flow-a"}, byteSize: 100, ttl: 5 * time.Minute}
+			outcome, err := h.fc.EnqueueAndWait(h.ctx, req)
+			results <- dispatchResult{id: id, outcome: outcome, err: err}
+			if err == nil {
+				detector.Release()
+			}
+		}()
+		require.Eventually(t, func() bool { return h.reg.Stats().Global.Len == wantLen }, 5*time.Second, time.Millisecond)
+	}
+
+	enqueue("bad", 1)
+	enqueue("compared", 0) // The sweep removes both.
+	for range 2 {
+		r := <-results
+		require.Equal(t, fcTypes.QueueOutcomeEvictedOther, r.outcome, r.id)
+		require.ErrorContains(t, r.err, "OrderingPolicy plugin panicking/deadline panicked", r.id)
+	}
+	require.NoError(t, promtestutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(`
+# HELP llm_d_epp_plugin_panics_total [ALPHA] Total number of plugin panics recovered, by extension point, plugin type and plugin name.
+# TYPE llm_d_epp_plugin_panics_total counter
+llm_d_epp_plugin_panics_total{extension_point="OrderingPolicy",plugin_name="panicking",plugin_type="deadline"} 1
+`), "llm_d_epp_plugin_panics_total"))
+
+	enqueue("first", 1)
+	enqueue("second", 2)
+	detector.Unblock(1)
+	require.Equal(t, []string{"first", "second"}, collectDispatchOrder(t, results, 2))
 }
 
 // ============================================================================

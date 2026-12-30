@@ -72,6 +72,11 @@ type RenderStep struct {
 }
 
 func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
+	if err := rejectUnknownParams(RenderStepName, params, "address", "timeout", "max_idle_conns_per_host",
+		"idle_conn_timeout", "max_total_tokens", "max_total_placeholder_tokens", "mm_payload"); err != nil {
+		return nil, err
+	}
+
 	timeout := 30 * time.Second
 	if v, ok, err := paramDuration(params, "timeout"); err != nil {
 		return nil, err
@@ -186,6 +191,8 @@ func (s *RenderStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		return fmt.Errorf("render: %w", err)
 	}
 	switch reqcommon.DetectAPIType(reqCtx.OriginalPath) {
+	case reqcommon.APITypeSGLangGenerate:
+		return s.checkSGLangTokenLimit(reqCtx)
 	case reqcommon.APITypeVLLMGenerate:
 		return s.executeGenerate(ctx, reqCtx)
 	case reqcommon.APITypeCompletions:
@@ -497,7 +504,12 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 		if !omitted {
 			reqCtx.MultimodalEntries[i].KwargsData = kwargs[idx]
 		}
-		reqCtx.MultimodalEntries[i].Placeholder = placeholders[idx]
+		ph := placeholders[idx]
+		isEmbed, err := reqcommon.PlaceholderIsEmbed(ph.IsEmbed, ph.Length)
+		if err != nil {
+			return fmt.Errorf("render response mm_placeholders[%s][%d].is_embed %w", mod, idx, err)
+		}
+		reqCtx.MultimodalEntries[i].Placeholder = pipeline.PlaceholderRange{Offset: ph.Offset, Length: ph.Length, IsEmbed: isEmbed}
 		if idx < len(metadata) {
 			reqCtx.MultimodalEntries[i].MMMetadata = metadata[idx]
 		}
@@ -510,11 +522,28 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 		reqCtx.MMPayload = s.mmPayload
 	}
 
-	logger.V(logutil.DEBUG).Info("response",
-		"mm_hashes", renderResp.Features.MMHashes,
-		"mm_placeholders", renderResp.Features.MMPlaceholders,
-		"kwargs_data_len", totalKwargs,
-		"mm_metadata_len", totalMetadata)
+	if v := logger.V(logutil.DEBUG); v.Enabled() {
+		// A video mask has one element per token, so log how many are set.
+		spans := make([]map[string]int, len(reqCtx.MultimodalEntries))
+		for i, entry := range reqCtx.MultimodalEntries {
+			p := entry.Placeholder
+			embeds := p.Length
+			if p.IsEmbed != nil {
+				embeds = 0
+				for _, set := range p.IsEmbed {
+					if set {
+						embeds++
+					}
+				}
+			}
+			spans[i] = map[string]int{"offset": p.Offset, "length": p.Length, "embeds": embeds}
+		}
+		v.Info("response",
+			"mm_hashes", renderResp.Features.MMHashes,
+			"mm_placeholders", spans,
+			"kwargs_data_len", totalKwargs,
+			"mm_metadata_len", totalMetadata)
+	}
 	logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(renderResp.TokenIDs), "mm_entries", totalHashes)
 	return nil
 }
@@ -649,10 +678,18 @@ type renderResponse struct {
 }
 
 type renderFeatures struct {
-	MMHashes       map[reqcommon.Modality][]string                    `json:"mm_hashes"`
-	MMPlaceholders map[reqcommon.Modality][]pipeline.PlaceholderRange `json:"mm_placeholders"`
-	KwargsData     map[reqcommon.Modality][]string                    `json:"kwargs_data"`
-	MMMetadata     map[reqcommon.Modality][]string                    `json:"mm_metadata"`
+	MMHashes       map[reqcommon.Modality][]string            `json:"mm_hashes"`
+	MMPlaceholders map[reqcommon.Modality][]renderPlaceholder `json:"mm_placeholders"`
+	KwargsData     map[reqcommon.Modality][]string            `json:"kwargs_data"`
+	MMMetadata     map[reqcommon.Modality][]string            `json:"mm_metadata"`
+}
+
+// renderPlaceholder keeps is_embed untyped so it is checked by the same rule
+// as a client mask; decoding into []bool would turn a null entry into false.
+type renderPlaceholder struct {
+	Offset  int `json:"offset"`
+	Length  int `json:"length"`
+	IsEmbed any `json:"is_embed"`
 }
 
 // completionsRenderResponse is a minimal view of the per-prompt object returned
@@ -660,6 +697,45 @@ type renderFeatures struct {
 // (request_id, sampling_params, model, etc.) are ignored.
 type completionsRenderResponse struct {
 	TokenIDs []uint32 `json:"token_ids"`
+}
+
+func (s *RenderStep) checkSGLangTokenLimit(reqCtx *pipeline.RequestContext) error {
+	body := reqCtx.Body
+	if s.maxTotalTokens > 0 {
+		for _, key := range []string{reqcommon.FieldText, "input_embeds"} {
+			if raw, ok := body[key].(json.RawMessage); ok && string(raw) != "null" {
+				return fmt.Errorf("render: cannot enforce max_total_tokens with %s: %w", key, pipeline.ErrBadRequest)
+			}
+		}
+	}
+	raw, _ := body[reqcommon.FieldInputIDs].(json.RawMessage)
+	count := 0
+	countToken := func(elem json.RawMessage) error {
+		if elem[0] < '0' || elem[0] > '9' {
+			return fmt.Errorf("render: expected flat input_ids: %w", pipeline.ErrBadRequest)
+		}
+		count++
+		return s.checkTokenLimit(count)
+	}
+	ok, err := reqcommon.VisitJSONArrayElements(raw, func(elem json.RawMessage) error {
+		if s.maxTotalTokens == 0 && elem[0] == '[' {
+			_, err := reqcommon.VisitJSONArrayElements(elem, countToken)
+			return err
+		}
+		return countToken(elem)
+	})
+	// Without admission limits, counting must not reject pass-through requests.
+	if s.maxTotalTokens == 0 && (!ok || err != nil) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !ok || (count == 0 && s.maxTotalTokens > 0) {
+		return fmt.Errorf("render: input_ids required with max_total_tokens: %w", pipeline.ErrBadRequest)
+	}
+	reqCtx.SGLangInputTokens = &count
+	return nil
 }
 
 func (s *RenderStep) checkTokenLimit(tokenCount int) error {

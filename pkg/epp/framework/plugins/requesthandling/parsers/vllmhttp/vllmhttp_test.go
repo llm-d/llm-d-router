@@ -403,6 +403,11 @@ func TestVllmHTTPParser_ParseRequest_GenerateErrorPaths(t *testing.T) {
 			body:        `{"token_ids":[]}`,
 			errContains: "must have non-empty token_ids field",
 		},
+		{
+			name:        "only_case_variant_Token_Ids",
+			body:        `{"Token_Ids":[1,2,3]}`,
+			errContains: "must have non-empty token_ids field",
+		},
 	}
 
 	for _, tt := range tests {
@@ -413,6 +418,65 @@ func TestVllmHTTPParser_ParseRequest_GenerateErrorPaths(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.errContains) {
 				t.Errorf("ParseRequest() error = %q, want substring %q", err.Error(), tt.errContains)
+			}
+		})
+	}
+}
+
+// vLLM decodes /inference/v1/generate with pydantic, which ignores a
+// case-variant key such as "Token_Ids" beside "token_ids".
+func TestVllmHTTPParser_ParseRequest_GenerateReadsExactCaseKeys(t *testing.T) {
+	parser := NewVllmHTTPParser()
+	headers := map[string]string{":path": "/inference/v1/generate"}
+
+	tests := []struct {
+		name string
+		body string
+		want *fwkrequest.GenerateRequest
+	}{
+		{
+			name: "token_ids_ignores_Token_Ids_after",
+			body: `{"model":"m","token_ids":[1,2,3],"Token_Ids":[9]}`,
+			want: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+		},
+		{
+			name: "token_ids_ignores_Token_Ids_before",
+			body: `{"model":"m","Token_Ids":[9],"token_ids":[1,2,3]}`,
+			want: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+		},
+		{
+			name: "token_ids_ignores_nested_Token_Ids_after",
+			body: `{"model":"m","token_ids":[1,2,3],"Token_Ids":[[9]]}`,
+			want: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}},
+		},
+		{
+			name: "cache_salt_ignores_Cache_Salt_after",
+			body: `{"model":"m","token_ids":[1,2,3],"cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`,
+			want: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}, CacheSalt: "tenant-a"},
+		},
+		{
+			name: "features_ignores_Features_after",
+			body: `{"model":"m","token_ids":[1,2,3],` +
+				`"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":0,"length":2}]}},` +
+				`"Features":{"mm_hashes":{"image":["INJECTED"]},"mm_placeholders":{"image":[{"offset":1,"length":1}]}}}`,
+			want: &fwkrequest.GenerateRequest{
+				TokenIDs: []uint32{1, 2, 3},
+				Features: &tokenization.MultiModalFeatures{
+					MMHashes:       map[string][]string{"image": {"h1"}},
+					MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 0, Length: 2}}},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got.Body.Generate); diff != "" {
+				t.Errorf("ParseRequest() Generate mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -511,5 +575,83 @@ func TestVllmHTTPParser_Claims(t *testing.T) {
 
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Claims() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestVllmHTTPParser_RequestStreamUsage(t *testing.T) {
+	includeUsage := map[string]any{"include_usage": true}
+	tests := []struct {
+		name        string
+		path        string
+		payload     fwkrequest.MarshalablePayload
+		want        map[string]any
+		wantChanged bool
+	}{
+		{
+			name:        "generate_stream",
+			path:        "/inference/v1/generate",
+			payload:     fwkrequest.PayloadMap{"token_ids": []any{1, 2}, "stream": true},
+			want:        map[string]any{"token_ids": []any{1, 2}, "stream": true, "stream_options": includeUsage},
+			wantChanged: true,
+		},
+		{
+			name:    "generate_without_stream",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"token_ids": []any{1, 2}},
+			want:    map[string]any{"token_ids": []any{1, 2}},
+		},
+		{
+			name:    "continuous_usage_only",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": map[string]any{"continuous_usage_stats": true}},
+			want:    map[string]any{"stream": true, "stream_options": map[string]any{"continuous_usage_stats": true}},
+		},
+		{
+			name:    "stream_options_not_an_object",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": "x"},
+			want:    map[string]any{"stream": true, "stream_options": "x"},
+		},
+		{
+			name:    "other_path",
+			path:    "/v1/completions",
+			payload: fwkrequest.PayloadMap{"stream": true},
+			want:    map[string]any{"stream": true},
+		},
+		{
+			name:    "client_asked_for_usage",
+			path:    "/inference/v1/generate",
+			payload: fwkrequest.PayloadMap{"stream": true, "stream_options": map[string]any{"include_usage": true}},
+			want:    map[string]any{"stream": true, "stream_options": map[string]any{"include_usage": true}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, changed := NewVllmHTTPParser().RequestStreamUsage(tt.path, tt.payload)
+			if changed != tt.wantChanged {
+				t.Errorf("RequestStreamUsage() changed = %v, want %v", changed, tt.wantChanged)
+			}
+			m, ok := got.(fwkrequest.PayloadMap)
+			if !ok {
+				t.Fatalf("RequestStreamUsage() payload = %T, want PayloadMap", got)
+			}
+			if diff := cmp.Diff(tt.want, map[string]any(m)); diff != "" {
+				t.Errorf("RequestStreamUsage() payload mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestVllmHTTPParser_ParseResponse_GenerateStreamUsage(t *testing.T) {
+	chunk := []byte("data: {\"request_id\":\"r\",\"output_mode\":\"tokens\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\ndata: [DONE]\n\n")
+	got, err := NewVllmHTTPParser().ParseResponse(context.Background(), chunk, map[string]string{"content-type": "text/event-stream"}, true)
+	if err != nil {
+		t.Fatalf("ParseResponse() error = %v", err)
+	}
+	if got == nil || got.Usage == nil {
+		t.Fatal("ParseResponse() did not read usage from the final generate frame")
+	}
+	if got.Usage.PromptTokens != 2 || got.Usage.CompletionTokens != 1 {
+		t.Errorf("ParseResponse() usage = %+v, want 2 prompt and 1 completion tokens", got.Usage)
 	}
 }

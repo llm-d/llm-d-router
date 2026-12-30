@@ -40,9 +40,29 @@ An endpoint with no in-flight tokens always passes the token check. A request la
 
 This approach allows the Flow Controller to manage average pool load, while the Scheduler retains the flexibility to burst above ideal targets (the "Headroom") to satisfy affinity or scoring objectives.
 
-**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. With `failOpen: false` the filter returns no endpoints instead, so the profile finds no endpoint and the request fails rather than overloading one. The rejection is a 429 with `x-llm-d-request-dropped-reason: rejected-saturated` when every failed scheduling profile was drained by a saturation detector filter such as this one. When another failed profile was drained by a filter that is not a saturation detector, the rejection is a 503 with `rejected-no-endpoints`.
+**Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. Each such call increments the `concurrency_detector_filter_fail_open_total` counter. With `failOpen: false` the filter returns no endpoints instead, so the profile finds no endpoint and the request fails rather than overloading one. The rejection is a 429 with `x-llm-d-request-dropped-reason: rejected-saturated` when every failed scheduling profile was drained by a saturation detector filter such as this one. When another failed profile was drained by a filter that is not a saturation detector, the rejection is a 503 with `rejected-no-endpoints`.
 
 `failOpen: false` sheds requests, it does not queue them. With flow control enabled, the two gates use different inputs: flow control releases a request when pool saturation, computed from current load, is below 1, while the filter checks current load plus the incoming request. A request that flow control has released can therefore still be rejected by the filter when it fits on no endpoint.
+
+### Engines with a bounded queue
+
+An engine with a cap on its waiting queue rejects a request that finds the queue full. `EndpointLimit` must not be above the requests that the engine accepts, the ones it runs plus the ones that can wait. In a pool of model servers of different sizes, one `maxConcurrency` is easily too high for the small ones.
+
+With an [`engine-capacity-extractor`](../../../datalayer/attribute/enginecapacity/README.md) configured, the detector reads both numbers from the command line of each pod:
+
+- With `maxConcurrency` unset, the limit of an endpoint is the number of requests its engine runs, and `headroom` adds the ones that may wait. Endpoints of different sizes need no `endpointOverrides`:
+
+  ```yaml
+  - type: engine-capacity-extractor
+  - type: concurrency-detector
+    parameters:
+      headroom: 0.5
+  ```
+
+  Pods with `--max-num-seqs 8` get a limit of 12, and pods with `--max-num-seqs 4` one of 6.
+- An `EndpointLimit` above the requests that the engine accepts logs a warning with the numbers. With `dynamicBudget`, the limits of all replicas count together. The detector logs the first such endpoint, and another one only when its engine accepts fewer. In tokens mode the request limit is not used and nothing is compared.
+
+The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. Its README lists the flags. It does not read SGLang's `--max-running-requests`, so SGLang pods need a `maxConcurrency` and are not compared.
 
 ## Inputs consumed
 
@@ -87,17 +107,17 @@ and compares it against its own in-flight requests, read through `LocalInFlightL
 
 A replica stops at its share even while another replica is idle, so traffic spread unevenly across replicas queues while the pool has spare capacity. `budgetOversubscription` above `1.0` trades part of the bound for that headroom.
 
-`LiveReplicas` comes from the `dataLayer.crossReplica.syncerPluginRef` syncer when it implements `ReplicaCounter`, as `redis-syncer` does: this replica plus each peer that published within `stateTTL`.
+`LiveReplicas` comes from the `dataLayer.crossReplica.syncerPluginRef` syncer when it implements `ReplicaCounter`. `redis-syncer` counts this replica plus each peer that published within `stateTTL`. `p2p-syncer` counts this replica plus each peer in the discovered peer set.
 
 - Before the syncer reports a count, the capacity is divided by `expectedReplicas`. When `expectedReplicas` is `0`, the detector keeps the full limit and the aggregate in-flight load (the same comparison as `dynamicBudget: false`) until a count is known, and logs once.
 - When the syncer stops reporting a count, the last reported count is kept.
 - A producer that does not implement `LocalInFlightLoadReader` leaves the detector on the attribute, and the detector logs this once.
-- Syncers that do not implement `ReplicaCounter`, such as `p2p-syncer`, never report a count: set `expectedReplicas`, or the detector stays on the full limit and aggregate load.
+- Syncers that do not implement `ReplicaCounter` never report a count: set `expectedReplicas`, or the detector stays on the full limit and aggregate load.
 
 > [!WARNING]
-> Standby replicas in an active-passive deployment also publish, so they count toward `LiveReplicas`. With one active and one standby, the active replica would only use half the capacity. Prefer active-active for `dynamicBudget`, or set `expectedReplicas` to the number of replicas that take traffic.
+> Standby replicas in an active-passive deployment count toward `LiveReplicas`. With `redis-syncer` they publish like the active one. With `p2p-syncer` every standby that peer discovery finds counts, including a Ready one in priority-routing mode. With one active and one standby, the active replica would only use half the capacity. `expectedReplicas` does not change that, because it applies only until the syncer reports a count. Use `dynamicBudget` in active-active deployments.
 >
-> A replica that crashes without draining drops out of the count after `stateTTL`. During a graceful shutdown the syncer publishes a draining marker so peers stop dividing by it while its in-flight load still reaches the aggregate.
+> With `redis-syncer`, a replica that crashes without draining drops out of the count after `stateTTL`. During a graceful shutdown the syncer publishes a draining marker so peers stop dividing by it while its in-flight load still reaches the aggregate. With `p2p-syncer`, a replica drops out when it leaves the peer set, so one on a failed node counts until Kubernetes marks its pod NotReady.
 
 ```yaml
 - type: concurrency-detector

@@ -123,6 +123,32 @@ func mustHost(t *testing.T, rawURL string) string {
 	return u.Host
 }
 
+// TestExtractorStampsPollScrapeTime checks that UpdateTime and the samples
+// carry PollInput.ScrapeTime, the fetch time a shared scrape (sharedScrapeTTL)
+// reports, not the time of the extraction.
+func TestExtractorStampsPollScrapeTime(t *testing.T) {
+	registry := NewMappingRegistry()
+	mapping, err := NewMapping(WaitingMetric, RunningMetric, "", "", "")
+	require.NoError(t, err)
+	require.NoError(t, registry.Register(DefaultEngineType, mapping))
+	ext, err := NewCoreMetricsExtractor(registry, "")
+	require.NoError(t, err)
+
+	ep := newEndpointAt("10.0.0.1:8000", nil)
+	fetched := time.Unix(1_000_000, 0)
+	payload := sourcemetrics.PrometheusMetricMap{WaitingMetric: gaugeFamily(7), RunningMetric: gaugeFamily(3)}
+	require.NoError(t, ext.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+		Payload: payload, Endpoint: ep, ScrapeTime: fetched,
+	}))
+
+	got := ep.GetMetrics()
+	assert.Equal(t, 7, got.WaitingQueueSize)
+	assert.True(t, got.UpdateTime.Equal(fetched), "UpdateTime %v, want the fetch time %v", got.UpdateTime, fetched)
+	sample, ok := got.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+	require.True(t, ok)
+	assert.True(t, sample.ScrapeTime.Equal(fetched), "ScrapeTime %v, want %v", sample.ScrapeTime, fetched)
+}
+
 // TestMetricsExtractionDefaultConfig verifies that the default factory parameters
 // collect all five vLLM metrics from a real (httptest) Prometheus endpoint.
 func TestMetricsExtractionDefaultConfig(t *testing.T) {

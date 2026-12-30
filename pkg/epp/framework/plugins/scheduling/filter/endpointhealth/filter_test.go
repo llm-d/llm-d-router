@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -121,6 +122,11 @@ func respond(f *EndpointHealthFilter, name string, status string) {
 
 func intPtr(v int) *int { return &v }
 
+// uncapped lifts the ejection cap for the two-endpoint PD tests: with the
+// default cap, ejecting one endpoint blocks the other, so a check that the
+// other endpoint stays healthy would pass whatever it was charged.
+var uncapped = intPtr(100)
+
 // pdRequest returns a request whose scheduling picked decode as the primary
 // target and prefill as the prefill target, named on the prefill routing
 // header the way the disagg profile handler sets it.
@@ -155,7 +161,7 @@ func pdRespond(f *EndpointHealthFilter, request *fwksched.InferenceRequest,
 // the decode endpoint: the marker names the prefill stage, so the failure run
 // is charged to the prefill endpoint and the decode endpoint stays healthy.
 func TestPrefillFailureChargesPrefillEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -202,6 +208,33 @@ func TestEncodeFailureChargesNoEndpoint(t *testing.T) {
 		pdRespond(f, request, decode, "503", routing.StageEncode)
 	}
 	assert.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// TestUnattributedResponseLeavesFailureRuns covers a response that says nothing
+// about the endpoints the EPP picked: a failure is charged to neither, and a
+// success does not reset their failure runs.
+func TestUnattributedResponseLeavesFailureRuns(t *testing.T) {
+	for charged, stage := range map[string]string{"prefill": routing.StagePrefill, "decode": routing.StageNone} {
+		t.Run(charged, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
+			decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+			prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+			request := pdRequest(decode, prefill)
+			candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+			for range 2 {
+				pdRespond(f, request, decode, "503", stage)
+			}
+			for range 10 {
+				pdRespond(f, request, decode, "502", routing.StageUnattributed)
+			}
+			require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
+
+			pdRespond(f, request, decode, "200", routing.StageUnattributed)
+			pdRespond(f, request, decode, "503", stage)
+			assert.NotContains(t, names(f.Filter(context.Background(), nil, candidates)), charged)
+		})
+	}
 }
 
 // TestDisaggregatedSuccessChargesDecodeEndpoint covers a successful response
@@ -311,7 +344,7 @@ func TestPrefilledSuccessResetsPrefillBackoff(t *testing.T) {
 // completed: the failure is charged to the decode endpoint, and the prefill
 // endpoint's failure run still resets.
 func TestPrefilledDecodeFailureChargesBothEndpoints(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{})
+	f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -336,7 +369,7 @@ func TestPrefilledDecodeFailureChargesBothEndpoints(t *testing.T) {
 // encode failures always marked, an unmarked-by-stage failure is the decode
 // endpoint's, so it is charged to the picked endpoint.
 func TestNoneMarkerChargesDecodeEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{})
+	f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -350,10 +383,11 @@ func TestNoneMarkerChargesDecodeEndpoint(t *testing.T) {
 }
 
 // TestDecodeStageMarkerChargesDecodeEndpoint covers a decode failure the sidecar
-// marked, which only the concurrent-dispatch decode abort produces: it is
-// charged to the picked endpoint like an unmarked decode failure.
+// marked, which the concurrent-dispatch decode abort and the decode header
+// timeout produce: it is charged to the picked endpoint like an unmarked decode
+// failure.
 func TestDecodeStageMarkerChargesDecodeEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{})
+	f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -394,10 +428,10 @@ func TestMarkedResponseOutsideFailureCodesResetsNothing(t *testing.T) {
 
 // TestPrefillTimeoutChargesPrefillEndpoint covers a 504 response attributed to
 // the prefill stage: it charges and ejects the prefill endpoint even when 504
-// is outside responseFailureCodes, while non-PD and decode 504s still follow
-// responseFailureCodes.
+// is outside responseFailureCodes, while non-PD 504s and 504s that name no
+// failed stage still follow responseFailureCodes.
 func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
-	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
 	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
 	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
 	request := pdRequest(decode, prefill)
@@ -411,7 +445,7 @@ func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
 		"non-PD 504s do not eject when 504 is outside responseFailureCodes")
 	require.InDelta(t, 0, counterValue(t, ejections, "health", reasonResponse), 0)
 
-	for _, stage := range []string{routing.StageDecode, routing.StageNone, routing.StageNonePrefilled} {
+	for _, stage := range []string{routing.StageNone, routing.StageNonePrefilled} {
 		for range 5 {
 			pdRespond(f, request, decode, "504", stage)
 		}
@@ -429,6 +463,29 @@ func TestPrefillTimeoutChargesPrefillEndpoint(t *testing.T) {
 	pdRespond(f, request, decode, "504", routing.StagePrefill)
 	assert.Equal(t, []string{"decode"}, names(f.Filter(t.Context(), nil, candidates)),
 		"the third prefill 504 ejects the prefill endpoint while decode stays healthy")
+	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
+}
+
+// TestDecodeTimeoutChargesDecodeEndpoint covers a 504 response attributed to
+// the decode stage, which the sidecar answers when the decoder sends no
+// response headers in time: it charges and ejects the decode endpoint even when
+// 504 is outside responseFailureCodes.
+func TestDecodeTimeoutChargesDecodeEndpoint(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3)})
+	decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+	prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+	request := pdRequest(decode, prefill)
+	candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+	for range 2 {
+		pdRespond(f, request, decode, "504", routing.StageDecode)
+	}
+	require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"two decode timeouts are below the threshold")
+
+	pdRespond(f, request, decode, "504", routing.StageDecode)
+	assert.Equal(t, []string{"prefill"}, names(f.Filter(t.Context(), nil, candidates)),
+		"the third decode 504 ejects the decode endpoint while prefill stays healthy")
 	assert.InDelta(t, 1, counterValue(t, ejections, "health", reasonResponse), 0)
 }
 
@@ -509,7 +566,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
 				ejectionDuration:         30 * time.Second,
 				maxEjectionDuration:      5 * time.Minute,
-				maxEjectionPercent:       100,
+				maxEjectionPercent:       10,
 				stallMinRequests:         2,
 			},
 		},
@@ -541,7 +598,7 @@ func TestFactory(t *testing.T) {
 				pollFailureDuration:  10 * time.Second,
 				responseFailureCodes: map[int]struct{}{502: {}, 503: {}},
 				maxEjectionDuration:  5 * time.Minute,
-				maxEjectionPercent:   100,
+				maxEjectionPercent:   10,
 				stallMinRequests:     2,
 			},
 		},
@@ -554,7 +611,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes: map[int]struct{}{},
 				ejectionDuration:     30 * time.Second,
 				maxEjectionDuration:  5 * time.Minute,
-				maxEjectionPercent:   100,
+				maxEjectionPercent:   10,
 				stallDuration:        5 * time.Second,
 				stallMinRequests:     2,
 			},
@@ -570,7 +627,7 @@ func TestFactory(t *testing.T) {
 				responseFailureCodes:     map[int]struct{}{502: {}, 503: {}},
 				ejectionDuration:         30 * time.Second,
 				maxEjectionDuration:      5 * time.Minute,
-				maxEjectionPercent:       100,
+				maxEjectionPercent:       10,
 			},
 		},
 		{name: "malformed", params: `{"pollFailureThreshold": "three"}`, wantErr: "failed to parse"},
@@ -729,6 +786,56 @@ func TestResponseEjection(t *testing.T) {
 	require.Equal(t, []string{"a"}, filter())
 	clock.advance(time.Millisecond)
 	require.Equal(t, []string{"a", "b"}, filter(), "the ejection ends after ejectionDuration")
+}
+
+// TestUnavailableCountsByOrigin covers which endpoint five failed responses
+// eject. Envoy's own 503 names an endpoint it could not reach. A 503 it received
+// from the endpoint, or that the P/D sidecar relays, is an engine that answered.
+func TestUnavailableCountsByOrigin(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      string
+		stage       string
+		contentType string
+		envoyHeader bool
+		want        []string
+	}{
+		{name: "envoy_503_or_gateway_without_header", status: "503", want: []string{"prefill"}},
+		{name: "engine_503", status: "503", envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "engine_503_in_event_stream", status: "503", contentType: reqcommon.MediaTypeEventStream, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "sidecar_502_for_refused_decoder", status: "502", stage: routing.StageNonePrefilled, envoyHeader: true, want: []string{"prefill"}},
+		{name: "decode_engine_503", status: "503", stage: routing.StageNonePrefilled, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "decode_engine_503_without_header", status: "503", stage: routing.StageNonePrefilled, want: []string{"prefill"}},
+		{name: "sidecar_502_for_unreachable_prefill", status: "502", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode"}},
+		{name: "prefill_engine_503", status: "503", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "grpc_unavailable", status: "200", contentType: grpcframe.MediaType, envoyHeader: true, want: []string{"prefill"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
+			decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+			prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+			request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+			headers := map[string]string{reqcommon.PseudoHeaderStatus: tt.status, reqcommon.HeaderContentType: tt.contentType}
+			if tt.stage != "" {
+				request = pdRequest(decode, prefill)
+				headers[routing.FailedStageHeader] = tt.stage
+			}
+			if tt.envoyHeader {
+				headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = "3"
+			}
+			if tt.contentType == grpcframe.MediaType {
+				headers[grpcframe.HeaderStatus] = "14"
+			}
+			for range 5 {
+				f.ResponseHeader(t.Context(), request, &fwkrh.Response{Headers: headers}, decode)
+				f.ResponseBody(t.Context(), request, &fwkrh.Response{Headers: headers, EndOfStream: true}, decode)
+			}
+
+			candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+			assert.Equal(t, tt.want, names(f.Filter(t.Context(), nil, candidates)))
+		})
+	}
 }
 
 func TestResponseEjectionCountsOnlyConsecutiveFailures(t *testing.T) {
@@ -1102,6 +1209,48 @@ func TestRecreatedEndpointStartsHealthy(t *testing.T) {
 		"failed responses of the previous instance do not count toward the new one")
 }
 
+// An endpoint that was healthy at its old address is tracked at the new one
+// from the first scheduling cycle, so its failures count.
+func TestRecreatedHealthyEndpointIsTrackedAtItsNewAddress(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	f.Filter(t.Context(), nil, []fwksched.Endpoint{endpointAt("a", "10.0.0.1"), endpointAt("b", "10.0.0.2")})
+	recreated := []fwksched.Endpoint{endpointAt("a", "10.0.0.1"), endpointAt("b", "10.0.0.3")}
+	require.Equal(t, []string{"a", "b"}, names(f.Filter(t.Context(), nil, recreated)))
+
+	for range 5 {
+		failFrom(f, "b", "10.0.0.3", "")
+	}
+
+	assert.Equal(t, []string{"a"}, names(f.Filter(t.Context(), nil, recreated)))
+}
+
+// With the default parameters, a scheduling cycle over a healthy pool and a
+// successful response only read the state.
+func TestHealthyPoolAllocations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		endpoints int
+		want      float64
+	}{
+		{name: "within_the_stack_buffer", endpoints: 64, want: 0},
+		{name: "beyond_the_stack_buffer", endpoints: 65, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, candidates, targets := healthyPool(t, tc.endpoints, parameters{})
+			ctx := log.IntoContext(t.Context(), logr.Discard())
+			response := &fwkrh.Response{Headers: httpHeaders("200")}
+			f.Filter(ctx, nil, candidates)
+
+			got := testing.AllocsPerRun(100, func() {
+				f.Filter(ctx, nil, candidates)
+				f.ResponseHeader(ctx, nil, response, targets[0])
+			})
+
+			assert.InDelta(t, tc.want, got, 0)
+		})
+	}
+}
+
 func TestResponseStatusHeader(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1297,8 +1446,11 @@ func TestOneCallerCannotEjectMostOfThePool(t *testing.T) {
 		return names(f.Filter(context.Background(), nil, candidates))
 	}
 
-	f, _ := newTestFilter(t, parameters{ResponseFailureCodes: codes})
+	f, _ := newTestFilter(t, parameters{ResponseFailureCodes: codes, MaxEjectionPercent: intPtr(100)})
 	require.Equal(t, []string{"c"}, failAAndB(f), "without a cap two of three endpoints are ejected")
+
+	f, _ = newTestFilter(t, parameters{ResponseFailureCodes: codes})
+	require.Equal(t, []string{"b", "c"}, failAAndB(f), "the default of 10% of three endpoints caps the ejections at one")
 
 	f, clock := newTestFilter(t, parameters{ResponseFailureCodes: codes, MaxEjectionPercent: intPtr(50)})
 	require.Equal(t, []string{"b", "c"}, failAAndB(f), "50% of three endpoints caps the ejections at one")
@@ -1335,6 +1487,98 @@ func TestMaxEjectionPercentIgnoresPollHealth(t *testing.T) {
 	}
 	assert.Equal(t, []string{"d"}, names(f.Filter(context.Background(), nil, candidates)),
 		"an endpoint marked unhealthy by poll health does not count toward the cap")
+}
+
+// failFive delivers five 502 responses in a row from the endpoint name.
+func failFive(f *EndpointHealthFilter, name string) {
+	for range 5 {
+		respond(f, name, "502")
+	}
+}
+
+func TestEjectionCapReopensWhenAnEjectionEnds(t *testing.T) {
+	for _, filterFirst := range []bool{false, true} {
+		name := "before the filter runs"
+		if filterFirst {
+			name = "after the filter readmits the endpoint"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, clock := newTestFilter(t, parameters{})
+			candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
+			f.Filter(context.Background(), nil, candidates)
+			failFive(f, "a")
+			failFive(f, "b")
+			require.Equal(t, []string{"b"}, names(f.Filter(context.Background(), nil, candidates)),
+				"the cap of one holds b back while a is ejected")
+
+			clock.advance(30 * time.Second)
+			if filterFirst {
+				require.Len(t, f.Filter(context.Background(), nil, candidates), 2)
+			}
+			respond(f, "b", "502")
+			assert.Equal(t, []string{"a"}, names(f.Filter(context.Background(), nil, candidates)),
+				"once a's ejection ends, b's next failure ejects it")
+		})
+	}
+}
+
+// The cap tests below keep a marked unhealthy by poll health: it counts as
+// excluded but not toward the cap, so the excluded count alone cannot tell
+// whether the cap is still reached.
+
+func TestEjectionCapCountsAgainAfterPrune(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(50)})
+	since := clock.now().Add(-time.Minute)
+	f.Filter(context.Background(), nil, []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpoint("b", nil), endpoint("c", nil), endpoint("d", nil), endpoint("e", nil),
+	})
+	failFive(f, "b")
+	failFive(f, "c")
+	failFive(f, "d") // held back: b and c fill the cap of two
+
+	f.tracker.prune([]fwkdl.ID{id("a"), id("c"), id("d"), id("e")})
+	respond(f, "d", "502")
+	assert.Equal(t, []string{"e"}, names(f.Filter(context.Background(), nil, []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpoint("c", nil), endpoint("d", nil), endpoint("e", nil),
+	})), "with b gone only c is ejected, so d's next failure ejects it")
+}
+
+func TestEjectionCapCountsAgainWhenAnEndpointJoins(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(50)})
+	since := clock.now().Add(-time.Minute)
+	f.Filter(context.Background(), nil, []fwksched.Endpoint{endpoint("a", failing(5, since)), endpoint("b", nil), endpoint("c", nil)})
+	failFive(f, "b")
+	failFive(f, "c") // held back: b fills the cap of one
+
+	candidates := []fwksched.Endpoint{endpoint("a", failing(5, since)), endpoint("b", nil), endpoint("c", nil), endpoint("d", nil)}
+	f.Filter(context.Background(), nil, candidates)
+	respond(f, "c", "502")
+	assert.Equal(t, []string{"d"}, names(f.Filter(context.Background(), nil, candidates)),
+		"d raises the cap to two, so c's next failure ejects it")
+}
+
+func TestEjectionCapCountsAgainWhenAnEndpointIsRecreated(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{MaxEjectionPercent: intPtr(50)})
+	since := clock.now().Add(-time.Minute)
+	f.Filter(context.Background(), nil, []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpointAt("b", "10.0.0.2"), endpointAt("c", "10.0.0.3"),
+		endpointAt("d", "10.0.0.4"), endpointAt("e", "10.0.0.5"),
+	})
+	// d is held back: b and c fill the cap of two.
+	for _, ep := range []struct{ name, address string }{{"b", "10.0.0.2"}, {"c", "10.0.0.3"}, {"d", "10.0.0.4"}} {
+		for range 5 {
+			failFrom(f, ep.name, ep.address, "")
+		}
+	}
+
+	recreated := []fwksched.Endpoint{
+		endpoint("a", failing(5, since)), endpointAt("b", "10.0.0.9"), endpointAt("c", "10.0.0.3"),
+		endpointAt("d", "10.0.0.4"), endpointAt("e", "10.0.0.5"),
+	}
+	f.Filter(context.Background(), nil, recreated)
+	failFrom(f, "d", "10.0.0.4", "")
+	assert.Equal(t, []string{"b", "e"}, names(f.Filter(context.Background(), nil, recreated)),
+		"b's new instance is not ejected, so d's next failure ejects it")
 }
 
 func TestEndpointAddressIs(t *testing.T) {

@@ -17,6 +17,7 @@ jobs:
       epp_name: ${{ steps.version.outputs.epp_name }}
       sidecar_name: ${{ steps.version.outputs.sidecar_name }}
       coordinator_name: ${{ steps.version.outputs.coordinator_name }}
+      router_name: ${{ steps.version.outputs.router_name }}
       tag: ${{ steps.tag.outputs.tag }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
@@ -27,6 +28,7 @@ jobs:
           echo "epp_name=${repo}-endpoint-picker" >> "$GITHUB_OUTPUT"
           echo "sidecar_name=${repo}-disagg-sidecar" >> "$GITHUB_OUTPUT"
           echo "coordinator_name=${repo}-coordinator" >> "$GITHUB_OUTPUT"
+          echo "router_name=${repo}" >> "$GITHUB_OUTPUT"
 
       - name: Determine tag name
         id: tag
@@ -73,6 +75,7 @@ jobs:
       epp-image-name: ${{ needs.set-params.outputs.epp_name }}
       sidecar-image-name: ${{ needs.set-params.outputs.sidecar_name }}
       coordinator-image-name: ${{ needs.set-params.outputs.coordinator_name }}
+      router-image-name: ${{ needs.set-params.outputs.router_name }}
       tag: ${{ needs.set-params.outputs.tag }}
       prerelease: ${{ fromJSON(needs.set-params.outputs.prerelease) }}
       chart-suffix: ""
@@ -155,7 +158,8 @@ jobs:
           scripts/collect-sboms.sh "$RELEASE_TAG" \
             "${{ needs.set-params.outputs.epp_name }}" \
             "${{ needs.set-params.outputs.sidecar_name }}" \
-            "${{ needs.set-params.outputs.coordinator_name }}"
+            "${{ needs.set-params.outputs.coordinator_name }}" \
+            "${{ needs.set-params.outputs.router_name }}"
 
       # Signs the exact files uploaded below so a consumer can check that a
       # downloaded SBOM came from this workflow and was not changed after

@@ -160,6 +160,25 @@ func TestSGLangHTTPParser_ParseRequest_LeavesUnreadNumbersToSGLang(t *testing.T)
 	}
 }
 
+// input_ids is forwarded to SGLang exactly as the client wrote it, so a decimal
+// form has to be refused here rather than forwarded: the []uint32 fallback
+// rejects every one of them, and a fast path that read "1.0" would let through a
+// value SGLang may not accept while still refusing "1e0".
+func TestSGLangHTTPParser_ParseRequest_RejectsDecimalInputIDs(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	for _, tokens := range []string{"1.0", "1e0", "1.0,1e0", "1.5"} {
+		body := []byte(`{"input_ids":[` + tokens + `],"sampling_params":{"max_new_tokens":1}}`)
+		if _, err := parser.ParseRequest(context.Background(), body, map[string]string{":path": "/generate"}); err == nil {
+			t.Errorf("input_ids [%s]: ParseRequest() error = nil, want a refusal", tokens)
+		}
+	}
+
+	body := []byte(`{"input_ids":[1,2,3],"sampling_params":{"max_new_tokens":1}}`)
+	if _, err := parser.ParseRequest(context.Background(), body, map[string]string{":path": "/generate"}); err != nil {
+		t.Errorf("canonical input_ids: ParseRequest() error = %v, want nil", err)
+	}
+}
+
 var benchmarkSGLangParseResult *fwkrh.ParseResult
 
 func makeSGLangTokenArrayBody(tokenCount int) []byte {

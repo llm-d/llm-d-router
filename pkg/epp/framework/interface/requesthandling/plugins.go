@@ -117,10 +117,23 @@ type PreRequest interface {
 // which indicates the beginning of the response handling by the model server.
 // The given pod argument is the pod that served the request.
 // The request content has been released by then: request.Body holds only Model,
-// Stream, MaxOutputTokens and TokenizedRequest.
+// Stream, MaxOutputTokens, OutputChoiceCount and TokenizedRequest.
 type ResponseHeaderProcessor interface {
 	plugin.Plugin
 	ResponseHeader(ctx context.Context, request *fwksched.InferenceRequest, response *Response, targetEndpoint *datalayer.EndpointMetadata)
+}
+
+// ImmediateResponseHeaderProcessor is an optional interface a
+// ResponseHeaderProcessor may implement to stamp headers on responses the EPP
+// sends itself after scheduling picks a target pod (such as conditional-decode
+// 204 answers and post-scheduling 412 rejections) without forwarding to the
+// model server.
+//
+// Unlike ResponseHeader, this hook runs when no upstream pod served the
+// request, so plugins that assume an upstream response (such as health
+// tracking or session affinity) do not implement it.
+type ImmediateResponseHeaderProcessor interface {
+	ImmediateResponseHeader(ctx context.Context, request *fwksched.InferenceRequest, headers map[string]string, targetEndpoint *datalayer.EndpointMetadata)
 }
 
 // ResponseBodyProcessor is the primary hook for processing response data.
@@ -135,7 +148,7 @@ type ResponseHeaderProcessor interface {
 //   - The end-of-stream call carries response.TerminationCause; earlier calls leave it empty.
 //
 // The request content has been released by then: request.Body holds only Model,
-// Stream, MaxOutputTokens and TokenizedRequest.
+// Stream, MaxOutputTokens, OutputChoiceCount and TokenizedRequest.
 //
 // TODO(https://github.com/kubernetes-sigs/gateway-api-inference-extension/issues/2079):
 // Upstream proposes passing error/termination state through the signature. Response.TerminationCause

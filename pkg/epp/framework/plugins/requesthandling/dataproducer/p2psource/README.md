@@ -35,9 +35,9 @@ layer may serve the request from any of them.
   decode request's `remote_prefiller` from it. The prefill pod's serving address,
   `x-llm-d-prefiller-host-port`, is the `disagg-profile-handler`'s output and is not
   written here.
-- The decision for the request (`P2PSourceDecision`: the `outcome` and `endpoint_role` of
-  `llm_d_epp_p2p_source_decisions_total`) as a request attribute, read by a
-  `prefix-cache-affinity-filter` whose `p2pSourceProducerName` names this instance.
+- The `P2PSourceDecision` request attribute carries the outcome, endpoint role, prefix match key
+  and predicted pull length. Prefix outcome metrics use it to attribute recovery. A paired
+  `prefix-cache-affinity-filter` uses it to report the joint decision.
 
 A P2P tier port is `p2pConnectorPort` plus the endpoint's data parallel rank, the
 position of its port in the pool's target ports. See
@@ -71,9 +71,11 @@ available.
 
 - `prefixMatchInfoProducerName` (string, optional): Name of the prefix-cache producer instance that supplies `PrefixCacheMatchInfo`. Empty selects the default unnamed producer.
 - `minCachedTokenDelta` (int, optional, default: `1`): Minimum cached-token advantage required to write the source. Must be `>= 1`. Higher values avoid transfers for prefixes that are cheap to recompute.
-- `prefillProfileName` (string, optional): P/D disaggregation prefill profile containing the endpoint that computes the prefix. Unset follows the prefill profile name in the scheduling result, then `prefill`. If the profile has no target, the primary profile target is used. See [Prefill profile name](#prefill-profile-name).
+- `prefillProfileName` (string, optional): P/D disaggregation prefill profile containing the endpoint that computes the prefix. Unset follows the prefill profile name in the scheduling result, then `prefill`. An explicit name must match a configured scheduling profile. If the profile has no target, the primary profile target is used. See [Prefill profile name](#prefill-profile-name).
 - `p2pConnectorPort` (int, optional, default: `7777`): `OffloadingConnector` P2P tier port of data parallel rank 0 on every endpoint; rank `r` listens on `p2pConnectorPort + r`, which must stay within 1-65535: an endpoint beyond that is skipped as a source, and a request to a prefill endpoint beyond it fails. Must match the P2P tier's configured port.
 - `costModel` (object, optional): When set, the source is written only when the pull's gain exceeds its cost, evaluated after the `minCachedTokenDelta` floor. Omitted, the fixed-delta decision applies. See [Cost model](#cost-model).
+- `trackInFlightPulls` (bool, optional, default: `false`): Counts the pulls this producer has directed at each source endpoint and the prompt tokens they pull, and exports them as the `llm_d_epp_p2p_inflight_pulls` and `llm_d_epp_p2p_inflight_pull_tokens` gauges. See [In-flight pulls](#in-flight-pulls).
+- `pullPressureTokens` (int, optional, default: `0`): Requires `trackInFlightPulls`, and is rejected with `costModel`, which has `pullWaitMicrosecondsPerToken`. A source is sampled with weight `1/(1 + waiting queue + ranked pull tokens / pullPressureTokens)`, so `pullPressureTokens` pulled tokens weigh as much as one waiting request. `0` leaves the weight at `1/(1+waiting queue)`. See [In-flight pulls](#in-flight-pulls).
 - `ttftByDecision` (bool, optional, default: `false`): Records the TTFT of each streaming request whose stream ends naturally in `llm_d_epp_p2p_source_request_ttft_seconds`, labelled with this producer's decision. Adds a response-body hook to the producer.
 
 ## Cost model
@@ -87,7 +89,7 @@ delta * (prefill - transfer) + fleetWeight * running(d) * delta * prefill
 
 where `running(d)` is the number of requests running on the computing pod and `busy(x)` is true when pod `x` has at least `busyQueueThreshold` requests waiting. At `fleetWeight: 0` the decision optimizes the pulled request's own latency only.
 
-The cost model also changes how the source is chosen. Instead of sampling within one block of the largest prefix weighted by queue depth, every source is ranked by the wait it adds (`sourceWait` if busy) plus the recompute the computing pod pays for the tokens it holds short of the best-cached source, `(maxCached - cached) * (prefill - transfer)`. Sources within one block's recompute of the minimum are sampled uniformly by request-ID hash. The source is chosen before the computing pod is known, so the ranking prices the shortfall without the `fleetWeight` credit; with `sourceWaitMs: 0` this does not change the ranking, and with a non-zero `sourceWaitMs` it undervalues cache for a loaded computing pod.
+The cost model also changes how the source is chosen. Instead of sampling within one block of the largest prefix weighted by queue depth, every source is ranked by the wait it adds (`sourceWait` if busy) plus the recompute the computing pod pays for the tokens it holds short of the best-cached source, `(maxCached - cached) * (prefill - transfer)`. Sources within one block's recompute of the minimum are sampled uniformly by request-ID hash. The source is chosen before the computing pod is known, so the ranking prices the shortfall without the `fleetWeight` credit. This does not change the ranking when all sources add the same wait (`sourceWaitMs`, `pullWaitMicrosecondsPerToken`); otherwise it undervalues cache for a loaded computing pod.
 
 Parameters:
 
@@ -98,6 +100,7 @@ Parameters:
 - `requeueMs` (float, optional, default `0`): added when the computing pod has a waiting queue.
 - `fleetWeight` (float, optional, default `0`): credit per running request on the computing pod, in units of the prefill time the pull saves.
 - `busyQueueThreshold` (int, optional, default `1`): waiting-queue depth at or above which a pod counts as busy.
+- `pullWaitMicrosecondsPerToken` (float, optional, default `0`): requires `trackInFlightPulls`. Adds `ranked pull tokens * pullWaitMicrosecondsPerToken` to a source's rank, the wait the pulls it already serves put ahead of a new one. See [In-flight pulls](#in-flight-pulls).
 
 `prefillMicrosecondsPerToken` and `transferMicrosecondsPerToken` come from an idle pull-versus-recompute ladder (the `calibrate-min-cached-token-delta.sh` recipe in the llm-d guides prints both). `transferFixedMs` and `requeueMs` are larger under load than on an idle pod pair, because the engine re-queues a pulled request after its blocks arrive; measure them on a loaded fleet. Values measured for gpt-oss-120b, TP=1:
 
@@ -123,6 +126,12 @@ The [reusable prefix floor](#reusable-prefix-floor) is published in Produce from
         requeueMs: 400
         fleetWeight: 1
 ```
+
+## In-flight pulls
+
+With `trackInFlightPulls: true`, a pull counts against its source from the `PreRequest` that writes the source until the request's first response chunk. The computing pod sends its first chunk after it has prefilled, so a streamed request stops counting once its pulled blocks are in use. A non-streaming response arrives as a single chunk, so its pull counts until the response ends. A request that ends without a response chunk (an error or a client disconnect after scheduling) is released at its end of stream. The window also includes the request's queue wait on the computing pod and the rest of its prefill, so the count is an upper bound on the transfers in flight: with no requests waiting on the computing pod the window measured 1.7x to 6.5x the transfer, and with 8 waiting it measured 17.8 s against a 34 ms transfer. `llm_d_epp_p2p_inflight_pull_tokens` sums the sizes of the same pulls, each the tokens its source holds beyond the computing pod. Each EPP replica counts only the pulls it directed. When a source endpoint leaves the pool, its pulls and both series are dropped, and an endpoint that later takes the same name starts at zero; a request still holding a pull from the old endpoint releases it without changing the new count. The producer receives these events from the `endpoint-notification-source`, which is added when the config has none. With `ttftByDecision` also set, the same response hook releases the pull and records the TTFT; each option keeps its own per-request state.
+
+Source selection reads the counts only through `pullPressureTokens` and `costModel.pullWaitMicrosecondsPerToken`, both off by default. Both read a source's ranked pull tokens: the tokens of its pulls whose computing pod had no requests waiting at `PreRequest`. A pull to a pod with requests waiting starts its transfer only when that pod admits the request, which the EPP does not see (the 17.8 s window above), so it is left out. Pulls fanned in at one source slow each other, by more the more tokens they pull, and splitting them across sources recovers the time. The `p2p decision` line logs the chosen source's ranked pull tokens as `sourcePullTokens`, so both weights can be set from data.
 
 ## Configuration
 
@@ -228,8 +237,9 @@ For cache-aware prefill-work routing, follow the
 
 ## Metrics
 
-- `llm_d_epp_p2p_source_decisions_total`: one decision per request, labelled by `endpoint_role` and `outcome`
-  (`pulled`, `self`, `below-floor`, `declined`, and the cases that leave no decision to make).
+- `llm_d_epp_p2p_source_decisions_total` counts decisions by `endpoint_role` and `outcome`.
+  A peer with no advantage reports `no-lead`. A positive advantage smaller than
+  `minCachedTokenDelta` reports `below-floor`.
 - `llm_d_epp_p2p_source_predicted_pulled_tokens`: prompt tokens the selected source holds beyond
   the computing endpoint, per request sent to pull.
 - `llm_d_epp_p2p_source_unpulled_tokens`: the same gap, per request the producer did not send to

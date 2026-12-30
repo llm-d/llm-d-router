@@ -67,6 +67,7 @@ max-idle-conns-per-host: 300
 prefill-max-retries: 3
 prefill-retry-backoff: "500ms"
 prefill-timeout: "5s"
+decode-header-timeout: "20s"
 decode-chunk-size: 128
 mooncake-bootstrap-port: 9000
 tracing: true
@@ -112,12 +113,14 @@ func TestSidecarConfiguration(t *testing.T) {
 		prefill-max-retries: 2,
 		prefill-retry-backoff: '300ms',
 		prefill-timeout: '150ms',
+		decode-header-timeout: '250ms',
 		decode-chunk-size: 256,
 		mooncake-bootstrap-port: 9001,
 		tracing: true,
 		health-path: /inline/health
 	}`, constants.KVConnectorNIXLV2, constants.ECExampleConnector)
 	invalidInlineYAML := "{port: 8200, invalid-yaml}"
+	invalidDurationsYAML := "{prefill-retry-backoff: 100, prefill-timeout: soon, decode-header-timeout: 5}"
 
 	// -- file YAML for testing ---
 	validYAMLPath := createConfigWithValidYAML(t)
@@ -172,6 +175,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
 				o.PrefillTimeout = 150 * time.Millisecond
+				o.DecodeHeaderTimeout = 250 * time.Millisecond
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -223,6 +227,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
 				o.PrefillTimeout = 5 * time.Second
+				o.DecodeHeaderTimeout = 20 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -288,6 +293,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 2
 				o.PrefillRetryBackoff = 300 * time.Millisecond
 				o.PrefillTimeout = 150 * time.Millisecond
+				o.DecodeHeaderTimeout = 250 * time.Millisecond
 
 				o.DecodeChunkSize = 256
 				o.Tracing = true
@@ -367,6 +373,7 @@ func TestSidecarConfiguration(t *testing.T) {
 				o.PrefillMaxRetries = 3
 				o.PrefillRetryBackoff = 500 * time.Millisecond
 				o.PrefillTimeout = 5 * time.Second
+				o.DecodeHeaderTimeout = 20 * time.Second
 
 				o.DecodeChunkSize = 128
 				o.Tracing = true
@@ -411,6 +418,42 @@ func TestSidecarConfiguration(t *testing.T) {
 				configurationFile:   validYAMLPath,
 			},
 			expectedError: fmt.Errorf("flags --%s and --%s are mutually exclusive", inlineConfiguration, configurationFile),
+		},
+		{
+			name: "unitless_yaml_prefill_retry_backoff",
+			inputFlags: map[string]any{
+				inlineConfiguration: "prefill-retry-backoff: 100",
+			},
+			expectedError: errors.New(`invalid prefill-retry-backoff in sidecar configuration: time: missing unit in duration "100"`),
+		},
+		{
+			name: "unitless_yaml_prefill_timeout",
+			inputFlags: map[string]any{
+				inlineConfiguration: "prefill-timeout: 30",
+			},
+			expectedError: errors.New(`invalid prefill-timeout in sidecar configuration: time: missing unit in duration "30"`),
+		},
+		{
+			name: "unitless_yaml_decode_header_timeout",
+			inputFlags: map[string]any{
+				inlineConfiguration: "decode-header-timeout: 5",
+			},
+			expectedError: errors.New(`invalid decode-header-timeout in sidecar configuration: time: missing unit in duration "5"`),
+		},
+		{
+			name: "flags_beat_invalid_yaml_durations",
+			inputFlags: map[string]any{
+				inlineConfiguration: invalidDurationsYAML,
+				prefillRetryBackoff: "2s",
+				prefillTimeout:      "3s",
+				decodeHeaderTimeout: "4s",
+			},
+			expected: func(o *Options) {
+				o.PrefillRetryBackoff = 2 * time.Second
+				o.PrefillTimeout = 3 * time.Second
+				o.DecodeHeaderTimeout = 4 * time.Second
+				o.inlineConfiguration = invalidDurationsYAML
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -556,6 +599,7 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 	assertEqual(prefillMaxRetries, expected.PrefillMaxRetries, actual.PrefillMaxRetries)
 	assertEqual(prefillRetryBackoff, expected.PrefillRetryBackoff, actual.PrefillRetryBackoff)
 	assertEqual(prefillTimeout, expected.PrefillTimeout, actual.PrefillTimeout)
+	assertEqual(decodeHeaderTimeout, expected.DecodeHeaderTimeout, actual.DecodeHeaderTimeout)
 
 	assertEqual(decodeChunkSize, expected.DecodeChunkSize, actual.DecodeChunkSize)
 	assertEqual(tracingFlag, expected.Tracing, actual.Tracing)
@@ -676,14 +720,14 @@ func TestToolCallingTelemetryOption(t *testing.T) {
 	opts := NewOptions()
 	require.False(t, opts.EnableToolCallingTelemetry)
 	enabled := true
-	opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled})
+	require.NoError(t, opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled}))
 	require.True(t, opts.EnableToolCallingTelemetry)
 
 	opts = NewOptions()
 	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
 	opts.AddFlags(fs)
 	require.NoError(t, fs.Parse([]string{"--enable-tool-calling-telemetry=false"}))
-	opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled})
+	require.NoError(t, opts.mergeYAMLConfiguration(yamlConfiguration{EnableToolCallingTelemetry: &enabled}))
 	require.False(t, opts.EnableToolCallingTelemetry)
 
 	opts = NewOptions()
@@ -728,7 +772,7 @@ func TestECMooncakeOptions(t *testing.T) {
 
 	t.Run("YAML sets port and local host", func(t *testing.T) {
 		opts := NewOptions()
-		opts.mergeYAMLConfiguration(yamlConfiguration{ECMooncakePort: 19019, ECMooncakePodIP: "decode.local"})
+		require.NoError(t, opts.mergeYAMLConfiguration(yamlConfiguration{ECMooncakePort: 19019, ECMooncakePodIP: "decode.local"}))
 		require.Equal(t, 19019, opts.ECMooncakePort)
 		require.Equal(t, "decode.local", opts.ECMooncakePodIP)
 	})
@@ -908,6 +952,13 @@ func TestValidatePrefillTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateDecodeHeaderTimeout(t *testing.T) {
+	opts := NewOptions()
+	opts.DecodeHeaderTimeout = -time.Second
+	_ = opts.Complete()
+	require.ErrorContains(t, opts.Validate(), "--decode-header-timeout must be non-negative")
 }
 
 func TestValidateDataParallelPortRange(t *testing.T) {

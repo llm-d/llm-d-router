@@ -34,10 +34,14 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
@@ -45,7 +49,9 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
@@ -307,11 +313,16 @@ func TestProcessClassifiesGRPCStatus(t *testing.T) {
 	}
 }
 
-// streamStatusDirector records the stream error status the director sees at
-// the end of the stream.
+// streamStatusDirector takes the stream flag from the request body and records
+// the stream error status the director sees at the end of the stream.
 type streamStatusDirector struct {
 	mockDirector
 	endStatus int
+}
+
+func (d *streamStatusDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	d.stream = body != nil && body.Stream
+	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
 }
 
 func (d *streamStatusDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
@@ -337,10 +348,30 @@ func outcomeEventStreamResponse(status string, chunks ...string) []*extProcPb.Pr
 	return reqs
 }
 
+func outcomeGRPCStreamResponse(grpcStatus string, chunks ...[]byte) []*extProcPb.ProcessingRequest {
+	reqs := make([]*extProcPb.ProcessingRequest, 0, 2+len(chunks))
+	reqs = append(reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+			{Key: ":status", RawValue: []byte("200")},
+			{Key: "content-type", RawValue: []byte(grpcframe.MediaType)},
+		}}},
+	}})
+	for _, chunk := range chunks {
+		reqs = append(reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: chunk},
+		}})
+	}
+	return append(reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseTrailers{
+		ResponseTrailers: &extProcPb.HttpTrailers{Trailers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+			{Key: grpcframe.HeaderStatus, RawValue: []byte(grpcStatus)},
+		}}},
+	}})
+}
+
 // A model server that fails after it sent the 200 headers of a streamed
-// response reports the failure in an error event. The request is counted like
-// a response that carried the event's status, and the director sees that
-// status at the end of the stream.
+// response reports the failure in an error event, or on SGLang's gRPC route
+// in an error item. The request is counted like a response that carried that
+// status, and the director sees the status at the end of the stream.
 func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 	const (
 		roleChunk = `data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n"
@@ -351,6 +382,31 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 		// The chunk SGLang 1.0.0 streams for a request that finds the waiting queue full.
 		sglAbort = `data: {"text":"","output_ids":[],"meta_info":{"id":"r","finish_reason":{"type":"abort","status_code":503,"message":"The request queue is full."},"completion_tokens":0}}` + "\n\n"
 	)
+	sglGRPCReq := string(grpctest.Frame(t, &sglangapiv1.GenerateRequest{
+		InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3}}}},
+		Stream:   proto.Bool(true),
+	}))
+	sglGRPCFrame := grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
+		Text: "hi",
+		MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: 3, CompletionTokens: 1,
+			FinishReason: &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Length{Length: &sglangapiv1.FinishLength{Length: proto.Uint64(1)}}}},
+	}}})
+	sglGRPCError := func(code uint32, index *uint32) []byte {
+		return grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+			Error: &sglangapiv1.ErrorBody{Code: code, Message: "kv transfer failed"},
+			Index: index,
+		}}})
+	}
+	kvError := sglGRPCError(502, nil)
+	sglGRPCBufferedReq := string(grpctest.Frame(t, &sglangapiv1.GenerateRequest{
+		InputIds: &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3}}}},
+	}))
+	emptyError := grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{}}})
+	vllmGRPCReq := string(grpctest.Frame(t, &vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+	}))
+	vllmGRPCFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{Text: "hi", NumTokens: 1}})
 	tests := []struct {
 		name            string
 		reqs            []*extProcPb.ProcessingRequest
@@ -412,6 +468,102 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			wantOutcome: "completed",
 		},
 		{
+			name:            "sglang_grpc_error_item",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, kvError)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 502,
+		},
+		{
+			name:            "sglang_grpc_client_error_item",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCError(400, nil))...),
+			wantCode:        errcommon.ModelServerClientError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 400,
+		},
+		{
+			name:            "sglang_grpc_error_item_without_code",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCError(0, nil))...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 500,
+		},
+		{
+			name:            "sglang_grpc_error_item_with_error_trailers",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse("13", kvError)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 502,
+		},
+		{
+			name:            "sglang_grpc_client_error_item_with_error_trailers",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse("13", sglGRPCError(400, nil))...),
+			wantCode:        errcommon.ModelServerClientError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 400,
+		},
+		{
+			name:            "sglang_grpc_error_item_after_output",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCFrame, kvError)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 502,
+		},
+		{
+			name:            "sglang_grpc_error_item_split_across_chunks",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, kvError[:3], kvError[3:])...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 502,
+		},
+		{
+			name:        "sglang_grpc_indexed_error_item",
+			reqs:        append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCError(502, proto.Uint32(1)), sglGRPCFrame)...),
+			wantOutcome: "completed",
+		},
+		{
+			name:        "sglang_grpc_error_item_with_index_0",
+			reqs:        append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCError(502, proto.Uint32(0)), sglGRPCFrame)...),
+			wantOutcome: "completed",
+		},
+		{
+			name:            "sglang_grpc_empty_error_item",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, emptyError)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 500,
+		},
+		{
+			name:            "sglang_grpc_buffered_error_item",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCBufferedReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, kvError)...),
+			wantCode:        errcommon.ModelServerError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 502,
+		},
+		{
+			name:            "sglang_grpc_buffered_client_error_item_with_error_trailers",
+			reqs:            append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCBufferedReq), outcomeGRPCStreamResponse("13", sglGRPCError(400, nil))...),
+			wantCode:        errcommon.ModelServerClientError,
+			wantOutcome:     "failed",
+			wantDirectorEnd: 400,
+		},
+		{
+			name:        "sglang_grpc_buffered_error_trailers_without_error_item",
+			reqs:        append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCBufferedReq), outcomeGRPCStreamResponse("13", sglGRPCFrame)...),
+			wantCode:    errcommon.ModelServerError,
+			wantOutcome: "failed",
+		},
+		{
+			name:        "sglang_grpc_stream_without_error_item",
+			reqs:        append(outcomeRequest(sglangapiv1.SglangService_Generate_FullMethodName, sglGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, sglGRPCFrame)...),
+			wantOutcome: "completed",
+		},
+		{
+			name:        "vllm_grpc_frame",
+			reqs:        append(outcomeRequest(vllmpb.Inference_GenerateStream_FullMethodName, vllmGRPCReq), outcomeGRPCStreamResponse(grpcframe.StatusOK, vllmGRPCFrame)...),
+			wantOutcome: "completed",
+		},
+		{
 			name:        "stream_without_error_event",
 			reqs:        append(outcomeRequest(reqcommon.PathChatCompletions, chatBody), outcomeEventStreamResponse("200", roleChunk, done)...),
 			wantOutcome: "completed",
@@ -438,7 +590,8 @@ func TestProcessClassifiesStreamErrorEvent(t *testing.T) {
 			t.Cleanup(eppmetrics.Reset)
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser(), sglanghttp.NewSGLangHTTPParser(),
+				sglanggrpc.NewSGLangGRPCParser(), vllminference.NewVllmInferenceParser()}, logr.Discard())
 			director := &streamStatusDirector{}
 
 			require.NoError(t, newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry}).Process(srv))

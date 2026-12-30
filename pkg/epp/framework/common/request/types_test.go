@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -539,7 +541,7 @@ func TestPrompt_UnmarshalJSONClearsStaleFields(t *testing.T) {
 	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1, 2, 3}}}, p)
 
 	p = stale
-	require.NoError(t, p.UnmarshalJSON([]byte(`[1.0]`)))
+	require.NoError(t, p.UnmarshalJSON([]byte(`[1e0]`)))
 	assert.Equal(t, Prompt{TokenIDs: [][]uint32{{1}}}, p)
 
 	p = stale
@@ -794,6 +796,64 @@ func TestVideoGenerationRequest_String(t *testing.T) {
 	assert.Equal(t, nilStr, (*VideoGenerationRequest)(nil).String())
 }
 
+// TestUnmarshalJSONInvalidTokenIDErrors pins that an array which opens with a
+// number and holds an invalid element is rejected with the error the []any
+// fallback produces, without that decode, and that payloads the scanner does
+// not own keep the fallback's errors: the json syntax error for a bare token,
+// and the type error for a non-number element.
+func TestUnmarshalJSONInvalidTokenIDErrors(t *testing.T) {
+	owners := map[string]struct {
+		prefix string
+		decode func(data []byte) error
+	}{
+		"prompt": {"prompt: ", func(data []byte) error {
+			var p Prompt
+			return p.UnmarshalJSON(data)
+		}},
+		"embeddings input": {"embeddings input: ", func(data []byte) error {
+			var e EmbeddingsInput
+			return e.UnmarshalJSON(data)
+		}},
+		"generate request": {"token_ids: ", func(data []byte) error {
+			var g GenerateRequest
+			return g.UnmarshalJSON([]byte(`{"token_ids":` + string(data) + `}`))
+		}},
+	}
+	tests := []struct {
+		name     string
+		input    string
+		wantErr  string
+		prefixed bool
+	}{
+		{"fraction", `[1,2.5,3]`, "token id at index 1: expected non-negative integer, got 2.5", true},
+		{"negative", `[-1]`, "token id at index 0: expected non-negative integer, got -1", true},
+		{"above uint32", `[4294967296]`, "token id at index 0 is above the uint32 range: 4294967296", true},
+		{"negative zero is zero", `[-0.0]`, "", false},
+		{"json error for a bare token", `[1,NaN]`, "invalid character 'N' looking for beginning of value", false},
+		{"fallback error for a string element", `[1,"a, b"]`, "token id at index 1: expected number, got string", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for owner, o := range owners {
+				t.Run(owner, func(t *testing.T) {
+					err := o.decode([]byte(tt.input))
+					if tt.wantErr == "" {
+						require.NoError(t, err)
+						return
+					}
+					require.Error(t, err)
+					if tt.prefixed {
+						assert.Contains(t, err.Error(), o.prefix+tt.wantErr)
+					} else {
+						assert.Contains(t, err.Error(), tt.wantErr)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestGenerateRequest_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -992,6 +1052,51 @@ func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
 
 	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
 	require.Error(t, err)
+}
+
+func TestResponsesRequestRawInputConcurrentRead(t *testing.T) {
+	r := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`[{"role":"user","n":1}]`))
+	want := []any{map[string]any{"role": "user", "n": 1.0}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff(want, r.Input()); diff != "" {
+				t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestChatCompletionsRequestLazyMessagesConcurrentRead(t *testing.T) {
+	loads := 0
+	r := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message {
+		loads++
+		return []Message{{Role: "user"}}
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff([]Message{{Role: "user"}}, r.Messages()); diff != "" {
+				t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+	if loads != 1 {
+		t.Errorf("load ran %d times, want 1", loads)
+	}
+}
+
+func TestLazyValuesReplacedBySetters(t *testing.T) {
+	chat := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message { return []Message{{Role: "lazy"}} })
+	if diff := cmp.Diff([]Message{{Role: "set"}}, chat.WithMessages([]Message{{Role: "set"}}).Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	responses := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`"lazy"`))
+	if diff := cmp.Diff("set", responses.WithInput("set").Input()); diff != "" {
+		t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestResponsesRequestHasTools(t *testing.T) {

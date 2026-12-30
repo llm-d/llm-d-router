@@ -17,8 +17,8 @@ The Core Metrics Extractor is a data layer plugin responsible for extracting mod
     -   **Running Requests Size**: Number of requests currently being processed.
     -   **KV Cache Usage**: Percentage of KV cache currently utilized.
     -   **LoRA Adapters**: Information about active and waiting LoRA adapters.
-    -   **Cache Configuration**: Block size and total number of GPU blocks.
-    -   **Offload-extended KV cache capacity** (optional): The token capacity of a host-memory KV cache tier (`cacheTotalTokensSpec`, read from a label when `cacheTotalTokensLabelName` is set) and whether the engine has offloaded KV cache at all (`cacheOffloadDetectionSpec`, true while the metric is above zero). The built-in configs read SGLang's `sglang:hicache_host_total_tokens` and vLLM's `cpu_kv_cache_size_tokens` label on `vllm:kv_offload_config_info`, and detect vLLM offloading from `vllm:kv_offload_total_bytes_total`. A scrape without these families is not an extraction error. See [TotalKVCacheTokens](../../../../../../../docs/plugin-metric-protocol.md#totalkvcachetokens-optional).
+    -   **Cache Configuration** (optional): Block size and total number of GPU blocks. Absent families or unmatched series for `cacheInfoSpec`, `cacheBlockSizeSpec`, or `cacheNumBlocksSpec` leave existing fields unchanged without emitting an extraction error (logged once at default verbosity and at `TRACE` thereafter), while malformed values (`NaN`/`Inf`, unsupported types, or non-integer labels) still fail extraction.
+    -   **Offload-extended KV cache capacity** (optional): The token capacity of a host-memory KV cache tier (`cacheTotalTokensSpec`, read from a label when `cacheTotalTokensLabelName` is set) and whether the engine has offloaded KV cache at all (`cacheOffloadDetectionSpec`, true while the metric is above zero). The built-in configs read SGLang's `sglang:hicache_host_total_tokens` and vLLM's `cpu_kv_cache_size_tokens` label on `vllm:kv_offload_config_info`, and detect vLLM offloading from `vllm:kv_offload_total_bytes_total`. A scrape without these families is not an extraction error (logged once at default verbosity and at `TRACE` thereafter). See [TotalKVCacheTokens](../../../../../../../docs/plugin-metric-protocol.md#totalkvcachetokens-optional).
     -   **Tiered Offloading** (optional): vLLM KV cache tiering metrics (`kv_offload_tiering_*`, vLLM 0.28.0 or later) when vLLM is configured with `TieringOffloadingSpec`. Skipped without an extraction error on non-tiering deployments.
 5.  Stores these values as attributes on the endpoint, making them available to scheduling plugins.
 
@@ -100,6 +100,26 @@ Similarly, the built-in `sglang` config stores two disaggregated prefill queue g
 
 Unified and decode-only workers omit both gauges without an extraction error, and an endpoint that has never reported them carries neither attribute. Consumers can read them via `endpoint-attribute-scorer` or `endpoint-attribute-filter`.
 
+### Scrapes shared between EPP replicas
+
+With `syncCrossReplicaState: true`, each EPP publishes its last scrape of an endpoint under an `OwnershipSingleOwner` key. The other EPPs apply it as if they had scraped the endpoint themselves: the `Metrics` fields, the scalar attributes and the scalar samples. Of two observations of one metric the later counts, whichever EPP made it, so a metric missing from a scrape keeps its last value and the time of that value. An EPP publishes only what it scraped itself, and stops once a later scrape of a peer was applied. A scrape read with another engine mapping is ignored.
+
+An applied scrape is dated on the receiving EPP's clock: its first arrival minus the age it had when it was published. The publishing EPP measures that age, so clock skew between replicas has no effect. The date is later than the real scrape by the time the value spent in transit. Publishing a scrape again does not change its date, so the metrics go stale once their publisher stops scraping. An EPP that starts after that can date an old scrape too late, by up to a second or half its age.
+
+### One scrape per endpoint
+
+With `syncCrossReplicaState: true` and peer discovery (`dataLayer.discovery.peers`), the EPPs also split the scrapes between them: one EPP scrapes each `/metrics` URL, instead of all of them. A rendezvous hash of the URL ranks the EPPs, and the first one scrapes it. Every other EPP leaves the URL to those that rank before it, until the last scrape it got from them is older than the fallback time:
+
+    max(2 * scrape interval, scrape interval + 2 * dataLayer.crossReplica.syncInterval)
+
+That is 450ms at the default intervals (50ms and 200ms), and 100ms at the `20ms` that the Helm charts set for `p2p-syncer`. When the first EPP dies, the second one replaces it at the full rate, and the others follow the second. An EPP that gets nothing from those before it scrapes for itself, for example while the replicas run different engine configs.
+
+-   The peer discovery has to report the ID of the EPP itself, as `k8s-peer-discovery` does. Without it, every EPP scrapes every endpoint.
+-   All extractors of the data source have to share their scrapes. If another extractor is bound to it, by the configuration or by a plugin, every EPP scrapes every endpoint.
+-   Startup and `--validate-config` fail if `--metrics-staleness-threshold`, or the `metricsStalenessThreshold` of a `utilization-detector` or `utilization-filter`, is not above the fallback time. `utilization-detector` defaults to `200ms`. Leave some room above it: a scrape that arrives is applied at the next sync, so metrics get about as old as the fallback time while nothing fails, and one scrape interval older when an EPP dies.
+-   Only the EPP that scrapes an engine sees at once that it stops answering. The others poll it after the fallback time, and an `endpoint-health-filter` whose `pollSource` is this source counts their failures from then on.
+-   `llm_d_epp_datalayer_polls_total` counts the polls that an EPP made itself.
+
 ## Configuration
 
 The plugin config supports:
@@ -107,6 +127,7 @@ The plugin config supports:
 -   `engineLabelKey`: The Pod label key used to identify the engine type. Defaults to `llm-d.ai/engine-type`.
 -   `defaultEngine`: The engine type to use if the label is missing. Defaults to `vllm`.
 -   `filterByRank`: Filter scraped families to each endpoint's `RankIndex` by `rankLabelName`, even when endpoints use distinct ports. Defaults to `false`. Set to `true` when multi-port ranks share one scraped `/metrics` port.
+-   `syncCrossReplicaState`: Publish the metrics this replica scrapes to the other EPP replicas and apply theirs, when `dataLayer.crossReplica` names a syncer. With peer discovery, one replica scrapes each endpoint. Defaults to `false`. See [Scrapes shared between EPP replicas](#scrapes-shared-between-epp-replicas) and [One scrape per endpoint](#one-scrape-per-endpoint).
 -   `engineConfigs`: A list of engine-specific metric specifications.
     Each engineConfig can set `rankLabelName`, the label naming the data-parallel rank of a series (see [Families with several series](#families-with-several-series)).
     Each engineConfig can include `customMetrics` entries.
@@ -117,7 +138,7 @@ The plugin config supports:
     or leaves it unset if no value has been extracted.
     A source metric missing from the scrape is an extraction error unless its
     `customMetrics` entry sets `optional: true`, which skips that entry for
-    the scrape.
+    the scrape (logging once at default verbosity and at `TRACE` thereafter).
     A selector supports exact matches (`label="value"`) and exclusions (`label!="value"`).
     As in PromQL, a value may be double-, single- or backtick-quoted, and a quoted value may contain `,`, `=` or `}`. Double- and single-quoted values take Go escape sequences (so `"C:\\temp"` is needed for a literal backslash) and cannot span lines; backtick-quoted values are raw. An unquoted value that starts with `=` or `~` must be quoted.
     Configuration fails to load if a selector repeats the same label and operator with different values.

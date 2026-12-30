@@ -17,9 +17,11 @@ limitations under the License.
 package metrics
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +39,9 @@ import (
 const (
 	metricsScrapeRetryTimeout  = 10 * time.Second
 	metricsScrapeRetryInterval = time.Second
+	// podScrapeTimeout bounds one Pod-proxy read. The suite context carries no
+	// deadline, so without it a stalled read is bounded only by the dialer.
+	podScrapeTimeout = 10 * time.Second
 )
 
 // GetMetrics fetches Prometheus metrics from metricsURL.
@@ -89,6 +94,56 @@ func GetCounterMetric(metricsURL, metricName, labelMatch string) int {
 	return 0
 }
 
+// scrapePodMetrics reads one Pod's metrics endpoint through the API server's Pod
+// proxy, which addresses a single Pod of a workload where a Service or a
+// port-forward would balance across them.
+func scrapePodMetrics(cfg *testutils.TestConfig, nsName, podName string, port int, path string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(cfg.Context, podScrapeTimeout)
+	defer cancel()
+	output, err := cfg.KubeCli.CoreV1().RESTClient().
+		Get().
+		Namespace(nsName).
+		Resource("pods").
+		Name(fmt.Sprintf("%s:%d", podName, port)).
+		SubResource("proxy").
+		Suffix(path).
+		DoRaw(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("scrape %s/%s:%d/%s: %w", nsName, podName, port, path, err)
+	}
+	return strings.Split(string(output), "\n"), nil
+}
+
+// SumPodCounterMetric adds up every series of one Prometheus counter on a single
+// Pod. A Pod that has gone away, or that serves no metrics yet, returns an
+// error; the caller decides whether that is a failure or a state to wait out. A
+// counter the Pod does not carry sums to 0, which a caller comparing against a
+// baseline reads as no change.
+func SumPodCounterMetric(cfg *testutils.TestConfig, nsName, podName string, port int, metricName string) (int, error) {
+	lines, err := scrapePodMetrics(cfg, nsName, podName, port, "metrics")
+	if err != nil {
+		return 0, err
+	}
+	total := 0.0
+	for _, line := range lines {
+		rest, found := strings.CutPrefix(line, metricName)
+		// A bare prefix would also match a longer metric name.
+		if !found || (!strings.HasPrefix(rest, "{") && !strings.HasPrefix(rest, " ")) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		value, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse %q: %w", line, err)
+		}
+		total += value
+	}
+	return int(total), nil
+}
+
 // WaitForEPPToDiscoverPods blocks until the EPP's llm_d_epp_ready_endpoints
 // gauge for poolName reports at least one pod, indicating the InferencePool
 // controller has finished its initial pod discovery. The EPP reports gRPC
@@ -125,6 +180,37 @@ func GetPodRequestCount(cfg *testutils.TestConfig, nsName, podName string) int {
 	}
 
 	return parseRequestCountFromMetrics(string(output))
+}
+
+// GetPodRequestCountByRank returns the request count of each data-parallel
+// rank of a pod that serves its ranks on one port, keyed by the value of
+// rankLabel.
+func GetPodRequestCountByRank(cfg *testutils.TestConfig, nsName, podName, rankLabel string) (map[string]int, error) {
+	ginkgo.By("Getting request count by rank from pod: " + podName)
+
+	lines, err := scrapePodMetrics(cfg, nsName, podName, 8000, "metrics")
+	if err != nil {
+		return nil, err
+	}
+
+	rankPattern := regexp.MustCompile(rankLabel + `="([^"]*)"`)
+	counts := map[string]int{}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "vllm:e2e_request_latency_seconds_count{") || !strings.Contains(line, "food-review") {
+			continue
+		}
+		rank := rankPattern.FindStringSubmatch(line)
+		fields := strings.Fields(line)
+		if rank == nil || len(fields) < 2 {
+			continue
+		}
+		count, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		if err != nil {
+			return nil, fmt.Errorf("parse %q: %w", line, err)
+		}
+		counts[rank[1]] = int(count)
+	}
+	return counts, nil
 }
 
 func parseRequestCountFromMetrics(metricsOutput string) int {

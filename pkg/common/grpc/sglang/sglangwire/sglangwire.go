@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"net/http"
 	"slices"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -621,6 +622,55 @@ func ScanStreamItem(payload []byte) (StreamItem, error) {
 		return nil
 	})
 	return item, err
+}
+
+// StreamErrorStatus returns the HTTP status of the first GenerateStreamItem
+// error item in whole gRPC frames, and 0 when none holds one. The status is the
+// item's ErrorBody code when that is a 4xx or 5xx, and 500 otherwise, including
+// an error item that does not decode. An item with an index is skipped: it
+// fails one sample of a batched request, and the other samples still stream to
+// the end.
+func StreamErrorStatus(frames []byte) int {
+	status := 0
+	_ = grpcframe.ForEachPayload(frames, func(payload []byte) {
+		if status != 0 || !isErrorItem(payload) {
+			return
+		}
+		var item sglangapiv1.GenerateStreamItem
+		if err := proto.Unmarshal(payload, &item); err != nil {
+			status = http.StatusInternalServerError
+			return
+		}
+		streamErr := item.GetError()
+		if streamErr != nil && streamErr.Index != nil {
+			return
+		}
+		status = http.StatusInternalServerError
+		if code := int(streamErr.GetError().GetCode()); code >= http.StatusBadRequest && code <= 599 {
+			status = code
+		}
+	})
+	return status
+}
+
+// isErrorItem reports whether a GenerateStreamItem payload holds the error
+// member of the item oneof. It reads only the top-level fields, and the last
+// member on the wire wins, as in proto.Unmarshal.
+func isErrorItem(payload []byte) bool {
+	isError := false
+	_ = protoscan.ForEachField(payload, func(num protowire.Number, wireType protowire.Type, _, _ []byte) error {
+		if wireType != protowire.BytesType {
+			return nil
+		}
+		switch num {
+		case itemError:
+			isError = true
+		case itemFrame:
+			isError = false
+		}
+		return nil
+	})
+	return isError
 }
 
 func scanResponse(b []byte, item *StreamItem) error {

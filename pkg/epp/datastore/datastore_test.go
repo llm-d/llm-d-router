@@ -450,7 +450,7 @@ func TestMetrics(t *testing.T) {
 				for idx, one := range got {
 					metrics[idx] = one.GetMetrics()
 				}
-				diff := cmp.Diff(test.want, metrics, cmpopts.IgnoreFields(fwkdl.Metrics{}, "UpdateTime"), cmpopts.SortSlices(func(a, b *fwkdl.Metrics) bool {
+				diff := cmp.Diff(test.want, metrics, cmpopts.IgnoreFields(fwkdl.Metrics{}, "UpdateTime", "ScalarSamples"), cmpopts.SortSlices(func(a, b *fwkdl.Metrics) bool {
 					return a.String() < b.String()
 				}))
 				assert.Equal(t, "", diff, "Unexpected diff (+got/-want)")

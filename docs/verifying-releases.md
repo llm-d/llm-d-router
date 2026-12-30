@@ -12,6 +12,7 @@ the SBOM enumerates what the image contains.
 | `ghcr.io/llm-d/llm-d-router-endpoint-picker` | yes | yes |
 | `ghcr.io/llm-d/llm-d-router-disagg-sidecar` | yes | yes |
 | `ghcr.io/llm-d/llm-d-router-coordinator` | yes | yes |
+| `ghcr.io/llm-d/llm-d-router` | yes | yes |
 | Helm charts under `ghcr.io/llm-d/charts/` | no | no |
 | SBOM files attached to a GitHub Release | yes | n/a |
 

@@ -78,7 +78,7 @@ func NewSGLangAdapter() *SGLangAdapter {
 }
 
 func init() {
-	Register(EngineTypeSGLang, func() kvevents.EngineAdapter { return NewSGLangAdapter() })
+	Register(kvevents.EngineTypeSGLang, func() kvevents.EngineAdapter { return NewSGLangAdapter() })
 }
 
 // ShardingKey extracts the pod-id segment from a SGLang raw message topic.
@@ -202,9 +202,36 @@ func decodeSGLangCacheSalt(dec *msgpack.Decoder, fields *typedEventFields) error
 	if err != nil {
 		return err
 	}
-	if msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32 {
-		return skipValue(dec)
+	if !fields.hasTag && (msgpcode.IsFixedMap(code) || code == msgpcode.Map16 || code == msgpcode.Map32) {
+		return decodeSGLangPositionalMetadata(dec, fields)
 	}
+	return decodeSGLangSaltString(dec, fields)
+}
+
+// SGLang v0.5.18 and v0.5.19 put cache_salt inside the positional metadata slot.
+func decodeSGLangPositionalMetadata(dec *msgpack.Decoder, fields *typedEventFields) error {
+	count, err := dec.DecodeMapLen()
+	if err != nil {
+		return err
+	}
+	for range count {
+		name, err := decodeString(dec)
+		if err != nil {
+			return err
+		}
+		if name == "cache_salt" {
+			err = decodeSGLangSaltString(dec, fields)
+		} else {
+			err = skipValueWithDepth(dec, maxDecodeDepth-1)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeSGLangSaltString(dec *msgpack.Decoder, fields *typedEventFields) error {
 	value, err := decodeOptionalString(dec)
 	if err != nil {
 		return fmt.Errorf("cache_salt is not a string: %w", err)

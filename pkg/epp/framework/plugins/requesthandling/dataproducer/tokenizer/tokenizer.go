@@ -424,7 +424,7 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		backend = renderBackend{
 			tk: renderer, modelName: config.ModelName,
 			legacyMessages: legacyMessages, legacyResponses: legacyResponses,
-			warmupAuth: vllmWarmupAuthHeader(),
+			warmupAuth: reqcommon.VLLMAPIKeyAuthorization(),
 		}
 		endpointPicker, _ = renderer.endpointPicker.(*discoveredEndpointPicker)
 		if endpointPicker != nil && endpointPicker.config.DiscoverModelLimits {
@@ -555,8 +555,8 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 // stores it on the body. Skips when one is already present, when the vllm
 // backend receives an in-process PromptTokens on ctx (for example from the
 // Coordinator render step), or when the request carries prompt token IDs of its
-// own (see clientPromptTokenIDs); errors propagate to the Director, which logs
-// and continues.
+// own (see expandedGeneratePrompt and clientPromptTokenIDs); errors propagate to
+// the Director, which logs and continues.
 //
 // The tokenize span opens below the skip paths, so it is emitted only when the
 // backend is invoked.
@@ -595,6 +595,10 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 			}
 			return nil
 		}
+	}
+	if tp := expandedGeneratePrompt(ctx, request); tp != nil {
+		request.Body.TokenizedRequest = tp
+		return nil
 	}
 	arrays, ignored := clientPromptTokenIDs(request.Body)
 	if arrays != nil {
@@ -649,7 +653,7 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		span.SetStatus(codes.Error, err.Error())
 		return err
 	}
-	if tp == nil || tp.TokenCount() == 0 {
+	if tp == nil || (tp.TokenCount() == 0 && !hasMultiModalFeatures(tp)) {
 		if tracingActive {
 			span.SetAttributes(semconv.LLMDEPPTokenProducerResult(resultSkippedNoTokens))
 		}
@@ -664,6 +668,17 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 		)...)
 	}
 	return nil
+}
+
+// hasMultiModalFeatures reports whether any prompt of tp carries a multimodal
+// feature, which keeps a TokenizedRequest worth storing without token IDs.
+func hasMultiModalFeatures(tp *fwkrequest.TokenizedRequest) bool {
+	for _, p := range tp.Prompts {
+		if len(p.MultiModalFeatures) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // convertMMFeaturesToUpstream flattens the kv-cache map-shaped multimodal

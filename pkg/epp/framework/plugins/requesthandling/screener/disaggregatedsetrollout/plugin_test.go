@@ -99,7 +99,7 @@ func revLabels(revision string) map[string]string {
 	return map[string]string{testRevLabel: revision, testRoleLabel: "prefill"}
 }
 
-func podEvent(t *testing.T, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.NotificationEvent {
+func podEvent(t testing.TB, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.NotificationEvent {
 	t.Helper()
 	object, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)
 	if err != nil {
@@ -111,7 +111,7 @@ func podEvent(t *testing.T, pod *corev1.Pod, eventType fwkdl.EventType) fwkdl.No
 	return *result
 }
 
-func seedPods(t *testing.T, screener *Screener, pods ...*corev1.Pod) {
+func seedPods(t testing.TB, screener *Screener, pods ...*corev1.Pod) {
 	t.Helper()
 	handler := &podNotificationHandler{screener: screener}
 	for _, pod := range pods {
@@ -852,6 +852,39 @@ func TestResponseHeaderStampsRevisionWithGatingDisabled(t *testing.T) {
 	if response.Headers["x-llm-d-disagg-revision"] != "v1" {
 		t.Fatalf("revision header not stamped with gating disabled: %#v", response.Headers)
 	}
+}
+
+func TestImmediateResponseHeaderStampsRevision(t *testing.T) {
+	t.Run("stamps_revision_header", func(t *testing.T) {
+		screener := newTestScreener(validConfig())
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if headers["x-llm-d-disagg-revision"] != "v2" {
+			t.Fatalf("revision header not stamped on immediate response: %#v", headers)
+		}
+	})
+
+	t.Run("stamps_with_gating_disabled", func(t *testing.T) {
+		config := validConfig()
+		config.RevisionGating = &RevisionGating{Mode: GatingModeDisabled}
+		screener := newTestScreener(config)
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if headers["x-llm-d-disagg-revision"] != "v2" {
+			t.Fatalf("revision header not stamped with gating disabled: %#v", headers)
+		}
+	})
+
+	t.Run("no_op_when_endpoint_or_label_missing", func(t *testing.T) {
+		screener := newTestScreener(validConfig())
+		headers := map[string]string{}
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, nil)
+		screener.ImmediateResponseHeader(context.Background(), nil, headers, &fwkdl.EndpointMetadata{})
+		screener.ImmediateResponseHeader(context.Background(), nil, nil, &fwkdl.EndpointMetadata{Labels: revLabels("v2")})
+		if len(headers) != 0 {
+			t.Fatalf("expected no headers when endpoint or revision label is missing, got %#v", headers)
+		}
+	})
 }
 
 const missingRoleLog = "Required roles have no Ready Pod in scope"

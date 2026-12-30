@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -112,9 +113,7 @@ type revisionDistribution struct {
 	// capped holds the revisions of listed classes, which overflow and the
 	// cache step must not move requests into.
 	capped map[string]struct{}
-	// classes maps a covered revision to its class; podShares are the
-	// Ready-Pod-count shares before the split.
-	classes   map[string]string
+	// podShares are the Ready-Pod-count shares before the split.
 	podShares map[string]float64
 	// split is the trafficSplit these shares were computed with, and
 	// routeShares[i] the podShares of the revisions split.Routes[i] targets.
@@ -123,13 +122,14 @@ type revisionDistribution struct {
 }
 
 var (
-	_ fwkplugin.Plugin                   = (*Screener)(nil)
-	_ fwkplugin.ConsumerPlugin           = (*Screener)(nil)
-	_ fwkrh.Screener                     = (*Screener)(nil)
-	_ fwkrh.TrustedRoutingHeaderScreener = (*Screener)(nil)
-	_ fwkrh.ResponseHeaderProcessor      = (*Screener)(nil)
-	_ fwkdl.Registrant                   = (*Screener)(nil)
-	_ fwkdl.NotificationExtractor        = (*podNotificationHandler)(nil)
+	_ fwkplugin.Plugin                       = (*Screener)(nil)
+	_ fwkplugin.ConsumerPlugin               = (*Screener)(nil)
+	_ fwkrh.Screener                         = (*Screener)(nil)
+	_ fwkrh.TrustedRoutingHeaderScreener     = (*Screener)(nil)
+	_ fwkrh.ResponseHeaderProcessor          = (*Screener)(nil)
+	_ fwkrh.ImmediateResponseHeaderProcessor = (*Screener)(nil)
+	_ fwkdl.Registrant                       = (*Screener)(nil)
+	_ fwkdl.NotificationExtractor            = (*podNotificationHandler)(nil)
 )
 
 // ConfigParser decodes the parameters for the config loader, which reads the
@@ -255,11 +255,25 @@ func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
 // ResponseHeader stamps the selected revision after the upstream endpoint
 // begins responding.
 func (c *Screener) ResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, endpoint *fwkdl.EndpointMetadata) {
-	if endpoint == nil || response == nil || response.Headers == nil {
+	if response == nil {
+		return
+	}
+	c.stampRevisionHeader(response.Headers, endpoint)
+}
+
+// ImmediateResponseHeader stamps the selected revision on responses the EPP
+// sends itself after scheduling picks an endpoint, such as conditional-decode
+// 204 answers and post-scheduling 412 rejections.
+func (c *Screener) ImmediateResponseHeader(_ context.Context, _ *fwksched.InferenceRequest, headers map[string]string, endpoint *fwkdl.EndpointMetadata) {
+	c.stampRevisionHeader(headers, endpoint)
+}
+
+func (c *Screener) stampRevisionHeader(headers map[string]string, endpoint *fwkdl.EndpointMetadata) {
+	if endpoint == nil || headers == nil || c.revisionHeaderName == "" || c.revisionLabelKey == "" {
 		return
 	}
 	if revision := endpoint.Labels[c.revisionLabelKey]; revision != "" {
-		response.Headers[c.revisionHeaderName] = revision
+		headers[c.revisionHeaderName] = revision
 	}
 }
 
@@ -352,7 +366,6 @@ func (c *Screener) rebuildDistributionLocked() {
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode, shareRole)
 	next.podShares = next.shares
-	next.classes = classes
 	next.shares = applyTrafficSplit(next.shares, classes, split)
 	next.capped = listedRevisions(classes, split)
 	next.split = split
@@ -461,7 +474,7 @@ func routeShares(podShares map[string]float64, classes map[string]string, split 
 	out := make([]map[string]float64, len(split.Routes))
 	for i := range split.Routes {
 		for revision, share := range podShares {
-			if split.Routes[i].targets(classes[revision]) {
+			if routeTargets(split.Routes[i], classes[revision]) {
 				if out[i] == nil {
 					out[i] = make(map[string]float64)
 				}
@@ -483,7 +496,7 @@ func routedShares(request *fwksched.InferenceRequest, distribution revisionDistr
 	for i := range split.Routes {
 		route := &split.Routes[i]
 		value, _ := metadata.GetLowerCaseHeaderValue(request.Headers, route.Header)
-		if _, ok := route.valueSet[value]; !ok || value == "" {
+		if !route.Matches(value) {
 			continue
 		}
 		shares := distribution.routeShares[i]
@@ -551,7 +564,7 @@ func applyTrafficSplit(shares map[string]float64, classes map[string]string, spl
 	pinned := pinnedPercent / 100
 	// Percents summing to 100 pin exactly 1, so the gap check below stays off
 	// and unlisted classes get no residual share.
-	if math.Abs(pinnedPercent-100) <= percentRoundoff {
+	if math.Abs(pinnedPercent-100) <= trafficsplit.PercentRoundoff {
 		pinned = 1
 	}
 	if len(classTotal) == 0 {

@@ -27,6 +27,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // ResponseInfo holds the fields scanned from a GenerateResponse message.
@@ -100,6 +101,53 @@ func (info *ResponseInfo) PreparedPrompt() (PreparedPrompt, error) {
 		return PreparedPrompt{}, err
 	}
 	return out, nil
+}
+
+// LastTokenNeedsMedia reports whether the last prompt token, which decode
+// recomputes after a full KV hit, is an embedding position of a prepared
+// media item. A missing or short is_embed mask marks the uncovered positions
+// as embeddings.
+func (p *PreparedPrompt) LastTokenNeedsMedia() bool {
+	n := protoscan.CountVarints(p.TokenIDsPacked)
+	if n <= 0 {
+		return true
+	}
+	last := uint64(n) - 1
+	items, err := p.MediaItems()
+	if err != nil {
+		return true
+	}
+	for _, item := range items {
+		if item.Offset > last || last-item.Offset >= item.Length {
+			continue
+		}
+		var msg vllmpb.MediaItem
+		if err := proto.Unmarshal(item.Body, &msg); err != nil {
+			return true
+		}
+		mask := msg.GetFeatures().GetIsEmbed()
+		if i := last - item.Offset; i >= uint64(len(mask)) || mask[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// CoveredByECDescriptors reports whether ec_transfer_params carries a
+// descriptor for every prepared media item under features.identifier, the key
+// the EC consumer reads. The consumer cannot encode an uncovered item from
+// prepared media, which omits the encoder input.
+func (p *PreparedPrompt) CoveredByECDescriptors(params map[string]any) bool {
+	items, err := p.MediaItems()
+	if err != nil {
+		return false
+	}
+	for _, item := range items {
+		if _, ok := reqcommon.ECDescriptor(params, string(item.Identifier)); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // KVTransferParams decodes finish_info.kv_transfer_params_json when present,

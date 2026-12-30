@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
@@ -174,7 +175,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 // Passthrough decoder handler
 func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureSkipVerify bool) *httputil.ReverseProxy {
 	decoderProxy := httputil.NewSingleHostReverseProxy(decoderURL)
-	decoderProxy.Transport = s.newProxyTransport(decoderURL.Scheme, decoderInsecureSkipVerify)
+	decoderProxy.Transport = headerTimeoutTransport{next: s.newProxyTransport(decoderURL.Scheme, decoderInsecureSkipVerify)}
 	decoderProxy.ErrorHandler = func(res http.ResponseWriter, r *http.Request, err error) {
 
 		// Log errors from the decoder proxy
@@ -187,6 +188,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 		var prefillErr *prefillFailedError
 		switch {
 		case errors.As(context.Cause(r.Context()), &prefillErr):
+			prefillErr.relayed = true
 			logger.Info("concurrent-dispatch prefill failed; returning prefill error",
 				"status", prefillErr.response.statusCode, logBodyBytesKey, prefillErr.response.buffer.Len())
 			if isVLLMGRPCRequest(r) {
@@ -200,6 +202,14 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			res.WriteHeader(prefillErr.response.statusCode)
 			_, writeError = res.Write(prefillErr.response.bodyBytes())
 
+		case errors.Is(err, errDecodeHeaderTimeout):
+			// Marked before the 504 is written, so that the EPP charges it to
+			// this decode endpoint.
+			markStageFailed(r.Context(), routing.StageDecode)
+			logger.Error(err, "decoder sent no response headers in time",
+				"decoderURL", decoderURL.String())
+			writeError = sendError(res, r, http.StatusGatewayTimeout, err.Error())
+
 		case errors.Is(err, syscall.ECONNREFUSED):
 			// The engine name matches the configured connector's engine.
 			engine := "vLLM"
@@ -208,7 +218,8 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			}
 			logger.Error(err, "failed to connect to "+engine+" decoder",
 				"decoderURL", s.config.DecoderURL.String())
-			writeError = sendError(res, r, http.StatusServiceUnavailable,
+			// 502, because the EPP reads a 503 from this pod as the engine's own.
+			writeError = sendError(res, r, http.StatusBadGateway,
 				"The decode node is not ready. Please check that the "+engine+" service is running and the port configuration is correct.")
 
 		default:
@@ -221,6 +232,52 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 		}
 	}
 	return decoderProxy
+}
+
+// decodeHeaderTimeoutFor returns how long the decoder has to send the response
+// headers of a decode request for r that does not run alongside prefill, or 0
+// when they are not bounded. A streaming OpenAI-compatible server sends its
+// headers when it accepts a request, before its engine produces a token, so
+// headers that do not arrive mean a hung decoder. A non-streaming server sends
+// them only after generation, a gRPC server can hold them until its first
+// message, and chunked decode sends each chunk without streaming.
+func (s *Server) decodeHeaderTimeoutFor(r *http.Request, streaming bool) time.Duration {
+	if !streaming || isGRPCRequest(r) || s.config.DecodeChunkSize > 0 {
+		return 0
+	}
+	return s.config.DecodeHeaderTimeout
+}
+
+// decodeHeaderTimeoutKey is the context key of a decode request's header
+// timeout.
+type decodeHeaderTimeoutKey struct{}
+
+// withDecodeHeaderTimeout returns ctx carrying d, the time the decoder has to
+// send the response headers of a request made with ctx. ctx is returned
+// unchanged when d is not positive.
+func withDecodeHeaderTimeout(ctx context.Context, d time.Duration) context.Context {
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, decodeHeaderTimeoutKey{}, d)
+}
+
+// headerTimeoutTransport cancels a request whose context carries a decode
+// header timeout when its response headers do not arrive in time. The timer
+// stops at the headers, so the body that follows is not bounded.
+type headerTimeoutTransport struct {
+	next http.RoundTripper
+}
+
+func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	markDecoderCalled(req.Context())
+	d, ok := req.Context().Value(decodeHeaderTimeoutKey{}).(time.Duration)
+	if !ok {
+		return t.next.RoundTrip(req)
+	}
+	return reqcommon.SendWithHeaderTimeout(req.Context(), d, errDecodeHeaderTimeout, func(ctx context.Context) (*http.Response, error) {
+		return t.next.RoundTrip(req.WithContext(ctx))
+	})
 }
 
 func bodyAsJSON(r *http.Request) ([]byte, map[string]any, error) {

@@ -231,7 +231,7 @@ jobs:
       # Pinned to a commit SHA rather than a tag, unlike other actions in this
       # workflow, per GitHub's guidance for actions that write security data.
       - name: Upload gosec SARIF
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: gosec.sarif
           category: gosec
@@ -289,18 +289,9 @@ jobs:
 
           # Added files (status A) are how a newly promoted plugin lands here, so
           # only modifications, deletions and renames are rejected.
-          # Diffs migrating pre-v1.0 fixtures from deprecated v1alpha1 to v1 are allowed;
-          # any other modification, deletion, or rename is rejected.
-          changed=$(git diff --name-only --diff-filter=MDR "$BASE_SHA...HEAD" \
+          disallowed=$(git diff --name-only --diff-filter=MDR "$BASE_SHA...HEAD" \
             -- 'test/testdata/plugins/stable/v*' \
             ':!test/testdata/plugins/stable/v1/data-parallel-profile-handler.yaml' || true)
-
-          disallowed=""
-          for f in $changed; do
-            if git diff -U0 -I '^[[:space:]]*apiVersion:' "$BASE_SHA...HEAD" -- "$f" | grep -q '^[+-][^+-]'; then
-              disallowed="$disallowed $f"
-            fi
-          done
 
           if [ -n "$disallowed" ]; then
             echo "::error::This PR changes frozen stable plugin configs:"

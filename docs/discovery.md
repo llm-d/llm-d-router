@@ -552,14 +552,15 @@ The plugin fails at startup (before `Start` returns an error) if:
 With any configured discovery plugin the EPP serves no `InferencePool`, so
 the features that target an `InferencePool` are inactive. This applies to
 Kubernetes-backed discovery plugins such as `endpointslice-discovery` too:
-they run under the controller manager, but with these reconcilers off. `--objectives-file` is supported only with
-cluster-free discovery plugins such as `file-discovery`:
+they run under the controller manager, but with these reconcilers off.
 
 - **`InferenceModelRewrite`** (model name rewriting for traffic split or
   canary). The reconciler is not started; `ds.ModelRewriteGet` returns nil
   for every request. There is no file-mode equivalent today.
 - **`InferenceObjective`** (per-request SLO objectives). The reconciler is
-  not started. Without `--objectives-file`, objective lookups return nil
+  not started. The EPP accepts `--objectives-file` with `--endpoint-selector`
+  or a cluster-free discovery plugin such as `file-discovery`.
+  Without `--objectives-file`, objective lookups return nil
   and every request gets priority 0. With it, objectives are loaded from
   the file once at startup:
 
@@ -574,9 +575,8 @@ cluster-free discovery plugins such as `file-discovery`:
 
   - The `x-llm-d-inference-objective` header value must equal an
     objective's `name`. Any other value runs at priority 0 without an error.
-  - Every objective applies to this EPP; pool targeting is not evaluated.
-    In Kubernetes mode an objective that does not target the served pool
-    is dropped.
+  - Every objective in the file applies to this EPP. With `InferencePool`
+    discovery, the reconciler drops objectives that do not target the served pool.
   - With the `flowControl` feature gate, a band is provisioned for each
     priority before the EPP serves. With the gate off there are no bands,
     but priority < 0 is still sheddable under the legacy admission
@@ -589,6 +589,9 @@ cluster-free discovery plugins such as `file-discovery`:
   [Kubernetes-backed discovery plugin](#kubernetes-backed-discovery-plugins)
   notification sources are bound to the controller manager as in the default
   Kubernetes mode.
+- **Peer discovery**, with cluster-free discovery plugins only. The EPP rejects
+  a cross-replica syncer that consumes the peer set, such as `p2p-syncer`; see
+  [Consuming the peer set](peer-discovery.md#consuming-the-peer-set).
 
 If you copy a Kubernetes EPP config into a discovery-plugin deployment, expect
 behavior tied to these features to differ. The runner emits a one-time log
@@ -731,6 +734,13 @@ Kubernetes object.
 
 The EPP logs `EPP starting (file discovery mode)` on startup, and
 `watching endpoints file for changes` when `watchFile` is `true`.
+
+In file-discovery mode, the gRPC health server (`--grpc-health-port`,
+default `9003`) accepts HTTP/2 keepalive pings without an active stream
+(`PermitWithoutStream: true`). Space client pings at least 10 seconds apart.
+With idle pings every 11 seconds, the connection stays ready for health
+checks without a `GOAWAY` (`too_many_pings`) on the third ping at about
+33 seconds.
 
 ### 4. Envoy config
 

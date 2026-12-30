@@ -17,8 +17,8 @@ limitations under the License.
 package server_test
 
 import (
-	"io"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,73 +26,51 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-// heldBodyTransport blocks the reads of each response body until release is
-// closed, so a test controls when the proxy reaches the end of a response.
-type heldBodyTransport struct {
-	base    http.RoundTripper
-	release <-chan struct{}
-}
+func TestPassthrough_GRPCTrailersOnlyResponse(t *testing.T) {
+	encodedDetails := encodeStatusDetailsBin(t, codes.Unavailable, "worker unavailable", &vllmpb.TokenIds{Ids: []uint32{503}})
 
-func (h heldBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := h.base.RoundTrip(req)
-	if err != nil {
-		return nil, err
-	}
-	resp.Body = heldBody{ReadCloser: resp.Body, release: h.release}
-	return resp, nil
-}
-
-type heldBody struct {
-	io.ReadCloser
-	release <-chan struct{}
-}
-
-func (b heldBody) Read(p []byte) (int, error) {
-	<-b.release
-	return b.ReadCloser.Read(p)
-}
-
-// A worker that fails a call before its first message answers with a
-// trailers-only response, and the client must receive that status. The body is
-// held until the client has the response headers: a header block flushed ahead
-// of the end of the stream carries grpc-status without END_STREAM, which a gRPC
-// client reports as INTERNAL.
-func TestPassthrough_GRPCTrailersOnlyStatusReachesClient(t *testing.T) {
-	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
-		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
-			return nil, status.Error(codes.Unavailable, "worker unavailable")
-		},
-	})
-	release := make(chan struct{})
-	transport := heldBodyTransport{
-		base:    gateway.NewWithTransport(&http.Transport{}, upstream.URL()).Transport(),
-		release: release,
-	}
+	upstream := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		w.Header().Set(grpcframe.HeaderStatus, strconv.Itoa(int(codes.Unavailable)))
+		w.Header().Set(grpcframe.HeaderMessage, grpcframe.EncodeStatusMessage("worker unavailable"))
+		w.Header().Set(grpcframe.HeaderStatusDetailsBin, encodedDetails)
+		w.Header().Set("X-Custom-Meta", "kept")
+		w.WriteHeader(http.StatusOK)
+	}))
 	addr := startCoordinatorH2C(t,
 		config.ServerConfig{GRPCAllowedMethods: []string{vllmpb.Inference_Generate_FullMethodName}},
-		pipeline.New(nil), gateway.NewWithRoundTripper(transport, upstream.URL()))
+		pipeline.New(nil), gateway.NewWithTransport(&http.Transport{}, upstream.URL))
 
 	stream, err := grpctest.Dial(t, addr).NewStream(testCtx(t), &grpc.StreamDesc{ServerStreams: true}, vllmpb.Inference_Generate_FullMethodName)
 	require.NoError(t, err)
 	require.NoError(t, stream.SendMsg(&vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"}}))
 	require.NoError(t, stream.CloseSend())
-	// Header returns the status of a trailers-only response, or nil once a
-	// header block without END_STREAM arrives.
-	_, err = stream.Header()
-	close(release)
-	if err == nil {
-		err = stream.RecvMsg(&vllmpb.GenerateResponse{})
-	}
 
-	st, ok := status.FromError(err)
+	// In grpc-go, Header returns nil metadata and a nil error for a trailers-only
+	// response and moves response headers into Trailer; RecvMsg returns the status.
+	hdr, err := stream.Header()
+	require.NoError(t, err)
+	require.Empty(t, hdr)
+
+	err = stream.RecvMsg(&vllmpb.GenerateResponse{})
+	gotSt, ok := status.FromError(err)
 	require.True(t, ok)
-	require.Equal(t, codes.Unavailable, st.Code())
-	require.Equal(t, "worker unavailable", st.Message())
+	require.Equal(t, codes.Unavailable, gotSt.Code())
+	require.Equal(t, "worker unavailable", gotSt.Message())
+	require.Equal(t, []string{"kept"}, stream.Trailer().Get("x-custom-meta"))
+
+	rawDetails := gotSt.Proto().GetDetails()
+	require.Len(t, rawDetails, 1)
+	var gotDetail vllmpb.TokenIds
+	require.NoError(t, rawDetails[0].UnmarshalTo(&gotDetail))
+	require.Equal(t, []uint32{503}, gotDetail.GetIds())
 }
