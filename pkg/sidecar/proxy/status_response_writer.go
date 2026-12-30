@@ -382,6 +382,10 @@ func (w *deferredCommitWriter) flushCommitLocked() {
 			w.writeFailed = true
 		}
 		w.buffer.Reset()
+	} else if _, ok := grpcframe.Status(w.header); ok {
+		// A trailers-only gRPC response. A flush would send its header block
+		// without END_STREAM, and the client would not read the status in it.
+		return
 	}
 	if f, ok := w.dst.(http.Flusher); ok {
 		f.Flush()
