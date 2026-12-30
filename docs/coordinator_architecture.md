@@ -305,6 +305,21 @@ A `POST /generate` callback with a missing or unknown correlation ID is
 answered with HTTP 403 before any EPP or worker call, and increments
 `llm_d_coordinator_callback_unmatched_total`.
 
+### Loopback in-flight limit
+
+`server.loopback.max_inflight` bounds the text requests that the frontend
+renders at once. The default, `0`, sets no limit. A request takes a render slot
+before the coordinator forwards it, and `llm_d_coordinator_render_inflight`
+counts the slots in use. A request that finds no free slot is not queued: it is
+answered with HTTP 503 and `Retry-After: 1`. Requests that do not go through
+the frontend take no slot.
+
+- `engine: sglang`: the slot is released when the first callback joins the
+  request, or when the request ends.
+- `engine: vllm`: the slot is released when the request ends, because callbacks
+  are not joined. The limit covers generation time, so set it to the number of
+  concurrent text requests that one coordinator pod serves.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at

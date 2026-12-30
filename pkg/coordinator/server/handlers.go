@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -309,9 +310,22 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
 	received := []any{"path", r.URL.Path, "model", model, "stream", stream}
 	frontendRequestID := requestID
+	var slot *renderSlot
+	if viaLoopback {
+		slot = s.renderSlots.acquire()
+		if slot == nil {
+			logger.V(logutil.DEFAULT).Info("rejected request at the frontend in-flight limit", received...)
+			recordRequestError(coordmetrics.ErrorCodeOverloaded)
+			cw.Header().Set(reqcommon.RequestIDHeaderKey, requestID)
+			cw.Header().Set(errcommon.RetryAfterHeaderKey, renderRetryAfterSeconds)
+			rejectInference(logger, cw, apiType, http.StatusServiceUnavailable, reqcommon.WithRequestID("too many requests in flight", requestID))
+			return
+		}
+		defer slot.release()
+	}
 	// The vLLM frontend sends no x-request-id on its callbacks, so they cannot be joined.
 	if viaLoopback && s.loopback.Engine == config.LoopbackEngineSGLang {
-		correlationID, release := s.forwarded.add(ctx, reqCtx)
+		correlationID, release := s.forwarded.add(ctx, reqCtx, slot)
 		defer release()
 		frontendRequestID = correlationID
 		received = append(received, "correlationID", correlationID)

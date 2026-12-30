@@ -59,13 +59,14 @@ The `step` and `upstream` labels carry the same values, but measure different bo
 
 ## Error classes
 
-The `error_code` label on `request_error_total` and `step_errors_total` uses six values:
+The `error_code` label on `request_error_total` and `step_errors_total` uses seven values:
 
 - **`bad_request`**: Client-side errors (e.g., malformed body).
 - **`upstream_4xx`**: 4xx errors from upstream (e.g., render, prefill, encode).
 - **`upstream_5xx`**: 5xx errors from upstream.
 - **`upstream_transport`**: The round trip failed before a response arrived (connection refused, timeout, TCP reset), so no status code was received.
 - **`internal`**: All other coordinator-internal faults. Not used for reachability failures, which are `upstream_transport`.
+- **`overloaded`**: Recorded on `request_error_total` only, for a request answered with HTTP 503 at `server.loopback.max_inflight`.
 - **`prompt_token_mismatch`**: Recorded on `step_errors_total` only, by the decode and conditional-decode steps with `prompt_token_parity: error`, when the worker's prompt token count differed from the expected count. The request itself succeeds. See `prompt_token_mismatch_total`.
 
 **Key behaviors:**
@@ -110,11 +111,16 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 *   The first body byte stands for the first token, as it does for `llm_d_epp_request_ttft_seconds`, and the stream is not parsed. A worker that sends a frame ahead of its first generated token is timed at that frame.
 *   It is observed when the request ends, together with `request_duration_seconds`.
 
-### Loopback callbacks
+### Loopback frontend
+
+#### `render_inflight` (Gauge)
+*   **Labels:** none
+*   **Description:** Client requests that hold a render slot of the loopback frontend. Recorded with or without `server.loopback.max_inflight`. See [Loopback in-flight limit](coordinator_architecture.md#loopback-in-flight-limit).
+
+#### `callback_unmatched_total` (Counter)
 
 Recorded by the SGLang loopback callback listener. With `engine: vllm`, callbacks are not joined to client requests and are not counted.
 
-#### `callback_unmatched_total` (Counter)
 *   **Labels:** `reason` (`missing_id` when the callback has no `x-request-id`, or `unknown_id`)
 *   **Description:** `POST /generate` callbacks that match no open client request and are answered with HTTP 403. See [Loopback callback join](coordinator_architecture.md#loopback-callback-join).
 
