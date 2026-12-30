@@ -2112,7 +2112,7 @@ func TestForceStream_GenerateKeepsHandoff(t *testing.T) {
 // and the forced attempt serves it.
 func TestForceStream_GenerateWeightVersionsFitReservation(t *testing.T) {
 	const choices = 64
-	var frames []string
+	frames := make([]string, 0, 2*choices+2)
 	for i := range choices {
 		frames = append(frames,
 			fmt.Sprintf(`{"request_id":"g","output_mode":"tokens","choices":[{"index":%d,"token_ids":[1,2]}]}`, i),
@@ -2150,7 +2150,7 @@ func TestForceStream_GenerateLongWeightVersionsTripCeiling(t *testing.T) {
 	const choices = 8
 	const passthroughReply = `{"request_id":"g","choices":[{"index":0,"token_ids":[1,2]}]}`
 	spans := strings.Repeat(`{"version":"default","start":0,"end":1},`, 19) + `{"version":"default","start":1,"end":2}`
-	var frames []string
+	frames := make([]string, 0, choices+1)
 	for i := range choices {
 		frames = append(frames, fmt.Sprintf(
 			`{"request_id":"g","output_mode":"tokens","choices":[{"index":%d,"token_ids":[1,2],"finish_reason":"length","weight_versions":[%s]}]}`, i, spans))
