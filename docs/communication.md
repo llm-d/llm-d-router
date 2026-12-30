@@ -271,7 +271,7 @@ Three per-modality maps, each keyed by modality name (`"image"`, `"video"`, `"au
 | Field                       | Element type                       | Length     | Meaning                                                                                               |
 |-----------------------------|------------------------------------|------------|-------------------------------------------------------------------------------------------------------|
 | `features.mm_hashes`        | `string` (hex digest)              | one per image | Stable content hash of each image. Used as the routing key for EC handoff and decode-side affinity. |
-| `features.mm_placeholders`  | `{offset: int, length: int, is_embed?: bool[] \| null}` | one per image | Position of each image's placeholder span inside the full `token_ids` array. `is_embed`, when present, has `length` entries marking the span positions that take an embedding (a Qwen3-VL video interleaves timestamp text tokens). |
+| `features.mm_placeholders`  | `{offset: int, length: int, is_embed?: bool[] \| null}` | one per image | Position of each image's placeholder span inside the full `token_ids` array. `is_embed`, when non-null, has `length` entries marking the span positions that take an embedding (a Qwen3-VL video interleaves timestamp text tokens). |
 | `features.kwargs_data`      | `string` (base64 of msgpack blob)  | one per image | Serialized `MultiModalKwargsItem` containing `pixel_values` and `image_grid_thw`. Encoder consumes this directly so it can skip the image preprocessor. Dominates response size (~1 MB per HD image). |
 
 Wire-size example (the test payload above, single 200×300 JPG against Qwen3-VL-2B):
@@ -424,7 +424,7 @@ The client request body (tokens-in format):
 #### Output (mutates RequestContext)
 
 - `reqCtx.TokenIDs` = the `token_ids` array from the body
-- `reqCtx.MultimodalEntries` = one entry per item named in `features.mm_hashes`, populated from `features` (`Modality`, `Hash`, `Placeholder`, `KwargsData`). `mm_hashes` decides which modalities the request describes: one that only `mm_placeholders` or `kwargs_data` names is a client error, not a skipped key. There is no request walker on this path, so entries are grouped by modality in sorted order (`audio`, `image`, `video`) and by index within each -- which still satisfies the per-modality pairing
+- `reqCtx.MultimodalEntries` = one entry per item named in `features.mm_hashes`, populated from `features` (`Modality`, `Hash`, `Placeholder`, `KwargsData`). `mm_hashes` decides which modalities the request describes. A modality absent from `mm_hashes`, or null there, is a client error (400) when `mm_placeholders` or `kwargs_data` gives it a non-null value, even an empty array. A modality whose `mm_hashes` entry is an empty array is a 400 when either field holds an item or a non-array value for it. A modality whose `mm_hashes`, `mm_placeholders` and `kwargs_data` arrays are all empty produces no entries. The same rules apply when `worker_protocol` is `grpc`, for the modalities both protocols support. There is no request walker on this path, so entries are grouped by modality in sorted order (`audio`, `image`, `video`) and by index within each -- which still satisfies the per-modality pairing
 - `reqCtx.Body` is left as-is; downstream stages read it directly
 
 ---

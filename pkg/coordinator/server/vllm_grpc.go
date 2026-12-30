@@ -1332,34 +1332,16 @@ func extractHTTPMediaItems(parsed map[string]any, tokenCount int) ([]*vllmpb.Med
 	return items, imageCount, otherCount, nil
 }
 
-// checkMediaHashed runs steps.CheckModalitiesHashed on the fields that carry
-// items. Fields without any are left out: they become no media item, so a
-// request that carries them is accepted.
+// checkMediaHashed runs the HTTP path's CheckModalitiesHashed on the
+// modalities mm_hashes names, rejecting fields that name another modality.
 func checkMediaHashed(features, hashesMap map[string]any) error {
 	hashed := make([]reqcommon.Modality, 0, len(hashesMap))
 	for mod, v := range hashesMap {
-		if hashes, _ := v.([]any); len(hashes) > 0 {
+		if v != nil {
 			hashed = append(hashed, reqcommon.Modality(mod))
 		}
 	}
-	withItems := make(map[string]any, 2)
-	for _, field := range []string{"mm_placeholders", "kwargs_data"} {
-		switch v := features[field].(type) {
-		case []any:
-			if len(v) > 0 {
-				withItems[field] = v
-			}
-		case map[string]any:
-			byModality := make(map[string]any, len(v))
-			for mod, items := range v {
-				if list, _ := items.([]any); len(list) > 0 {
-					byModality[mod] = list
-				}
-			}
-			withItems[field] = byModality
-		}
-	}
-	return steps.CheckModalitiesHashed(withItems, hashed)
+	return steps.CheckModalitiesHashed(features, hashed)
 }
 
 func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vllmpb.MediaItem, int, int, error) {
@@ -1410,6 +1392,11 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 		}
 		n := len(rawHashes)
 		if n == 0 {
+			for _, m := range []map[string]any{placeholdersMap, kwargsMap} {
+				if arr, isArr := m[modKey].([]any); m[modKey] != nil && (!isArr || len(arr) != 0) {
+					return nil, 0, 0, errors.New("features.mm_placeholders and kwargs_data length must match mm_hashes")
+				}
+			}
 			continue
 		}
 		if !hasPlaceholders {

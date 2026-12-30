@@ -508,8 +508,8 @@ type MultimodalEntry struct {
 // entries marking which positions in the span take an embedding (vLLM's
 // is_embed); nil means every position does.
 type PlaceholderRange struct {
-	Offset  int `json:"offset"`
-	Length  int `json:"length"`
+	Offset  int
+	Length  int
 	IsEmbed []bool
 }
 

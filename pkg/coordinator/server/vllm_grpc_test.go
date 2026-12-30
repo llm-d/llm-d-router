@@ -2007,7 +2007,7 @@ func TestVLLMHTTPGenerate_PrefillFallbackKeepsClientIsEmbed(t *testing.T) {
 	})
 	gwClient := gateway.New(config.GatewayConfig{Address: upstream.URL()})
 	params := map[string]any{steps.ParamKVConnector: kv.SharedStorage, steps.ParamECConnector: ec.NIXL}
-	encodeStep, err := steps.NewEncodeStep(gwClient, params)
+	encodeStep, err := steps.NewEncodeStep(gwClient, map[string]any{steps.ParamECConnector: ec.NIXL})
 	require.NoError(t, err)
 	prefillStep, err := steps.NewPrefillStep(gwClient, params)
 	require.NoError(t, err)
@@ -2442,12 +2442,12 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		{
 			name:    "placeholders_with_empty_mm_hashes_array",
 			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
-			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
 		},
 		{
 			name:    "kwargs_data_with_empty_mm_hashes_array",
 			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":["a3c="]}}}`,
-			errText: "kwargs_data[video] has no matching mm_hashes[video]",
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
 		},
 		{
 			name:    "placeholders_list_without_mm_hashes",
@@ -2458,6 +2458,41 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 			name:    "kwargs_data_list_without_mm_hashes",
 			body:    `{"model":"m","token_ids":[1,2,3],"features":{"kwargs_data":["a3c="]}}`,
 			errText: "kwargs_data must be an object",
+		},
+		{
+			name:    "empty_placeholders_list",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":[]}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "non_object_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":"x"}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "empty_placeholders_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":{"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "image_with_empty_video_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}],"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "image_with_empty_video_kwargs_data",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]},"kwargs_data":{"video":[]}}}`,
+			errText: "kwargs_data[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "null_mm_hashes_entry_with_empty_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":null},"mm_placeholders":{"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "non_array_placeholders_with_empty_mm_hashes_array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":"x"}}}`,
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
 		},
 		{
 			name:    "sampling_params.n above 1",
@@ -2512,27 +2547,11 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		require.Equal(t, tc.wantHTTP, st, "model=%s", tc.model)
 	}
 
-	// 5. A modality without mm_hashes passes when its fields carry no items.
-	noItemCases := []struct {
-		name      string
-		features  string
-		wantMedia int
-	}{
-		{name: "empty arrays in every field", features: `{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":[]}}`},
-		{name: "empty placeholders without mm_hashes", features: `{"mm_placeholders":{"video":[]}}`},
-		{name: "empty placeholders list", features: `{"mm_placeholders":[]}`},
-		{name: "non-object placeholders", features: `{"mm_placeholders":"x"}`},
-		{name: "image with empty video placeholders", features: `{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}],"video":[]}}`, wantMedia: 1},
-		{name: "image with empty video kwargs_data", features: `{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]},"kwargs_data":{"video":[]}}`, wantMedia: 1},
-	}
-	for _, tc := range noItemCases {
-		t.Run("200 "+tc.name, func(t *testing.T) {
-			st, errJSON := postJSON(`{"model":"m","token_ids":[1,7,7],"features":` + tc.features + `}`)
-			require.Equal(t, http.StatusOK, st, errJSON)
-			calls := upstream.Calls()
-			require.Len(t, calls[len(calls)-1].Request.GetMedia(), tc.wantMedia)
-		})
-	}
+	// 5. Empty arrays in every field are a text-only request.
+	st, errJSON := postJSON(`{"model":"m","token_ids":[1,7,7],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":[]}}}`)
+	require.Equal(t, http.StatusOK, st, errJSON)
+	calls := upstream.Calls()
+	require.Empty(t, calls[len(calls)-1].Request.GetMedia())
 }
 
 func TestVLLMHTTPGenerate_ConditionalDecodeHitMidStreamSSEErrorAndCancel(t *testing.T) {

@@ -1416,8 +1416,9 @@ func TestGatewayHeaders_IncludesCapturedRoutingAuthMetadata(t *testing.T) {
 }
 
 // isEmbedMask is the per-position mask the is_embed tests send: a 6-position
-// video span where timestamp text tokens (false) sit between embeddings.
-var isEmbedMask = []bool{false, false, true, true, false, true}
+// video span with 4 embeddings and 2 timestamp text tokens. Uneven counts so a
+// count of the false entries differs from the true ones.
+var isEmbedMask = []bool{false, true, true, true, true, false}
 
 // emittedVideoPlaceholder round-trips features through JSON, as the wire does,
 // and returns the raw fields of mm_placeholders.video[0].
@@ -1486,7 +1487,7 @@ func TestClientIsEmbedMaskReachesPrefill(t *testing.T) {
 		isEmbed string
 		want    []bool
 	}{
-		{name: "mask_forwarded", isEmbed: `[false,false,true,true,false,true]`, want: isEmbedMask},
+		{name: "mask_forwarded", isEmbed: `[false,true,true,true,true,false]`, want: isEmbedMask},
 		{name: "null_mask_sends_no_key", isEmbed: `null`},
 		{name: "absent_mask_sends_no_key", isEmbed: ""},
 	} {
@@ -1509,7 +1510,7 @@ func TestClientIsEmbedMaskRejected(t *testing.T) {
 		errText string
 	}{
 		{name: "shorter_than_length", isEmbed: `[false,false,true,true,false]`, errText: "has 5 entries, want length 6"},
-		{name: "longer_than_length", isEmbed: `[false,false,true,true,false,true,true]`, errText: "has 7 entries, want length 6"},
+		{name: "longer_than_length", isEmbed: `[false,true,true,true,true,false,true]`, errText: "has 7 entries, want length 6"},
 		{name: "non_bool_entry", isEmbed: `[true,"x",true,true,false,true]`, errText: "entry 1 must be a boolean"},
 		{name: "null_entry", isEmbed: `[null,false,true,true,false,true]`, errText: "entry 0 must be a boolean"},
 		{name: "not_an_array", isEmbed: `"x"`, errText: "must be an array of booleans or null"},
@@ -1633,7 +1634,7 @@ func TestRenderDebugLogSummarizesPlaceholders(t *testing.T) {
 		isEmbed any
 		embeds  int
 	}{
-		{name: "mask", isEmbed: isEmbedMask, embeds: 3},
+		{name: "mask", isEmbed: isEmbedMask, embeds: 4},
 		{name: "no_mask", isEmbed: nil, embeds: 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
