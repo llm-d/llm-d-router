@@ -164,10 +164,10 @@ func (p *Observer) pinnedLoad(requestID, endpointID string) loadAtDispatch {
 	return pinned[endpointID]
 }
 
-// ResponseBody turns the first response chunk into a TTFT observation and
-// releases the dispatch record when the stream ends. The first chunk of a
-// stream is not the final chunk, so this runs on the director's async
-// response-body queue rather than in front of Envoy.
+// ResponseBody turns the first response chunk into a TTFT observation, the last
+// chunk into a TPOT observation, and releases the dispatch record when the stream
+// ends. The first chunk of a stream is not the final chunk, so this runs on the
+// director's async response-body queue rather than in front of Envoy.
 func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
 	if request == nil || response == nil || request.RequestID == "" || p.PluginState == nil {

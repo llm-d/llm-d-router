@@ -2,10 +2,11 @@
 
 **Type:** `latency-observer-producer-hub`
 
-A black-box observer that measures each request's time-to-first-token from the traffic the router
-already forwards, and publishes a per-endpoint latency curve that the
-[latency-observation scorer](../../../scheduling/scorer/latencyobservation/README.md) interpolates.
-It scrapes nothing: any endpoint that answers requests can be scored.
+A black-box observer that measures each request's time-to-first-token and time-per-output-token from
+the traffic the router already forwards, and publishes per-endpoint latency curves. The
+[latency-observation scorer](../../../scheduling/scorer/latencyobservation/README.md) consumes the
+time-to-first-token curves; the time-per-output-token curves have no consumer yet. It scrapes
+nothing: any endpoint that answers requests can be scored.
 
 ## Motivation
 
@@ -31,8 +32,9 @@ clusters behind a hub, or pods behind a gateway that hides their metrics.
 
 ## Architecture
 
-The producer passively observes the request/response traffic and publishes, once per interval, one
-snapshot per load axis. It hooks the request-control sequence:
+The producer passively observes the request/response traffic and publishes, once per interval, four
+snapshots: time to first token and time per output token, each split by load axis. It hooks the
+request-control sequence:
 
 | hook | what it does |
 |---|---|
@@ -63,9 +65,10 @@ of freezing on stale values.
 
 ## The window
 
-An observation is one request's time to first token, tagged with the endpoint's load at dispatch. The
-window groups observations into load buckets and keeps a `DDSketch` in each, so every published point
-is a distribution rather than a single number.
+An observation is a latency value (time to first token, or time per output token for a completed
+streaming request), tagged with the endpoint's load at dispatch. The window groups observations into
+load buckets and keeps a `DDSketch` in each, so every published point is a distribution rather than a
+single number.
 
 **Bucket edges double.** They start at 0, step by the axis's resolution (1 request, 1k tokens), and
 double up to the configured ceiling:

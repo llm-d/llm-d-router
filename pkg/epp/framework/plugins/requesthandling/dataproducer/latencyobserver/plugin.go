@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package latencyobserver measures each request's time-to-first-token per
-// endpoint and publishes a summary for the latency-observation scorer.
+// Package latencyobserver measures each request's time-to-first-token and
+// completed streaming request's time-per-output-token per endpoint, and
+// publishes the latency curves.
 //
 // It spans two layers because neither can do the job alone: request-control
 // hooks are the only place traffic is visible, while the attribute the scorer
@@ -181,14 +182,15 @@ func positiveDuration(field, raw string) (time.Duration, error) {
 	return d, nil
 }
 
-// Observer records per-endpoint TTFT observations. It is a process-lifetime
-// singleton serving every request, so all shared state is guarded.
+// Observer records per-endpoint TTFT and TPOT observations. It is a
+// process-lifetime singleton serving every request, so all shared state is
+// guarded.
 type Observer struct {
 	typedName   fwkplugin.TypedName
 	PluginState *fwkplugin.PluginState
 	cfg         resolvedConfig
 
-	// One published key per load axis, both carrying the same observations.
+	// One published key per metric and load axis.
 	percentilesByRequestsDataKey     fwkplugin.DataKey
 	percentilesByTokensDataKey       fwkplugin.DataKey
 	tpotPercentilesByRequestsDataKey fwkplugin.DataKey
@@ -202,8 +204,8 @@ type Observer struct {
 	state map[string]*endpointState
 }
 
-// endpointState is one endpoint's observation state: the same time-to-first-token
-// observations summarised along both load axes.
+// endpointState is one endpoint's observation state: TTFT and TPOT observations,
+// each summarised along both load axes.
 type endpointState struct {
 	mu sync.Mutex
 
@@ -314,7 +316,7 @@ func (p *Observer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 		p.mu.Lock()
 		delete(p.state, id)
 		p.mu.Unlock()
-		logger.Info("Dropped TTFT observations for deleted endpoint", "endpoint", id)
+		logger.Info("Dropped latency observations for deleted endpoint", "endpoint", id)
 
 	case fwkdl.EventAddOrUpdate:
 		state := p.stateFor(id)
