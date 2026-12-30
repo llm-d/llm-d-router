@@ -107,8 +107,9 @@ Parameters:
   no peer demand, which can end the holdback of lower-priority requests early.
 - `tls`: Optional TLS and mTLS settings for peer connections. When omitted,
   connections use plaintext TCP. The EPP rejects `tls` with
-  [`dns-peer-discovery`](../../../../../../../docs/peer-discovery.md#in-tree-plugin-dns-peer-discovery),
-  which does not report the namespace and name of a peer Pod.
+  [`dns-peer-discovery`](../../../../../../../docs/peer-discovery.md#in-tree-plugin-dns-peer-discovery)
+  or [`file-peer-discovery`](../../../../../../../docs/peer-discovery.md#in-tree-plugin-file-peer-discovery).
+  Both identify peers by IP address and omit the Pod name and namespace.
   - `certPath`: Absolute path to the PEM leaf certificate chain. Required when
     `tls` is set. Hot-reloaded with `certwatcher` after the listener opens.
   - `keyPath`: Absolute path to the PEM private key matching `certPath`.

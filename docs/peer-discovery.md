@@ -11,6 +11,7 @@
   - [PeerStore](#peerstore)
 - [In-tree plugin: k8s-peer-discovery](#in-tree-plugin-k8s-peer-discovery)
 - [In-tree plugin: dns-peer-discovery](#in-tree-plugin-dns-peer-discovery)
+- [In-tree plugin: file-peer-discovery](#in-tree-plugin-file-peer-discovery)
 - [Selecting a peer discovery plugin in the EPP config](#selecting-a-peer-discovery-plugin-in-the-epp-config)
 - [Writing a peer discovery plugin](#writing-a-peer-discovery-plugin)
 
@@ -244,6 +245,58 @@ IP SANs. The EPP rejects the combination at startup and with
 `POD_IP` must hold the IP address of this replica (`status.podIP` in the
 Downward API); `Start` fails without it. The plugin looks up addresses of the
 same IP family and reports the address as `SelfID`.
+
+---
+
+## In-tree plugin: file-peer-discovery
+
+Use `file-peer-discovery` to list EPP replicas in a YAML or JSON file. Keep
+this file separate from the list of inference endpoints. The plugin needs
+no Kubernetes API access. It is Alpha and requires `--allow-experimental-plugins`.
+
+Set `POD_IP` on each replica to its own IP address. Give all replicas the same
+peer file. This example uses `/etc/epp/peers.yaml`.
+
+```yaml
+peers:
+  - address: 10.0.0.1
+    port: "9002"
+  - address: 10.0.0.2
+    port: "9002"
+```
+
+Each entry needs a unique IP address and a sync port from 1 through 65535.
+List each replica once. The plugin uses the IP address as the peer ID, reports
+`POD_IP` as `SelfID`, and omits that address from the peers it publishes.
+IPv4 and its IPv4-mapped IPv6 form count as the same address. As with
+`dns-peer-discovery`, the EPP rejects `p2p-syncer` TLS and mTLS because the
+peer ID lacks a Pod name and namespace.
+
+In the EPP configuration, set `path` to the peer file and select the plugin
+under `dataLayer.discovery.peers`.
+
+```yaml
+plugins:
+  - name: replicas
+    type: file-peer-discovery
+    parameters:
+      path: /etc/epp/peers.yaml
+      watchFile: true
+
+dataLayer:
+  discovery:
+    peers:
+      pluginRef: replicas
+```
+
+`path` is required. The plugin reads the file at startup, when it also checks
+`POD_IP`. A missing or invalid file fails startup. The file must contain one
+document of at most 1 MiB. Use `peers: []` for an empty peer set.
+
+By default the plugin reads the file once. With `watchFile: true`, it rereads
+the path every five seconds. Replace the file atomically so the plugin sees
+a complete list. If a reload fails, the plugin keeps the previous set and
+retries at the next poll.
 
 ---
 

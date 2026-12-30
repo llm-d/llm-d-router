@@ -43,6 +43,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/dnspeer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/filepeer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 )
 
@@ -285,10 +286,12 @@ func newP2PSyncer(t *testing.T, withTLS bool) fwkplugin.Plugin {
 }
 
 // p2p-syncer TLS checks the namespace and pod name of a peer, and
-// dns-peer-discovery knows only its IP address.
+// DNS and file discovery identify peers by IP address.
 func TestResolvePeerDiscovery_P2PSyncerTLS(t *testing.T) {
 	t.Setenv("NAMESPACE", "pool-ns")
 	dns, err := dnspeer.Factory("peers", fwkplugin.StrictDecoder(json.RawMessage(`{"hostname":"epp-peers","port":"9002"}`)), nil)
+	require.NoError(t, err)
+	file, err := filepeer.Factory("peers", fwkplugin.StrictDecoder(json.RawMessage(`{"path":"peers.yaml"}`)), nil)
 	require.NoError(t, err)
 	k8s, err := k8speer.Factory("peers", fwkplugin.StrictDecoder(json.RawMessage(`{"selector":"app=epp","port":"9002","namespace":"pool-ns"}`)), nil)
 	require.NoError(t, err)
@@ -302,15 +305,17 @@ func TestResolvePeerDiscovery_P2PSyncerTLS(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name                               string
-		dataLayerSyncer, flowControlSyncer fwkplugin.Plugin
+		name                                      string
+		peers, dataLayerSyncer, flowControlSyncer fwkplugin.Plugin
 	}{
-		{name: "dns_with_tls_on_the_data_layer_syncer", dataLayerSyncer: withTLS},
-		{name: "dns_with_tls_on_the_flow_control_syncer", dataLayerSyncer: plain, flowControlSyncer: withTLS},
+		{name: "dns_with_tls_on_the_data_layer_syncer", peers: dns, dataLayerSyncer: withTLS},
+		{name: "file_with_tls_on_the_data_layer_syncer", peers: file, dataLayerSyncer: withTLS},
+		{name: "dns_with_tls_on_the_flow_control_syncer", peers: dns, dataLayerSyncer: plain, flowControlSyncer: withTLS},
+		{name: "file_with_tls_on_the_flow_control_syncer", peers: file, dataLayerSyncer: plain, flowControlSyncer: withTLS},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := resolve(t, dns, tc.dataLayerSyncer, tc.flowControlSyncer)
-			require.EqualError(t, err, `peerDiscovery: plugin "peers" of type dns-peer-discovery cannot be used with p2p-syncer TLS because it sets IP peer IDs without namespace/pod identity`)
+			_, err := resolve(t, tc.peers, tc.dataLayerSyncer, tc.flowControlSyncer)
+			require.EqualError(t, err, `peerDiscovery: plugin "peers" of type `+tc.peers.TypedName().Type+` cannot be used with p2p-syncer TLS because it sets IP peer IDs without namespace/pod identity`)
 		})
 	}
 
@@ -319,6 +324,7 @@ func TestResolvePeerDiscovery_P2PSyncerTLS(t *testing.T) {
 		peers, syncer fwkplugin.Plugin
 	}{
 		{name: "dns_without_tls", peers: dns, syncer: plain},
+		{name: "file_without_tls", peers: file, syncer: plain},
 		{name: "k8s_with_tls", peers: k8s, syncer: withTLS},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
