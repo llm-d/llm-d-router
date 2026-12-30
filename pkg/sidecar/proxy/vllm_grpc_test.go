@@ -2116,11 +2116,28 @@ func TestVLLMGRPCPrefillTimeout(t *testing.T) {
 
 func TestVLLMGRPCPrefillErrorsNeverDispatchDecode(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		prefillH2C  http.HandlerFunc
-		wantCode    codes.Code
-		wantMsgPart string
+		name             string
+		prefillH2C       http.HandlerFunc
+		wantCode         codes.Code
+		wantMsgPart      string
+		wantSidecarError bool
 	}{
+		{
+			name: "trailers_only_unavailable",
+			prefillH2C: func(w http.ResponseWriter, _ *http.Request) {
+				grpcframe.WriteError(w, codes.Unavailable, "engine queue full")
+			},
+			wantCode:    codes.Unavailable,
+			wantMsgPart: "engine queue full",
+		},
+		{
+			name: "connection_lost_before_response",
+			prefillH2C: func(http.ResponseWriter, *http.Request) {
+				panic(http.ErrAbortHandler)
+			},
+			wantCode:         codes.Unavailable,
+			wantSidecarError: true,
+		},
 		{
 			name: "trailers_only_invalid_argument",
 			prefillH2C: func(w http.ResponseWriter, _ *http.Request) {
@@ -2155,7 +2172,8 @@ func TestVLLMGRPCPrefillErrorsNeverDispatchDecode(t *testing.T) {
 				_, _ = w.Write([]byte{0, 0, 0, 0, 32, 1, 2, 3})
 				grpctest.WriteStatusTrailer(w, codes.OK, "")
 			},
-			wantCode: codes.Unavailable,
+			wantCode:         codes.Unavailable,
+			wantSidecarError: true,
 		},
 		{
 			name: "stream_ended_without_finish_info",
@@ -2164,7 +2182,8 @@ func TestVLLMGRPCPrefillErrorsNeverDispatchDecode(t *testing.T) {
 					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
 				})
 			},
-			wantCode: codes.Unavailable,
+			wantCode:         codes.Unavailable,
+			wantSidecarError: true,
 		},
 	} {
 		for _, streamRPC := range []bool{false, true} {
@@ -2201,10 +2220,11 @@ func TestVLLMGRPCPrefillErrorsNeverDispatchDecode(t *testing.T) {
 				}
 
 				var rpcErr error
+				var trailer metadata.MD
 				if !streamRPC {
-					_, rpcErr = client.Generate(callCtx, req)
+					_, rpcErr = client.Generate(callCtx, req, grpc.Trailer(&trailer))
 				} else {
-					st, startErr := client.GenerateStream(callCtx, req)
+					st, startErr := client.GenerateStream(callCtx, req, grpc.Trailer(&trailer))
 					if startErr != nil {
 						rpcErr = startErr
 					} else {
@@ -2216,6 +2236,7 @@ func TestVLLMGRPCPrefillErrorsNeverDispatchDecode(t *testing.T) {
 				if tc.wantMsgPart != "" {
 					assert.Contains(t, status.Convert(rpcErr).Message(), tc.wantMsgPart)
 				}
+				assert.Equal(t, tc.wantSidecarError, len(trailer.Get(routing.SidecarErrorHeader)) > 0)
 				assert.Empty(t, decodeSrv.Calls(), "decode must never be dispatched after prefill failure")
 			})
 		}
@@ -2337,11 +2358,13 @@ func TestVLLMGRPCDecodeRelayErrors(t *testing.T) {
 			if withPrefill {
 				callCtx = metadata.AppendToOutgoingContext(callCtx, routing.PrefillEndpointHeader, prefillSrv.Addr())
 			}
+			var trailer metadata.MD
 			_, rpcErr := client.Generate(callCtx, &vllmpb.GenerateRequest{
 				Model:  "m",
 				Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
-			})
+			}, grpc.Trailer(&trailer))
 			require.Error(t, rpcErr)
+			assert.Empty(t, trailer.Get(routing.SidecarErrorHeader))
 			gotSt := status.Convert(rpcErr)
 			assert.Equal(t, codes.ResourceExhausted, gotSt.Code())
 			assert.Equal(t, "decoder kv cache full", gotSt.Message())
@@ -2414,12 +2437,14 @@ func TestVLLMGRPCDecodeRelayErrors(t *testing.T) {
 		}, nil)
 		client := newVLLMGRPCClient(t, sidecarAddr)
 
+		var trailer metadata.MD
 		_, rpcErr := client.Generate(t.Context(), &vllmpb.GenerateRequest{
 			Model:  "m",
 			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
-		})
+		}, grpc.Trailer(&trailer))
 		require.Error(t, rpcErr)
 		assert.Equal(t, codes.Unavailable, status.Code(rpcErr))
+		assert.NotEmpty(t, trailer.Get(routing.SidecarErrorHeader))
 	})
 }
 

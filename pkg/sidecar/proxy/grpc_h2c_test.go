@@ -147,8 +147,18 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 		// wantInTrailer selects where the status must arrive: a trailers-only
 		// response carries it in the HTTP/2 HEADERS frame, a mid-stream error
 		// in the trailing HEADERS frame. The relay must not move it.
-		wantInTrailer bool
+		wantInTrailer    bool
+		wantSidecarError bool
 	}{
+		{
+			name: "prefill_connection_lost_before_response",
+			writeError: func(http.ResponseWriter) {
+				panic(http.ErrAbortHandler)
+			},
+			wantCode:         "14",
+			wantMessage:      reqcommon.InternalErrorMessage(""),
+			wantSidecarError: true,
+		},
 		{
 			name: "trailers-only gRPC error",
 			writeError: func(w http.ResponseWriter) {
@@ -251,6 +261,7 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 			assert.False(t, moved, "grpc-status must not be duplicated or moved")
 			assert.Equal(t, tt.wantCode, gotStatus)
 			assert.Equal(t, tt.wantMessage, gotMsg)
+			assert.Equal(t, tt.wantSidecarError, resp.Header.Get(routing.SidecarErrorHeader) != "")
 
 			require.Eventually(t, func() bool {
 				delta := snapshotStageMetrics(t).delta(before)

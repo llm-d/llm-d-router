@@ -325,6 +325,9 @@ func (s *Server) relayVLLMPrefillFailure(w http.ResponseWriter, r *http.Request,
 	h := w.Header()
 	h.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 	grpcframe.CopyStatusHeaders(h, pw.headers)
+	if v := pw.Header().Get(routing.SidecarErrorHeader); v != "" {
+		h.Set(routing.SidecarErrorHeader, v)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 

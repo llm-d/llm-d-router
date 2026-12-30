@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"strings"
 
+	"google.golang.org/grpc/codes"
+
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -92,10 +94,15 @@ func errorInternalServerError(w http.ResponseWriter, r *http.Request, err error)
 // the envelope DetectAPIType picks for the full path, such as Anthropic for
 // /v1/messages/count_tokens. A
 // request or URL net/http never produces gets the OpenAI envelope. gRPC
-// requests receive a trailers-only gRPC status response.
+// requests receive a trailers-only gRPC status response, and an UNAVAILABLE
+// among them carries routing.SidecarErrorHeader.
 func sendError(w http.ResponseWriter, r *http.Request, status int, msg string) error {
 	if isGRPCRequest(r) {
-		grpcframe.WriteError(w, grpcframe.LocalHTTPStatusToCode(status), msg)
+		code := grpcframe.LocalHTTPStatusToCode(status)
+		if code == codes.Unavailable {
+			w.Header().Set(routing.SidecarErrorHeader, "true")
+		}
+		grpcframe.WriteError(w, code, msg)
 		return nil
 	}
 	path := ""

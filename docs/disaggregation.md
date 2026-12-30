@@ -123,6 +123,12 @@ endpoints the EPP picked:
 A prefill on a rank the sidecar picked reports `none` when it completes. The EPP
 charges `unattributed`, like any value it does not know, to no endpoint.
 
+The sidecar also sets `x-llm-d-sidecar-error: true` on a gRPC `UNAVAILABLE` that
+it writes itself, such as for a decoder or prefill endpoint it could not reach.
+A model server returns the same status when its queue is full, which the EPP's
+`endpoint-health-filter` does not count as a failure. The EPP strips this header
+too.
+
 When both spellings are present the sidecar reads the old one, against the usual
 preference for the current name. Sanitization was deployed under the old name,
 so an EPP that predates the rename strips a client-supplied old name but

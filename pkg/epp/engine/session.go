@@ -101,6 +101,10 @@ var (
 	eppOwnedHeaderList        = sets.List(eppOwnedHeaders)
 	internalRoutingHeaderList = sets.List(request.InternalRoutingHeaders)
 
+	// sidecarReportHeaders are the response headers the sidecar sets for the
+	// EPP. They are removed from the client's response.
+	sidecarReportHeaders = []string{routing.FailedStageHeader, routing.SidecarErrorHeader}
+
 	serverSpanStartOpts   = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
 	internalSpanStartOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindInternal)}
 	sessionTracerCache    atomic.Pointer[cachedTracer]
@@ -1348,7 +1352,7 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 		if key == reqcommon.PseudoHeaderStatus && synthesizedStatus != "" && value == synthesizedStatus && !duplicates.Has(key) {
 			continue
 		}
-		if request.IsSystemOwnedHeader(key) || key == routing.FailedStageHeader {
+		if request.IsSystemOwnedHeader(key) || slices.Contains(sidecarReportHeaders, key) {
 			continue
 		}
 		set[key] = value
@@ -1359,8 +1363,10 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 		setCorrelationHeaders(set, requestID, traceparent)
 	}
 	var remove []string
-	if _, ok := respHeaders[routing.FailedStageHeader]; ok {
-		remove = []string{routing.FailedStageHeader}
+	for _, key := range sidecarReportHeaders {
+		if _, ok := respHeaders[key]; ok {
+			remove = append(remove, key)
+		}
 	}
 	return HeaderMutations{Set: set, Remove: remove}
 }
