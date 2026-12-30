@@ -132,6 +132,28 @@ upgraded EPP writes both with the same value, so the order changes nothing once
 EPP is upgraded, and the `x-llm-d-` name is read on its own once the old names
 are removed.
 
+#### Prefill usage response headers
+
+The HTTP `nixlv2` sidecar reports prefill usage in the initial headers of
+successful `text/event-stream` responses to `/v1/chat/completions` and
+`/v1/responses`.
+
+- `x-llm-d-usage-input-tokens` reports the input token count.
+- `x-llm-d-usage-cached-tokens` reports the number of input tokens served from cache.
+- `x-llm-d-usage-cache-write-tokens` reports the number of tokens written to cache.
+
+The sidecar emits a header only when the prefiller reports its count, including
+an explicit zero. Serial dispatch requires a non-empty `kv_transfer_params`
+object in the prefill response. If it is missing or empty, the sidecar omits all
+three headers and relays the decoder's usage in the stream.
+
+Parallel dispatch constructs the KV handoff before sending either request. It
+uses each available prefill cache count for both the header and SSE usage,
+regardless of whether the prefiller echoes `kv_transfer_params`. SSE usage
+keeps the decoder's count for any cache field the prefiller omits.
+
+The chunked decode path enabled by `--decode-chunk-size` omits these headers.
+
 #### Upgrade order
 
 **Upgrade EPP before rolling the decode and sidecar pods.** Until EPP is
