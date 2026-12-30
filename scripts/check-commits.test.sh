@@ -141,6 +141,24 @@ git -C "$r" commit -q --allow-empty -m "author signs first" \
   -m $'Signed-off-by: Dev <dev@example.com>\nSigned-off-by: Other <other@example.com>'
 assert_pass "matching sign-off can be first or last" "$r" 2
 
+r=$(new_repo folded-trailer)
+git -C "$r" commit -q --allow-empty -m "feature work" \
+  -m $'Signed-off-by : Other <other@example.com>\n Dev <dev@example.com>'
+assert_pass "address on a continuation line counts" "$r" 1
+git -C "$r" commit -q --allow-empty -m "feature work" \
+  -m $'Signed-off-by: Other <other@example.com>\nReviewed-by: Other <other@example.com>\n Dev <dev@example.com>'
+assert_fail_contains "continuation of another trailer does not count" "$r" \
+  "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
+
+r=$(new_repo similar-key)
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Not-signed-off-by: Dev <dev@example.com>"
+assert_fail_contains "a longer key is not a sign-off" "$r" "(author email: dev@example.com)"
+
+r=$(new_repo similar-bot-name)
+git -C "$r" commit -q --allow-empty -m "bump deps" -m "Signed-off-by: not-dependabot[bot] <support@github.com>" \
+  --author 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
+assert_fail_contains "a longer name is not dependabot" "$r" "(author email: 49699333+dependabot[bot]@users.noreply.github.com)"
+
 r=$(new_repo missing-base)
 assert_fail_contains "unresolvable base" "$r" "Cannot resolve commit range missing-base..HEAD" missing-base
 
@@ -148,6 +166,7 @@ assert_fail_contains "unresolvable base" "$r" "Cannot resolve commit range missi
 # the author email, which git shows when log.showSignature is on.
 cat >"${TMP_DIR}/gpg" <<'EOF'
 #!/bin/sh
+touch "$0.ran"
 echo "gpg: Good signature from Dev <dev@example.com>" >&2
 EOF
 chmod +x "${TMP_DIR}/gpg"
@@ -182,6 +201,10 @@ r=$(new_repo show-signature-unsigned)
 git -C "$r" commit -q --allow-empty -m "signature but no sign-off"
 add_gpgsig "$r"
 assert_fail_contains "signature text is not a sign-off" "$r" "(author email: dev@example.com)"
+if [[ -e "${TMP_DIR}/gpg.ran" ]]; then
+  echo "FAIL (signatures are not verified): the check ran gpg" >&2
+  FAILED=1
+fi
 
 # The merged side branch is cut off after its last commit, so the unsigned
 # commit is hidden while main and feature still share a merge base.
@@ -197,7 +220,7 @@ assert_fail_contains "shallow clone hides an unsigned commit" "$r" "in a shallow
 
 r=$(new_repo trailer-separators)
 git -C "$r" config trailer.separators '#'
-git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: Dev <dev@example.com>"
+git -C "$r" commit -q --allow-empty -m "feature work" -m "signed-off-by: Dev <dev@example.com>"
 assert_pass "local trailer.separators does not hide a sign-off" "$r" 1
 git -C "$r" config trailer.separators ':#'
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by# Dev <dev@example.com>"
@@ -209,5 +232,15 @@ git -C "$r" commit -q --allow-empty -m "feature work" -m "signed-off-by: Dev <de
 assert_pass "local trailer alias does not hide a sign-off" "$r" 1
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Reviewed-by: Dev <dev@example.com>"
 assert_fail_contains "another trailer is not a sign-off" "$r" "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
+
+r=$(new_repo trailer-alias-from-sign-off)
+git -C "$r" config trailer.signed-off-by.key 'Reviewed-by: '
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: Dev <dev@example.com>"
+assert_pass "alias that renames sign-offs does not hide one" "$r" 1
+
+r=$(new_repo trailer-alias-to-sign-off)
+git -C "$r" config trailer.co-authored-by.key 'Signed-off-by: '
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Co-authored-by: Dev <dev@example.com>"
+assert_fail_contains "alias that renames another trailer does not add a sign-off" "$r" "(author email: dev@example.com)"
 
 exit "${FAILED}"

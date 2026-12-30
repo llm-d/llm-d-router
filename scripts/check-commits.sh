@@ -25,7 +25,8 @@ BASE_BRANCH=${1:-upstream/main}
 # Merge commits are skipped; the commits they bring in are checked.
 RANGE="$BASE_BRANCH..HEAD"
 # A shallow clone can cut off a commit that belongs to the range.
-if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+shallow=$(git rev-parse --is-shallow-repository)
+if [ "$shallow" != false ]; then
     echo "Cannot check $RANGE in a shallow clone. Run git fetch --unshallow first." >&2
     exit 1
 fi
@@ -48,9 +49,13 @@ for commit in $COMMITS; do
     author_email_lc=$(printf '%s' "$author_email" | tr '[:upper:]' '[:lower:]')
     author_name=$(git show -s --no-show-signature --format='%an' "$commit")
     # Local trailer.separators and trailer.<name>.key settings change what
-    # key=Signed-off-by selects, so pin the first and filter by key here.
-    trailers=$(git -c trailer.separators=: show -s --format='%(trailers:only,unfold)' "$commit" |
-        grep -i '^signed-off-by[[:space:]]*:' | sed 's/^[^:]*:[[:space:]]*//')
+    # key=Signed-off-by selects, so pin the first and read the trailers as
+    # written. A line that starts with a space continues the one above it.
+    trailers=$(git -c trailer.separators=: show -s --no-show-signature --format='%(trailers)' "$commit")
+    signoffs=$(printf '%s\n' "$trailers" | LC_ALL=C awk '
+        /^[ \t]/ { if (keep) print; next }
+        { keep = tolower($0) ~ /^signed-off-by[ \t]*:/ }
+        keep { sub(/^[^:]*:[ \t]*/, ""); print }')
 
     # A Signed-off-by trailer must carry the author email, compared without
     # regard to case. dependabot signs off with an address other than its
@@ -64,7 +69,7 @@ for commit in $COMMITS; do
         if [ "$author_name" = "dependabot[bot]" ]; then
             case "$line" in "dependabot[bot] "*) match=1 ;; esac
         fi
-    done <<<"$trailers"
+    done <<<"$signoffs"
     if [ "$match" -ne 1 ]; then
         echo "Missing matching Signed-off-by for $HASH (author email: $author_email)"
         failed=1
