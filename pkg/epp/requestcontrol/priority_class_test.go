@@ -120,8 +120,8 @@ func TestAdmissionPriority(t *testing.T) {
 		class             parsedPriorityClass
 		want              int
 	}{
-		{name: "sheddable replaces a positive objective", objectivePriority: 2, class: sheddable, want: sheddableAdmissionPriority},
-		{name: "sheddable replaces an already negative objective", objectivePriority: -5, class: sheddable, want: sheddableAdmissionPriority},
+		{name: "sheddable replaces a positive objective", objectivePriority: 2, class: sheddable, want: metadata.SheddableAdmissionPriority},
+		{name: "sheddable replaces an already negative objective", objectivePriority: -5, class: sheddable, want: metadata.SheddableAdmissionPriority},
 		{name: "critical keeps a positive objective", objectivePriority: 2, class: critical, want: 2},
 		{name: "critical does not promote a negative objective", objectivePriority: -1, class: critical, want: -1},
 		{name: "critical_keeps_a_priority_below_the_sheddable_band", objectivePriority: -5, class: critical, want: -5},
@@ -212,7 +212,8 @@ func TestPriorityClassShed(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, test.want, priorityClassShed(test.err))
+			_, saturated := saturatedAdmissionError(test.err)
+			assert.Equal(t, test.want, saturated)
 		})
 	}
 }

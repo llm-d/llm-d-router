@@ -451,7 +451,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	}
 	// A resolved band can replace the objective priority. Sheddable still admits at -1.
 	if priorityClass.class == metadata.PriorityClassSheddable {
-		priority = sheddableAdmissionPriority
+		priority = metadata.SheddableAdmissionPriority
 		reqCtx.Priority = priority
 		reqCtx.SchedulingRequest.Objectives.Priority = priority
 		span.SetAttributes(attribute.Int("request_prio", priority))
@@ -465,8 +465,13 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 		// priority < 0 is the existing sheddable rule. The label is the class the
 		// gateway sent, so a critical request that kept a negative objective is
 		// counted as critical. A critical request at a non-negative priority is not.
-		if priority < 0 && priorityClassShed(err) {
+		if admissionErr, saturated := saturatedAdmissionError(err); priority < 0 && saturated {
 			metrics.RecordPriorityClassShed(reqCtx.SchedulingRequest.FairnessID, priorityClass.class)
+			if priorityClass.class == metadata.PriorityClassSheddable {
+				admissionErr.Headers = maps.Clone(admissionErr.Headers)
+				admissionErr.Headers[errcommon.RequestDroppedPriorityClassHeaderKey] = priorityClass.class
+				return reqCtx, admissionErr
+			}
 		}
 		return reqCtx, err
 	}

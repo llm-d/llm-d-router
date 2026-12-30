@@ -42,11 +42,20 @@ over-quota traffic.
 With flow control off, a `sheddable` request is admitted when pool saturation is below `1.0`.
 When saturation is at least `1.0`, the picker rejects it with HTTP 429. The body contains
 `system saturated, sheddable request dropped`, and the response carries
-`x-llm-d-request-dropped-reason: rejected-saturated`. The request is not queued.
+`x-llm-d-request-dropped-reason: rejected-saturated`. The request is rejected before queueing.
 
 With flow control on, the same `-1` request waits in the lower band. It is dispatched only
-after every queued request whose kept objective priority is greater than `-1`, and it is shed
-first when that band is over capacity. A queued request that waits longer than
+after queued work in higher bands. If the shared queue fills, an arriving higher-priority request
+can reclaim space from stamped `sheddable` requests that are still waiting for dispatch.
+The higher-priority request can still be rejected when its own band or flow limit is full.
+An idle `-1` band reserved for the header is excluded from dispatch holdback calculations
+unless an objective or static configuration uses that band.
+
+For a saturation drop of stamped `sheddable` traffic, the 429 also carries
+`x-llm-d-request-dropped-priority-class: sheddable`. A general pool or queue overload response
+carries the existing `rejected-saturated` reason by itself.
+
+A queued request that waits longer than
 `defaultRequestTTL` (60s when unset) is dropped with HTTP 429 and
 `x-llm-d-request-dropped-reason: rejected-ttl-expired`, as long as the pool has endpoints. That
 expiry is not in `llm_d_epp_priority_class_shed_total`. It is in

@@ -78,10 +78,8 @@ func initAdmissionControl(
 			logger.Info("Flow control maxBytes is unset, using half of request-body-memory-limit", "maxBytes", maxBytes)
 		}
 	}
-	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logger)
-	// Provision the sheddable band before the server accepts traffic. Subsequent
-	// objective reconciliation keeps it in the desired set.
-	registry.ApplyDesiredPriorities(map[int]struct{}{metadata.SheddableAdmissionPriority: {}})
+	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logger,
+		fcregistry.WithStandbyPriorityBand(metadata.SheddableAdmissionPriority))
 
 	deps := fccontroller.Deps{
 		Registry:               registry,

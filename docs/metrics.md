@@ -282,11 +282,11 @@ increments
 
 `llm_d_epp_requests_total` counts each request once. `priority_class` is the class after that
 resolution, not the admission priority. `llm_d_epp_priority_class_shed_total` increments when
-the admission priority is below zero and the request is rejected with `rejected-saturated`: a
-saturated pool, or a full flow-control queue. A queue wait that expires, a per-flow limit, a
-missing pool, a client disconnect, and an internal error do not increment it. The label is the class, so a `critical` request that
-kept a negative objective priority and was dropped is `critical` and is not part of the sheddable
-shed rate.
+a negative-priority request returns `rejected-saturated`. This includes immediate saturation
+rejections, full-queue rejections, and queued sheddable requests dropped to free shared queue
+capacity for a higher-priority request. Queue wait expiry, per-flow limits, missing endpoints,
+client disconnects, and internal errors are excluded. A `critical` request that kept a negative
+objective priority contributes to the `critical` series.
 
 `fairness_id` uses the same cap as the other EPP series. A request with no fairness id is
 `default-flow`. The scheduling span carries `llm_d.epp.priority_class` beside `request_prio`.

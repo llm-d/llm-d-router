@@ -23,11 +23,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
-// sheddableAdmissionPriority is the negative band used when the priority class is
-// sheddable. It matches the default negative flow-control band: any priority below
-// zero is sheddable, and every over-quota request shares this one band.
-const sheddableAdmissionPriority = metadata.SheddableAdmissionPriority
-
 // parsedPriorityClass is the resolved priority-class hint.
 // class is always critical or sheddable. invalid means the header was present
 // but empty, unrecognized, or repeated, so class was forced to critical.
@@ -41,7 +36,7 @@ type parsedPriorityClass struct {
 // invalid values leave it unchanged, including when the objective is already negative.
 func admissionPriority(objectivePriority int, class parsedPriorityClass) int {
 	if class.class == metadata.PriorityClassSheddable {
-		return sheddableAdmissionPriority
+		return metadata.SheddableAdmissionPriority
 	}
 	return objectivePriority
 }
@@ -68,12 +63,13 @@ func parsePriorityClass(headers map[string]string, repeated bool) parsedPriority
 	}
 }
 
-// priorityClassShed reports whether admission rejected a request because the pool, or the
+// saturatedAdmissionError reports whether admission rejected a request because the pool, or the
 // flow-control queue in front of it, was full. Both rejections carry rejected-saturated.
 // A queue-wait expiry, a per-flow limit, a missing pool, a client disconnect, and an internal
 // error are not sheds.
-func priorityClassShed(err error) bool {
+func saturatedAdmissionError(err error) (errcommon.Error, bool) {
 	var admissionErr errcommon.Error
-	return errors.As(err, &admissionErr) &&
+	ok := errors.As(err, &admissionErr) &&
 		admissionErr.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonSaturated)
+	return admissionErr, ok
 }

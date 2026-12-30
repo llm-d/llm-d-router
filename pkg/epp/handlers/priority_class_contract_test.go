@@ -18,6 +18,8 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -56,6 +58,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -72,7 +75,9 @@ const (
 // slotDetector reports a pool with a fixed number of free slots. Each evaluation of a pool with a
 // free slot takes one, so one slot lets flow control dispatch one request.
 type slotDetector struct {
-	slots atomic.Int64
+	slots             atomic.Int64
+	calls             atomic.Uint64
+	blockedSaturation float64
 }
 
 func (*slotDetector) TypedName() fwkplugin.TypedName {
@@ -80,11 +85,13 @@ func (*slotDetector) TypedName() fwkplugin.TypedName {
 }
 
 func (d *slotDetector) Saturation(context.Context, []fwkdl.Endpoint) float64 {
-	if d.slots.Add(-1) >= 0 {
-		return 0
+	d.calls.Add(1)
+	for slots := d.slots.Load(); slots > 0; slots = d.slots.Load() {
+		if d.slots.CompareAndSwap(slots, slots-1) {
+			return 0
+		}
 	}
-	d.slots.Store(0)
-	return 1
+	return d.blockedSaturation
 }
 
 // scheduledRequest is one request that admission let through to the scheduler.
@@ -124,7 +131,15 @@ type priorityClassPicker struct {
 	registry  *registry.FlowRegistry // nil when flow control is off
 }
 
-func newPriorityClassPicker(t *testing.T, flowControl bool, freeSlots int64) *priorityClassPicker {
+type priorityClassFixture struct {
+	flowControl       bool
+	freeSlots         int64
+	maxRequests       uint64
+	blockedSaturation float64
+	usageLimitPolicy  fwkfc.UsageLimitPolicy
+}
+
+func newPriorityClassPicker(t *testing.T, fixture priorityClassFixture) *priorityClassPicker {
 	t.Helper()
 	ctx := t.Context()
 
@@ -138,14 +153,21 @@ func newPriorityClassPicker(t *testing.T, flowControl bool, freeSlots int64) *pr
 		priorities[int(priority)] = struct{}{}
 	}
 
-	picker := &priorityClassPicker{datastore: ds, detector: &slotDetector{}, scheduler: &recordingScheduler{}}
-	picker.detector.slots.Store(freeSlots)
+	if fixture.blockedSaturation == 0 {
+		fixture.blockedSaturation = 1
+	}
+	picker := &priorityClassPicker{
+		datastore: ds,
+		detector:  &slotDetector{blockedSaturation: fixture.blockedSaturation},
+		scheduler: &recordingScheduler{},
+	}
+	picker.detector.slots.Store(fixture.freeSlots)
 	candidates := &contractmocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{
 		fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, fwkdl.NewMetrics()),
 	}}
 
 	admission := requestcontrol.AdmissionController(requestcontrol.NewLegacyAdmissionController(picker.detector, candidates))
-	if flowControl {
+	if fixture.flowControl {
 		handle := testutils.NewTestHandle(ctx)
 		ordering, err := fcfs.FCFSOrderingPolicyFactory("fcfs", nil, handle)
 		require.NoError(t, err)
@@ -154,10 +176,14 @@ func newPriorityClassPicker(t *testing.T, flowControl bool, freeSlots int64) *pr
 		cfg, err := registry.NewConfig(registry.PriorityBandPolicyDefaults{
 			OrderingPolicy: ordering.(fwkfc.OrderingPolicy),
 			FairnessPolicy: fairness.(fwkfc.FairnessPolicy),
-		})
+		}, registry.WithMaxRequests(fixture.maxRequests))
 		require.NoError(t, err)
-		picker.registry = registry.NewFlowRegistry(cfg, logr.Discard())
+		picker.registry = registry.NewFlowRegistry(cfg, logr.Discard(),
+			registry.WithStandbyPriorityBand(metadata.SheddableAdmissionPriority))
 		engine.ProvisionObjectiveBands(picker.registry, priorities)
+		if fixture.usageLimitPolicy == nil {
+			fixture.usageLimitPolicy = usagelimits.DefaultPolicy()
+		}
 		admission = requestcontrol.NewFlowControlAdmissionController(
 			controller.NewFlowController(ctx, "test-pool", &controller.Config{
 				DefaultRequestTTL:        time.Minute,
@@ -168,7 +194,7 @@ func newPriorityClassPicker(t *testing.T, flowControl bool, freeSlots int64) *pr
 				Registry:            picker.registry,
 				SaturationDetector:  picker.detector,
 				EndpointCandidates:  candidates,
-				UsageLimitPolicy:    usagelimits.DefaultPolicy(),
+				UsageLimitPolicy:    fixture.usageLimitPolicy,
 				BandSelectionPolicy: bandselection.DefaultPolicy(),
 			}), "test-pool", candidates)
 	}
@@ -223,7 +249,7 @@ func invalidTotal() float64 {
 	return testutil.ToFloat64(metrics.LlmdPriorityClassUnknownTotal.WithLabelValues(metrics.PriorityClassUnknownReasonInvalid))
 }
 
-func requireSaturated429(t *testing.T, resp *extProcPb.ImmediateResponse) {
+func requireSaturated429(t *testing.T, resp *extProcPb.ImmediateResponse, wantClass string) {
 	t.Helper()
 	require.NotNil(t, resp, "the request must be rejected")
 	require.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetStatus().GetCode())
@@ -232,6 +258,7 @@ func requireSaturated429(t *testing.T, resp *extProcPb.ImmediateResponse) {
 		reasons[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 	}
 	require.Equal(t, string(errcommon.RequestDroppedReasonSaturated), reasons[errcommon.RequestDroppedReasonHeaderKey])
+	require.Equal(t, wantClass, reasons[errcommon.RequestDroppedPriorityClassHeaderKey])
 }
 
 // A free pool admits every request, so the scheduler sees the admission priority the header chose.
@@ -255,26 +282,33 @@ func TestPriorityClassContract_AdmissionPriority(t *testing.T) {
 		{"repeated_ending_in_sheddable_keeps_priority_minus_5", objectivePriorityMinus, []*configPb.HeaderValue{header(wireName, "critical"), header(wireName, "sheddable")}, scheduledRequest{-5, "critical"}, true},
 		{"comma_joined_keeps_priority_minus_5", objectivePriorityMinus, []*configPb.HeaderValue{header(wireName, "sheddable, critical")}, scheduledRequest{-5, "critical"}, true},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			picker := newPriorityClassPicker(t, false, 1)
-			before := *picker.datastore.ObjectiveGet(tc.objective).Spec.Priority
-			requestsBefore, invalidBefore := requestsTotal(tc.want.class, tc.name), invalidTotal()
+	for _, mode := range []struct {
+		name    string
+		enabled bool
+	}{{"flow_control_off", false}, {"flow_control_on", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					picker := newPriorityClassPicker(t, priorityClassFixture{flowControl: mode.enabled, freeSlots: 1 << 40})
+					before := *picker.datastore.ObjectiveGet(tc.objective).Spec.Priority
+					requestsBefore, invalidBefore := requestsTotal(tc.want.class, tc.name), invalidTotal()
 
-			resp, err := picker.send(t.Context(), append(tc.classHeaders,
-				header(metadata.ObjectiveKey, tc.objective), header(metadata.FlowFairnessIDKey, tc.name))...)
+					resp, err := picker.send(t.Context(), append(tc.classHeaders,
+						header(metadata.ObjectiveKey, tc.objective), header(metadata.FlowFairnessIDKey, tc.name))...)
 
-			require.NoError(t, err)
-			require.Nil(t, resp)
-			require.Equal(t, []scheduledRequest{tc.want}, picker.scheduler.requests())
-			require.Equal(t, before, *picker.datastore.ObjectiveGet(tc.objective).Spec.Priority, "the InferenceObjective is not edited")
-			require.Equal(t, requestsBefore+1, requestsTotal(tc.want.class, tc.name))
-			wantInvalid := invalidBefore
-			if tc.wantInvalid {
-				wantInvalid++
+					require.NoError(t, err)
+					require.Nil(t, resp)
+					require.Equal(t, []scheduledRequest{tc.want}, picker.scheduler.requests())
+					require.Equal(t, before, *picker.datastore.ObjectiveGet(tc.objective).Spec.Priority, "the InferenceObjective is not edited")
+					require.Equal(t, requestsBefore+1, requestsTotal(tc.want.class, tc.name))
+					wantInvalid := invalidBefore
+					if tc.wantInvalid {
+						wantInvalid++
+					}
+					require.Equal(t, wantInvalid, invalidTotal())
+					require.Equal(t, 1, testutil.CollectAndCount(metrics.LlmdPriorityClassUnknownTotal), "reason=invalid is the only series")
+				})
 			}
-			require.Equal(t, wantInvalid, invalidTotal())
-			require.Equal(t, 1, testutil.CollectAndCount(metrics.LlmdPriorityClassUnknownTotal), "reason=invalid is the only series")
 		})
 	}
 }
@@ -286,17 +320,17 @@ func TestPriorityClassContract_SaturationWithoutFlowControl(t *testing.T) {
 	t.Run("full_pool_rejects_without_queueing", func(t *testing.T) {
 		const tenant = "legacy-full"
 		shedBefore := sheddableShedTotal(tenant)
-		picker := newPriorityClassPicker(t, false, 0)
+		picker := newPriorityClassPicker(t, priorityClassFixture{})
 		resp, err := picker.send(t.Context(), sheddable, objective, header(metadata.FlowFairnessIDKey, tenant))
 		require.NoError(t, err)
-		requireSaturated429(t, resp)
+		requireSaturated429(t, resp, metadata.PriorityClassSheddable)
 		require.Empty(t, picker.scheduler.requests())
 		require.Equal(t, shedBefore+1, sheddableShedTotal(tenant))
 	})
 
 	t.Run("pool_with_room_admits", func(t *testing.T) {
 		const tenant = "legacy-room"
-		picker := newPriorityClassPicker(t, false, 1)
+		picker := newPriorityClassPicker(t, priorityClassFixture{freeSlots: 1})
 		resp, err := picker.send(t.Context(), sheddable, objective, header(metadata.FlowFairnessIDKey, tenant))
 		require.NoError(t, err)
 		require.Nil(t, resp)
@@ -307,7 +341,7 @@ func TestPriorityClassContract_SaturationWithoutFlowControl(t *testing.T) {
 
 // The sheddable request is queued first, so only its band can put it behind the critical one.
 func TestPriorityClassContract_FlowControlDispatchesCriticalFirst(t *testing.T) {
-	picker := newPriorityClassPicker(t, true, 0)
+	picker := newPriorityClassPicker(t, priorityClassFixture{flowControl: true})
 	objective := header(metadata.ObjectiveKey, objectivePriority10)
 	errs := make(chan error, 2)
 	enqueue := func(class string, wantQueued uint64) {
@@ -332,6 +366,97 @@ func TestPriorityClassContract_FlowControlDispatchesCriticalFirst(t *testing.T) 
 	require.Equal(t, []scheduledRequest{{10, "critical"}, {-1, "sheddable"}}, picker.scheduler.requests())
 }
 
+func TestPriorityClassContract_FullSharedQueueShedsBeforeCritical(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	picker := newPriorityClassPicker(t, priorityClassFixture{flowControl: true, maxRequests: 2})
+	const tenant = "shared-queue"
+	shedBefore := sheddableShedTotal(tenant)
+	send := func(class string) (*extProcPb.ImmediateResponse, error) {
+		return picker.send(ctx, header(metadata.PriorityClassKey, class), header(metadata.ObjectiveKey, objectivePriority10),
+			header(metadata.FlowFairnessIDKey, tenant))
+	}
+	type result struct {
+		response *extProcPb.ImmediateResponse
+		err      error
+	}
+	enqueue := func(class string) <-chan result {
+		done := make(chan result, 1)
+		go func() {
+			resp, err := send(class)
+			done <- result{resp, err}
+		}()
+		return done
+	}
+	waitForQueue := func(priority int, want uint64) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return picker.registry.Stats().PerPriorityBand[priority].Len == want
+		}, 2*time.Second, time.Millisecond)
+	}
+
+	waitingSheddable := enqueue(metadata.PriorityClassSheddable)
+	waitForQueue(-1, 1)
+	firstCritical := enqueue(metadata.PriorityClassCritical)
+	waitForQueue(10, 1)
+
+	resp, err := send(metadata.PriorityClassSheddable)
+	require.NoError(t, err)
+	requireSaturated429(t, resp, metadata.PriorityClassSheddable)
+
+	secondCritical := enqueue(metadata.PriorityClassCritical)
+	shed := <-waitingSheddable
+	require.NoError(t, shed.err)
+	requireSaturated429(t, shed.response, metadata.PriorityClassSheddable)
+	waitForQueue(10, 2)
+	require.Equal(t, shedBefore+2, sheddableShedTotal(tenant))
+
+	resp, err = send(metadata.PriorityClassCritical)
+	require.NoError(t, err)
+	requireSaturated429(t, resp, "")
+	require.Empty(t, picker.scheduler.requests())
+
+	picker.detector.slots.Store(2)
+	for _, ready := range []<-chan result{firstCritical, secondCritical} {
+		got := <-ready
+		require.NoError(t, got.err)
+		require.Nil(t, got.response)
+	}
+	require.Equal(t, []scheduledRequest{{10, "critical"}, {10, "critical"}}, picker.scheduler.requests())
+}
+
+func TestPriorityClassContract_IdleStandbyPreservesRankHoldback(t *testing.T) {
+	policy, err := priorityholdback.PolicyFactory("rank", json.NewDecoder(strings.NewReader(
+		`{"domain":"rank","minCeiling":0.5,"maxCeiling":1.0}`)), nil)
+	require.NoError(t, err)
+	picker := newPriorityClassPicker(t, priorityClassFixture{
+		flowControl: true, blockedSaturation: 0.7, usageLimitPolicy: policy.(fwkfc.UsageLimitPolicy),
+	})
+	// The fixture also provisions -5. Use only the default and priority 10 so
+	// a ranked but idle -1 would move the priority-0 ceiling from 0.5 to 0.75.
+	engine.ProvisionObjectiveBands(picker.registry, map[int]struct{}{10: {}})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := picker.send(ctx)
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		return picker.registry.Stats().PerPriorityBand[0].Len == 1
+	}, 2*time.Second, time.Millisecond)
+	calls := picker.detector.calls.Load()
+	require.Eventually(t, func() bool {
+		return picker.detector.calls.Load() > calls+2
+	}, 2*time.Second, time.Millisecond)
+	require.EqualValues(t, 1, picker.registry.Stats().PerPriorityBand[0].Len)
+	require.Empty(t, picker.scheduler.requests())
+	picker.detector.slots.Store(1)
+	require.NoError(t, <-done)
+	require.Equal(t, []scheduledRequest{{0, "critical"}}, picker.scheduler.requests())
+}
+
 func TestPriorityClassContract_FlowControlAdmitsSheddableWithRoom(t *testing.T) {
 	const tenant = "flow-control-room"
 	previous := otel.GetTracerProvider()
@@ -340,7 +465,7 @@ func TestPriorityClassContract_FlowControlAdmitsSheddableWithRoom(t *testing.T) 
 	otel.SetTracerProvider(provider)
 	t.Cleanup(func() { otel.SetTracerProvider(previous); _ = provider.Shutdown(context.Background()) })
 
-	picker := newPriorityClassPicker(t, true, 1<<40)
+	picker := newPriorityClassPicker(t, priorityClassFixture{flowControl: true, freeSlots: 1 << 40})
 	resp, err := picker.send(t.Context(), header(metadata.PriorityClassKey, "sheddable"),
 		header(metadata.ObjectiveKey, objectivePriority10), header(metadata.FlowFairnessIDKey, tenant))
 	require.NoError(t, err)
@@ -381,7 +506,7 @@ func TestPriorityClassContract_MissingHeaderKeepsExistingAdmission(t *testing.T)
 		{"priority_minus_5_full", objectivePriorityMinus, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			picker := newPriorityClassPicker(t, false, tc.freeSlots)
+			picker := newPriorityClassPicker(t, priorityClassFixture{freeSlots: tc.freeSlots})
 			resp, err := picker.send(t.Context(), header(metadata.ObjectiveKey, tc.objective), header(metadata.FlowFairnessIDKey, tenant))
 			require.NoError(t, err)
 			require.Equal(t, tc.want == nil, resp != nil)
@@ -397,7 +522,7 @@ func TestPriorityClassContract_DefaultTenantRates(t *testing.T) {
 	critical, sheddable, shed := requestsTotal("critical", tenant), requestsTotal("sheddable", tenant), sheddableShedTotal(tenant)
 
 	// One sheddable request is admitted, three are shed, and four requests are committed.
-	picker := newPriorityClassPicker(t, false, 1)
+	picker := newPriorityClassPicker(t, priorityClassFixture{freeSlots: 1})
 	for range 4 {
 		_, err := picker.send(t.Context(), header(metadata.PriorityClassKey, "sheddable"))
 		require.NoError(t, err)
@@ -408,4 +533,5 @@ func TestPriorityClassContract_DefaultTenantRates(t *testing.T) {
 	critical, sheddable, shed = requestsTotal("critical", tenant)-critical, requestsTotal("sheddable", tenant)-sheddable, sheddableShedTotal(tenant)-shed
 	require.Equal(t, 0.5, critical/(critical+sheddable), "committed fraction")
 	require.Equal(t, 0.75, shed/sheddable, "excess shed rate")
+
 }
