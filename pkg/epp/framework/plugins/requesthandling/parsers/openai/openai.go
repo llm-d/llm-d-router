@@ -162,7 +162,8 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 //
 // Some parsed values point into body instead of copying it: the json.RawMessage
 // values in the payload map; for /v1/responses, Tools and the undecoded input;
-// and, for /v1/chat/completions, the Tools and Documents elements, plain-ASCII
+// and, for /v1/chat/completions, the Tools and Documents elements, message
+// ToolCalls elements (which stay views after Messages returns), plain-ASCII
 // media strings (image_url, audio_url, and video_url URLs and input_audio data),
 // and long texts until the first Messages call. Callers must leave body unchanged
 // while any of these values is in use. A plugin that keeps one beyond the request must

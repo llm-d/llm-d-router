@@ -12,9 +12,9 @@
 # COORDINATOR_ and the key path in upper case, with "_" in place of ".", for
 # example COORDINATOR_BACKEND_TIMEOUT.
 #
-# Startup fails on a top-level key other than log_level, tracing, server,
-# backend, epp and pipeline, and on a backend or epp key that is not in this
-# file. A misspelled server or pipeline key is ignored.
+# Startup fails on a key that is neither in this file nor, for server and
+# pipeline, in config/coordinator/coordinator.yaml. What stands under the params
+# of a pipeline step is left to the step.
 
 log_level: 2
 
