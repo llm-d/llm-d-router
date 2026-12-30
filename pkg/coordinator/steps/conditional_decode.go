@@ -30,6 +30,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -62,6 +63,9 @@ func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (
 		return nil, err
 	}
 	if err := rejectForceStreamParams(ConditionalDecodeStepName, params); err != nil {
+		return nil, err
+	}
+	if err := rejectUnknownParams(ConditionalDecodeStepName, params, ParamPromptTokenParity, ParamForwardPromptTokenIDs); err != nil {
 		return nil, err
 	}
 	parity, err := parsePromptTokenParity(params)
@@ -163,12 +167,17 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 	if reqCtx.Stream {
 		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
 	}
+	var sseObs *usage.SSEResponseObserver
+	if s.gwClient.IsInProcess() && willScanSSEStream(reqCtx, parity) {
+		sseObs = usage.NewSSEResponseObserver()
+		sendCtx = usage.WithSSEResponseObserver(sendCtx, sseObs)
+	}
 	proxyReq, err := newDecodeProxyRequest(sendCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
 	if err != nil {
 		return err
 	}
 
-	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage)
+	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage, sseObs)
 	out := serveDecode(logger, s.gwClient.Transport(), writer, proxyReq, coordmetrics.UpstreamConditionalDecode, onProbeResponse)
 
 	if err := finalize(); err != nil {

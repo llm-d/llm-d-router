@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -179,6 +180,37 @@ func GetPodRequestCount(cfg *testutils.TestConfig, nsName, podName string) int {
 	}
 
 	return parseRequestCountFromMetrics(string(output))
+}
+
+// GetPodRequestCountByRank returns the request count of each data-parallel
+// rank of a pod that serves its ranks on one port, keyed by the value of
+// rankLabel.
+func GetPodRequestCountByRank(cfg *testutils.TestConfig, nsName, podName, rankLabel string) (map[string]int, error) {
+	ginkgo.By("Getting request count by rank from pod: " + podName)
+
+	lines, err := scrapePodMetrics(cfg, nsName, podName, 8000, "metrics")
+	if err != nil {
+		return nil, err
+	}
+
+	rankPattern := regexp.MustCompile(rankLabel + `="([^"]*)"`)
+	counts := map[string]int{}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "vllm:e2e_request_latency_seconds_count{") || !strings.Contains(line, "food-review") {
+			continue
+		}
+		rank := rankPattern.FindStringSubmatch(line)
+		fields := strings.Fields(line)
+		if rank == nil || len(fields) < 2 {
+			continue
+		}
+		count, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		if err != nil {
+			return nil, fmt.Errorf("parse %q: %w", line, err)
+		}
+		counts[rank[1]] = int(count)
+	}
+	return counts, nil
 }
 
 func parseRequestCountFromMetrics(metricsOutput string) int {
