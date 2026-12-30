@@ -46,11 +46,12 @@ server:
   # Both addresses must use 127.0.0.1
   # and distinct ports reserved for the frontend and generation callback.
   # env: COORDINATOR_SERVER_LOOPBACK_ENGINE, COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR,
-  #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR
+  #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR, COORDINATOR_SERVER_LOOPBACK_MAX_INFLIGHT
   # loopback:
   #   engine: vllm
   #   frontend_addr: "127.0.0.1:8000"
   #   callback_addr: "127.0.0.1:8081"
+  #   max_inflight: 0  # requests that the frontend renders at once; 0 sets no limit
 
   # metrics_port is the port for the Prometheus /metrics endpoint. Default 9090.
   # Non-positive disables the endpoint entirely. The --metrics-port CLI flag

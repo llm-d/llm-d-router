@@ -852,13 +852,12 @@ func (opts *Options) extractYAMLConfiguration() error {
 		return fmt.Errorf("failed to unmarshal sidecar configuration: %w", err)
 	}
 
-	opts.mergeYAMLConfiguration(yamlConfiguration)
-	return nil
+	return opts.mergeYAMLConfiguration(yamlConfiguration)
 }
 
 // mergeYAMLConfiguration merges provided yamlConfiguration into Options struct,
 // respecting precedence of command-line flags (i.e., YAML values are only applied if corresponding flag was not explicitly set by user)
-func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
+func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) error {
 	if cfg.Port != 0 && !opts.isFlagSet(port) {
 		opts.Port = strconv.Itoa(cfg.Port)
 	}
@@ -941,11 +940,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.PrefillRetryBackoff != "" && !opts.isFlagSet(prefillRetryBackoff) {
 		d, err := time.ParseDuration(cfg.PrefillRetryBackoff)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
-				prefillRetryBackoff, cfg.PrefillRetryBackoff, err, opts.PrefillRetryBackoff)
-		} else {
-			opts.PrefillRetryBackoff = d
+			return fmt.Errorf("invalid %s in sidecar configuration: %w", prefillRetryBackoff, err)
 		}
+		opts.PrefillRetryBackoff = d
 	}
 	if len(cfg.PrefillerPathRewrites) > 0 && !opts.isFlagSet(prefillerPathRewrite) {
 		opts.PrefillerPathRewrites = cfg.PrefillerPathRewrites
@@ -953,20 +950,16 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.PrefillTimeout != "" && !opts.isFlagSet(prefillTimeout) {
 		d, err := time.ParseDuration(cfg.PrefillTimeout)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
-				prefillTimeout, cfg.PrefillTimeout, err, opts.PrefillTimeout)
-		} else {
-			opts.PrefillTimeout = d
+			return fmt.Errorf("invalid %s in sidecar configuration: %w", prefillTimeout, err)
 		}
+		opts.PrefillTimeout = d
 	}
 	if cfg.DecodeHeaderTimeout != "" && !opts.isFlagSet(decodeHeaderTimeout) {
 		d, err := time.ParseDuration(cfg.DecodeHeaderTimeout)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
-				decodeHeaderTimeout, cfg.DecodeHeaderTimeout, err, opts.DecodeHeaderTimeout)
-		} else {
-			opts.DecodeHeaderTimeout = d
+			return fmt.Errorf("invalid %s in sidecar configuration: %w", decodeHeaderTimeout, err)
 		}
+		opts.DecodeHeaderTimeout = d
 	}
 	if cfg.DecodeChunkSize != 0 && !opts.isFlagSet(decodeChunkSize) {
 		opts.DecodeChunkSize = cfg.DecodeChunkSize
@@ -983,6 +976,7 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.EnableToolCallingTelemetry != nil && !opts.isFlagSet(toolCallingTelemetryFlag) {
 		opts.EnableToolCallingTelemetry = *cfg.EnableToolCallingTelemetry
 	}
+	return nil
 }
 
 func (opts *Options) isSecureServingFlagSet() bool {

@@ -305,6 +305,21 @@ A `POST /generate` callback with a missing or unknown correlation ID is
 answered with HTTP 403 before any EPP or worker call, and increments
 `llm_d_coordinator_callback_unmatched_total`.
 
+### Loopback in-flight limit
+
+`server.loopback.max_inflight` bounds the text requests that the frontend
+renders at once. The default, `0`, sets no limit. A request takes a render slot
+before the coordinator forwards it, and `llm_d_coordinator_render_inflight`
+counts the slots in use. A request that finds no free slot is not queued: it is
+answered with HTTP 503 and `Retry-After: 1`. Requests that do not go through
+the frontend take no slot.
+
+- `engine: sglang`: the slot is released when the first callback joins the
+  request, or when the request ends.
+- `engine: vllm`: the slot is released when the request ends, because callbacks
+  are not joined. The limit covers generation time, so set it to the number of
+  concurrent text requests that one coordinator pod serves.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
@@ -1312,6 +1327,24 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
 `allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+`sampling_params.stream_interval` maps to `GenerateRequest.stream_interval` and must be a positive
+32-bit unsigned integer. An omitted or null interval leaves the worker default in effect.
+For text vLLM render bodies, `reasoning_ended` and `reasoning_parser_kwargs.chat_template_kwargs`
+set the engine reasoning gate. Template arguments always use `Struct` (field 2).
+Numbers have the same float64 precision as on vLLM v0.35.0, so large integers may lose precision.
+Multimodal render bodies carrying `features.mm_metadata` return HTTP `400`.
+
+`sampling_params.extra_args` accepts an object or null. The coordinator removes router-owned
+fields and maps cache settings to `kv`. It leaves `GenerateRequest.extra_args_json` (field 21)
+unset if the object is empty or no custom entries remain after filtering.
+Numbers in custom entries are decoded as float64 before re-encoding, so integers above 2^53 may
+lose precision.
+Forwarding custom entries requires a gRPC worker newer than v0.35.0.
+Workers running v0.35.0 ignore field 21 without error.
+
+The coordinator uses the first nonempty `cache_salt` from `sampling_params.vllm_xargs`,
+the top level, then `sampling_params.extra_args`. Workers bypass the prefix cache if
+`sampling_params.skip_reading_prefix_cache` or any `bypass_prefix_cache` flag is true.
 Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
 
 With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
@@ -1363,10 +1396,11 @@ that earlier step:
 | vLLM HTTP, `kv-nixl` | `prefill` | `encode`, `prefill` |
 
 When the earlier step did not run for the request, only the failed step runs again. The
-gateway schedules each leg of a re-run, so a leg can reach a different worker. After the
-last re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg
-answers the client `503`, also when re-runs are disabled. The `step_reruns_total` metric
-counts the re-runs.
+gateway schedules each leg of a re-run, so a leg can reach a different worker. A re-run
+does not relay response headers from the failed attempt it replaces. After the last
+re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg answers
+the client `503`, also when re-runs are disabled. The `step_reruns_total` metric counts
+the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.

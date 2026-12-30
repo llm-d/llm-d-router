@@ -98,6 +98,7 @@ type FrontendLoopbackConfig struct {
 	Engine       string `mapstructure:"engine"`
 	FrontendAddr string `mapstructure:"frontend_addr"`
 	CallbackAddr string `mapstructure:"callback_addr"`
+	MaxInflight  int    `mapstructure:"max_inflight"` // 0 sets no limit
 }
 
 // ValidateLoopback checks the pod-local endpoints and their worker protocol.
@@ -117,6 +118,9 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 		}
 	default:
 		return fmt.Errorf("server.loopback.engine must be %q or %q, got %q", LoopbackEngineVLLM, LoopbackEngineSGLang, l.Engine)
+	}
+	if l.MaxInflight < 0 {
+		return fmt.Errorf("server.loopback.max_inflight must be non-negative, got %d", l.MaxInflight)
 	}
 	frontend, err := loopbackPort(l.FrontendAddr)
 	if err != nil {
@@ -343,6 +347,7 @@ func Load(path string, callerKeys ...string) (*Config, error) {
 	v.SetDefault("server.loopback.engine", "")
 	v.SetDefault("server.loopback.frontend_addr", "")
 	v.SetDefault("server.loopback.callback_addr", "")
+	v.SetDefault("server.loopback.max_inflight", 0)
 	v.SetDefault("server.listen_addr", ":8080")
 	v.SetDefault("server.metrics_port", 9090)
 	v.SetDefault("server.metrics_cert_dir", "")

@@ -689,7 +689,7 @@ coordinator:
   # sidecar (init container with restartPolicy: Always, Kubernetes 1.29+), so
   # the kubelet starts it before the Coordinator and stops it after the
   # Coordinator exits. The chart sets server.loopback in the Coordinator config
-  # from engine, port and callbackPort.
+  # from engine, port, callbackPort and maxInflight.
   frontend:
     enabled: false
     # vllm requires config.pipeline.worker_protocol: grpc. sglang requires http,
@@ -700,6 +700,10 @@ coordinator:
     # Coordinator on callbackPort.
     port: 8000
     callbackPort: 8001
+    # Text requests that the frontend renders at once. The Coordinator answers
+    # more with 503. 0 sets no limit. With engine: vllm, a request counts until
+    # its generation ends.
+    maxInflight: 0
     # registry, repository and tag (or digest) are required.
     image:
       registry: ""
