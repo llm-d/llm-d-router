@@ -26,8 +26,8 @@ log_level: 2
 server:
   listen_addr: ":8080"
 
-  # loopback is not supported: a pipeline call goes to the pod that the engine
-  # selects, so a pod-local frontend has no pod to call.
+  # loopback connects a frontend that runs in the router pod, with the keys of the
+  # loopback block in config/coordinator/coordinator.yaml. Its engine must be vllm.
 
   # metrics_port and metrics_cert_dir configure the metrics and admin server of
   # the engine, which also serves the Coordinator metrics. 0 turns the server

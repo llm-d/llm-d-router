@@ -192,7 +192,7 @@ config keys that the chart or cmd/router owns.
 {{- $owned := dict
   "gateway" "cmd/router sends each call to the pod that the engine selects"
   "tracing" "use router.tracing.enabled"
-  "server.loopback" "cmd/router does not support a pod-local frontend"
+  "server.loopback" "the chart deploys no pod-local frontend"
   "server.listen_addr" "use router.linked.port"
   "server.secure_serving" "use router.linked.secureServing"
   "server.metrics_port" "use router.metricsPort"

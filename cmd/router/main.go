@@ -253,6 +253,7 @@ func runRouter(ctx context.Context, cfg *routerConfig, lis net.Listener) error {
 	srv, err := server.New(cfg.coordinator.Server, p, gwClient,
 		server.WithWorkerProtocol(cfg.coordinator.Pipeline.WorkerProtocol),
 		server.WithRealIP(cfg.server.TrustForwardedHeaders),
+		server.WithFrontendTransport(cfg.backend.frontendTransport()),
 		server.WithReadinessCheck(eng.Ready))
 	if err != nil {
 		return fmt.Errorf("create server: %w", err)
