@@ -1229,6 +1229,12 @@ The pod labels that the render Service selects. A label of the pool has preceden
 {{- define "llm-d-router.coordinator.secureServing" -}}
 {{- ne (toString (.Values.router.coordinator | default dict).secureServing) "false" -}}
 {{- end -}}
+{{/* The standalone proxy uses the coordinator's self-signed certificate. */}}
+{{- define "llm-d-router.coordinator.gatewayCertDir" -}}
+{{- if and (ne (include "llm-d-router.isStandaloneChart" .) "true") (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
+/etc/coordinator-tls
+{{- end -}}
+{{- end -}}
 
 {{/*
 The coordinator replica count. dig keeps an explicit 0.
@@ -1433,6 +1439,9 @@ defaulting to the render Service when it is enabled.
 {{- $_ := set $server "listen_addr" (printf ":%s" (include "llm-d-router.coordinator.port" .)) -}}
 {{- $_ = set $server "metrics_port" (include "llm-d-router.coordinator.metricsPort" . | int) -}}
 {{- $_ = set $server "secure_serving" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
+{{- with include "llm-d-router.coordinator.gatewayCertDir" . -}}
+  {{- $_ = set $server "cert_path" . -}}
+{{- end -}}
 {{- if eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
   {{- $_ = set $server "loopback" (dict
         "engine" (include "llm-d-router.coordinator.frontend.engine" .)
@@ -1620,7 +1629,15 @@ Coordinator validations.
       {{- fail ".Values.router.inferencePool.failureMode must be FailClose when .Values.router.coordinator.enabled: a call that skips EPP reaches a model server without its scheduling profile" -}}
     {{- end -}}
     {{- if eq (include "llm-d-router.coordinator.secureServing" .) "true" -}}
-      {{- fail ".Values.router.coordinator.secureServing must be false in the llm-d-router-gateway chart: a Gateway cannot verify the self-signed certificate of the coordinator" -}}
+      {{- range $key := list "tlsSecretName" "hostname" "caConfigMapName" -}}
+        {{- $value := index $coord $key -}}
+        {{- if or (not (kindIs "string" $value)) (empty (trim $value)) -}}
+          {{- fail (printf ".Values.router.coordinator.%s is required when secureServing is enabled in the gateway chart" $key) -}}
+        {{- end -}}
+      {{- end -}}
+      {{- if hasKey ($cfg.server | default dict) "cert_path" -}}
+        {{- fail ".Values.router.coordinator.config.server.cert_path is set by the chart; use router.coordinator.tlsSecretName" -}}
+      {{- end -}}
     {{- end -}}
   {{- end -}}
   {{- $port := include "llm-d-router.coordinator.port" . | int -}}

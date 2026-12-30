@@ -49,6 +49,7 @@ fetch_crds "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api-infere
 fetch_crds "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api-inference-extension/refs/tags/${GIE_VERSION}/config/crd/bases/inference.networking.x-k8s.io_inferencepoolimports.yaml"
 # GW API CRD
 fetch_crds "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/refs/tags/${GATEWAY_API_VERSION}/config/crd/standard/gateway.networking.k8s.io_httproutes.yaml"
+fetch_crds "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/refs/tags/${GATEWAY_API_VERSION}/config/crd/standard/gateway.networking.k8s.io_backendtlspolicies.yaml"
 # GKE CRD
 fetch_crds "https://raw.githubusercontent.com/GoogleCloudPlatform/gke-gateway-api/refs/tags/${GKE_GATEWAY_API_VERSION}/config/crd/networking.gke.io_gcpbackendpolicies.yaml"
 fetch_crds "https://raw.githubusercontent.com/GoogleCloudPlatform/gke-gateway-api/refs/tags/${GKE_GATEWAY_API_VERSION}/config/crd/networking.gke.io_healthcheckpolicies.yaml"
@@ -99,6 +100,9 @@ test_cases_llm_d_router_gateway["basic-kubernetes-1.30"]="--kube-version 1.30.0 
 coordinator_gateway_flags="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.coordinator.enabled=true --set router.epp.flags.allow-experimental-plugins=true --set router.callerAuth.secretName=caller-auth --set router.coordinator.config.gateway.address=http://my-gateway --set router.inferencePool.failureMode=FailClose --set httpRoute.create=true"
 test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --set httpRoute.headerMatches.x-my-route=blue"
 test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
+coordinator_tls_flags="${coordinator_gateway_flags} --set router.coordinator.secureServing=true --set router.coordinator.tlsSecretName=coord-tls --set router.coordinator.hostname=coord.example.com --set router.coordinator.caConfigMapName=coord-ca"
+test_cases_llm_d_router_gateway["coordinator-tls"]="${coordinator_tls_flags}"
+test_cases_llm_d_router_gateway["coordinator-tls-gke"]="${coordinator_tls_flags} --set provider.name=gke --set router.coordinator.eppTopology=perRole"
 test_cases_llm_d_router_gateway["coordinator-per-role"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_gateway["coordinator-per-role-gke"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set provider.name=gke --set router.coordinator.roles.encode.enabled=true"
 coordinator_frontend_flags="--kube-version 1.29.0 --set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
@@ -214,6 +218,44 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       echo "Validation failed: the coordinator Service or config does not fit a Gateway for test: ${key}"
       exit 1
     fi
+  fi
+    policy_yaml="${output_dir}/llm-d-router-gateway/templates/backendtlspolicy.yaml"
+
+  if [ "${key}" == "coordinator-tls" ] || [ "${key}" == "coordinator-tls-gke" ]; then
+    epp_yaml="${output_dir}/llm-d-router-gateway/templates/epp.yaml"
+
+    pod='select(.kind == "Deployment" and .metadata.name == "release-name-coordinator") | .spec.template.spec'
+
+    service='select(.kind == "Service" and .metadata.name == "release-name-coordinator") | .spec.ports[0]'
+
+    server=$("${YQ}" -N 'select(.kind == "ConfigMap" and .metadata.name == "release-name-coordinator") | .data["coordinator.yaml"]' "${epp_yaml}" | "${YQ}" '.server')
+
+    if [ "$("${YQ}" '.secure_serving' <<<"${server}")" != "true" ] \
+      || [ "$("${YQ}" '.cert_path' <<<"${server}")" != "/etc/coordinator-tls" ] \
+      || [ "$("${YQ}" -N "${pod}"' | .volumes[] | select(.name == "coordinator-tls") | .secret.secretName' "${epp_yaml}")" != "coord-tls" ] \
+      || [ "$("${YQ}" -N "${pod}"' | .containers[] | select(.name == "coordinator") | .volumeMounts[] | select(.name == "coordinator-tls") | .mountPath + " " + (.readOnly | tostring)' "${epp_yaml}")" != "/etc/coordinator-tls true" ] \
+      || [ "$("${YQ}" -N "${service} | .name" "${epp_yaml}")" != "https" ]; then
+
+      echo "Validation failed: wrong coordinator TLS config, mount or Service for test: ${key}"
+      exit 1
+    fi
+
+    if [ "${key}" == "coordinator-tls-gke" ] && [ "$("${YQ}" -N "${service} | .appProtocol" "${epp_yaml}")" != "HTTP2" ]; then
+      echo "Validation failed: expected HTTP/2 over TLS for test: ${key}"
+      exit 1
+    fi
+
+    if [ "$("${YQ}" -N 'select(.kind == "BackendTLSPolicy") | .spec.targetRefs[] | .group + "/" + .kind + "/" + .name + "/" + .sectionName' "${policy_yaml}")" != "/Service/release-name-coordinator/https" ] \
+      || [ "$("${YQ}" -N '.spec.validation.hostname' "${policy_yaml}")" != "coord.example.com" ] \
+      || [ "$("${YQ}" -N '.spec.validation.caCertificateRefs[] | .group + "/" + .kind + "/" + .name' "${policy_yaml}")" != "/ConfigMap/coord-ca" ]; then
+
+      echo "Validation failed: wrong coordinator BackendTLSPolicy for test: ${key}"
+      exit 1
+    fi
+
+  elif [ -s "${policy_yaml}" ]; then
+    echo "Validation failed: unexpected coordinator BackendTLSPolicy for test: ${key}"
+    exit 1
   fi
 
   if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-loopback" ]; then
@@ -1194,8 +1236,13 @@ for policy in null trustCaller; do
   expect_reject llm-d-router-gateway 'requires caller authentication in the llm-d-router-gateway chart' \
     ${coordinator_gateway_flags} --set router.callerAuth.secretName= --set "router.epp.bodyFieldsSanitizationPolicy=${policy}"
 done
-expect_reject llm-d-router-gateway 'router.coordinator.secureServing must be false in the llm-d-router-gateway chart' \
-  ${coordinator_gateway_flags} --set router.coordinator.secureServing=true
+for field in tlsSecretName hostname caConfigMapName; do
+  expect_reject llm-d-router-gateway "router.coordinator.${field} is required" \
+    ${coordinator_tls_flags} --set "router.coordinator.${field}="
+done
+
+expect_reject llm-d-router-gateway 'router.coordinator.config.server.cert_path is set by the chart' \
+  ${coordinator_tls_flags} --set router.coordinator.config.server.cert_path=/other
 expect_reject llm-d-router-gateway 'router.coordinator.roles.prefill is not enabled' \
   ${coordinator_gateway_flags} --set router.coordinator.roles.prefill.enabled=false
 # The ports of the standalone proxy are free in this chart, which renders no proxy.

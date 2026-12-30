@@ -8,8 +8,12 @@ router:
   # authentication (router.callerAuth.secretName, or trustedCallerAuth in a custom EPP config). The other
   # values are in routerlib/values.yaml.
   coordinator:
-    # Must be false: a Gateway cannot verify the self-signed certificate of the coordinator.
+    # TLS from the Gateway to the coordinator. With secureServing enabled, the chart
+    # requires all three values below and creates a BackendTLSPolicy for the Service.
     secureServing: false
+    tlsSecretName: ""   # Existing Secret with tls.crt and tls.key.
+    hostname: ""        # DNS name on the coordinator certificate.
+    caConfigMapName: "" # Existing ConfigMap with the issuing CA certificate in ca.crt.
 
 # Gateway provider selection.
 # This section configures the gateway implementation only; it is not a generic infrastructure provider setting.
