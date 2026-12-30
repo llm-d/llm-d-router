@@ -80,7 +80,9 @@ var (
 		routing.PrefillEndpointHeader,
 		routing.KVCachePrefillHeader,
 		routing.KVCacheSourceHeader,
+		routing.DataParallelRankSpaceHeader,
 		routing.PrefillDataParallelRankHeader,
+		routing.PrefillDataParallelRankSpaceHeader,
 		routing.EncoderEndpointsHeader,
 		routing.DataParallelEndpointHeader,
 	)...).Insert(reqcommon.SGLangOverrideHeaderKeys...)

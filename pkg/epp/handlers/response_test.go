@@ -588,6 +588,27 @@ func TestProcessResponseHeaders_EmitsOnlyChangedStripsFailedStageAndKeepsDuplica
 		assert.NotContains(t, gotSet, "x-unique")
 	})
 
+	t.Run("preserves_repeated_prefill_rank_space_when_unowned", func(t *testing.T) {
+		t.Parallel()
+		server := newTestStreamingServer(engine.Dependencies{Director: &responseHeaderMutatingDirector{
+			mutate: func(headers map[string]string) { headers["x-rewritten"] = "new" },
+		}})
+		key := routing.PrefillDataParallelRankSpaceHeader
+		srv := &replayProcessServer{
+			ctx: log.IntoContext(t.Context(), logr.Discard()),
+			reqs: []*extProcPb.ProcessingRequest{
+				responseHeadersMsg("", false, key, "local", key, "global", "x-rewritten", "old"),
+			},
+		}
+		require.NoError(t, server.Process(srv))
+		require.Len(t, srv.sentResponses, 1)
+		mutation := srv.sentResponses[0].GetResponseHeaders().GetResponse().GetHeaderMutation()
+		gotSet := setHeaderValues(mutation)
+		assert.Equal(t, "new", gotSet["x-rewritten"])
+		assert.NotContains(t, gotSet, key)
+		assert.NotContains(t, mutation.GetRemoveHeaders(), key)
+	})
+
 	t.Run("repopulating_clears_previous_headers_and_first_grpc_status_wins", func(t *testing.T) {
 		t.Parallel()
 		var in inboundResponse

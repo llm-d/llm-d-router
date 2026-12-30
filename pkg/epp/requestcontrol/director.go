@@ -1280,6 +1280,14 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 	return best
 }
 
+func deleteHeaderFold(headers map[string]string, name string) {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			delete(headers, k)
+		}
+	}
+}
+
 // prepareRequest populates the RequestContext and calls the registered PreRequest plugins
 // for allowing plugging customized logic based on the scheduling result.
 func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, result *fwksched.SchedulingResult) (*RequestContext, error) {
@@ -1392,6 +1400,10 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		}
 		rank := strconv.Itoa(reqCtx.TargetPod.RankIndex)
 		reqCtx.Request.Headers[routing.DataParallelRankHeader] = rank
+		deleteHeaderFold(reqCtx.Request.Headers, routing.DataParallelRankSpaceHeader)
+		if reqCtx.TargetPod.RankSpace != "" {
+			reqCtx.Request.Headers[routing.DataParallelRankSpaceHeader] = string(reqCtx.TargetPod.RankSpace)
+		}
 		// SGLang's native /generate reads only the override, not
 		// x-data-parallel-rank. The P/D sidecar writes the rank into each leg's
 		// body, and a sidecar that copies the override onto the prefill request
@@ -1401,6 +1413,8 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *RequestContext, r
 		} else {
 			reqCtx.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = rank
 		}
+	} else if reqCtx.Request.Headers != nil {
+		deleteHeaderFold(reqCtx.Request.Headers, routing.DataParallelRankSpaceHeader)
 	}
 
 	// Default-deny for "Prefer: if-available" when no PreRequest plugin

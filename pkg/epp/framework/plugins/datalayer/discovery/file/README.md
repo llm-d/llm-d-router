@@ -17,21 +17,29 @@ datastore on each change.
 
 ## How It Works
 
-- **Initial load.** On `Start`, the file is read once. Each entry is
-  validated (name must be set and unique within its namespace, address must
-  be a parseable IP, port must be in `[1, 65535]`) and applied via
-  `notifier.Upsert`. Per-entry validation errors are logged
-  and the entry is skipped; file-level problems (open, parse, size > 1 MiB)
-  abort startup.
+- **Initial load.** On `Start`, the file is read once. All `rankSpace`
+  fields are validated across the file before any endpoints are applied
+  (rejecting invalid values, `rankSpace` set without `rankByHeader: true`,
+  and conflicting values across entries). Each entry is validated (name must
+  be set and unique within its namespace, address must be a parseable IP,
+  port must be in `[1, 65535]`, and `rankIndex` must be non-negative) and
+  applied via `notifier.Upsert`. File-level problems (open, parse, size > 1
+  MiB), `rankSpace` errors, and per-entry validation errors abort startup; for
+  non-`rankSpace` per-entry errors, valid entries are applied before `Start`
+  returns the error.
 - **Reload (optional).** When `watchFile: true`, fsnotify Write / Create /
   Remove events trigger a reload. After an atomic rename or ConfigMap-style
   symlink swap (which destroys the inode being watched), the watcher is
   re-attached so subsequent changes still fire. The file is also re-read every
   10 seconds, which picks up changes the watch misses, such as the file being
-  moved aside or deleted and recreated. Reload semantics match the
-  initial load: invalid entries are logged and skipped, valid entries are
-  applied. Endpoints present in the previous load but absent from the new
-  one are deleted via `notifier.Delete`.
+  moved aside or deleted and recreated. Live reloads validate the entire file
+  atomically, including after an initial or drained empty snapshot: any read,
+  parse, `rankSpace`, or per-entry validation error logs the error, rejects
+  the reload, and preserves the complete prior snapshot instead of partially
+  applying valid entries. On a valid reload, endpoints present in the previous
+  load but absent from the new one are deleted via `notifier.Delete`, and
+  switching `rankSpace` across the pool deletes prior endpoints before
+  upserting the new ones.
 - **Readiness.** The plugin closes its `Ready()` channel after the first
   successful load so callers can gate request-serving components on the
   datastore being populated.
@@ -49,6 +57,7 @@ endpoints:
     port: <string>              # required -- integer 1-65535 as a string
     rankIndex: <int>            # optional -- defaults to 0, must be >= 0
     rankByHeader: <bool>        # optional -- defaults to false
+    rankSpace: <string>         # optional -- "local" or "global"; defaults to "local" when rankByHeader is true
     zmqPort: <int>              # optional -- KV-events socket port, 1-65535
     labels:                     # optional -- arbitrary key/value labels
       <key>: <value>
@@ -61,7 +70,10 @@ recovery and skips `grpcBasePort` discovery. See
 
 Set `rankByHeader: true` on each entry of a model server that serves several
 data-parallel ranks behind one port. List one entry for each rank, with the
-rank in `rankIndex`. See
+rank in `rankIndex`. Set `rankSpace` to `"local"` (default when omitted on a
+`rankByHeader: true` entry) or `"global"` to declare the coordinate space of
+`rankIndex`; entries that set `rankSpace` with `rankByHeader: false`, use an
+invalid value, or mix rank spaces across the same file are rejected. See
 [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md).
 
 ## Configuration
@@ -118,8 +130,6 @@ endpoints:
   The runner emits a startup log naming the inactive features.
   Objectives (name, priority) can be loaded with `--objectives-file` (see
   [docs/discovery.md](../../../../../../../docs/discovery.md)).
-- A single bad entry on initial load is logged and skipped, not fatal. If
-  the entire file is not readable or fails to parse, startup fails.
 - On Docker Desktop for macOS, replacing a bind-mounted endpoints file from
   the host with an atomic rename does not reach the watch. The change is
   picked up by the next periodic re-read, within 10 seconds.

@@ -5570,6 +5570,60 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 		assert.Equal(t, "kept", got.Request.Headers["x-plugin-header"])
 	})
 
+	t.Run("rank_space_header_emitted_and_tamper_resistant", func(t *testing.T) {
+		key := routing.DataParallelRankSpaceHeader
+		canonical := http.CanonicalHeaderKey(key)
+		global := endpoint("pod-rank-0", "10.0.0.1", 2, 2)
+		global.GetMetadata().RankSpace = routing.DataParallelRankSpaceGlobal
+		local := endpoint("pod-rank-1", "10.0.0.1", 1, 2)
+		local.GetMetadata().RankSpace = routing.DataParallelRankSpaceLocal
+		empty := endpoint("pod-rank-1", "10.0.0.1", 1, 2)
+		plain := endpoint("plain", "10.0.0.1", 0, 0)
+		for _, tc := range []struct {
+			name           string
+			ep             fwksched.Endpoint
+			modKey, modVal string
+			modDelete      bool
+			wantSpace      string
+		}{
+			{"global_rank_space", global, "", "", false, "global"},
+			{"local_rank_space", local, "", "", false, "local"},
+			{"plugin_override_reverted_by_director", global, key, "local", false, "global"},
+			{"plugin_delete_restored_by_director", local, key, "", true, "local"},
+			{"empty_rank_space_removes_header", empty, key, "global", false, ""},
+			{"non_rank_endpoint_removes_header", plain, key, "global", false, ""},
+			{"plugin_canonical_key_replaced_by_global", global, canonical, "local", false, "global"},
+			{"plugin_canonical_key_removed_for_empty_rank_space", empty, canonical, "local", false, ""},
+			{"plugin_canonical_key_removed_for_non_rank_endpoint", plain, canonical, "local", false, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := NewConfig()
+				if tc.modKey != "" {
+					cfg = cfg.WithPreRequestPlugins(&mockPreRequestPlugin{name: "tamper", modifyFn: func(r *fwksched.InferenceRequest) {
+						if tc.modDelete {
+							delete(r.Headers, tc.modKey)
+						} else {
+							r.Headers[tc.modKey] = tc.modVal
+						}
+					}})
+				}
+				dir := &Director{requestControlPlugins: *cfg}
+				headers := map[string]string{}
+				got, err := dir.prepareRequest(ctx, &RequestContext{
+					Request:           &Request{Headers: headers},
+					SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
+				}, result(tc.ep))
+				require.NoError(t, err)
+				space, present := got.Request.Headers[key]
+				assert.Equal(t, tc.wantSpace != "", present)
+				assert.Equal(t, tc.wantSpace, space)
+				for k := range got.Request.Headers {
+					assert.False(t, k != key && strings.EqualFold(k, key), "unexpected header %q", k)
+				}
+			})
+		}
+	})
+
 	// Secondary profiles (such as encode fan-out) must not repeat the same host:port
 	// when multiple ranks of one pod are selected.
 	t.Run("secondary profile deduplicates colocated rank endpoints by address", func(t *testing.T) {

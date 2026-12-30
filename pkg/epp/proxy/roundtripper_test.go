@@ -59,8 +59,10 @@ import (
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
@@ -110,6 +112,8 @@ type director struct {
 	completedAt     time.Time
 	traceID         string
 	baggage         string
+
+	onResponseHeader func(context.Context, *requestcontrol.RequestContext)
 }
 
 func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
@@ -160,11 +164,14 @@ func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.Req
 	return reqCtx, nil
 }
 
-func (d *director) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+func (d *director) HandleResponseHeader(ctx context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.response = maps.Clone(reqCtx.Response.Headers)
 	maps.Copy(reqCtx.Response.Headers, d.respSet)
+	if d.onResponseHeader != nil {
+		d.onResponseHeader(ctx, reqCtx)
+	}
 	return reqCtx
 }
 
@@ -1171,6 +1178,65 @@ func TestRoundTrip_RepeatedResponseHeaders(t *testing.T) {
 	assert.Equal(t, []string{"first", "last"}, resp.Header.Values("X-Repeated"))
 	assert.Equal(t, []string{"a=1", "b=2"}, resp.Header.Values("Set-Cookie"))
 	assert.Equal(t, []string{"by-plugin"}, resp.Header.Values("X-Added"))
+}
+
+func TestRoundTrip_PrefillDataParallelRankSpaceResponse(t *testing.T) {
+	t.Parallel()
+	key := routing.PrefillDataParallelRankSpaceHeader
+	mixed := map[string]string{http.CanonicalHeaderKey(key): "local", strings.ToUpper(key): "global"}
+	handler := headerprofile.NewHeaderProfileHandler("", "default").WithReportPrefillEndpoint(true)
+	localFirst, globalFirst := []string{"local", "global"}, []string{"global", "local"}
+	for _, tc := range []struct {
+		name, primary string
+		space         routing.DataParallelRankSpace
+		upstream      []string
+		earlier       map[string]string
+		want          []string
+	}{
+		{"global_upstream_local_then_global", "prefill", routing.DataParallelRankSpaceGlobal, localFirst, nil, []string{"global"}},
+		{"global_upstream_global_then_local", "prefill", routing.DataParallelRankSpaceGlobal, globalFirst, nil, []string{"global"}},
+		{"empty_upstream_local", "prefill", "", []string{"local"}, nil, nil},
+		{"empty_earlier_writer_mixed_case", "prefill", "", nil, mixed, nil},
+		{"global_earlier_writer_mixed_case", "prefill", routing.DataParallelRankSpaceGlobal, nil, mixed, []string{"global"}},
+		{"decode_profile_repeated_local_then_global", "decode", routing.DataParallelRankSpaceGlobal, localFirst, nil, localFirst},
+		{"decode_profile_repeated_global_then_local", "decode", routing.DataParallelRankSpaceGlobal, globalFirst, nil, globalFirst},
+		{"no_plugin_repeated_local_then_global", "", routing.DataParallelRankSpaceGlobal, localFirst, nil, localFirst},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pod := newH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header()["Set-Cookie"] = []string{"a=1", "b=2"}
+				w.Header()[http.CanonicalHeaderKey(key)] = tc.upstream
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.Header().Set("Grpc-Status", "0")
+			}))
+			addr := pod.Listener.Addr().String()
+			ep := podEndpoint(t, addr)
+			ep.RankIndex, ep.RankByHeader, ep.RankSpace = 3, true, tc.space
+			d := &director{pod: ep, respSet: tc.earlier}
+			if tc.primary != "" {
+				d.onResponseHeader = func(ctx context.Context, rc *requestcontrol.RequestContext) {
+					result := &fwksched.SchedulingResult{PrimaryProfileName: tc.primary, PrefillProfileName: "prefill"}
+					resp := &fwkrh.Response{Headers: rc.Response.Headers, ReqMetadata: rc.Request.Metadata}
+					handler.ResponseHeader(ctx, &fwksched.InferenceRequest{SchedulingResult: result}, resp, rc.TargetPod)
+				}
+			}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
+			resp, err := rt.RoundTrip(newGRPCRequest(t.Context(), t))
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, resp.Body.Close())
+			var endpoint, rank []string
+			if tc.primary == "prefill" {
+				endpoint, rank = []string{addr}, []string{"3"}
+			}
+			assert.Equal(t, []string{"a=1", "b=2"}, resp.Header.Values("Set-Cookie"))
+			assert.Equal(t, endpoint, resp.Header.Values(routing.PrefillEndpointHeader))
+			assert.Equal(t, rank, resp.Header.Values(routing.PrefillDataParallelRankHeader))
+			assert.Equal(t, tc.want, resp.Header.Values(key))
+		})
+	}
 }
 
 // oneReadBody returns all of data and io.EOF from its first Read.

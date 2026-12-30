@@ -19,6 +19,7 @@ package requesthandling
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -111,6 +112,52 @@ type Screener interface {
 type PreRequest interface {
 	plugin.Plugin
 	PreRequest(ctx context.Context, request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) error
+}
+
+type responseHeaderTrackerKey struct{}
+
+// ResponseHeaderTracker records response header names that a
+// ResponseHeaderProcessor explicitly rewrote for the current response.
+// Callers attach a tracker when they need to replace repeated inbound header
+// values with a single header even if the rewritten value matches the last
+// inbound occurrence.
+type ResponseHeaderTracker struct {
+	replaced []string
+}
+
+// WithResponseHeaderTracker returns a derived context carrying tracker.
+func WithResponseHeaderTracker(ctx context.Context, tracker *ResponseHeaderTracker) context.Context {
+	if tracker == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, responseHeaderTrackerKey{}, tracker)
+}
+
+// MarkResponseHeaderReplaced records name on the context's
+// ResponseHeaderTracker, if one is attached. Matching is case-insensitive.
+func MarkResponseHeaderReplaced(ctx context.Context, name string) {
+	if ctx == nil || name == "" {
+		return
+	}
+	tracker, ok := ctx.Value(responseHeaderTrackerKey{}).(*ResponseHeaderTracker)
+	if !ok || tracker == nil || tracker.Has(name) {
+		return
+	}
+	tracker.replaced = append(tracker.replaced, name)
+}
+
+// Has reports whether name was recorded as replaced. Matching is
+// case-insensitive.
+func (t *ResponseHeaderTracker) Has(name string) bool {
+	if t == nil || name == "" {
+		return false
+	}
+	for _, entry := range t.replaced {
+		if strings.EqualFold(entry, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResponseHeaderProcessor is called by the director after the response headers are successfully received

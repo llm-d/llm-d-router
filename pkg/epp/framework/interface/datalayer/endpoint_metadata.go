@@ -22,6 +22,8 @@ import (
 	"maps"
 
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 // ID uniquely identifies an endpoint. It aliases types.NamespacedName so the identity
@@ -76,6 +78,10 @@ type EndpointMetadata struct {
 	// x-data-parallel-rank request header names. The EPP sends RankIndex in
 	// that header.
 	RankByHeader bool
+	// RankSpace declares the coordinate space of RankIndex when RankByHeader is
+	// true ("local" or "global"). Empty when a discovery source does not
+	// declare a rank space.
+	RankSpace routing.DataParallelRankSpace
 	// ZMQPort is the exact KV-events socket port, overriding the
 	// configured socket port plus RankIndex. Zero means unset.
 	ZMQPort int
@@ -113,6 +119,7 @@ func (epm *EndpointMetadata) Clone() *EndpointMetadata {
 		Attributes:   clonedAttributes,
 		RankIndex:    epm.RankIndex,
 		RankByHeader: epm.RankByHeader,
+		RankSpace:    epm.RankSpace,
 		ZMQPort:      epm.ZMQPort,
 	}
 }
@@ -131,6 +138,7 @@ func (epm *EndpointMetadata) Equal(other *EndpointMetadata) bool {
 		epm.MetricsHost == other.MetricsHost &&
 		epm.RankIndex == other.RankIndex &&
 		epm.RankByHeader == other.RankByHeader &&
+		epm.RankSpace == other.RankSpace &&
 		epm.ZMQPort == other.ZMQPort &&
 		maps.Equal(epm.Labels, other.Labels) &&
 		maps.Equal(epm.Attributes, other.Attributes)

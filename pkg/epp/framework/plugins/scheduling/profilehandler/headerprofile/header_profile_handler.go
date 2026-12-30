@@ -284,12 +284,17 @@ func (h *HeaderProfileHandler) ProcessResults(_ context.Context, request *fwksch
 // the endpoint the EPP picked when the proxy reports none. Nothing is added to
 // the request, so the pod never sees the header. See README.md for why the
 // coordinator reads it.
-func (h *HeaderProfileHandler) ResponseHeader(_ context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
+func (h *HeaderProfileHandler) ResponseHeader(ctx context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
 	if !h.reportPrefillEndpoint || request == nil || request.SchedulingResult == nil || response == nil || response.Headers == nil {
 		return
 	}
 	if request.SchedulingResult.PrimaryProfileName != h.prefillProfile() {
 		return
+	}
+	for k := range response.Headers {
+		if strings.EqualFold(k, routing.PrefillDataParallelRankSpaceHeader) {
+			delete(response.Headers, k)
+		}
 	}
 	served, _ := metadata.ServedEndpoint(response.ReqMetadata)
 	hostPort := served
@@ -307,5 +312,9 @@ func (h *HeaderProfileHandler) ResponseHeader(_ context.Context, request *fwksch
 	if targetEndpoint != nil && (served == "" || served == targetHostPort) &&
 		(targetEndpoint.RankByHeader || h.reportPrefillRank) && targetEndpoint.RankIndex >= 0 {
 		response.Headers[routing.PrefillDataParallelRankHeader] = strconv.Itoa(targetEndpoint.RankIndex)
+		if targetEndpoint.RankByHeader && targetEndpoint.RankSpace != "" {
+			response.Headers[routing.PrefillDataParallelRankSpaceHeader] = string(targetEndpoint.RankSpace)
+			fwkrh.MarkResponseHeaderReplaced(ctx, routing.PrefillDataParallelRankSpaceHeader)
+		}
 	}
 }
