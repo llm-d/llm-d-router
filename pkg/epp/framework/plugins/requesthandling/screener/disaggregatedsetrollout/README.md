@@ -788,20 +788,23 @@ Roles are waived only while no revision has a Ready Pod for every required
 role, so a complete revision keeps serving and keeps the others gated. The
 Screener then applies, in order:
 
-1. A role at `desiredReplicas: 0` is optional.
-2. If still no revision is complete, a role with no Ready Pod in any revision
-   and a known `desiredReplicas` is optional until its first Pod is Ready. This
-   covers a scale from `0` to `1` with no other revision to serve, and the loss
-   of every Ready Pod of a role. Requests whose scheduling profile needs that
-   role find no endpoint.
+1. A role with no Ready Pod in any revision and a known `desiredReplicas` is
+   optional until its first Pod is Ready. This covers a role at `0`, a scale
+   from `0` to `1` with no other revision to serve, and the loss of every Ready
+   Pod of a role. Requests whose scheduling profile needs that role find no
+   endpoint.
+2. If still no revision is complete, a role at `desiredReplicas: 0` is
+   optional while its Pods drain.
+
+When every required role is at `desiredReplicas: 0`, none is waived.
 
 An unknown count keeps the role required: no DisaggregatedSet object seen, no
 status entry for the role, `desiredReplicas` unset or negative, an unreadable
 `status.roleStatuses`, or an in-scope Pod without the
 `disaggregatedset.x-k8s.io/name` label. A role that a DisaggregatedSet does not
 declare has no status entry, so list only declared roles in `requiredRoles`.
-When the in-scope Pods name several DisaggregatedSets, each must report `0` for
-rule 1, or any known count for rule 2.
+When the in-scope Pods name several DisaggregatedSets, each must report any
+known count for rule 1, or `0` for rule 2.
 
 Waiving is decided for all DisaggregatedSets in scope together. A complete
 revision in one set makes every role required in the others. With

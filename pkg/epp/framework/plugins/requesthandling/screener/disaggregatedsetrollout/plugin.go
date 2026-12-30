@@ -475,8 +475,9 @@ func (c *Screener) rebuildDistributionLocked() {
 
 // effectiveRequiredRolesLocked returns the roles a revision needs a Ready Pod
 // for. With waiveScaledToZero, and only while no revision covers every required
-// role, it drops the roles at desiredReplicas 0 and then, if still no revision
-// is covered, the roles with no Ready Pod. A role is dropped only if every
+// role, it drops the roles with no Ready Pod and then, if still no revision is
+// covered, the roles at desiredReplicas 0. When every required role is at
+// desiredReplicas 0, none is dropped. A role is dropped only if every
 // DisaggregatedSet owning an in-scope Pod reports its count; a Pod without the
 // set name label makes every count unknown.
 func (c *Screener) effectiveRequiredRolesLocked(required []string, roleCounts map[string]map[string]int) []string {
@@ -498,13 +499,20 @@ func (c *Screener) effectiveRequiredRolesLocked(required []string, roleCounts ma
 		}
 		return true
 	}
-	kept := slices.DeleteFunc(slices.Clone(required), func(role string) bool {
+	zero := func(role string) bool {
 		return everySet(role, func(replicas int64) bool { return replicas == 0 })
-	})
-	unready := missingRoles(roleCounts, kept)
-	return slices.DeleteFunc(kept, func(role string) bool {
+	}
+	if !slices.ContainsFunc(required, func(role string) bool { return !zero(role) }) {
+		return required
+	}
+	unready := missingRoles(roleCounts, required)
+	kept := slices.DeleteFunc(slices.Clone(required), func(role string) bool {
 		return slices.Contains(unready, role) && everySet(role, func(int64) bool { return true })
 	})
+	if anyCovered(roleCounts, kept) {
+		return kept
+	}
+	return slices.DeleteFunc(kept, zero)
 }
 
 func anyCovered(roleCounts map[string]map[string]int, required []string) bool {

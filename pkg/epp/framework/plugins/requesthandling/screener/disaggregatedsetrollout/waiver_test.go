@@ -199,6 +199,20 @@ func TestScreenerWaiverServes(t *testing.T) {
 			want:     map[string]float64{"v1": 1},
 		},
 		{
+			name:     "draining_role_stays_required_beside_gone_zero_role",
+			roles:    threeRoles,
+			statuses: []dsStatus{{desired: map[string]any{"encode": 0, "prefill": 0, "decode": 2}}},
+			pods:     oldAndNew,
+			want:     map[string]float64{"v1": 1},
+		},
+		{
+			name:     "draining_role_stays_required_beside_warming_role",
+			roles:    threeRoles,
+			statuses: []dsStatus{{desired: map[string]any{"encode": 1, "prefill": 0, "decode": 2}}},
+			pods:     oldAndNew,
+			want:     map[string]float64{"v1": 1},
+		},
+		{
 			name:     "warming_role_gates_beside_zero_role",
 			roles:    threeRoles,
 			statuses: []dsStatus{{desired: map[string]any{"encode": 0, "prefill": 1, "decode": 2}}},
@@ -387,7 +401,10 @@ func TestScreenerWaiverRestoresRole(t *testing.T) {
 	screener.handle = fwkplugin.NewEppHandle(ctx, nil)
 
 	// Set first, then Pods.
-	applyStatuses(t, screener, desired(0, 1))
+	handler := &disaggregatedSetNotificationHandler{screener: screener}
+	if err := handler.Extract(ctx, desired(0, 1).event()); err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
 	seedPods(t, screener, readyPod("v1-decode", "v1", "decode"))
 	seedPods(t, screener, readyPod("v1-decode-2", "v1", "decode"))
 	if got := screener.distributionSnapshot().shares; got["v1"] != 1 {
@@ -400,7 +417,6 @@ func TestScreenerWaiverRestoresRole(t *testing.T) {
 
 	unreadable := desired(0, 1).event()
 	unreadable.Object.Object["status"] = map[string]any{"roleStatuses": "not-a-list"}
-	handler := &disaggregatedSetNotificationHandler{screener: screener}
 	if err := handler.Extract(ctx, unreadable); err != nil {
 		t.Fatalf("an unreadable status must not be retried: %v", err)
 	}
