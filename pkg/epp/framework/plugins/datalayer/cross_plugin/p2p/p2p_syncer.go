@@ -120,6 +120,7 @@ var _ fwkdl.CoordinationChecker = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaBatchSyncer = (*P2PSyncer)(nil)
 var _ fwkdl.CrossReplicaPeerReader = (*P2PSyncer)(nil)
 var _ fwkdl.PeerConsumer = (*P2PSyncer)(nil)
+var _ fwkdl.ReplicaCounter = (*P2PSyncer)(nil)
 
 type p2pConfig struct {
 	Port            string `json:"port"`
@@ -170,6 +171,8 @@ type P2PSyncer struct {
 	// peerAddrs is the set of peer IPs from the last reconcileLinks, nil
 	// before the first. The listener accepts only connections from these.
 	peerAddrs atomic.Pointer[map[netip.Addr]struct{}]
+	// activeReplicas is the count ActiveReplicas reports, 0 until peer discovery is ready.
+	activeReplicas atomic.Int64
 
 	linksMu sync.Mutex
 	links   map[types.NamespacedName]*peerLink
@@ -618,6 +621,15 @@ func (s *P2PSyncer) TLSEnabled() bool {
 // maintenance tick, so peers that join or leave later are picked up.
 func (s *P2PSyncer) SetPeerSource(source fwkdl.PeerSource) {
 	s.source.Store(&source)
+}
+
+// ActiveReplicas implements fwkdl.ReplicaCounter. It counts this replica and
+// each peer in the discovered set, whatever the state of its link: a peer that
+// cannot be reached from here still takes requests, and one that drains leaves
+// the set.
+func (s *P2PSyncer) ActiveReplicas() (int, bool) {
+	count := s.activeReplicas.Load()
+	return int(count), count > 0
 }
 
 // Either component can contain a colon. Keep them separate for membership checks.
@@ -1499,6 +1511,13 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 	if source == nil {
 		return
 	}
+	// Read before Peers, so that the first count covers the whole first peer set.
+	discovered := false
+	select {
+	case <-(*source).Ready():
+		discovered = true
+	default:
+	}
 	desired := make(map[types.NamespacedName]string)
 	// Only peerListener reads peerAddrs, and Start omits it when acceptAnyAddress is set.
 	var peerAddrs map[netip.Addr]struct{}
@@ -1526,6 +1545,9 @@ func (s *P2PSyncer) reconcileLinks(now time.Time) {
 	}
 	if !s.acceptAnyAddress {
 		s.peerAddrs.Store(&peerAddrs)
+	}
+	if discovered {
+		s.activeReplicas.Store(int64(len(desired)) + 1)
 	}
 
 	s.linksMu.Lock()

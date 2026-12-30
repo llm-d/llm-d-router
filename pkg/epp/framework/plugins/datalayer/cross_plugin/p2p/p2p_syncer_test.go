@@ -110,6 +110,8 @@ func (l *loads) spec() fwkdl.CrossReplicaSpec {
 type staticPeers struct {
 	mu    sync.Mutex
 	peers []fwkdl.PeerMetadata
+	// ready is closed when the test wants discovery to be ready.
+	ready chan struct{}
 }
 
 func (p *staticPeers) Peers() []fwkdl.PeerMetadata {
@@ -119,6 +121,8 @@ func (p *staticPeers) Peers() []fwkdl.PeerMetadata {
 }
 
 func (p *staticPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
+
+func (p *staticPeers) Ready() <-chan struct{} { return p.ready }
 
 func (p *staticPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
@@ -172,7 +176,7 @@ func newReplicaAt(t testing.TB, name, listenAddress string, stateTTL, refreshInt
 	ctx, cancel := context.WithCancel(context.Background())
 	syncer := newP2PSyncer(ctx, "p2p", name, listenAddress, "", stateTTL, refreshInterval)
 	require.NoError(t, syncer.Start(ctx))
-	r := &replica{name: name, syncer: syncer, loads: newLoads(), peers: &staticPeers{}, cancel: cancel}
+	r := &replica{name: name, syncer: syncer, loads: newLoads(), peers: &staticPeers{ready: make(chan struct{})}, cancel: cancel}
 	syncer.SetPeerSource(r.peers)
 	t.Cleanup(cancel)
 	return r
@@ -1073,8 +1077,13 @@ func TestPeerRemovedFromDiscoveryCountsWhileItSends(t *testing.T) {
 	a := newReplica(t, "a", 300*time.Millisecond, 50*time.Millisecond)
 	b := newReplica(t, "b", 300*time.Millisecond, 50*time.Millisecond)
 	mesh(a, b)
+	close(b.peers.ready)
 	a.loads.set(testEndpointID, 4)
 	publishUntil(t, func() bool { return b.requests(testEndpointID) == 4 }, a, b)
+
+	replicas, ok := b.syncer.ActiveReplicas()
+	assert.Equal(t, 2, replicas)
+	assert.True(t, ok)
 
 	// a drains: b's discovery drops it, a keeps publishing to b.
 	b.peers.set()
@@ -1085,9 +1094,37 @@ func TestPeerRemovedFromDiscoveryCountsWhileItSends(t *testing.T) {
 		require.Equal(t, int64(4), b.requests(testEndpointID))
 		time.Sleep(10 * time.Millisecond)
 	}
+	replicas, _ = b.syncer.ActiveReplicas()
+	assert.Equal(t, 1, replicas, "a draining replica takes no new requests")
 
 	a.cancel()
 	require.Eventually(t, func() bool { return b.requests(testEndpointID) == 0 }, eventually, tick)
+}
+
+func TestActiveReplicasCountsThePeerSet(t *testing.T) {
+	a := newReplica(t, "a", time.Second, 20*time.Millisecond)
+	requireReplicas := func(want int, msg string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			got, ok := a.syncer.ActiveReplicas()
+			return ok && got == want
+		}, eventually, tick, msg)
+	}
+
+	// Nothing listens on these addresses, so the links never connect.
+	b, c := peerOf("b", "127.0.0.1:1"), peerOf("c", "127.0.0.1:2")
+	a.peers.set(b)
+	require.Eventually(t, func() bool { return a.link("b") != nil }, eventually, tick)
+	_, ok := a.syncer.ActiveReplicas()
+	assert.False(t, ok, "the set may be incomplete until discovery is ready")
+
+	a.peers.set()
+	close(a.peers.ready)
+	requireReplicas(1, "a single replica counts itself")
+	a.peers.set(b, c)
+	requireReplicas(3, "an unreachable peer still takes requests")
+	a.peers.set(c)
+	requireReplicas(2, "b left the peer set")
 }
 
 func TestJoiningPeerReceivesStateBeforeRefresh(t *testing.T) {
