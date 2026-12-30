@@ -1454,6 +1454,7 @@ Sessions keep their version while the split is unchanged, so one EPP keeps their
 - A caller can pick its route by setting `routes[].header`: set or strip that header at the gateway. The
   Coordinator strips a client-sent `x-llm-d-epp-version` on every path.
 - Paths without a pipeline (`/v1/embeddings`, `/v1/models`, allowlisted gRPC) are not split: they reach stable.
+- Not supported with `server.loopback`: the callback lacks the client headers.
 - Not for looser shared limits or pool-wide effects such as KV balance. For new vLLM versions, use the
   rollout screener.
 - Change the split by editing `coordinator.yaml` and restarting the Coordinator. Rollback: set its percent to 0

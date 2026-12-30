@@ -960,6 +960,28 @@ func TestBuildAcceptsSupportedHandoff(t *testing.T) {
 	}
 }
 
+func TestBuildRejectsEPPSplitInLoopback(t *testing.T) {
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		t.Run(engine, func(t *testing.T) {
+			cfg := &config.Config{
+				Server: config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+					Engine:       engine,
+					FrontendAddr: "127.0.0.1:30000",
+					CallbackAddr: "127.0.0.1:8081",
+				}},
+				Pipeline: config.PipelineConfig{Steps: []config.StepConfig{
+					{Type: eppsplit.StepName},
+					{Type: steps.DecodeStepName},
+				}},
+			}
+			_, err := Build(cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), "server.loopback.engine") {
+				t.Fatalf("Build with %s loopback and epp-split returned %v", engine, err)
+			}
+		})
+	}
+}
+
 func TestBuildRejectsLoopbackWithNonSGLangPrefillOverride(t *testing.T) {
 	cfg := &config.Config{
 		Server: config.ServerConfig{Loopback: config.FrontendLoopbackConfig{

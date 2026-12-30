@@ -162,6 +162,10 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	loopback := cfg.Server.Loopback.Engine == config.LoopbackEngineSGLang
 	for i, stepCfg := range cfg.Pipeline.Steps {
 		params := mergePipelineDefaults(stepCfg.Type, stepCfg.Params, cfg.Pipeline)
+		// Loopback callbacks lack the client headers epp-split keys on.
+		if stepCfg.Type == eppsplit.StepName && cfg.Server.Loopback.Engine != "" {
+			return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
+		}
 		if loopback {
 			switch stepCfg.Type {
 			case steps.PrefillStepName, steps.DecodeStepName:
