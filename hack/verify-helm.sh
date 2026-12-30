@@ -1271,6 +1271,29 @@ for bad_limit in -1 1.5 many; do
 done
 expect_reject llm-d-router-standalone 'router.coordinator.config.server.loopback is set by the chart' "${frontend_args[@]}" \
   --set router.coordinator.config.server.loopback.engine=vllm
+media_args=("${frontend_args[@]}" --set 'router.coordinator.config.pipeline.steps[0].type=replace-media-urls'
+  --set 'router.coordinator.config.pipeline.steps[1].type=decode')
+output=$(render_coordinator "${media_args[@]}" --set 'router.coordinator.frontend.forwardMedia[0]=image') || exit 1
+forward_media="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "coordinator-validation-coordinator") | .data["coordinator.yaml"]' <<<"${output}" \
+  | "${YQ}" -o=json -I=0 '.server.loopback.forward_media')"
+if [ "${forward_media}" != '["image"]' ]; then
+  echo "Expected server.loopback.forward_media [\"image\"] from router.coordinator.frontend.forwardMedia, got ${forward_media}"
+  exit 1
+fi
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.forwardMedia supports only image, got "video"' "${media_args[@]}" \
+  --set 'router.coordinator.frontend.forwardMedia[0]=video'
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.forwardMedia must be a list' "${media_args[@]}" \
+  --set router.coordinator.frontend.forwardMedia=image
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.forwardMedia must be a list, got false' "${media_args[@]}" \
+  --set router.coordinator.frontend.forwardMedia=false
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.forwardMedia lists "image" twice' "${media_args[@]}" \
+  --set 'router.coordinator.frontend.forwardMedia[0]=image' --set 'router.coordinator.frontend.forwardMedia[1]=image'
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.forwardMedia requires a replace-media-urls step' "${frontend_args[@]}" \
+  --set 'router.coordinator.frontend.forwardMedia[0]=image'
+expect_reject llm-d-router-standalone 'router.coordinator.frontend.forwardMedia requires router.coordinator.frontend.engine=vllm, got "sglang"' \
+  "${coordinator_args[@]}" ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang \
+  --set router.coordinator.config.pipeline.kv_connector=kv-sglang --set 'router.coordinator.frontend.forwardMedia[0]=image' \
+  --set 'router.coordinator.config.pipeline.steps[0].type=replace-media-urls'
 expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (30) must exceed' "${frontend_args[@]}" \
   --set router.coordinator.terminationGracePeriodSeconds=30 --set router.coordinator.config.server.drain_timeout=10s
 expect_reject llm-d-router-standalone 'server.shutdown_timeout (35s)' "${frontend_args[@]}" \

@@ -192,6 +192,13 @@ func NewReplaceMediaURLsStep(_ *gateway.Client, params map[string]any) (pipeline
 
 func (s *ReplaceMediaURLsStep) Name() string { return ReplaceMediaURLsStepName }
 
+// Skip reports the requests on which Execute does nothing: a gRPC request,
+// such as a vLLM loopback generation callback, carries token IDs, and a
+// generate body has no prompt items.
+func (s *ReplaceMediaURLsStep) Skip(reqCtx *pipeline.RequestContext) bool {
+	return reqCtx.IsGRPC() || reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate
+}
+
 func (s *ReplaceMediaURLsStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	if reqCtx.IsGRPC() {
 		return nil
