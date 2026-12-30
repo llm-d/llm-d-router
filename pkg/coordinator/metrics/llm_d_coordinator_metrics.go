@@ -111,6 +111,24 @@ var (
 		},
 		[]string{"component", "route", "action"},
 	)
+
+	callbackUnmatchedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "callback_unmatched_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of loopback generation callbacks that match no open client request.", compbasemetrics.ALPHA),
+		},
+		[]string{"reason"},
+	)
+
+	renderInflight = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "render_inflight",
+			Help:      metricsutil.HelpMsgWithStability("Requests that hold a render slot of the loopback frontend.", compbasemetrics.ALPHA),
+		},
+		[]string{},
+	)
 )
 
 // Pipeline step family. Recorded by the pipeline executor around every

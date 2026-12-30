@@ -79,11 +79,12 @@ func TestLoadConfig_Defaults(t *testing.T) {
 		Timeout:             60 * time.Second,
 		MaxIdleConns:        1000,
 		MaxIdleConnsPerHost: 100,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     4 * time.Second,
 	}, cfg.backend)
 	assert.Equal(t, routerServerConfig{MetricsEndpointAuth: true}, cfg.server)
 	assert.Equal(t, 0, cfg.decisionsHistory)
 	assert.Equal(t, 5, cfg.decisionsTopEndpoints)
+	assert.False(t, cfg.schedulingCapture)
 
 	def := engine.DefaultConfig()
 	assert.Equal(t, "pool", cfg.engine.PoolName)
@@ -342,12 +343,32 @@ func TestLoadConfig_Errors(t *testing.T) {
 		{
 			name: "unknown_top_level_key",
 			body: "backends:\n  scheme: https\n" + eppBlock,
-			want: `unknown config key "backends"`,
+			want: "unknown config keys: backends",
+		},
+		{
+			name: "unknown_server_key",
+			body: "server:\n  enable_pprofs: true\n" + eppBlock,
+			want: "unknown config keys: server.enable_pprofs",
+		},
+		{
+			name: "unknown_pipeline_key",
+			body: "pipeline:\n  decode_headers_timeout: 30s\n" + eppBlock,
+			want: "unknown config keys: pipeline.decode_headers_timeout",
 		},
 		{
 			name: "unknown_backend_key",
 			body: "backend:\n  read_timeout: 5s\n" + eppBlock,
 			want: "read_timeout",
+		},
+		{
+			name: "unknown_backend_key_without_a_value",
+			body: "backend:\n  schemes:\n" + eppBlock,
+			want: "unknown config keys: backend.schemes",
+		},
+		{
+			name: "unknown_epp_key_without_a_value",
+			body: eppBlock + "  poolname: {}\n",
+			want: "unknown config keys: epp.poolname",
 		},
 		{
 			name: "server_limit_above_budget",
@@ -408,6 +429,11 @@ func TestLoadConfig_Errors(t *testing.T) {
 			name: "negative_decision_history",
 			body: eppBlock + "  scheduling_decisions_history: -1\n",
 			want: "epp.scheduling_decisions_history",
+		},
+		{
+			name: "scheduling_capture_without_auth",
+			body: "server:\n  metrics_endpoint_auth: false\n" + eppBlock + "  enable_scheduling_capture: true\n",
+			want: "epp.enable_scheduling_capture requires server.metrics_endpoint_auth",
 		},
 		{
 			name: "bad_endpoint_selector",

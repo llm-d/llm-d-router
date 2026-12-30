@@ -28,9 +28,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -164,6 +168,11 @@ func TestValidatePipeline(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "negative_decode_header_timeout_is_rejected",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, DecodeHeaderTimeout: -time.Second, Steps: []config.StepConfig{decode}},
+			wantErr: true,
+		},
+		{
 			name:    "async-broker first is accepted",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{broker, decode}},
 			wantErr: false,
@@ -219,7 +228,7 @@ func TestValidatePipeline(t *testing.T) {
 }
 
 func TestMergePipelineDefaultsDoesNotInjectResponseHeadersIntoSteps(t *testing.T) {
-	params := mergePipelineDefaults(nil, config.PipelineConfig{
+	params := mergePipelineDefaults(steps.DecodeStepName, nil, config.PipelineConfig{
 		ForwardResponseHeaders: []string{"x-llm-d-disagg-revision"},
 	})
 	if _, found := params["forward_response_headers"]; found {
@@ -431,6 +440,72 @@ func TestBuildRejectsStepLevelForceStream(t *testing.T) {
 	}
 }
 
+// TestBuildRejectsUnknownStepParam covers a misspelled allowed_domains. Ignored,
+// it would let the step download from every domain.
+func TestBuildRejectsUnknownStepParam(t *testing.T) {
+	cfg := loadYAML(t, "pipeline:\n"+
+		"  steps:\n"+
+		"    - type: replace-media-urls\n"+
+		"      params:\n"+
+		"        allowed_domain: [example.com]\n")
+	_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+	if want := "replace-media-urls: unknown params: allowed_domain"; err == nil || err.Error() != want {
+		t.Fatalf("Build() error = %v, want %q", err, want)
+	}
+}
+
+// TestBuildRejectsPipelineSettingOnStepThatDoesNotReadIt covers keys that other
+// steps accept as an override of the pipeline settings.
+func TestBuildRejectsPipelineSettingOnStepThatDoesNotReadIt(t *testing.T) {
+	for _, tt := range []struct{ name, step, key string }{
+		{"render_format", steps.RenderStepName, "worker_format"},
+		{"render_kv_connector", steps.RenderStepName, "kv_connector"},
+		{"replace_media_urls_format", steps.ReplaceMediaURLsStepName, "worker_format"},
+		{"omni_stage_format", steps.OmniStageStepName, "worker_format"},
+		{"encode_kv_connector", steps.EncodeStepName, "kv_connector"},
+		{"conditional_decode_kv_connector", steps.ConditionalDecodeStepName, "kv_connector"},
+		{"conditional_decode_ec_connector", steps.ConditionalDecodeStepName, "ec_connector"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{Pipeline: config.PipelineConfig{
+				Steps: []config.StepConfig{{Type: tt.step, Params: map[string]any{tt.key: "tokens"}}},
+			}}
+			_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+			if want := tt.step + ": unknown params: " + tt.key; err == nil || err.Error() != want {
+				t.Fatalf("Build() error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// TestBuildAcceptsPipelineSettingsWithEveryStep covers the steps that do not read
+// the pipeline settings: Build leaves them out of their params.
+func TestBuildAcceptsPipelineSettingsWithEveryStep(t *testing.T) {
+	cfg := loadYAML(t, "pipeline:\n"+
+		"  kv_connector: kv-sglang\n"+
+		"  kv_connector_params:\n"+
+		"    bootstrap_port: 9000\n"+
+		"  ec_connector: ec-nixl\n"+
+		"  worker_format: tokens\n"+
+		"  steps:\n"+
+		"    - type: async-broker\n"+
+		"      params:\n"+
+		"        redis_url: redis://"+miniredis.RunT(t).Addr()+"\n"+
+		"    - type: replace-media-urls\n"+
+		"    - type: render\n"+
+		"    - type: conditional-decode\n"+
+		"    - type: encode\n"+
+		"    - type: prefill\n"+
+		"    - type: decode\n"+
+		"    - type: omni-stage\n"+
+		"      params:\n"+
+		"        stage_id: 0\n"+
+		"        profile: thinker\n")
+	if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
+		t.Fatalf("Build() unexpected error: %v", err)
+	}
+}
+
 func TestBuildValidatesWorkerProtocolAndRenderRequirement(t *testing.T) {
 	noRender := &config.Config{Pipeline: config.PipelineConfig{
 		WorkerProtocol: config.WorkerProtocolGRPC,
@@ -605,6 +680,154 @@ func TestBuild_KVConnectorParams(t *testing.T) {
 				t.Errorf("bootstrap_port = %v, want it absent", got)
 			case tt.wantPort != 0 && got != float64(tt.wantPort):
 				t.Errorf("bootstrap_port = %v, want %d", got, tt.wantPort)
+			}
+		})
+	}
+}
+
+// Missing redis_url makes broker construction fail without contacting Redis.
+// An invalid pipeline must fail before the broker constructor runs.
+func TestBuildValidatesPipelineBeforeAsyncBroker(t *testing.T) {
+	prefill := config.StepConfig{Type: steps.PrefillStepName, Params: map[string]any{steps.ParamKVConnector: kv.NIXL}}
+	decode := config.StepConfig{Type: steps.DecodeStepName}
+	for _, tc := range []struct {
+		name    string
+		steps   []config.StepConfig
+		headers []string
+		wantErr string
+	}{
+		{name: "incompatible handoff", steps: []config.StepConfig{prefill, decode}, wantErr: "cannot use the transfer params"},
+		{name: "unknown step", steps: []config.StepConfig{{Type: "unknown"}}, wantErr: "unknown step type"},
+		{name: "invalid header", steps: []config.StepConfig{decode}, headers: []string{""}, wantErr: "forward_response_headers"},
+		{name: "valid pipeline checks broker", steps: []config.StepConfig{decode}, wantErr: "redis_url is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{Pipeline: config.PipelineConfig{
+				Steps:                  append([]config.StepConfig{{Type: asyncbroker.StepName}}, tc.steps...),
+				ForwardResponseHeaders: tc.headers,
+			}}
+			_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Build() error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestBuildKeepsAsyncBrokerFirst(t *testing.T) {
+	redis := miniredis.RunT(t)
+	cfg := &config.Config{Pipeline: config.PipelineConfig{Steps: []config.StepConfig{
+		{Type: asyncbroker.StepName, Params: map[string]any{"redis_url": "redis://" + redis.Addr(), "wakeup_mode": "poll"}},
+		{Type: steps.PrefillStepName},
+		{Type: steps.DecodeStepName},
+	}}}
+	p, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	want := []string{asyncbroker.StepName, steps.PrefillStepName, steps.DecodeStepName}
+	if len(p.Steps()) != len(want) {
+		t.Fatalf("got %d steps, want %d", len(p.Steps()), len(want))
+	}
+	for i, step := range p.Steps() {
+		if step == nil || step.Name() != want[i] {
+			t.Errorf("step %d = %T, want %s", i, step, want[i])
+		}
+	}
+}
+
+func TestBuildChecksConnectorHandoffs(t *testing.T) {
+	const enc, pre, dec = steps.EncodeStepName, steps.PrefillStepName, steps.DecodeStepName
+	step := func(stepType, param, value string) config.StepConfig {
+		return config.StepConfig{Type: stepType, Params: map[string]any{param: value}}
+	}
+	kvs := func(stepType, name string) config.StepConfig { return step(stepType, steps.ParamKVConnector, name) }
+	ecs := func(stepType, name string) config.StepConfig { return step(stepType, steps.ParamECConnector, name) }
+	pipe := func(kvName, ecName string, s ...config.StepConfig) config.PipelineConfig {
+		return config.PipelineConfig{KVConnector: kvName, ECConnector: ecName, Steps: s}
+	}
+	grpc := func(p config.PipelineConfig) config.PipelineConfig {
+		p.WorkerProtocol = config.WorkerProtocolGRPC
+		return p
+	}
+	kvErr := func(from, to string) []string {
+		return []string{`"decode" step with kv_connector=` + to, `"prefill" step with kv_connector=` + from}
+	}
+	ecErr := func(consumer string) []string {
+		return []string{`"` + consumer + `" step with ec_connector=` + ec.SharedStorage, `"encode" step with ec_connector=` + ec.NIXL}
+	}
+	encode, prefill, decode := config.StepConfig{Type: enc}, config.StepConfig{Type: pre}, config.StepConfig{Type: dec}
+	media := config.StepConfig{Type: steps.ReplaceMediaURLsStepName}
+	render := config.StepConfig{Type: steps.RenderStepName}
+
+	tests := []struct {
+		name     string
+		pipeline config.PipelineConfig
+		wantErr  []string // empty: Build must succeed
+	}{
+		{name: "kv_decode_override_differs_from_pipeline", pipeline: pipe(kv.NIXL, "", prefill, kvs(dec, kv.SharedStorage)), wantErr: kvErr(kv.NIXL, kv.SharedStorage)},
+		{name: "kv_prefill_override_with_default_decode", pipeline: pipe("", "", kvs(pre, kv.NIXL), decode), wantErr: kvErr(kv.NIXL, kv.SharedStorage)},
+		{name: "kv_empty_decode_override_selects_shared_storage", pipeline: pipe(kv.NIXL, "", prefill, kvs(dec, "")), wantErr: kvErr(kv.NIXL, kv.SharedStorage)},
+		{name: "kv_nixl_to_offloading", pipeline: pipe("", "", kvs(pre, kv.NIXL), kvs(dec, kv.Offloading)), wantErr: kvErr(kv.NIXL, kv.Offloading)},
+		{name: "kv_offloading_to_nixl", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.NIXL)), wantErr: kvErr(kv.Offloading, kv.NIXL)},
+		{name: "kv_offloading_to_shared_storage", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.SharedStorage)), wantErr: kvErr(kv.Offloading, kv.SharedStorage)},
+		{name: "kv_offloading_to_sglang", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.SGLang)), wantErr: kvErr(kv.Offloading, kv.SGLang)},
+		{name: "kv_grpc_sglang_to_shared_storage", pipeline: grpc(pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.SharedStorage))), wantErr: kvErr(kv.SGLang, kv.SharedStorage)},
+		{name: "kv_grpc_sglang_to_nixl", pipeline: grpc(pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.NIXL))), wantErr: kvErr(kv.SGLang, kv.NIXL)},
+		{name: "kv_grpc_sglang_to_offloading", pipeline: grpc(pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.Offloading))), wantErr: kvErr(kv.SGLang, kv.Offloading)},
+		{name: "kv_grpc_nixl_to_sglang", pipeline: grpc(pipe("", "", kvs(pre, kv.NIXL), kvs(dec, kv.SGLang))), wantErr: []string{kv.NIXL, kv.SGLang, config.WorkerProtocolGRPC}},
+		{name: "ec_pipeline_nixl_prefill_override", pipeline: pipe("", ec.NIXL, encode, ecs(pre, ec.SharedStorage), decode), wantErr: ecErr(pre)},
+		{name: "ec_pipeline_nixl_decode_override", pipeline: pipe("", ec.NIXL, encode, ecs(dec, ec.SharedStorage)), wantErr: ecErr(dec)},
+		{name: "ec_second_encode_discards_descriptors", pipeline: pipe("", ec.NIXL, encode, ecs(enc, ec.SharedStorage), prefill, decode), wantErr: []string{enc, ec.NIXL, ec.SharedStorage}},
+		{name: "ec_decode_skips_encode_after_prefill", pipeline: pipe("", ec.NIXL, prefill, encode, decode), wantErr: []string{pre, enc, ec.NIXL, dec}},
+		{name: "ec_shared_decode_skips_encode_after_prefill", pipeline: pipe("", ec.NIXL, prefill, encode, ecs(dec, ec.SharedStorage)), wantErr: []string{pre, enc, ec.NIXL, dec}},
+		{name: "ec_nixl_encode_with_default_prefill", pipeline: pipe("", "", ecs(enc, ec.NIXL), prefill), wantErr: ecErr(pre)},
+		{name: "ec_nixl_encode_to_shared_storage_decode", pipeline: pipe("", "", ecs(enc, ec.NIXL), ecs(dec, ec.SharedStorage)), wantErr: ecErr(dec)},
+		{name: "kv_step_overrides_agree", pipeline: pipe(kv.SharedStorage, "", kvs(pre, kv.NIXL), kvs(dec, kv.NIXL))},
+		{name: "kv_shared_storage_to_nixl", pipeline: pipe("", "", kvs(pre, kv.SharedStorage), kvs(dec, kv.NIXL))},
+		{name: "kv_shared_storage_to_offloading", pipeline: pipe("", "", kvs(pre, kv.SharedStorage), kvs(dec, kv.Offloading))},
+		{name: "kv_shared_storage_to_sglang", pipeline: pipe("", "", kvs(pre, kv.SharedStorage), kvs(dec, kv.SGLang))},
+		{name: "kv_nixl_to_sglang", pipeline: pipe("", "", kvs(pre, kv.NIXL), kvs(dec, kv.SGLang))},
+		{name: "kv_offloading_to_offloading", pipeline: pipe("", "", kvs(pre, kv.Offloading), kvs(dec, kv.Offloading))},
+		{name: "kv_grpc_sglang_on_both_steps", pipeline: grpc(pipe(kv.SGLang, "", prefill, decode))},
+		{name: "sglang_grpc_skips_encode_after_prefill", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, prefill, encode, decode))},
+		{name: "sglang_grpc_skips_encode_even_with_render", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, render, prefill, encode, decode))},
+		{name: "sglang_chat_media_without_render_loses_late_encode", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, media, prefill, encode, decode)), wantErr: []string{pre, enc, ec.NIXL, dec}},
+		{name: "sglang_native_grpc_ignores_http_worker_protocol", pipeline: pipe(kv.SGLang, ec.NIXL, prefill, encode, decode)},
+		{name: "sglang_image_chat_loses_late_encode", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, media, render, prefill, encode, decode)), wantErr: []string{pre, enc, ec.NIXL, dec}},
+		{name: "sglang_image_chat_prefill_consumes_encode", pipeline: grpc(pipe(kv.SGLang, ec.NIXL, media, render, prefill, encode, prefill, decode))},
+		{name: "kv_http_sglang_to_nixl", pipeline: pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.NIXL))},
+		{name: "kv_http_sglang_to_shared_storage", pipeline: pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.SharedStorage))},
+		{name: "kv_http_sglang_to_offloading", pipeline: pipe("", "", kvs(pre, kv.SGLang), kvs(dec, kv.Offloading))},
+		{name: "kv_decode_before_prefill_has_no_handoff", pipeline: pipe("", "", kvs(dec, kv.SharedStorage), kvs(pre, kv.NIXL))},
+		{name: "ec_shared_storage_to_nixl", pipeline: pipe("", "", ecs(enc, ec.SharedStorage), ecs(pre, ec.NIXL))},
+		{name: "ec_repeat_same_encoder", pipeline: pipe("", ec.NIXL, encode, encode, prefill, decode)},
+		{name: "ec_initial_shared_encoder_has_no_descriptors", pipeline: pipe("", ec.NIXL, ecs(enc, ec.SharedStorage), encode, prefill, decode)},
+		{name: "ec_second_prefill_consumes_late_encode", pipeline: pipe("", ec.NIXL, prefill, encode, prefill, decode)},
+		{name: "ec_switched_encoder_after_consumption", pipeline: pipe("", ec.NIXL, encode, prefill, ecs(enc, ec.SharedStorage), decode)},
+		{name: "ec_late_shared_encoder_has_no_descriptors", pipeline: pipe("", "", prefill, encode, decode)},
+		{name: "ec_decode_after_prefill_does_not_read_ec", pipeline: pipe("", ec.NIXL, encode, prefill, ecs(dec, ec.SharedStorage))},
+		{name: "ec_nixl_on_encode_and_decode_without_prefill", pipeline: pipe("", ec.NIXL, encode, decode)},
+		{name: "pipeline_connectors_agree", pipeline: pipe(kv.SharedStorage, ec.NIXL, encode, prefill, decode)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Build(&config.Config{Pipeline: tt.pipeline}, gateway.New(config.GatewayConfig{}))
+			if len(tt.wantErr) == 0 {
+				if err != nil {
+					t.Fatalf("Build() unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Build() error = nil, want it to contain %q", tt.wantErr)
+			}
+			for _, want := range tt.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Build() error = %v, want it to contain %q", err, want)
+				}
 			}
 		})
 	}

@@ -58,8 +58,6 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
@@ -603,12 +601,20 @@ func TestSessionBatchPrefillDisconnect(t *testing.T) {
 	require.Nil(t, sess.ObserveBatchPrefill)
 }
 
+// TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks covers body frames
+// that carry no bytes, or only the SSE comment lines a stream opens with: the
+// plugins see a chunk only when it delivers response content, so the first
+// chunk they see is the first response byte, and they always see the end of
+// the stream.
 func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 	t.Parallel()
 	type frame struct {
 		body        []byte
 		endOfStream bool
 	}
+	// respStreamingBodyWithUsage ends in a partial line, which joins the next
+	// chunk. A row that sends a chunk after the data needs whole lines.
+	wholeLines := strings.TrimRight(respStreamingBodyWithUsage, "\t")
 	tests := []struct {
 		name          string
 		chunks        []frame
@@ -633,6 +639,90 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			},
 			wantBodyCalls: []bool{true},
 		},
+		{
+			name: "keepalives_before_data",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(": keepalive\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_split_across_frames",
+			chunks: []frame{
+				{body: []byte(": keep")},
+				{body: []byte("alive\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "keepalive_ended_by_carriage_returns",
+			chunks: []frame{
+				{body: []byte(": keepalive\r\r")},
+				{body: []byte("data: {}\n\n")},
+				{body: []byte(respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "keepalive_and_data_in_one_frame",
+			chunks: []frame{
+				{body: []byte(": keepalive\n\n" + respStreamingBodyWithUsage)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "data_line_split_across_frames",
+			chunks: []frame{
+				{body: []byte(respStreamingBodyWithUsage[:10])},
+				{body: []byte(respStreamingBodyWithUsage[10:])},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "comment_after_data",
+			chunks: []frame{
+				{body: []byte(wholeLines)},
+				{body: []byte(": keepalive\n\n")},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line_split",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n" + wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_first_data_line_whole",
+			chunks: []frame{
+				{body: []byte("data: " + strings.Repeat("x", maxSSELineBytes) + "\n\n")},
+				{body: []byte(wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, false, true},
+		},
+		{
+			name: "oversized_opening_comment_split",
+			chunks: []frame{
+				{body: []byte(": " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n\n")},
+				{body: []byte(wholeLines)},
+				{body: nil, endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
 	}
 
 	for _, tc := range tests {
@@ -654,6 +744,111 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			assert.Equal(t, 10, sess.Usage.CompletionTokens)
 		})
 	}
+}
+
+// A stream that ends while it holds only keepalives, as when prefill fails,
+// still reaches the plugins, which release the request's load at its end.
+func TestSessionHandleResponseBody_EndsStreamOfOnlyComments(t *testing.T) {
+	t.Parallel()
+	director := &recordingSessionDirector{}
+	sess := NewSession(t.Context(), SessionDeps{
+		ParserRegistry: newTestParserRegistry(),
+		Director:       director,
+	})
+	sess.ModelServerStreaming = true
+	sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), true)
+
+	assert.Equal(t, []bool{true}, director.bodyCalls)
+	assert.True(t, sess.FirstTokenTimestamp.IsZero())
+}
+
+// The keepalives a stream opens with set neither the first token time nor an
+// inter-token latency sample: TTFT is the time of the first event.
+func TestSessionHandleResponseBody_TimesFirstTokenPastOpeningComments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sess := NewSession(t.Context(), SessionDeps{
+			ParserRegistry: newTestParserRegistry(),
+			Director:       &recordingSessionDirector{},
+		})
+		sess.ModelServerStreaming = true
+		sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+		sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
+		time.Sleep(15 * time.Second)
+		dataReceived := time.Now()
+		sess.OnResponseBodyChunk(t.Context(), []byte(respStreamingBodyWithUsage), false)
+
+		assert.True(t, dataReceived.Equal(sess.FirstTokenTimestamp), "FirstTokenTimestamp = %v, want %v", sess.FirstTokenTimestamp, dataReceived)
+		assert.Nil(t, sess.itlObserver, "no inter-token latency is observed before the second event chunk")
+	})
+}
+
+// vLLM with --enable-prefill-progress sends frames before the first output that hold only the number of prompt tokens
+// left to compute (GenerateResponse.prefill_progress, field 3).
+func TestSessionHandleResponseBody_PrefillProgress(t *testing.T) {
+	t.Parallel()
+	frame := func(message *vllmpb.GenerateResponse) []byte {
+		framed, err := grpcframe.MarshalProto(message)
+		require.NoError(t, err)
+		return framed
+	}
+	message := &vllmpb.GenerateResponse{}
+	message.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 3, protowire.BytesType),
+		protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 4096)))
+	progress := frame(message)
+	output := frame(&vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 8192},
+		Outputs:    &vllmpb.SequenceOutput{Text: "hi", NumTokens: 1},
+	})
+	newSession := func(t *testing.T) (*Session, *recordingSessionDirector) {
+		director := &recordingSessionDirector{}
+		sess := NewSession(t.Context(), SessionDeps{
+			Director:       director,
+			ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
+		})
+		sess.Request.Headers = map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}
+		sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+		sess.ModelServerStreaming = true
+		sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{Headers: map[string]string{
+			reqcommon.PseudoHeaderStatus: "200",
+			reqcommon.HeaderContentType:  grpcframe.MediaType,
+		}})
+		return sess, director
+	}
+
+	t.Run("before_the_output", func(t *testing.T) {
+		t.Parallel()
+		sess, director := newSession(t)
+		for range 2 {
+			out, _ := sess.OnResponseBodyChunk(t.Context(), progress, false)
+			assert.Equal(t, progress, out, "the client still gets the frame")
+		}
+		assert.Empty(t, director.bodyCalls)
+		assert.True(t, sess.FirstTokenTimestamp.IsZero(), "no token yet")
+		assert.True(t, sess.lastChunkReceivedTimestamp.IsZero(), "no inter-token latency yet")
+
+		sess.OnResponseBodyChunk(t.Context(), output, false)
+		sess.OnResponseBodyChunk(t.Context(), nil, true)
+		assert.False(t, sess.FirstTokenTimestamp.IsZero())
+		assert.Equal(t, []bool{false, true}, director.bodyCalls)
+		assert.Equal(t, 8192, sess.Usage.PromptTokens)
+	})
+
+	t.Run("at_the_end_of_the_stream", func(t *testing.T) {
+		t.Parallel()
+		sess, director := newSession(t)
+		sess.OnResponseBodyChunk(t.Context(), progress, false)
+		sess.OnResponseBodyChunk(t.Context(), progress, true)
+		assert.Equal(t, []bool{true}, director.bodyCalls)
+		assert.True(t, sess.FirstTokenTimestamp.IsZero())
+	})
 }
 
 func TestSessionHandleResponseBody_AnthropicCacheReadAcrossChunks(t *testing.T) {
@@ -1606,7 +1801,7 @@ func TestSessionHandleResponseBody_Completion(t *testing.T) {
 	}
 }
 
-func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing.T) {
+func TestSessionOnResponseHeaders_EmitsOnlyChangedHeaders(t *testing.T) {
 	t.Parallel()
 
 	t.Run("emits_only_changed_headers", func(t *testing.T) {
@@ -1672,7 +1867,7 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 		assert.Equal(t, "100", second.Mutations.Set[reqcommon.PseudoHeaderStatus])
 	})
 
-	t.Run("duplicate_inbound_header_reemitted_and_repopulate_clears_stale", func(t *testing.T) {
+	t.Run("duplicate_inbound_header_left_alone_and_repopulate_clears_stale", func(t *testing.T) {
 		t.Parallel()
 		sess := NewSession(t.Context(), SessionDeps{Director: &noopDirector{}})
 		action := sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{
@@ -1684,7 +1879,7 @@ func TestSessionOnResponseHeaders_EmitsOnlyChangedAndDuplicateHeaders(t *testing
 			},
 			Duplicates: sets.New("x-dup"),
 		})
-		assert.Equal(t, "second", action.Mutations.Set["x-dup"])
+		assert.NotContains(t, action.Mutations.Set, "x-dup")
 		assert.NotContains(t, action.Mutations.Set, "x-unique")
 		assert.Equal(t, "stale", sess.Response.Headers["x-first-only"])
 
@@ -2159,57 +2354,4 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 			})
 		})
 	}
-}
-
-// streamStarts records the StartOfStream flag of every response body call.
-type streamStarts struct{ flags []bool }
-
-func (*streamStarts) TypedName() fwkplugin.TypedName {
-	return fwkplugin.TypedName{Type: "stream-starts", Name: "stream-starts"}
-}
-
-func (s *streamStarts) ResponseBody(_ context.Context, _ *fwksched.InferenceRequest, response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
-	s.flags = append(s.flags, response.StartOfStream)
-}
-
-// vLLM with --enable-prefill-progress sends frames before the first output that hold only the number
-// of prompt tokens left to compute (GenerateResponse.prefill_progress, field 3).
-func TestSessionPrefillProgressIsNotOutput(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	frame := func(message *vllmpb.GenerateResponse) []byte {
-		framed, err := grpcframe.MarshalProto(message)
-		require.NoError(t, err)
-		return framed
-	}
-	progress := &vllmpb.GenerateResponse{}
-	progress.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 3, protowire.BytesType),
-		protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 4096)))
-	output := &vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 8192}, Outputs: &vllmpb.SequenceOutput{Text: "hi", NumTokens: 1}}
-
-	starts := &streamStarts{}
-	director := requestcontrol.NewDirectorWithConfig(nil, nil, nil, nil, requestcontrol.NewConfig().WithResponseStreamingPlugins(starts), "pool")
-	sess := NewSession(ctx, SessionDeps{
-		Director:       director,
-		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
-	})
-	sess.Request.Headers = map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}
-	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
-	sess.ModelServerStreaming = true
-	sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{
-		reqcommon.PseudoHeaderStatus: "200",
-		reqcommon.HeaderContentType:  grpcframe.MediaType,
-	}})
-
-	for range 2 {
-		out, _ := sess.OnResponseBodyChunk(ctx, frame(progress), false)
-		assert.Equal(t, frame(progress), out, "the client still gets the frame")
-	}
-	assert.True(t, sess.FirstTokenTimestamp.IsZero(), "no token yet")
-	assert.True(t, sess.lastChunkReceivedTimestamp.IsZero(), "no inter-token latency yet")
-	sess.OnResponseBodyChunk(ctx, frame(output), false)
-	assert.False(t, sess.FirstTokenTimestamp.IsZero())
-	sess.OnResponseBodyChunk(ctx, nil, true)
-	assert.Equal(t, []bool{true, false}, starts.flags, "the plugins see the output and the end")
-	assert.Equal(t, 8192, sess.Usage.PromptTokens)
 }

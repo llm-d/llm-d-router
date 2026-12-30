@@ -283,6 +283,7 @@ func (l *httpSequentialPDLeg) completePrefill(prefillCtx context.Context, w http
 
 func (l *httpSequentialPDLeg) serveDecode(decodeCtx context.Context, decodeWriter http.ResponseWriter, r *http.Request, decodeSpan trace.Span) {
 	l.toolFields.compareDispatchedForSpan(l.decodeBody, decodeSpan)
+	decodeCtx = withDecodeHeaderTimeout(decodeCtx, l.s.decodeHeaderTimeoutFor(r, l.streaming))
 	if l.cachedTokens == nil && l.createdCacheTokens == nil {
 		l.s.decoderProxy.ServeHTTP(decodeWriter, cloneRequestWithBody(decodeCtx, r, l.decodeBody))
 		return
