@@ -275,6 +275,28 @@ func TestRequestHeader_PublishesClassName(t *testing.T) {
 	}
 }
 
+// TestRequestHeader_PublishesClassForARejectedRequest verifies that a request the plugin rejects
+// carries the class its team is committed to, so that a scheduling plugin reads a class in
+// report-only mode, where the request still reaches scheduling.
+func TestRequestHeader_PublishesClassForARejectedRequest(t *testing.T) {
+	for _, mode := range []string{ModeEnforceLimits, ModeReportOnly} {
+		t.Run(mode, func(t *testing.T) {
+			p, _ := newTestPlugin(t, func(params *Parameters) { params.Mode = mode })
+
+			// team-b is committed to the lowest class, so a request over its size limit is
+			// rejected instead of moved down a class.
+			rejected := newRequest("team-b", 5000, 10)
+			err := p.RequestHeader(t.Context(), rejected)
+			if mode == ModeEnforceLimits {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err, "a would-be rejection is recorded, not applied")
+			}
+			assert.Equal(t, "batch", servedClass(rejected), "the class the team is committed to")
+		})
+	}
+}
+
 func TestDeclaredPriorities(t *testing.T) {
 	tests := []struct {
 		name string

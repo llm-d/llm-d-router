@@ -301,6 +301,12 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	}
 	teamID, team := p.lookupTeam(request)
 	committed := p.classes[team.classIndex]
+	// The class name is published in both modes: it names the class the request is served at,
+	// which in report-only mode is the class enforcement would serve, so the name keeps one
+	// meaning across the mode switch. A request that enforcement would reject is published at
+	// the class its team is committed to: in report-only mode it still reaches scheduling, and
+	// a scheduling plugin needs a class to read.
+	request.PutAttribute(requesthandling.QoSClassKey, committed.Name)
 	prompt, cost := p.estimateCost(request, team.cfg)
 	output, hasOutputCap := requestedOutput(request)
 	overSize := (team.cfg.MaxPromptTokens > 0 && prompt > team.cfg.MaxPromptTokens) ||
@@ -361,6 +367,7 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 		inflightRequests.WithLabelValues(team.cfg.ID).Set(float64(team.inflight))
 	case team.classIndex+1 < len(p.classes):
 		served, decision = p.classes[team.classIndex+1], decisionDowngraded
+		request.PutAttribute(requesthandling.QoSClassKey, served.Name)
 	case overSize:
 		team.mu.Unlock()
 		return p.reject(team, committed, decisionRejectedSize, reason, p.sizeError(team, committed.Name))
@@ -395,11 +402,6 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	// before dispatch, otherwise at end of stream, which the handler forces for every dispatched
 	// request, completed or not.
 	p.holds.Store(request.RequestID, rec)
-
-	// The class name is published in both modes: it names the class the request is served at,
-	// which in report-only mode is the class enforcement would serve, so the name keeps one
-	// meaning across the mode switch.
-	request.PutAttribute(requesthandling.QoSClassKey, served.Name)
 
 	// Report-only mode only records the decision: the request keeps the priority its
 	// InferenceObjective set and the fairness ID it arrived with.
