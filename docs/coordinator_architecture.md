@@ -358,10 +358,17 @@ step is observed in `llm_d_coordinator_step_duration_seconds` and
 
 The default, an empty list, keeps media requests on the direct pipeline. Set
 it only with a frontend build that accepts images
-([vllm#73098](https://github.com/vllm-project/vllm/pull/73098)). The
-generation callback runs the configured `pipeline.steps`, including `encode`,
-which receives the media items the frontend expands. `forward_media` combined
-with an `encode` step has not been validated end to end.
+([vllm#73098](https://github.com/vllm-project/vllm/pull/73098)). The frontend
+sends each image on the generation callback as `MediaItem.expanded` (raw
+bytes, placeholder range and `mm_hash`), and the callback runs the configured
+`pipeline.steps`. `encode` receives those images unchanged. When the EC
+connector covers every image, the EC consumer (`prefill`, or `decode` without
+`prefill`) receives the encoder's metadata-only media and no image bytes; when
+it covers only some, the consumer receives every image. After `prefill`,
+`decode` receives metadata-only media only with `kv-nixl` remote blocks that
+leave the last prompt token outside the images. EPP prefix scoring does not
+hash expanded images
+([#3988](https://github.com/llm-d/llm-d-router/issues/3988) item 8).
 
 ```yaml
 server:
