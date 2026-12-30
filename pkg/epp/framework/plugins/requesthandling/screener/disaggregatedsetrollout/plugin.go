@@ -20,9 +20,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -76,6 +77,9 @@ type Screener struct {
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
 	distribution revisionDistribution
+	// poolSets are the DisaggregatedSets of the endpoints Screen has seen. Without a scope.labelSelector only
+	// their Pods count.
+	poolSets map[types.NamespacedName]struct{}
 
 	// split is the active trafficSplit, guarded by mu; PrepareReconfigure
 	// replaces it. Screen reads the copy in distribution.
@@ -149,9 +153,6 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 	if name == "" {
 		name = PluginType
 	}
-	if parameters == nil {
-		return nil, errors.New("disaggregatedset-rollout-screener requires parameters")
-	}
 	parsed, err := ConfigParser(parameters, handle)
 	if err != nil {
 		return nil, err
@@ -160,9 +161,18 @@ func Factory(name string, parameters *json.Decoder, handle fwkplugin.Handle) (fw
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	scope, err := labels.Parse(config.Scope.LabelSelector)
+	selector := config.Scope.LabelSelector
+	if selector == "" {
+		// The pool's sets are known only once a request brings endpoints, so track the Pods of every set.
+		selector = DefaultSetNameLabel
+	}
+	scope, err := labels.Parse(selector)
 	if err != nil {
 		return nil, fmt.Errorf("parse scope.labelSelector: %w", err)
+	}
+	if gating := config.RevisionGating; gating.DisableCoordination && slices.Contains(gating.RequiredRoles, "encode") {
+		log.FromContext(handle.Context()).Info("Warning: with an encode role, disableCoordination is valid only if the Coordinator runs conditional-decode before encode. "+
+			"Otherwise the parallel encode requests of one request can get different revisions.", "plugin", name)
 	}
 	registerMetrics()
 	screener := newScreener(name, config, scope, handle)
@@ -192,6 +202,7 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		handle:                   handle,
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
+		poolSets:                 make(map[types.NamespacedName]struct{}),
 	}
 	screener.split = config.RevisionGating.trafficSplit()
 	screener.distribution.split = screener.split
@@ -327,6 +338,44 @@ func (c *Screener) tracksPod(pod *corev1.Pod) bool {
 	return pod.Labels[c.revisionLabelKey] != "" && pod.Labels[c.roleLabelKey] != ""
 }
 
+// observePoolSets brings the Pods of the endpoints' DisaggregatedSets into scope when no scope.labelSelector is set.
+// A set stays in scope when its last endpoint leaves the pool: its Pods leave with it.
+func (c *Screener) observePoolSets(endpoints []fwksched.Endpoint) {
+	if c.config.Scope.LabelSelector != "" {
+		return
+	}
+	var added []types.NamespacedName
+	var last types.NamespacedName
+	c.mu.RLock()
+	for _, endpoint := range endpoints {
+		if endpoint == nil || endpoint.GetMetadata() == nil {
+			continue
+		}
+		set := disaggregatedSet(endpoint.GetMetadata().ID.Namespace, endpoint.GetMetadata().Labels)
+		if set == last || set.Name == "" {
+			continue
+		}
+		last = set
+		if _, ok := c.poolSets[set]; !ok {
+			added = append(added, set)
+		}
+	}
+	c.mu.RUnlock()
+	if len(added) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, set := range added {
+		c.poolSets[set] = struct{}{}
+	}
+	c.rebuildDistributionLocked()
+}
+
+func disaggregatedSet(namespace string, podLabels map[string]string) types.NamespacedName {
+	return types.NamespacedName{Namespace: namespace, Name: podLabels[DefaultSetNameLabel]}
+}
+
 func (c *Screener) removePod(key types.NamespacedName) {
 	c.mu.Lock()
 	delete(c.pods, key)
@@ -347,7 +396,12 @@ func (c *Screener) rebuildDistributionLocked() {
 	observedRevisions := make(map[string]struct{})
 	classes := make(map[string]string)
 	split := c.split
-	for _, pod := range c.pods {
+	for key, pod := range c.pods {
+		if c.config.Scope.LabelSelector == "" {
+			if _, ok := c.poolSets[disaggregatedSet(key.Namespace, pod.labels)]; !ok {
+				continue
+			}
+		}
 		// NotReady Pods announce a rollout before the new revision can receive traffic.
 		observedRevisions[pod.revision] = struct{}{}
 		if !pod.ready {

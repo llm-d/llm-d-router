@@ -3846,11 +3846,13 @@ router:
             revisionGating:
               mode: disabled
               localCoordination: false
+        - type: disaggregatedset-rollout-screener
+          name: no-parameters
         - type: prefix-cache-scorer
           parameters:
 EOF_LINKED_SCREENER
 render_linked local-coordination "${linked_args[@]}" -f "${linked_screener_values}"
-expect_linked "localCoordination of each screener" "$(linked_epp_config '.plugins | map(select(.type == "disaggregatedset-rollout-screener")) | map(.name + "=" + (.parameters.revisionGating | to_entries | map(.key + ":" + (.value | tostring)) | join("+"))) | join(",")')" "unset=localCoordination:true+mode:disabled,no-coordination=disableCoordination:true+mode:disabled,explicit=localCoordination:false+mode:disabled"
+expect_linked "localCoordination of each screener" "$(linked_epp_config '.plugins | map(select(.type == "disaggregatedset-rollout-screener")) | map(.name + "=" + (.parameters.revisionGating | to_entries | map(.key + ":" + (.value | tostring)) | join("+"))) | join(",")')" "unset=localCoordination:true+mode:disabled,no-coordination=disableCoordination:true+mode:disabled,explicit=localCoordination:false+mode:disabled,no-parameters=localCoordination:true"
 
 # The router config of this render is the same as in the passthrough render.
 if [ "$(linked_checksum)" = "${linked_passthrough_checksum}" ]; then

@@ -47,10 +47,32 @@ func TestValidate_Valid(t *testing.T) {
 	}
 }
 
-func TestValidate_MissingScopeSelector(t *testing.T) {
-	cfg := validConfig()
-	cfg.Scope.LabelSelector = ""
-	assertValidateError(t, cfg, "scope.labelSelector")
+func TestValidate_NoParameters(t *testing.T) {
+	cfg := &Config{}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("an empty config should get defaults: %v", err)
+	}
+	if cfg.RevisionGating.Mode != GatingModeMaxRole {
+		t.Fatalf("mode = %q, want %q", cfg.RevisionGating.Mode, GatingModeMaxRole)
+	}
+	if got := strings.Join(cfg.RevisionGating.RequiredRoles, ","); got != "prefill,decode" {
+		t.Fatalf("requiredRoles = %q, want prefill,decode", got)
+	}
+}
+
+func TestValidate_CustomLabelKeysNeedAScope(t *testing.T) {
+	for name, gating := range map[string]RevisionGating{
+		"revision_label": {RevisionLabelKey: "example.com/revision"},
+		"role_label":     {RoleLabelKey: "example.com/role"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertValidateError(t, Config{RevisionGating: &gating}, "scope.labelSelector is required")
+			cfg := &Config{Scope: Scope{LabelSelector: "app=my-model"}, RevisionGating: &gating}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("a custom label key with a scope should validate: %v", err)
+			}
+		})
+	}
 }
 
 func TestValidate_UnparsableScopeSelector(t *testing.T) {
@@ -83,7 +105,7 @@ func TestValidate_GatingDefaults(t *testing.T) {
 
 func TestValidate_GatingRequiredRolesEmpty(t *testing.T) {
 	cfg := validConfig()
-	cfg.RevisionGating.RequiredRoles = nil
+	cfg.RevisionGating.RequiredRoles = []string{}
 	assertValidateError(t, cfg, "revisionGating.requiredRoles")
 }
 
@@ -99,12 +121,6 @@ func TestValidate_GatingRequiredRolesRejectsEmptyRole(t *testing.T) {
 	assertValidateError(t, cfg, "revisionGating.requiredRoles[1]")
 }
 
-func TestValidate_GatingRequired(t *testing.T) {
-	cfg := validConfig()
-	cfg.RevisionGating = nil
-	assertValidateError(t, cfg, "revisionGating is required")
-}
-
 func TestValidate_GatingUnknownMode(t *testing.T) {
 	cfg := validConfig()
 	cfg.RevisionGating.Mode = "bogus"
@@ -117,8 +133,6 @@ func TestValidate_GatingMaxRole(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("gating.mode=max-role should validate: %v", err)
 	}
-	cfg.RevisionGating.RequiredRoles = nil
-	assertValidateError(t, cfg, "revisionGating.requiredRoles")
 }
 
 func TestValidate_ShareRole(t *testing.T) {

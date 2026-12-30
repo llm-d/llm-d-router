@@ -42,9 +42,13 @@ const (
 	DefaultRevisionLabel  = "disaggregatedset.x-k8s.io/revision"
 	DefaultRoleLabel      = "disaggregatedset.x-k8s.io/role"
 	// DefaultSetNameLabel is trafficSplit's default labelKey, so each
-	// DisaggregatedSet is a class.
+	// DisaggregatedSet is a class. Without a scope.labelSelector it also
+	// decides which Pods are in scope.
 	DefaultSetNameLabel = "disaggregatedset.x-k8s.io/name"
 )
+
+// defaultRequiredRoles are the roles of a P/D DisaggregatedSet.
+var defaultRequiredRoles = []string{"prefill", "decode"}
 
 // Config is the parameters block of a disaggregatedset-rollout-screener plugin.
 type Config struct {
@@ -54,6 +58,8 @@ type Config struct {
 
 // Scope constrains which Pod notifications contribute to revision gating.
 type Scope struct {
+	// LabelSelector selects the Pods. Unset, the scope is every Pod of the
+	// DisaggregatedSets that have an endpoint in this EPP's pool.
 	LabelSelector string `json:"labelSelector"`
 }
 
@@ -256,7 +262,10 @@ func (c *Config) Validate() error {
 	}
 
 	if c.RevisionGating == nil {
-		return errors.New("revisionGating is required")
+		c.RevisionGating = &RevisionGating{}
+	}
+	if c.RevisionGating.Mode == "" {
+		c.RevisionGating.Mode = GatingModeMaxRole
 	}
 	if c.RevisionGating.RevisionHeaderName == "" {
 		c.RevisionGating.RevisionHeaderName = DefaultRevisionHeader
@@ -274,8 +283,12 @@ func (c *Config) Validate() error {
 	case GatingModeDisabled:
 		// Nothing else to validate: disabled skips wiring.
 	case GatingModeSum, GatingModeMaxRole:
-		if c.Scope.LabelSelector == "" {
-			return fmt.Errorf("scope.labelSelector is required when revisionGating.mode=%s", c.RevisionGating.Mode)
+		// The default scope goes by the DisaggregatedSet labels, which Pods with other label keys may not have.
+		if c.Scope.LabelSelector == "" && (c.RevisionGating.RevisionLabelKey != DefaultRevisionLabel || c.RevisionGating.RoleLabelKey != DefaultRoleLabel) {
+			return errors.New("scope.labelSelector is required with a custom revisionGating.revisionLabelKey or revisionGating.roleLabelKey")
+		}
+		if c.RevisionGating.RequiredRoles == nil {
+			c.RevisionGating.RequiredRoles = slices.Clone(defaultRequiredRoles)
 		}
 		if len(c.RevisionGating.RequiredRoles) == 0 {
 			return fmt.Errorf("revisionGating.requiredRoles must contain at least one role when revisionGating.mode=%s", c.RevisionGating.Mode)
