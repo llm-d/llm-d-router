@@ -185,19 +185,24 @@ func (s *LoraAffinityScorer) Score(_ context.Context, request *fwksched.Inferenc
 Decide what your scorer returns for an endpoint that has not reported the data
 yet. This one treats unknown capacity as free.
 
+Current vLLM reports a waiting adapter as active too, so its endpoints score `1.0`
+for that adapter. The `0.6` tier applies to backends that report the two sets
+separately, such as the simulator.
+
 ### Declaring the data a scorer reads
 
 The `metrics-data-source` plugin scrapes each model server, and the
-`core-metrics-extractor` plugin turns the scrape into endpoint metrics, so
-`Score()` reads the most recent scrape. Both plugins are configured by default,
+`core-metrics-extractor` plugin turns the scrape into endpoint metrics. `Score()`
+reads the stored metrics. When a scrape has no LoRA metric, the adapter sets from
+an earlier scrape stay in place. Both plugins are configured by default,
 unless the `dataLayer` section sets `injectDefaults: false` or already has a
 `metrics-data-source` or `multicluster-metrics-data-source` (see
 `ensureDataLayer` in
 [`defaults.go`](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/config/loader/defaults.go)).
 
-`Consumes()` lists data keys as `Required` or `Optional`. Each map value is a
-zero value of the expected type, and startup fails if the producer declares a
-different type.
+`Consumes()` lists data keys as `Required` or `Optional`. Each map value shows
+the Go type the scorer expects. Startup fails if the producer declares a different
+type. A `nil` value skips that check.
 
 - When no configured plugin produces a `Required` key, the EPP creates the
   default producer registered for it. Startup fails if there is none.
@@ -246,6 +251,15 @@ func TestLoraAffinityScorerTiers(t *testing.T) {
             name:    "free_slot",
             metrics: fwkdl.Metrics{ActiveModels: map[string]int{"b": 1}, MaxActiveModels: 2},
             want:    0.8,
+        },
+        {
+            name: "adapter_active_and_waiting",
+            metrics: fwkdl.Metrics{
+                ActiveModels:    map[string]int{"b": 1},
+                WaitingModels:   map[string]int{"b": 1},
+                MaxActiveModels: 2,
+            },
+            want: 0.8,
         },
         {
             name:    "capacity_unknown",
