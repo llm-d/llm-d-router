@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -364,20 +365,92 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 }
 
 // ecConsumerLegOptions returns the prompt, media, and ec_transfer_params for the
-// leg that loads the encoder cache. An ec-nixl leg falls back to the client
-// prompt and media when the descriptors do not cover the prepared prompt. It
-// still sends the descriptors it has, so the consumer loads those items and
-// encodes the rest.
-func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, connector ec.Connector, prompt *vllmwire.PreparedPrompt) (vllmwire.LegOptions, error) {
+// leg that loads the encoder cache. When the ec-nixl descriptors cover only some
+// prepared items, the leg sends the prompt from mixedECPrompt if it can build
+// one, and otherwise the client prompt and media. Either way it sends the
+// descriptors it has, so the consumer loads those items and encodes the rest.
+func ecConsumerLegOptions(ctx context.Context, logger logr.Logger, reqCtx *pipeline.RequestContext, connector ec.Connector, client *vllmwire.Request, prompt *vllmwire.PreparedPrompt) (vllmwire.LegOptions, error) {
 	params, err := connector.PreparePrefillECParams(ctx, reqCtx)
 	if err != nil {
 		return vllmwire.LegOptions{}, err
 	}
 	if prompt != nil && connector.Name() == ec.NIXL && !prompt.CoveredByECDescriptors(params) {
-		logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
-		prompt = nil
+		mixed, covered := mixedECPrompt(client, prompt, params)
+		if mixed != nil {
+			logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors cover some prepared media, sending the rest as expanded media",
+				"covered", covered, "expanded", len(mixed.MediaBodies)-covered)
+		} else {
+			logger.V(logutil.DEFAULT).Info("EC-NIXL descriptors do not cover the prepared prompt, falling back to full media")
+		}
+		prompt = mixed
 	}
 	return vllmwire.LegOptions{PreparedPrompt: prompt, ECTransferParams: params}, nil
+}
+
+// mixedECPrompt returns prompt with every item that has no descriptor in params
+// replaced by the client's MediaItem.expanded at the same modality, offset and
+// length, and the number of items kept metadata-only. vLLM accepts features
+// and expanded media in one request. It returns nil unless the client prompt
+// is prompt's token IDs, every client item is expanded with a nonempty mm_hash,
+// the request has no media_io_kwargs (which vLLM rejects with expanded media),
+// every prepared item is features and the client and prepared items cover the
+// same placeholder ranges one to one, and at least one item has a descriptor.
+func mixedECPrompt(client *vllmwire.Request, prompt *vllmwire.PreparedPrompt, params map[string]any) (*vllmwire.PreparedPrompt, int) {
+	if client.Prompt != vllmwire.PromptTokenIDs || client.HasMediaIOKwargs() {
+		return nil, 0
+	}
+	prepared, err := prompt.MediaItems()
+	if err != nil || len(prepared) == 0 {
+		return nil, 0
+	}
+	clientItems, err := client.MediaItems()
+	if err != nil || len(clientItems) != len(prepared) {
+		return nil, 0
+	}
+	ids, err := client.TokenIDs()
+	if err != nil {
+		return nil, 0
+	}
+	packed := make([]byte, 0, len(prompt.TokenIDsPacked))
+	for _, id := range ids {
+		packed = protowire.AppendVarint(packed, uint64(id))
+	}
+	if !bytes.Equal(packed, prompt.TokenIDsPacked) {
+		return nil, 0
+	}
+	type placeholder struct {
+		modality       vllmpb.Modality
+		offset, length uint64
+	}
+	expanded := make(map[placeholder][]byte, len(clientItems))
+	for _, item := range clientItems {
+		key := placeholder{item.Modality, item.Offset, item.Length}
+		// vLLM rejects an empty mm_hash.
+		if _, dup := expanded[key]; dup || !item.HasExpanded || len(item.MMHash) == 0 {
+			return nil, 0
+		}
+		expanded[key] = item.Body
+	}
+	bodies := make([][]byte, len(prepared))
+	covered := 0
+	for i, item := range prepared {
+		key := placeholder{item.Modality, item.Offset, item.Length}
+		body, ok := expanded[key]
+		if !ok || !item.HasFeatures {
+			return nil, 0
+		}
+		// Each client item stands in for one prepared item at most.
+		delete(expanded, key)
+		if _, ok := reqcommon.ECDescriptor(params, string(item.Identifier)); ok {
+			body = item.Body
+			covered++
+		}
+		bodies[i] = body
+	}
+	if covered == 0 {
+		return nil, 0
+	}
+	return &vllmwire.PreparedPrompt{TokenIDsPacked: prompt.TokenIDsPacked, MediaBodies: bodies}, covered
 }
 
 func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
@@ -386,7 +459,7 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 		return fmt.Errorf("prefill: vLLM gRPC Generate does not support %s connector", kv.SGLang)
 	}
 
-	opts, err := ecConsumerLegOptions(ctx, logger, reqCtx, s.ec, vllmReq.PreparedPrompt)
+	opts, err := ecConsumerLegOptions(ctx, logger, reqCtx, s.ec, &vllmReq.Req, vllmReq.PreparedPrompt)
 	if err != nil {
 		return fmt.Errorf("prefill: %w", err)
 	}
@@ -472,7 +545,7 @@ func (s *DecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 		}
 	} else if vllmReq.EncodeRan || len(reqCtx.ECTransferParams) > 0 {
 		var err error
-		opts, err = ecConsumerLegOptions(ctx, logger, reqCtx, s.ec, vllmReq.PreparedPrompt)
+		opts, err = ecConsumerLegOptions(ctx, logger, reqCtx, s.ec, &vllmReq.Req, vllmReq.PreparedPrompt)
 		if err != nil {
 			return fmt.Errorf("decode: %w", err)
 		}

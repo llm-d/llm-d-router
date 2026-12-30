@@ -39,13 +39,17 @@ type MediaItem struct {
 	// later raw source (url, data_uri, raw_bytes) in the same item clears it,
 	// as the oneof merge rule requires.
 	HasFeatures bool
+	// HasExpanded reports that the source is ExpandedMedia: raw media whose
+	// placeholder tokens are already in the prompt.
+	HasExpanded bool
 	// Identifier is features.identifier.
 	Identifier []byte
-	// HasMMHash reports that features.mm_hash is set.
+	// HasMMHash reports that mm_hash of features or expanded is set.
 	HasMMHash bool
-	// MMHash is features.mm_hash.
+	// MMHash is mm_hash of features or expanded.
 	MMHash []byte
-	// Offset and Length are the features placeholder range in the prompt.
+	// Offset and Length are the placeholder range of features or expanded in
+	// the prompt.
 	Offset, Length uint64
 	// Body is the full MediaItem message body.
 	Body []byte
@@ -104,15 +108,25 @@ func parseMediaItem(body []byte) (MediaItem, error) {
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
-			item.HasFeatures = false
-			item.Identifier, item.MMHash, item.HasMMHash = nil, nil, false
-			item.Offset, item.Length = 0, 0
+			item.clearSource()
 		case mediaFeatures:
 			if wt != protowire.BytesType {
 				return ErrMalformed
 			}
+			if !item.HasFeatures {
+				item.clearSource()
+			}
 			item.HasFeatures = true
 			return parseFeatures(value, &item)
+		case mediaExpanded:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			if !item.HasExpanded {
+				item.clearSource()
+			}
+			item.HasExpanded = true
+			return parseExpanded(value, &item)
 		}
 		return nil
 	})
@@ -120,6 +134,38 @@ func parseMediaItem(body []byte) (MediaItem, error) {
 		return MediaItem{}, err
 	}
 	return item, nil
+}
+
+// clearSource drops the metadata of an earlier source, as the oneof merge rule
+// requires.
+func (m *MediaItem) clearSource() {
+	m.HasFeatures, m.HasExpanded = false, false
+	m.Identifier, m.MMHash, m.HasMMHash = nil, nil, false
+	m.Offset, m.Length = 0, 0
+}
+
+func parseExpanded(body []byte, item *MediaItem) error {
+	return protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
+		switch num {
+		case expandedMMHash:
+			if wt != protowire.BytesType {
+				return ErrMalformed
+			}
+			item.HasMMHash = true
+			item.MMHash = value
+		case expandedOffset:
+			if wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			item.Offset, _ = protowire.ConsumeVarint(value)
+		case expandedLength:
+			if wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			item.Length, _ = protowire.ConsumeVarint(value)
+		}
+		return nil
+	})
 }
 
 func parseFeatures(body []byte, item *MediaItem) error {

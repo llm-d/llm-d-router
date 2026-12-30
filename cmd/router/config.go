@@ -171,7 +171,7 @@ func loadConfig(path string) (*routerConfig, error) {
 	if v.InConfig("gateway") || coord.Gateway.Address != "" {
 		return nil, errors.New("gateway is not supported by cmd/router: the router dials the worker pods itself; configure backend instead")
 	}
-	if coord.Server.Loopback != (config.FrontendLoopbackConfig{}) {
+	if !coord.Server.Loopback.IsZero() {
 		return nil, errors.New("server.loopback is not supported by cmd/router: pipeline calls go to the worker pod the engine selects")
 	}
 

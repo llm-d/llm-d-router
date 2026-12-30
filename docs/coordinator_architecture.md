@@ -331,6 +331,63 @@ at `frontend_addr`. The frontend tokenizes the prompt
 and formats the HTTP response. Media requests, token-array completions,
 `/inference/v1/generate` and native gRPC requests enter the pipeline directly.
 
+#### Media requests through the vLLM frontend
+
+`server.loopback.forward_media` lists the media modalities whose requests also
+go through the frontend. Only `image` is supported, and only with
+`server.loopback.engine: vllm`. A request goes through the frontend when all of
+its media parts are images; a request with video or audio, alone or mixed with
+images, enters the pipeline directly. `pipeline.steps` must contain a
+`replace-media-urls` step: the coordinator runs it, with its parameters, on the
+request before forwarding. It downloads every media URL in the request, under
+`allowed_domains`, the private-address block, the MIME allowlists, the size
+limits and `download_timeout`, and forwards the body with each URL replaced by a
+data URI. The frontend and the workers then fetch no external URL. The step
+fetches a URL once for each part that names it. A forwarded media request takes
+its [`max_inflight`](#loopback-in-flight-limit) slot after its media is
+fetched, so `max_inflight` bounds frontend work only.
+
+Media that fails these checks, or a 4xx from the media host, is answered with
+HTTP 400 before the frontend sees the request. A 5xx from the media host, a
+timeout or a transport failure is answered with HTTP 502, as on the direct
+pipeline. The error message echoes neither the URL nor the media host's
+response. `llm_d_coordinator_request_error_total` counts the failure under
+`bad_request`, `upstream_4xx`, `upstream_5xx` or `upstream_transport`, and the
+step is observed in `llm_d_coordinator_step_duration_seconds` and
+`llm_d_coordinator_step_errors_total` under `step="replace-media-urls"`.
+
+The default, an empty list, keeps media requests on the direct pipeline. Set
+it only with a frontend build that accepts images
+([vllm#73098](https://github.com/vllm-project/vllm/pull/73098)). The frontend
+sends each image on the generation callback as `MediaItem.expanded` (raw
+bytes, placeholder range and `mm_hash`), and the callback runs the configured
+`pipeline.steps`. `encode` receives those images unchanged. The EC consumer
+(`prefill`, or `decode` without `prefill`) receives the encoder's
+metadata-only media for every image the EC connector covers. With `ec-nixl`,
+it receives the expanded image, bytes included, for each image without a
+descriptor, and every image when none has one. After `prefill`, `decode`
+receives metadata-only media only with `kv-nixl` remote blocks that leave the
+last prompt token outside the images. EPP prefix scoring keys each expanded
+image by its `mm_hash`.
+
+```yaml
+server:
+  loopback:
+    engine: vllm
+    frontend_addr: "127.0.0.1:8000"
+    callback_addr: "127.0.0.1:8081"
+    forward_media: [image]
+pipeline:
+  worker_protocol: grpc
+  steps:
+    - type: replace-media-urls
+      params:
+        download_timeout: 10s
+        allowed_domains: [images.example.com]
+        max_image_download_size: 10
+    - type: decode
+```
+
 Remote generation requires [vLLM v0.35.0](https://github.com/vllm-project/vllm/pull/70224)
 or later. `/v1/messages` requires a frontend build that includes
 [vllm#64998](https://github.com/vllm-project/vllm/pull/64998).
@@ -847,7 +904,7 @@ embeddings from encode pods to the prefill pod (or decode pod when no prefill st
 
 | Connector | llm-d-router sidecar equivalent | Protocol |
 | :---- | :---- | :---- |
-| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`); the coordinator merges these and forwards them as `ec_transfer_params` on the prefill request, or on the decode request when no prefill step runs. |
+| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`); the coordinator merges these and forwards them as `ec_transfer_params` on the prefill request, or on the decode request when no prefill step runs. An entry marked `"unavailable": true`, which vLLM's `ECCPUConnector` sends for an item it cannot serve, counts as no descriptor and is not forwarded. |
 | `ec-shared-storage` | `ec-example` | Encoder writes embeddings to shared storage keyed by `mm_hash`; the prefill pod reads them back; no descriptor on the wire. |
 
 The KV and EC selections are independent. The exact request and response bodies for each
@@ -869,8 +926,12 @@ without `media_io_kwargs`, except as listed below. Otherwise they receive the
 client prompt and full media. Each fallback logs at `V(DEFAULT)`.
 
 - The leg that loads the encoder cache (`prefill`, or `decode` without
-  prefill) falls back with `ec-nixl` when a media item has no descriptor under
-  its `features.identifier`, and still sends the descriptors it has.
+  prefill) uses `ec-nixl` descriptors keyed by each item's
+  `features.identifier`. When only some items have one and the client sent
+  every item as `MediaItem.expanded` at the prepared placeholder ranges, it
+  receives the prepared prompt with each item that has no descriptor replaced
+  by the client's expanded item. Otherwise it falls back, and it still sends
+  the descriptors it has.
 - After prefill, `decode` loads KV and never receives `ec_transfer_params`.
   With `kv-shared-storage` and `kv-offloading`, which transfer whole blocks
   only and leave the prompt tail for decode to compute, it receives the client
@@ -1348,8 +1409,9 @@ the top level, then `sampling_params.extra_args`. Workers bypass the prefix cach
 Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
 
 With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
-the frontend's gRPC generation callback. Media requests on the text routes and
-`/v1/completions` requests with token-array prompts bypass the frontend and
+the frontend's gRPC generation callback. Media requests on the text routes
+(unless [`server.loopback.forward_media`](#media-requests-through-the-vllm-frontend)
+lists their modalities) and `/v1/completions` requests with token-array prompts bypass the frontend and
 still require an HTTP route to the workers. The coordinator requires a `render`
 step when `worker_format` is `tokens`.
 

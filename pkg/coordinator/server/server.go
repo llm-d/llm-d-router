@@ -44,6 +44,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 var serverLog = ctrl.Log.WithName("server")
@@ -249,8 +250,12 @@ type Server struct {
 	frontendProxy *httputil.ReverseProxy
 	// frontendTransport holds the RoundTripper from WithFrontendTransport.
 	// When nil, New reuses gwClient.Transport() unless the gateway is in-process.
-	frontendTransport            http.RoundTripper
-	loopback                     config.FrontendLoopbackConfig
+	frontendTransport http.RoundTripper
+	loopback          config.FrontendLoopbackConfig
+	// mediaPrefetch is the replace-media-urls step of the pipeline, run on a
+	// request with media before it is forwarded to the vLLM frontend. Nil
+	// unless server.loopback.forward_media is set.
+	mediaPrefetch                pipeline.Step
 	forwarded                    forwardedRequests
 	renderSlots                  renderSlots
 	asyncModeHeaders             []string
@@ -338,6 +343,13 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		}
 		s.loopback = cfg.Loopback
 		s.renderSlots = newRenderSlots(cfg.Loopback.MaxInflight)
+		if len(cfg.Loopback.ForwardMedia) > 0 {
+			prefetch := mediaPrefetchStep(p.Steps())
+			if prefetch == nil {
+				return nil, fmt.Errorf("server: server.loopback.forward_media requires a %q step in pipeline.steps, which downloads the media before the forward", steps.ReplaceMediaURLsStepName)
+			}
+			s.mediaPrefetch = prefetch
+		}
 		s.callbackServer = &http.Server{Addr: cfg.Loopback.CallbackAddr, ReadTimeout: cfg.ReadTimeout}
 		if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
 			protocols := new(http.Protocols)

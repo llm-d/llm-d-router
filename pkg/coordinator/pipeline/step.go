@@ -28,6 +28,19 @@ type Step interface {
 	Execute(ctx context.Context, reqCtx *RequestContext) error
 }
 
+// Skipper is implemented by a step that does not apply to some requests. When
+// Skip returns true, the pipeline does not run the step for reqCtx and records
+// no span, step_* metrics, StepDuration or timing for it.
+type Skipper interface {
+	Skip(reqCtx *RequestContext) bool
+}
+
+// skips reports whether step implements Skipper and skips reqCtx.
+func skips(step Step, reqCtx *RequestContext) bool {
+	s, ok := step.(Skipper)
+	return ok && s.Skip(reqCtx)
+}
+
 // StepFactory creates a Step from the gateway client and YAML configuration
 // parameters. Steps that issue upstream requests store the client at
 // construction; steps that do not need it ignore the argument.

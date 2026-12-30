@@ -699,6 +699,14 @@ client disconnect before any response body arrived.
 | `llm_d_epp_retry_avoidance_keys_exhausted_total` | Counter | `plugin_name` | Retry keys whose attempts failed on more than `maxExcludedEndpoints` endpoints, after which the filter stopped excluding for them. |
 | `llm_d_epp_retry_avoidance_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate had failed an earlier attempt of the request and all were kept. |
 
+### vLLM inference parser
+
+This metric belongs to `vllminference-parser`. It is registered when the plugin is configured.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_vllm_expanded_media_without_hash_total` | Counter | None | `ExpandedMedia` items with no `mm_hash` and no `uuid`. Their placeholder tokens are scored as text. |
+
 ### Models responder
 
 These metrics belong to `models-responder`. They are registered when the plugin is configured and

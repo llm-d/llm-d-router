@@ -4329,3 +4329,22 @@ func BenchmarkReplaceMediaURLsStep_TextOnly(b *testing.B) {
 		})
 	}
 }
+
+func TestReplaceMediaURLsStep_Skip(t *testing.T) {
+	step := newLoopbackStep(t, nil)
+	for _, tc := range []struct {
+		name   string
+		reqCtx *pipeline.RequestContext
+		want   bool
+	}{
+		{"chat_completions", &pipeline.RequestContext{OriginalPath: reqcommon.PathChatCompletions}, false},
+		{"grpc_callback", &pipeline.RequestContext{OriginalPath: reqcommon.PathChatCompletions, GRPC: &pipeline.VLLMGRPCRequest{}}, true},
+		{"vllm_generate", &pipeline.RequestContext{OriginalPath: reqcommon.PathVLLMGenerate}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := step.Skip(tc.reqCtx); got != tc.want {
+				t.Fatalf("Skip() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -1181,4 +1182,47 @@ func BenchmarkVllmInferenceParser_ParseRequest8KTokens1MBMedia(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// expandedImage is an image MediaItem with an ExpandedMedia source that covers
+// two tokens from offset 1. The generated bindings have no expanded field.
+func expandedImage(mmHash string) *vllmpb.MediaItem {
+	expanded := protowire.AppendTag(nil, 3, protowire.BytesType) // raw_bytes
+	expanded = protowire.AppendString(expanded, "png")
+	expanded = protowire.AppendTag(expanded, 4, protowire.VarintType) // offset
+	expanded = protowire.AppendVarint(expanded, 1)
+	expanded = protowire.AppendTag(expanded, 5, protowire.VarintType) // length
+	expanded = protowire.AppendVarint(expanded, 2)
+	if mmHash != "" {
+		expanded = protowire.AppendTag(expanded, 6, protowire.BytesType) // mm_hash
+		expanded = protowire.AppendString(expanded, mmHash)
+	}
+	item := &vllmpb.MediaItem{Modality: vllmpb.Modality_MODALITY_IMAGE}
+	item.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 8, protowire.BytesType), expanded))
+	return item
+}
+
+// Two images with the same number of placeholder tokens must not get the same
+// block keys, so each request carries the hash and range of its image.
+func TestVllmInferenceParser_ExpandedMedia(t *testing.T) {
+	features := func(mmHash string) *tokenization.MultiModalFeatures {
+		body := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 9, 9, 2}}},
+			Media:  []*vllmpb.MediaItem{expandedImage(mmHash)},
+		})
+		res, err := NewVllmInferenceParser().ParseRequest(t.Context(), body, map[string]string{":path": vllmpb.Inference_Generate_FullMethodName})
+		require.NoError(t, err)
+		return res.Body.Generate.Features
+	}
+	for _, mmHash := range []string{"content:a", "content:b"} {
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes:       map[string][]string{"image": {mmHash}},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 1, Length: 2}}},
+		}, features(mmHash))
+	}
+
+	before := promtestutil.ToFloat64(expandedMediaWithoutHash)
+	require.Nil(t, features(""))
+	require.Equal(t, before+1, promtestutil.ToFloat64(expandedMediaWithoutHash))
 }

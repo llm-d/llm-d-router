@@ -52,7 +52,7 @@ func TestLoadDefaults(t *testing.T) {
 	}{
 		{"log_level", cfg.LogLevel, 2},
 		{"server.listen_addr", cfg.Server.ListenAddr, ":8080"},
-		{"server.loopback", cfg.Server.Loopback, FrontendLoopbackConfig{}},
+		{"server.loopback unset", cfg.Server.Loopback.IsZero(), true},
 		{"server.metrics_port", cfg.Server.MetricsPort, 9090},
 		{"server.metrics_cert_dir", cfg.Server.MetricsCertDir, ""},
 		{"server.secure_serving", cfg.Server.SecureServing, true},
@@ -547,7 +547,7 @@ func TestLoadEnvOverrideEmptySection(t *testing.T) {
 					t.Fatalf("Load() = %q, want %q", got, want)
 				}
 				wantLoopback := FrontendLoopbackConfig{Engine: LoopbackEngineVLLM, FrontendAddr: "127.0.0.1:8001", CallbackAddr: "127.0.0.1:8002"}
-				if cfg.Server.Loopback != wantLoopback {
+				if !sameLoopback(cfg.Server.Loopback, wantLoopback) {
 					t.Fatalf("server.loopback = %+v, want %+v", cfg.Server.Loopback, wantLoopback)
 				}
 				if cfg.Server.MetricsPort != 9090 || cfg.Gateway.MaxIdleConnsPerHost != 100 {
@@ -741,7 +741,81 @@ pipeline:
 		t.Fatal(err)
 	}
 	want := FrontendLoopbackConfig{Engine: "vllm", FrontendAddr: "127.0.0.1:8000", CallbackAddr: "127.0.0.1:8081", MaxInflight: 16}
-	if cfg.Server.Loopback != want {
+	if !sameLoopback(cfg.Server.Loopback, want) {
 		t.Errorf("loopback = %+v, want %+v", cfg.Server.Loopback, want)
+	}
+}
+
+// sameLoopback compares loopback configs, reading a nil and an empty
+// forward_media as equal.
+func sameLoopback(a, b FrontendLoopbackConfig) bool {
+	return a.Engine == b.Engine && a.FrontendAddr == b.FrontendAddr && a.CallbackAddr == b.CallbackAddr &&
+		a.MaxInflight == b.MaxInflight && slices.Equal(a.ForwardMedia, b.ForwardMedia)
+}
+
+func TestLoadLoopbackForwardMedia(t *testing.T) {
+	const body = `server:
+  loopback:
+    engine: vllm
+    frontend_addr: "127.0.0.1:8000"
+    callback_addr: "127.0.0.1:8081"
+%s
+pipeline:
+  worker_protocol: grpc
+`
+	cfg, err := Load(writeConfig(t, fmt.Sprintf(body, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Server.Loopback.ForwardMedia) != 0 {
+		t.Errorf("forward_media default = %q, want empty", cfg.Server.Loopback.ForwardMedia)
+	}
+	cfg, err = Load(writeConfig(t, fmt.Sprintf(body, "    forward_media: [image]")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Server.Loopback.ForwardMedia, []string{string(request.ModalityImage)}) {
+		t.Errorf("forward_media = %q, want [image]", cfg.Server.Loopback.ForwardMedia)
+	}
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_FORWARD_MEDIA", "image")
+	cfg, err = Load(writeConfig(t, fmt.Sprintf(body, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Server.Loopback.ForwardMedia, []string{string(request.ModalityImage)}) {
+		t.Errorf("forward_media from env = %q, want [image]", cfg.Server.Loopback.ForwardMedia)
+	}
+}
+
+func TestValidateLoopbackForwardMedia(t *testing.T) {
+	base := ServerConfig{ListenAddr: ":8080", MetricsPort: 9090, Loopback: FrontendLoopbackConfig{
+		Engine: LoopbackEngineVLLM, FrontendAddr: "127.0.0.1:8000", CallbackAddr: "127.0.0.1:8081",
+	}}
+	for _, tc := range []struct {
+		name, engine, protocol string
+		forward                []string
+		wantErr                string
+	}{
+		{"image", LoopbackEngineVLLM, WorkerProtocolGRPC, []string{"image"}, ""},
+		{"video", LoopbackEngineVLLM, WorkerProtocolGRPC, []string{"video"}, `supports only "image"`},
+		{"uppercase", LoopbackEngineVLLM, WorkerProtocolGRPC, []string{"Image"}, `supports only "image"`},
+		{"duplicate", LoopbackEngineVLLM, WorkerProtocolGRPC, []string{"image", "image"}, "twice"},
+		{"sglang", LoopbackEngineSGLang, WorkerProtocolHTTP, []string{"image"}, `requires server.loopback.engine "vllm"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			cfg.Loopback.Engine = tc.engine
+			cfg.Loopback.ForwardMedia = tc.forward
+			err := cfg.ValidateLoopback(tc.protocol)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateLoopback() error = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ValidateLoopback() error = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }

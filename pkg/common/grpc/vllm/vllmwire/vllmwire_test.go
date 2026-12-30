@@ -218,6 +218,13 @@ func TestScanGenerateRequestAccessors(t *testing.T) {
 	require.True(t, req.HasMedia())
 	require.Equal(t, 3, req.media.count)
 	require.True(t, req.HasTruncatePromptTokens())
+	require.False(t, req.HasMediaIOKwargs())
+
+	kwargs, err := structpb.NewStruct(map[string]any{"video": map[string]any{"fps": 1}})
+	require.NoError(t, err)
+	kwargsReq, err := ScanGenerateRequest(mustMarshal(t, &vllmpb.GenerateRequest{MediaIoKwargs: kwargs}))
+	require.NoError(t, err)
+	require.True(t, kwargsReq.HasMediaIOKwargs())
 
 	// Text prompt: Text aliases the payload, TokenIDs is nil.
 	textReq, err := ScanGenerateRequest(mustMarshal(t, &vllmpb.GenerateRequest{
@@ -675,6 +682,7 @@ func TestScanGenerateRequestMalformed(t *testing.T) {
 		"media varint":            protowire.AppendVarint(protowire.AppendTag(nil, reqMedia, protowire.VarintType), 1),
 		"sampling varint":         protowire.AppendVarint(protowire.AppendTag(nil, reqSampling, protowire.VarintType), 1),
 		"lora varint":             protowire.AppendVarint(protowire.AppendTag(nil, reqLoraName, protowire.VarintType), 1),
+		"media_io_kwargs varint":  protowire.AppendVarint(protowire.AppendTag(nil, reqMediaIOKwargs, protowire.VarintType), 1),
 		"priority bytes":          protowire.AppendString(protowire.AppendTag(nil, reqPriority, protowire.BytesType), "x"),
 		"truncated kv body":       append(protowire.AppendTag(nil, reqKV, protowire.BytesType), 5, 0x08),
 		"max_new_tokens type":     wrapStopping(protowire.AppendString(protowire.AppendTag(nil, stopMaxNewTokens, protowire.BytesType), "bad")),
@@ -1167,6 +1175,36 @@ func TestEncoderSubFrameAllocations(t *testing.T) {
 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() {
 		_, _ = req.EncoderSubFrame(opts)
 	}), 1.0, "only the output frame")
+}
+
+// The generated bindings have no MediaItem.expanded, so the fields are written
+// by number.
+func TestMediaItemsExpanded(t *testing.T) {
+	expanded := protowire.AppendTag(nil, 3, protowire.BytesType)
+	expanded = protowire.AppendString(expanded, "png")
+	expanded = protowire.AppendTag(expanded, expandedOffset, protowire.VarintType)
+	expanded = protowire.AppendVarint(expanded, 4)
+	expanded = protowire.AppendTag(expanded, expandedLength, protowire.VarintType)
+	expanded = protowire.AppendVarint(expanded, 2)
+	expanded = protowire.AppendTag(expanded, expandedMMHash, protowire.BytesType)
+	expanded = protowire.AppendString(expanded, "content:abc")
+	field := protowire.AppendTag(nil, mediaExpanded, protowire.BytesType)
+	field = protowire.AppendBytes(field, expanded)
+	raw := protowire.AppendTag(nil, mediaRawBytes, protowire.BytesType)
+	raw = protowire.AppendString(raw, "png")
+
+	item, err := parseMediaItem(field)
+	require.NoError(t, err)
+	require.Equal(t, MediaItem{HasExpanded: true, HasMMHash: true, MMHash: []byte("content:abc"), Offset: 4, Length: 2, Body: field}, item)
+
+	// The last source of the oneof wins.
+	body := slices.Concat(field, raw)
+	item, err = parseMediaItem(body)
+	require.NoError(t, err)
+	require.Equal(t, MediaItem{Body: body}, item)
+
+	_, err = parseMediaItem(append(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType), protowire.AppendBytes(nil, []byte{0x20})...))
+	require.Error(t, err, "a truncated offset")
 }
 
 func TestMediaItems(t *testing.T) {
@@ -2213,6 +2251,9 @@ func TestPreparedPromptCoveredByECDescriptors(t *testing.T) {
 	}{
 		{name: "all_items", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc, "b": desc}, want: true},
 		{name: "missing_last_item", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc}},
+		{name: "unavailable_item", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc, "b": map[string]any{
+			"modality": "image", "item_indices": []any{1}, "metadata": map[string]any{}, "unavailable": true,
+		}}},
 		{name: "keyed_by_mm_hash", bodies: [][]byte{item("a")}, params: map[string]any{"hash-a": desc}},
 		{name: "empty_identifier", bodies: [][]byte{item("")}, params: map[string]any{"": desc}},
 		{name: "malformed_media", bodies: [][]byte{{0x12, 0x05, 'a'}}, params: map[string]any{"a": desc}},

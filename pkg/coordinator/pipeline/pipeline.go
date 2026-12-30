@@ -285,6 +285,10 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			headersBeforeStep[idx] = maps.Clone(reqCtx.downstreamHeaders)
 		}
 		name := step.Name()
+		if skips(step, reqCtx) {
+			logger.V(logutil.TRACE).Info("step skipped", "step", name)
+			continue
+		}
 		started[name] = true
 		logger.V(logutil.TRACE).Info("step starting", "step", name)
 		if err := p.runStep(ctx, reqCtx, step, idx, timings); err != nil {
@@ -385,6 +389,21 @@ func (p *Pipeline) runStep(
 	// not the step's failure; neither shows as failed.
 	if err != nil && !errors.Is(err, ErrPipelineDone) && !IsClientCancellation(ctx, err) {
 		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
+}
+
+// ExecuteStep runs one step outside a pipeline, with the span and step_*
+// metrics that Execute records for each of its steps. A step that skips reqCtx
+// is not run and records nothing.
+func ExecuteStep(ctx context.Context, reqCtx *RequestContext, step Step) error {
+	if skips(step, reqCtx) {
+		return nil
+	}
+	var timings [1]stepTiming
+	err := (&Pipeline{}).runStep(ctx, reqCtx, step, 0, timings[:])
+	if err != nil && !IsClientCancellation(ctx, err) {
+		coordmetrics.IncStepErrorTotal(step.Name(), coordmetrics.ClassifyErrorCode(err, ClassifyOpts))
 	}
 	return err
 }

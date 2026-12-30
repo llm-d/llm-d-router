@@ -99,12 +99,29 @@ type FrontendLoopbackConfig struct {
 	FrontendAddr string `mapstructure:"frontend_addr"`
 	CallbackAddr string `mapstructure:"callback_addr"`
 	MaxInflight  int    `mapstructure:"max_inflight"` // 0 sets no limit
+	// ForwardMedia lists the media modalities whose requests are forwarded to
+	// the frontend too. Empty (the default) keeps every request with media
+	// parts on the direct pipeline. Only "image", and only with engine vllm,
+	// is supported. The replace-media-urls step of pipeline.steps then runs
+	// before the forward, so the frontend receives data URIs.
+	ForwardMedia []string `mapstructure:"forward_media"`
+}
+
+// IsZero reports whether l leaves loopback unset.
+func (l FrontendLoopbackConfig) IsZero() bool {
+	return l.Engine == "" && l.FrontendAddr == "" && l.CallbackAddr == "" && l.MaxInflight == 0 && len(l.ForwardMedia) == 0
+}
+
+// ForwardsMedia reports whether requests with media of modality m are
+// forwarded to the frontend.
+func (l FrontendLoopbackConfig) ForwardsMedia(m request.Modality) bool {
+	return slices.Contains(l.ForwardMedia, string(m))
 }
 
 // ValidateLoopback checks the pod-local endpoints and their worker protocol.
 func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	l := s.Loopback
-	if l == (FrontendLoopbackConfig{}) {
+	if l.IsZero() {
 		return nil
 	}
 	switch l.Engine {
@@ -121,6 +138,17 @@ func (s ServerConfig) ValidateLoopback(workerProtocol string) error {
 	}
 	if l.MaxInflight < 0 {
 		return fmt.Errorf("server.loopback.max_inflight must be non-negative, got %d", l.MaxInflight)
+	}
+	for i, m := range l.ForwardMedia {
+		if m != string(request.ModalityImage) {
+			return fmt.Errorf("server.loopback.forward_media supports only %q, got %q", request.ModalityImage, m)
+		}
+		if slices.Contains(l.ForwardMedia[:i], m) {
+			return fmt.Errorf("server.loopback.forward_media lists %q twice", m)
+		}
+	}
+	if len(l.ForwardMedia) > 0 && l.Engine != LoopbackEngineVLLM {
+		return fmt.Errorf("server.loopback.forward_media requires server.loopback.engine %q: the %s frontend does not accept media", LoopbackEngineVLLM, l.Engine)
 	}
 	frontend, err := loopbackPort(l.FrontendAddr)
 	if err != nil {
@@ -348,6 +376,7 @@ func Load(path string, callerKeys ...string) (*Config, error) {
 	v.SetDefault("server.loopback.frontend_addr", "")
 	v.SetDefault("server.loopback.callback_addr", "")
 	v.SetDefault("server.loopback.max_inflight", 0)
+	v.SetDefault("server.loopback.forward_media", []string{})
 	v.SetDefault("server.listen_addr", ":8080")
 	v.SetDefault("server.metrics_port", 9090)
 	v.SetDefault("server.metrics_cert_dir", "")
