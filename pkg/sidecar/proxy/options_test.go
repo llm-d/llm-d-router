@@ -448,6 +448,13 @@ func TestSidecarConfiguration(t *testing.T) {
 			expectedError: errors.New(`invalid decode-header-timeout in sidecar configuration: time: missing unit in duration "5"`),
 		},
 		{
+			name: "unitless_yaml_prefill_keepalive_interval",
+			inputFlags: map[string]any{
+				inlineConfiguration: "prefill-keepalive-interval: 20",
+			},
+			expectedError: errors.New(`invalid prefill-keepalive-interval in sidecar configuration: time: missing unit in duration "20"`),
+		},
+		{
 			name: "flags_beat_invalid_yaml_durations",
 			inputFlags: map[string]any{
 				inlineConfiguration: invalidDurationsYAML,
