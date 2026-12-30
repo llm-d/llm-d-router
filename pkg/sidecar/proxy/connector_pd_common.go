@@ -351,10 +351,15 @@ func (s *Server) runConcurrentPD(
 		// trailers-only response or in the trailers the writer buffers. SGLang
 		// sends an error item with grpc-status OK instead. Decode has finished
 		// every item of a batch here, so an item with an index counts too.
-		decodeStreamError = r.URL.Path == sglangapiv1.SglangService_Generate_FullMethodName &&
-			sglangwire.HasErrorItem(deferred.heldBody())
+		sglangGenerate := r.URL.Path == sglangapiv1.SglangService_Generate_FullMethodName
+		decodeStreamError = sglangGenerate && sglangwire.HasErrorItem(deferred.heldBody())
 		decodeError := decodeStreamError || decodeStatus.statusCode >= http.StatusBadRequest ||
 			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
+		// SGLang decode starts only once it has prefill's KV, so a reply that
+		// finished with OK goes out without waiting for the prefill reply.
+		if status, _ := grpcframe.Status(decodeWriter.Header()); sglangGenerate && !decodeError && status == grpcframe.StatusOK {
+			deferred.commit(w)
+		}
 		if decodeError && deferred.commit(w) {
 			cancelPrefill()
 		} else if !deferred.responseStarted() {

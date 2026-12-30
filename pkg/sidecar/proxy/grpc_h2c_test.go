@@ -550,6 +550,87 @@ func TestConcurrentPDGRPCDecodeErrorItemCancelsPrefill(t *testing.T) {
 	}
 }
 
+// SGLang decode starts only once it has prefill's KV, so a finished decode reply
+// does not wait for a prefill RPC that stays open.
+func TestConcurrentPDGRPCFinishedDecodeDoesNotWaitForPrefill(t *testing.T) {
+	answer := grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{
+		Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{Text: "answer"}},
+	})
+	for _, tc := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "unary"},
+		{name: "streaming", stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+
+			prefillStarted := make(chan struct{})
+			prefillRelease := make(chan struct{})
+			prefillCancelled := make(chan struct{})
+			prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				close(prefillStarted)
+				select {
+				case <-prefillRelease:
+				case <-r.Context().Done():
+					close(prefillCancelled)
+					return
+				}
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.WriteHeader(http.StatusOK)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			}))
+			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-prefillStarted:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				_, _ = w.Write(answer)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			}))
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+			base := startTestSidecar(t, Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSGLang})
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+sglangapiv1.SglangService_Generate_FullMethodName,
+				bytes.NewReader(grpctest.Frame(t, &sglangapiv1.GenerateRequest{Stream: proto.Bool(tc.stream)})))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			req.Header.Set(routing.PrefillEndpointHeader, prefillURL.Host)
+
+			before := snapshotStageMetrics(t)
+			resp, err := grpctest.NewH2CClient().Do(req)
+			require.NoError(t, err, "decode's answer must not wait for prefill")
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, answer, body)
+			status, ok := grpcframe.Status(resp.Trailer)
+			require.True(t, ok, "expected decode's grpc-status in the trailers")
+			assert.Equal(t, strconv.Itoa(int(codes.OK)), status)
+			close(prefillRelease)
+			var delta stageMetrics
+			require.Eventually(t, func() bool {
+				delta = snapshotStageMetrics(t).delta(before)
+				return delta.prefillCount == 1 && delta.decodeCount == 1
+			}, concurrentPDTestWait, 10*time.Millisecond)
+			assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1}, delta)
+			select {
+			case <-prefillCancelled:
+				t.Fatal("prefill was cancelled although decode succeeded")
+			default:
+			}
+		})
+	}
+}
+
 // Decode can finish its stream, trailers included, before prefill commits it.
 func TestConcurrentPDGRPCStreamingRelaysBufferedTrailers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
