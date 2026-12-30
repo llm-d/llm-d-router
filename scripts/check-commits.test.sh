@@ -183,15 +183,31 @@ git -C "$r" commit -q --allow-empty -m "signature but no sign-off"
 add_gpgsig "$r"
 assert_fail_contains "signature text is not a sign-off" "$r" "(author email: dev@example.com)"
 
-r=$(new_repo shallow-origin)
+# The merged side branch is cut off after its last commit, so the unsigned
+# commit is hidden while main and feature still share a merge base.
+r=$(new_repo shallow-side-branch)
+git -C "$r" commit -qs --allow-empty -m "feature work"
+git -C "$r" checkout -q -b side main
 git -C "$r" commit -q --allow-empty -m "missing sign-off"
 git -C "$r" commit -qs --allow-empty -m "signed off"
-git clone -q --depth 1 --no-single-branch "file://$r" "${TMP_DIR}/shallow"
-assert_fail_contains "shallow clone without a merge base" "${TMP_DIR}/shallow" "Cannot resolve commit range" origin/main
+git -C "$r" checkout -q feature
+git -C "$r" merge -q --no-ff --no-edit side
+git -C "$r" rev-parse side >"$r/.git/shallow"
+assert_fail_contains "shallow clone hides an unsigned commit" "$r" "in a shallow clone"
 
 r=$(new_repo trailer-separators)
 git -C "$r" config trailer.separators '#'
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: Dev <dev@example.com>"
-assert_pass "local trailer.separators does not change the verdict" "$r" 1
+assert_pass "local trailer.separators does not hide a sign-off" "$r" 1
+git -C "$r" config trailer.separators ':#'
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by# Dev <dev@example.com>"
+assert_fail_contains "local trailer.separators does not add a sign-off" "$r" "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
+
+r=$(new_repo trailer-alias)
+git -C "$r" config trailer.sob.key 'Signed-off-by: '
+git -C "$r" commit -q --allow-empty -m "feature work" -m "signed-off-by: Dev <dev@example.com>"
+assert_pass "local trailer alias does not hide a sign-off" "$r" 1
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Reviewed-by: Dev <dev@example.com>"
+assert_fail_contains "another trailer is not a sign-off" "$r" "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
 
 exit "${FAILED}"

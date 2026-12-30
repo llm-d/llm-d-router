@@ -23,10 +23,14 @@ BASE_BRANCH=${1:-upstream/main}
 
 # Mirrors the DCO step in .github/workflows/ci-signed-commits.yaml.
 # Merge commits are skipped; the commits they bring in are checked.
-# Without a merge base, as in a shallow clone, the range can miss commits.
 RANGE="$BASE_BRANCH..HEAD"
-COMMITS=$(git merge-base "$BASE_BRANCH" HEAD >/dev/null && git rev-list --no-merges "$RANGE" --) || {
-    echo "Cannot resolve commit range $RANGE. Fetch the base branch and the full history." >&2
+# A shallow clone can cut off a commit that belongs to the range.
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+    echo "Cannot check $RANGE in a shallow clone. Run git fetch --unshallow first." >&2
+    exit 1
+fi
+COMMITS=$(git rev-list --no-merges "$RANGE" --) || {
+    echo "Cannot resolve commit range $RANGE. Fetch the base branch." >&2
     exit 1
 }
 
@@ -39,13 +43,14 @@ email_pattern='([][A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)'
 for commit in $COMMITS; do
     HASH=$(git rev-parse --short "$commit")
     # tr instead of ${var,,}: macOS ships bash 3.2. --no-show-signature keeps
-    # log.showSignature=true from mixing signature text into the output, and
-    # trailer.separators is pinned to git's default so local config cannot
-    # change which trailers count.
+    # log.showSignature=true from mixing signature text into the output.
     author_email=$(git show -s --no-show-signature --format='%ae' "$commit")
     author_email_lc=$(printf '%s' "$author_email" | tr '[:upper:]' '[:lower:]')
     author_name=$(git show -s --no-show-signature --format='%an' "$commit")
-    trailers=$(git -c trailer.separators=: show -s --no-show-signature --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
+    # Local trailer.separators and trailer.<name>.key settings change what
+    # key=Signed-off-by selects, so pin the first and filter by key here.
+    trailers=$(git -c trailer.separators=: show -s --format='%(trailers:only,unfold)' "$commit" |
+        grep -i '^signed-off-by[[:space:]]*:' | sed 's/^[^:]*:[[:space:]]*//')
 
     # A Signed-off-by trailer must carry the author email, compared without
     # regard to case. dependabot signs off with an address other than its
