@@ -145,3 +145,71 @@ func TestReserveStaysLockFreeWithoutALockedReader(t *testing.T) {
 			"the reserve must stay lock-free when nothing is racing it")
 	}
 }
+
+// signalReserver closes entered the first time its reserve runs.
+type signalReserver struct {
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (r *signalReserver) ReserveProfileResult(context.Context, string, string, *fwksched.ProfileRunResult) {
+	r.once.Do(func() { close(r.entered) })
+}
+
+// TestReserveWaitsForPickMuWithALockedReader is the behavioral half for the
+// locked side. Both profiles are built through NewSchedulerWithConfig, so they
+// share the scheduler's pickMu, and one of them has a pick-time scorer. The
+// test holds that shared pickMu and runs the profile WITHOUT a pick-time
+// scorer: its reserver must not be entered until the mutex is released. The
+// test fails if that profile reserves outside pickMu or under any other
+// mutex, which would let its reservation land while a sibling profile's
+// pickWithLiveLoad is re-reading the live load.
+func TestReserveWaitsForPickMuWithALockedReader(t *testing.T) {
+	t.Parallel()
+
+	endpoint := fwksched.NewEndpoint(&datalayer.EndpointMetadata{
+		ID: k8stypes.NamespacedName{Namespace: "default", Name: "pod1"},
+	}, nil, datalayer.NewAttributes())
+
+	pickTimeProfile := NewSchedulerProfile().
+		WithScorers(NewWeightedScorer(gatePickTimeScorer{}, 1)).
+		WithPicker(maxscore.NewMaxScorePicker(1))
+	ordinaryProfile := NewSchedulerProfile().WithPicker(maxscore.NewMaxScorePicker(1))
+	reserver := &signalReserver{entered: make(chan struct{})}
+	s := NewSchedulerWithConfig(NewSchedulerConfig(
+		single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"pick-time": pickTimeProfile, "ordinary": ordinaryProfile},
+	).WithReservers([]fwksched.EndpointReserver{reserver}))
+
+	s.pickMu.Lock() // stand in for a sibling profile inside pickWithLiveLoad
+	locked := true
+	defer func() {
+		if locked {
+			s.pickMu.Unlock()
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = ordinaryProfile.Run(context.Background(), &fwksched.InferenceRequest{RequestID: "r1"},
+			[]fwksched.Endpoint{endpoint})
+	}()
+
+	select {
+	case <-reserver.entered:
+		t.Fatal("the ordinary profile reserved while the shared pickMu was held: " +
+			"with a pick-time scorer in a sibling profile, its reserve must wait for pickMu")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	s.pickMu.Unlock()
+	locked = false
+
+	select {
+	case <-reserver.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ordinary profile's reserver was not entered after pickMu was released")
+	}
+	<-done
+}

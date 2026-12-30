@@ -461,15 +461,15 @@ func newPickTimeRigWithAddPlugins(t testing.TB, scoreAtPick bool, barrier *barri
 	return rig
 }
 
-// TestLockOnReserveCrossProfile verifies that a profile WITHOUT pick-time
-// scorers takes the shared pick mutex when a sibling profile has them
+// TestLockOnReserveCrossProfile runs the mixed-profile path end to end: a
+// profile WITHOUT pick-time scorers alongside a sibling that has them
 // (lockOnReserve=true). The test creates a scheduler with two profiles
 // sharing one producer: a pick-time "decode" profile and a pre-pick
 // "prefill" profile. A barrier in the prefill scorer holds its requests
 // at the scoring step; a decode request then runs through
-// pickWithLiveLoad. If lockOnReserve is removed, the prefill reserves
-// race with the decode request's in-lock read, causing them to pick the
-// same endpoint (the thundering herd).
+// pickWithLiveLoad. It does not by itself prove that the prefill reserves
+// take the shared pickMu; TestReserveWaitsForPickMuWithALockedReader pins
+// that and fails if they reserve outside it.
 func TestLockOnReserveCrossProfile(t *testing.T) {
 	prod, _, shared, uncachedKey := newRig(t)
 

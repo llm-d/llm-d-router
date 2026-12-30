@@ -566,7 +566,12 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 								return synced
 							}
 							copyLoad := *synced
-							copyLoad.Tokens = reconciled
+							// reconciled holds the engine gauge plus this replica's
+							// dispatches since the scrape. A pick-time reservation
+							// becomes a dispatch only at PreRequest, so add it here,
+							// as the unsynced return below does, or a pick-time
+							// re-score misses the pick just made.
+							copyLoad.Tokens = reconciled + p.reservationTokenTracker.get(id)
 							return &copyLoad
 						}
 					}
