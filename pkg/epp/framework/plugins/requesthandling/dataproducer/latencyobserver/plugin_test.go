@@ -240,6 +240,9 @@ func TestDumpState(t *testing.T) {
 		p.record(context.Background(), "default/busy", 0.5, loadAtDispatch{requests: 3, tokens: 2048})
 	}
 	p.record(context.Background(), "default/busy", 0.6, loadAtDispatch{requests: 3, tokens: 2048})
+	for range 2 {
+		p.recordTpot(context.Background(), "default/busy", 0.05, loadAtDispatch{requests: 3, tokens: 2048})
+	}
 	p.record(context.Background(), "default/quiet", 0.2, loadAtDispatch{requests: 0})
 	p.publish(context.Background(), "default/busy", p.stateFor("default/busy"), time.Now())
 
@@ -261,6 +264,10 @@ func TestDumpState(t *testing.T) {
 	assert.Equal(t, int64(2048), dump.Endpoints[0].LastInflightTokens)
 	assert.Equal(t, 1, dump.Endpoints[0].RequestBuckets)
 	assert.Equal(t, 1, dump.Endpoints[0].TokenBuckets)
+	assert.Equal(t, int64(2), dump.Endpoints[0].TPOTObservations)
+	assert.InDelta(t, 0.05, dump.Endpoints[0].LastTPOTSeconds, 1e-9)
+	assert.Equal(t, 1, dump.Endpoints[0].TPOTRequestBuckets)
+	assert.Equal(t, 1, dump.Endpoints[0].TPOTTokenBuckets)
 
 	assert.Equal(t, "default/quiet", dump.Endpoints[1].Endpoint)
 	assert.Equal(t, int64(1), dump.Endpoints[1].Observations)
@@ -294,6 +301,7 @@ func TestConcurrentRecordAndDump(t *testing.T) {
 			defer wg.Done()
 			for range 100 {
 				p.record(context.Background(), "default/a", 0.4, loadAtDispatch{requests: 1, tokens: 100})
+				p.recordTpot(context.Background(), "default/a", 0.02, loadAtDispatch{requests: 1, tokens: 100})
 				if _, err := p.DumpState(); err != nil {
 					t.Errorf("DumpState: %v", err)
 				}

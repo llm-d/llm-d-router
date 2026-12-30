@@ -303,22 +303,46 @@ func TestObserveCompletedRequest(t *testing.T) {
 		assert.InDelta(t, 2.0/4.0, state.lastTPOT, 0.05)
 	})
 
+	t.Run("negative_usage_falls_back_to_the_event_count", func(t *testing.T) {
+		p := newObserver(t)
+		primed(p)
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{
+			EndOfStream: true, Streaming: true, TerminationCause: fwkrh.TerminationCauseNatural,
+			Usage:               fwkrequest.Usage{CompletionTokens: -1},
+			StreamedEvents:      5,
+			FirstTokenTimestamp: first, CompleteTimestamp: complete,
+		}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		require.Equal(t, int64(1), state.tpotObservations)
+		assert.InDelta(t, 2.0/4.0, state.lastTPOT, 0.05)
+	})
+
 	natural := fwkrh.TerminationCauseNatural
-	skipped := map[string]*fwkrh.Response{
-		"not_streaming": {EndOfStream: true, Streaming: false, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4}, FirstTokenTimestamp: first, CompleteTimestamp: complete},
-		"single_token":  {EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 1}, StreamedEvents: 4, FirstTokenTimestamp: first, CompleteTimestamp: complete},
-		"no_timestamps": {EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4}},
-		"no_decode_span": {EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4},
-			FirstTokenTimestamp: complete, CompleteTimestamp: complete},
-		"client_disconnect": {EndOfStream: true, Streaming: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect, Usage: fwkrequest.Usage{CompletionTokens: 4}, FirstTokenTimestamp: first, CompleteTimestamp: complete},
-		"error_status_at_end": {EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4},
-			Headers: map[string]string{":status": "500"}, FirstTokenTimestamp: first, CompleteTimestamp: complete},
+	skipped := []struct {
+		name     string
+		response *fwkrh.Response
+	}{
+		{"not_streaming", &fwkrh.Response{EndOfStream: true, Streaming: false, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4}, FirstTokenTimestamp: first, CompleteTimestamp: complete}},
+		{"single_token", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 1}, StreamedEvents: 4, FirstTokenTimestamp: first, CompleteTimestamp: complete}},
+		{"no_usage_single_event", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: natural, StreamedEvents: 1, FirstTokenTimestamp: first, CompleteTimestamp: complete}},
+		{"no_timestamps", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4}}},
+		{"no_decode_span", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4},
+			FirstTokenTimestamp: complete, CompleteTimestamp: complete}},
+		{"client_disconnect", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect, Usage: fwkrequest.Usage{CompletionTokens: 4}, FirstTokenTimestamp: first, CompleteTimestamp: complete}},
+		{"evicted", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: fwkrh.TerminationCauseEvicted, Usage: fwkrequest.Usage{CompletionTokens: 4}, FirstTokenTimestamp: first, CompleteTimestamp: complete}},
+		{"error_status_at_end", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4},
+			Headers: map[string]string{":status": "500"}, FirstTokenTimestamp: first, CompleteTimestamp: complete}},
+		{"grpc_error_status_at_end", &fwkrh.Response{EndOfStream: true, Streaming: true, TerminationCause: natural, Usage: fwkrequest.Usage{CompletionTokens: 4},
+			Headers: map[string]string{":status": "200", "grpc-status": "13"}, FirstTokenTimestamp: first, CompleteTimestamp: complete}},
 	}
-	for name, response := range skipped {
-		t.Run(name, func(t *testing.T) {
+	for _, tt := range skipped {
+		t.Run(tt.name, func(t *testing.T) {
 			p := newObserver(t)
 			primed(p)
-			p.ResponseBody(ctx, newRequest(), response, nil)
+			p.ResponseBody(ctx, newRequest(), tt.response, nil)
 
 			state := p.stateFor(testEndpointID)
 			state.mu.Lock()
@@ -326,4 +350,19 @@ func TestObserveCompletedRequest(t *testing.T) {
 			assert.Zero(t, state.tpotObservations)
 		})
 	}
+
+	t.Run("missing_dispatch_record", func(t *testing.T) {
+		p := newObserver(t)
+		p.stateFor(testEndpointID)
+		p.ResponseBody(ctx, newRequest(), &fwkrh.Response{
+			EndOfStream: true, Streaming: true, TerminationCause: natural,
+			Usage:               fwkrequest.Usage{CompletionTokens: 4},
+			FirstTokenTimestamp: first, CompleteTimestamp: complete,
+		}, nil)
+
+		state := p.stateFor(testEndpointID)
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		assert.Zero(t, state.tpotObservations)
+	})
 }

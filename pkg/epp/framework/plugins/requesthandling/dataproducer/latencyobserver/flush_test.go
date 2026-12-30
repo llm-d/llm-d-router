@@ -183,6 +183,7 @@ func TestConcurrentRecordAndPublish(t *testing.T) {
 		defer close(done)
 		for range observations {
 			p.record(context.Background(), testEndpointID, 0.4, loadAtDispatch{requests: 3})
+			p.recordTpot(context.Background(), testEndpointID, 0.02, loadAtDispatch{requests: 3})
 		}
 	}()
 
@@ -193,6 +194,9 @@ func TestConcurrentRecordAndPublish(t *testing.T) {
 			snapshot := p.stateFor(testEndpointID).publishedByRequests.Load()
 			require.NotNil(t, snapshot)
 			assert.Equal(t, int64(observations), snapshot.TotalRequests)
+			tpot := p.stateFor(testEndpointID).tpotPublishedByRequests.Load()
+			require.NotNil(t, tpot)
+			assert.Equal(t, int64(observations), tpot.TotalRequests)
 			return
 		default:
 			flushAt(p)
