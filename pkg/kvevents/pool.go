@@ -150,6 +150,18 @@ const reasonUnresolvedParent = "unresolved_parent"
 // offload of a stored block, none of whose blocks the index maps.
 const reasonUnresolvedBlocks = "unresolved_blocks"
 
+// reasonUnresolvedMisalignedParent labels a skipped store whose engine blocks
+// are larger than the canonical block and not a multiple of it, and whose
+// parent ends inside a canonical block or was itself skipped.
+const reasonUnresolvedMisalignedParent = "unresolved_misaligned_parent"
+
+// misalignedStore reports whether ev's engine blocks are larger than the
+// canonical block and not a multiple of it.
+func misalignedStore(ev *BlockStoredEvent, canonicalBlockSize int) bool {
+	size := engineBlockSize(ev)
+	return size > canonicalBlockSize && size%canonicalBlockSize != 0
+}
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -387,6 +399,33 @@ type Pool struct {
 	// loggedSkewedPods holds the pods whose batches arrived stamped ahead of
 	// this host's clock, so that is logged once per pod rather than per batch.
 	loggedSkewedPods sync.Map
+
+	// loggedSkippedStores holds the skippedStoreLogKey values already
+	// logged, so each skip reason and engine block size is logged once per
+	// pool.
+	loggedSkippedStores sync.Map
+}
+
+// skippedStoreLogKey names a skip reason and the engine block size of the
+// store it skipped.
+type skippedStoreLogKey struct {
+	reason          string
+	engineBlockSize int
+}
+
+// logSkippedStoreOnce logs the first store skipped for reason with a given
+// engine block size at the default level. The skip counter alone does not
+// tell an operator that the canonical block size does not fit the engine.
+func (p *Pool) logSkippedStoreOnce(ctx context.Context, reason string, ev *BlockStoredEvent, podIdentifier string) {
+	size := engineBlockSize(ev)
+	if _, logged := p.loggedSkippedStores.LoadOrStore(skippedStoreLogKey{reason, size}, struct{}{}); logged {
+		return
+	}
+	log.FromContext(ctx).Info("Skipping KV cache stores chained on a block that ends inside a canonical block",
+		"reason", reason,
+		"engineBlockSize", size,
+		"canonicalBlockSize", p.tokenProcessor.BlockSize(),
+		"podIdentifier", podIdentifier)
 }
 
 // NewPool creates a Pool with a sharded worker setup.
@@ -1293,11 +1332,21 @@ func (p *Pool) mappedRequestKeys(
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
 		return nil, nil
 	}
+	// An engine block at least as large as the canonical block maps only to
+	// canonical blocks it completes, so each of its request keys is credited
+	// whole. Dividing its size by the key count would fall short when the sizes
+	// do not divide: 528 tokens over nine 64-token blocks is 58 each.
+	credit := func(keys int) int {
+		if size >= canonicalBlockSize {
+			return canonicalBlockSize
+		}
+		return size / keys
+	}
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
 	for i, rks := range groups {
 		for _, rk := range rks {
 			before := held[rk]
-			held[rk] = before + size/len(rks)
+			held[rk] = before + credit(len(rks))
 			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
 				storedKeys = append(storedKeys, engineKeys[i])
 				requestKeys = append(requestKeys, rk)
@@ -1727,14 +1776,27 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Engine blocks smaller than the canonical block that end mid
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
-					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
+					// A larger engine block that ends mid canonical block names no
+					// request key either: its child would be hashed from the wrong
+					// offset.
+					// Bigram keys follow the engine page, so format.BlockSize is the
+					// page size there and neither case applies.
+					reason := ""
+					switch {
+					case subCanonicalStore(ev, format.BlockSize):
+						reason = reasonUnresolvedSubCanonicalParent
+					case misalignedStore(ev, format.BlockSize):
+						reason = reasonUnresolvedMisalignedParent
+					}
+					if reason != "" {
 						metrics.KVEventStoresSkipped.WithLabelValues(
-							cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+							cacheKindLabel(specKind), reason).Inc()
+						p.logSkippedStoreOnce(ctx, reason, ev, podIdentifier)
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
 							"cacheKind", specKind,
-							"reason", reasonUnresolvedSubCanonicalParent,
+							"reason", reason,
 							"parentHash", ev.ParentHash,
 							"parentEngineKey", parentEngineKey,
 							"numTokens", len(ev.Tokens),
@@ -1848,7 +1910,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 
 			// Index.Add infers the engine->request mapping from the ratio of
 			// len(engineKeys) to len(requestKeys) (1:1, many:1, or 1:many), and
-			// needs the block sizes to place the canonical block boundaries.
+			// needs the block sizes to place the canonical block boundaries and
+			// to map larger, misaligned engine blocks by token position.
 			engineKeys = coveredEngineKeys(ev, engineKeys, len(requestKeys), format.BlockSize)
 			geometry := kvblock.EngineGeometry{
 				BlockSize:          engineBlockSize(ev),

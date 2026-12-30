@@ -4515,3 +4515,195 @@ func TestClearPod_ForgetsFreshness(t *testing.T) {
 	pool.clearPod(ctx, "pod-a", true)
 	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }
+
+// misalignedChain stores blocks engine blocks of 528 tokens for pod, one event
+// per run of perEvent blocks, each event naming the block before it as parent.
+func misalignedChain(ctx context.Context, pool *Pool, pod string, tokens []uint32, blocks, perEvent int) {
+	const engineBlock = 528
+	groupIdx := 0
+	for from := 0; from < blocks; from += perEvent {
+		hashes := make([]uint64, 0, perEvent)
+		for i := from; i < from+perEvent; i++ {
+			hashes = append(hashes, uint64(i+1)) //#nosec G115 -- test data, i is small
+		}
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes:     hashes,
+			ParentHash:      uint64(from), //#nosec G115 -- test data, from is small
+			Tokens:          tokens[from*engineBlock : (from+perEvent)*engineBlock],
+			BlockSize:       engineBlock,
+			GroupIdx:        &groupIdx,
+			KVCacheSpecKind: KVCacheSpecKindFullAttention,
+		}}}, pod, "test-model")
+	}
+}
+
+// Bigram keys follow the engine page, not the canonical block, so a bigram
+// store whose parent is missing is an unresolved parent whatever its page size.
+// Neither the sub-canonical nor the misaligned skip applies to it.
+func TestProcessEventBatch_BigramMissingParentIsUnresolvedParent(t *testing.T) {
+	label := cacheKindLabel(KVCacheSpecKindFullAttention)
+	unresolved := metrics.KVEventStoresSkipped.WithLabelValues(label, reasonUnresolvedParent)
+	subCanonical := metrics.KVEventStoresSkipped.WithLabelValues(label, reasonUnresolvedSubCanonicalParent)
+	misaligned := metrics.KVEventStoresSkipped.WithLabelValues(label, reasonUnresolvedMisalignedParent)
+	for _, page := range []int{32, 80} {
+		t.Run(fmt.Sprintf("page_%d", page), func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, _, _ := newTestPool(t, 64)
+			before := []float64{counterValue(t, unresolved), counterValue(t, subCanonical), counterValue(t, misaligned)}
+			lookahead := uint32(7)
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes:     []uint64{901},
+				ParentHash:      900,
+				Tokens:          makeTokens(page),
+				LookaheadToken:  &lookahead,
+				BlockSize:       page,
+				KVCacheSpecKind: KVCacheSpecKindFullAttention,
+			}}}, "pod-a", "test-model")
+			assert.Equal(t, float64(1), counterValue(t, unresolved)-before[0], "counted as an unresolved parent")
+			assert.Zero(t, counterValue(t, subCanonical)-before[1], "not a sub-canonical skip")
+			assert.Zero(t, counterValue(t, misaligned)-before[2], "not a misaligned skip")
+		})
+	}
+}
+
+// An engine block of 528 tokens is not a multiple of a 64-token canonical
+// block, so only every fourth one ends on a canonical boundary. A store chained
+// on one of the others cannot be placed on the request hash chain: it is
+// skipped and counted, and no request key is derived from the wrong offset.
+func TestProcessEventBatch_MisalignedEngineBlocks(t *testing.T) {
+	const engineBlock, blocks = 528, 4
+	tokens := makeTokens(engineBlock * (blocks + 1))
+
+	holds := func(t *testing.T, ctx context.Context, idx kvblock.Index, keys []kvblock.BlockHash, pod string) int {
+		t.Helper()
+		n := 0
+		for _, key := range keys {
+			hits, err := idx.Lookup(ctx, []kvblock.BlockHash{key}, nil)
+			require.NoError(t, err)
+			if slices.ContainsFunc(hits[key], func(e kvblock.PodEntry) bool { return e.PodIdentifier == pod }) {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("one block per event", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, tp := newTestPool(t, 64)
+		skipped := metrics.KVEventStoresSkipped.WithLabelValues(
+			cacheKindLabel(KVCacheSpecKindFullAttention), "unresolved_misaligned_parent")
+		before := counterValue(t, skipped)
+
+		// Block 4 ends at token 2112, a canonical boundary, but it is skipped
+		// itself, so block 5, chained on it, is skipped too.
+		misalignedChain(ctx, pool, "pod-a", tokens, blocks+1, 1)
+
+		chain, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, chain, 41)
+		assert.Equal(t, 8, holds(t, ctx, idx, chain, "pod-a"), "the first block is indexed up to token 512")
+		assert.Equal(t, float64(blocks), counterValue(t, skipped)-before,
+			"the stores chained on a skipped block or on one that ends inside a canonical block are skipped")
+
+		// The keys a child hashed from token 512 instead of 528 would get.
+		offChain, err := tp.TokensToKVBlockKeys(chain[7], tokens[engineBlock:2*engineBlock], "test-model", nil)
+		require.NoError(t, err)
+		assert.Zero(t, holds(t, ctx, idx, offChain, "pod-a"), "no request key is hashed from the wrong offset")
+		for hash := uint64(1); hash <= blocks+1; hash++ {
+			_, err := idx.GetRequestKey(ctx, ModelEngineKey("test-model", hash))
+			assert.Error(t, err, "engine block %d names no parent position", hash)
+		}
+	})
+
+	t.Run("the skip is logged once per engine block size", func(t *testing.T) {
+		// The default funcr verbosity drops V(1) and above, so a captured line
+		// was logged at the level operators see without raising verbosity.
+		var skipLogs []string
+		logger := funcr.New(func(_, args string) {
+			if strings.Contains(args, "Skipping KV cache stores chained on a block") {
+				skipLogs = append(skipLogs, args)
+			}
+		}, funcr.Options{})
+		ctx := log.IntoContext(context.Background(), logger)
+		pool, _, _ := newTestPool(t, 64)
+
+		misalignedChain(ctx, pool, "pod-a", tokens, blocks+1, 1)
+		misalignedChain(ctx, pool, "pod-b", tokens, blocks+1, 1)
+
+		require.Len(t, skipLogs, 1, "eight skips of one engine block size log one line")
+		assert.Contains(t, skipLogs[0], `"reason"="unresolved_misaligned_parent"`)
+		assert.Contains(t, skipLogs[0], `"engineBlockSize"=528`)
+		assert.Contains(t, skipLogs[0], `"canonicalBlockSize"=64`)
+		assert.Contains(t, skipLogs[0], `"podIdentifier"="pod-a"`)
+
+		other, _, _ := newTestPool(t, 64)
+		misalignedChain(ctx, other, "pod-a", tokens, blocks+1, 1)
+		assert.Len(t, skipLogs, 2, "a new pool logs it again")
+	})
+
+	t.Run("a store that ends on a canonical boundary keeps its child", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, tp := newTestPool(t, 64)
+
+		// Blocks 1 to 4 in one event end at token 2112, a multiple of 64.
+		misalignedChain(ctx, pool, "pod-a", tokens, blocks, blocks)
+		groupIdx := 0
+		pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+			BlockHashes:     []uint64{blocks + 1},
+			ParentHash:      blocks,
+			Tokens:          tokens[engineBlock*blocks:],
+			BlockSize:       engineBlock,
+			GroupIdx:        &groupIdx,
+			KVCacheSpecKind: KVCacheSpecKindFullAttention,
+		}}}, "pod-a", "test-model")
+
+		chain, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+		require.NoError(t, err)
+		require.Len(t, chain, 41)
+		assert.Equal(t, 41, holds(t, ctx, idx, chain, "pod-a"))
+	})
+
+	// The fourth block completes nine canonical blocks, 528/9 = 58 tokens each
+	// by count. A CPU store of the four blocks must still reuse every request key
+	// the GPU store mapped: recomputing from its tokens would drop the image the
+	// GPU store carried and index other keys.
+	t.Run("a tier store reuses the mapped request keys", func(t *testing.T) {
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		pool, idx, _ := newTestPool(t, 64)
+		groupIdx := 0
+		hashes := []uint64{1, 2, 3, 4}
+		store := func(tier string, extraKeys [][]any) {
+			pool.processEventBatch(ctx, &EventBatch{Events: []GenericEvent{&BlockStoredEvent{
+				BlockHashes:     hashes,
+				Tokens:          tokens[:engineBlock*blocks],
+				BlockSize:       engineBlock,
+				ExtraKeys:       extraKeys,
+				DeviceTier:      tier,
+				GroupIdx:        &groupIdx,
+				KVCacheSpecKind: KVCacheSpecKindFullAttention,
+			}}}, "pod-a", "test-model")
+		}
+		store("GPU", [][]any{{"img-1"}, nil, nil, nil})
+
+		engineKeys := make([]kvblock.BlockHash, len(hashes))
+		for i, hash := range hashes {
+			engineKeys[i] = ModelEngineKey("test-model", hash)
+		}
+		groups, err := idx.GetRequestKeys(ctx, engineKeys)
+		require.NoError(t, err)
+		var mapped []kvblock.BlockHash
+		for _, rks := range groups {
+			mapped = append(mapped, rks...)
+		}
+		require.Len(t, mapped, engineBlock*blocks/64)
+
+		store("CPU", nil)
+		result, err := idx.Lookup(ctx, mapped, nil)
+		require.NoError(t, err)
+		for i, key := range mapped {
+			assert.True(t, slices.ContainsFunc(result[key], func(e kvblock.PodEntry) bool {
+				return e.PodIdentifier == "pod-a" && e.DeviceTier == "cpu"
+			}), "request key %d has no cpu entry", i)
+		}
+	})
+}

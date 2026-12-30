@@ -594,8 +594,25 @@ func (m *InMemoryIndex) setEngineMappings(out []*engineMapping, engineKeys, requ
 	if len(geometry) > 0 {
 		sizes = geometry[0]
 	}
+	var blocks []int
+	if sizes.misaligned() {
+		blocks = engineBlockIndexes(engineKeys)
+	}
 	m.engineMappings.mu.Lock()
 	defer m.engineMappings.mu.Unlock()
+	if sizes.spans(e, r) {
+		// Larger, misaligned engine blocks take the request keys their tokens
+		// complete, as in engineToRequestMapping. The spans do not overlap, so no
+		// mapping is shared.
+		for pe := e - 1; pe >= 0; pe-- {
+			lo, hi := sizes.span(pe)
+			mapping := m.engineMappings.storeLocked(engineKeys[pe:pe+1:pe+1], requestKeys[lo:hi:hi], !sizes.boundary(pe), nil)
+			for i := lo; i < hi; i++ {
+				out[i] = mapping
+			}
+		}
+		return out
+	}
 	// Runs are stored last to first, so a repeated engine key keeps its first one.
 	for next := n; next > 0; {
 		pe := (next - 1) * e / n
@@ -614,6 +631,10 @@ func (m *InMemoryIndex) setEngineMappings(out []*engineMapping, engineKeys, requ
 				lo = min((pe+1)*sizes.BlockSize/sizes.CanonicalBlockSize-1, r-1)
 				hi = lo + 1
 			}
+		} else if sizes.misaligned() && !sizes.boundary(blocks[pe]) {
+			// A larger engine block that does not divide the canonical block
+			// ends inside one unless it ends on a boundary.
+			interior = true
 		}
 		mapping := m.engineMappings.storeLocked(engineKeys[pe:pe+1:pe+1], requestKeys[lo:hi:hi], interior, out[lo])
 		for i := lo; i < hi; i++ {

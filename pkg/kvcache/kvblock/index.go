@@ -241,6 +241,20 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 	if len(engineKeys) == 0 || len(requestKeys) == 0 {
 		return mappings
 	}
+	var sizes EngineGeometry
+	if len(geometry) > 0 {
+		sizes = geometry[0]
+	}
+	if sizes.spans(len(engineKeys), len(requestKeys)) {
+		for i, key := range engineKeys {
+			lo, hi := sizes.span(i)
+			mappings[key] = append(mappings[key], requestKeys[lo:hi]...)
+			if !sizes.boundary(i) {
+				mappings[key] = append(mappings[key], EmptyBlockHash)
+			}
+		}
+		return mappings
+	}
 	n := max(len(engineKeys), len(requestKeys))
 	for i := 0; i < n; i++ {
 		ek := engineKeys[i*len(engineKeys)/n]
@@ -252,10 +266,6 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 	// that block's offset. Mark the others for GetRequestKey; the request key they
 	// map to stays in the slice so eviction still reaches it.
 	if len(engineKeys) > len(requestKeys) {
-		var sizes EngineGeometry
-		if len(geometry) > 0 {
-			sizes = geometry[0]
-		}
 		for i, key := range engineKeys {
 			if !endsCanonicalBlock(i, len(engineKeys), len(requestKeys), sizes) {
 				mappings[key] = append(mappings[key], EmptyBlockHash)
@@ -269,8 +279,33 @@ func engineToRequestMapping(engineKeys, requestKeys []BlockHash, geometry ...Eng
 				mappings[key] = []BlockHash{requestKeys[ri]}
 			}
 		}
+	} else if sizes.misaligned() {
+		// An engine block larger than the canonical block also ends inside one
+		// when the sizes do not divide, and gets the same mark, once per block.
+		// This covers a store whose request keys do not line up with its tokens,
+		// so spans does not apply.
+		blocks := engineBlockIndexes(engineKeys)
+		for i, key := range engineKeys {
+			if (i == 0 || blocks[i] != blocks[i-1]) && !sizes.boundary(blocks[i]) {
+				mappings[key] = append(mappings[key], EmptyBlockHash)
+			}
+		}
 	}
 	return mappings
+}
+
+// engineBlockIndexes returns, for each position in engineKeys, the index of the
+// engine block it names. A key repeated for each of its request keys names one
+// block, so the index advances only where the key changes.
+func engineBlockIndexes(engineKeys []BlockHash) []int {
+	blocks := make([]int, len(engineKeys))
+	for i := 1; i < len(engineKeys); i++ {
+		blocks[i] = blocks[i-1]
+		if engineKeys[i] != engineKeys[i-1] {
+			blocks[i]++
+		}
+	}
+	return blocks
 }
 
 // trimInteriorMark returns the request keys of an engine key mapping without
@@ -285,6 +320,31 @@ func trimInteriorMark(rks []BlockHash) []BlockHash {
 // valid reports whether the sizes place a canonical block boundary.
 func (g EngineGeometry) valid() bool {
 	return g.BlockSize > 0 && g.BlockSize < g.CanonicalBlockSize
+}
+
+// misaligned reports whether the engine blocks are larger than the canonical
+// block and not a multiple of it, so that some of them end inside a canonical
+// block.
+func (g EngineGeometry) misaligned() bool {
+	return g.CanonicalBlockSize > 0 && g.BlockSize > g.CanonicalBlockSize && g.BlockSize%g.CanonicalBlockSize != 0
+}
+
+// spans reports whether a store of engineBlocks larger, misaligned engine
+// blocks carries exactly the requestBlocks canonical blocks its tokens complete,
+// so that each request key can go to the engine block holding its last token.
+// The count ratio would instead give the canonical block that straddles two
+// engine blocks to whichever one the ratio rounds to, which depends on how
+// many blocks the event carried: a pod storing the same blocks one per event
+// then maps the same engine key to a different request key, and removing the
+// block from one pod leaves that key behind.
+func (g EngineGeometry) spans(engineBlocks, requestBlocks int) bool {
+	return g.misaligned() && requestBlocks == engineBlocks*g.BlockSize/g.CanonicalBlockSize
+}
+
+// span returns the request keys [lo, hi) whose last token falls in engine
+// block i. It does not depend on how many blocks the store carried.
+func (g EngineGeometry) span(i int) (lo, hi int) {
+	return i * g.BlockSize / g.CanonicalBlockSize, (i + 1) * g.BlockSize / g.CanonicalBlockSize
 }
 
 // boundary reports whether engine block i ends where a canonical block ends.
