@@ -232,15 +232,17 @@ func (d *SharedCPU) Reset(ctx context.Context, source events.EventSource) error 
 func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource, batch events.EventBatch) error {
 	d.mu.RLock()
 	pool := d.byGeneration[source.Endpoint]
-	disabled := pool == nil || pool.unsupported
-	d.mu.RUnlock()
-	if disabled {
+	if pool == nil || pool.unsupported {
+		d.mu.RUnlock()
 		return nil
 	}
+	// Finish per-location metric writes before the last reader can detach.
 	if source.ModelName != d.config.ModelName {
 		metrics.EventsDropped.WithLabelValues(pool.location, "pool_model_mismatch").Inc()
+		d.mu.RUnlock()
 		return nil
 	}
+	d.mu.RUnlock()
 	kept := make([]events.GenericEvent, 0, len(batch.Events))
 	cleared := false
 	for _, event := range batch.Events {
@@ -324,8 +326,8 @@ func (d *SharedCPU) disable(ctx context.Context, source events.EventSource, even
 		return nil
 	}
 	pool.unsupported = true
-	d.mu.Unlock()
 	metrics.EventsDropped.WithLabelValues(pool.location, "unsupported_pool_layout").Inc()
+	d.mu.Unlock()
 	log.FromContext(ctx).Info("Disabled shared CPU pool with unsupported cache layout", "location", pool.location, "event", fmt.Sprintf("%T", event), "group", group, "kind", kind)
 	return d.Reset(ctx, source)
 }

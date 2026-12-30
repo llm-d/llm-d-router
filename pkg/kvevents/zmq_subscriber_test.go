@@ -392,13 +392,15 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 		seq         uint64
 		wantOldHits int
 		wantGaps    float64
+		wantRepeats float64
 	}{
 		{name: "engine", seq: 7, wantOldHits: 1},
 		{name: "engine_repeat", seq: 1, wantOldHits: 1},
 		{name: "engine_malformed", before: malformed, seq: 3, wantOldHits: 1},
 		{name: "engine_undecodable", before: undecodable, seq: 3, wantOldHits: 1},
 		{name: "shared_pool", options: shared, seq: 7, wantGaps: 1},
-		{name: "shared_repeat", options: shared, seq: 1},
+		{name: "shared_repeat", options: shared, seq: 1, wantRepeats: 1},
+		{name: "shared_restart", options: shared, seq: 0},
 		{name: "shared_malformed", options: shared, before: malformed, seq: 3},
 		{name: "shared_undecodable", options: shared, before: undecodable, seq: 3},
 	} {
@@ -421,6 +423,7 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 			key, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
 			require.NoError(t, err)
 			gaps := readCounterVec(t, metrics.EventsSequenceGaps, t.Name())
+			repeats := readCounterVec(t, metrics.EventsSequenceRepeats, t.Name())
 			missed := readCounterVec(t, metrics.EventsMissed, t.Name())
 
 			for _, msg := range tt.before {
@@ -432,6 +435,7 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, hits[key], tt.wantOldHits)
 			require.Equal(t, gaps+tt.wantGaps, readCounterVec(t, metrics.EventsSequenceGaps, t.Name()))
+			require.Equal(t, repeats+tt.wantRepeats, readCounterVec(t, metrics.EventsSequenceRepeats, t.Name()))
 			require.Equal(t, missed+5*tt.wantGaps, readCounterVec(t, metrics.EventsMissed, t.Name()))
 		})
 	}

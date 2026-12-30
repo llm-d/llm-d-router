@@ -345,11 +345,16 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			// Contiguous streams also reset on gaps and repeats. Reapplying a
 			// store twice would suppress its next removal in the dedup filter.
 			// A global socket interleaves independent publishers.
-			if z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq && seq-z.lastLiveSeq > 1 {
+			switch {
+			case z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq && seq-z.lastLiveSeq > 1:
 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
 				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
 				z.resetForSource(topic)
-			} else if z.sourceEndpoint != "" && z.hasLastLiveSeq && (seq < z.lastLiveSeq || (z.resetOnLoss && seq == z.lastLiveSeq)) {
+			case z.resetOnLoss && z.hasLastLiveSeq && seq == z.lastLiveSeq:
+				metrics.EventsSequenceRepeats.WithLabelValues(z.podIdentifier).Inc()
+				debugLogger.Info("Repeated event sequence, clearing pod state", "seq", seq, "endpoint", z.endpoint)
+				z.resetForSource(topic)
+			case z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq:
 				logger.Info("Detected event sequence reset, clearing pod state",
 					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 					"endpoint", z.endpoint)
