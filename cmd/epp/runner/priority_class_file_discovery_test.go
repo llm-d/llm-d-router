@@ -82,7 +82,7 @@ dataLayer:
 			t.Cleanup(httpClient.CloseIdleConnections)
 
 			require.Eventually(t, func() bool { return modelScrapes.Load() >= 2 }, 3*time.Second, opts.RefreshMetricsInterval)
-			sheddable := sendPriorityClassWireRequest(t, ctx, epp, tenant, metadata.PriorityClassSheddable)
+			sheddable := sendPriorityClassWireRequest(ctx, t, epp, tenant, metadata.PriorityClassSheddable)
 			var critical extproc.ExternalProcessor_ProcessClient
 			if mode == "queued" {
 				// Observe the shared queue at capacity before submitting critical
@@ -91,7 +91,7 @@ dataLayer:
 					return strings.Contains(readPriorityClassMetrics(ctx, httpClient, metricsURL),
 						`llm_d_epp_flow_control_global_capacity_utilization_requests{inference_pool="test-pool"} 1`)
 				}, 3*time.Second, 20*time.Millisecond)
-				critical = sendPriorityClassWireRequest(t, ctx, epp, tenant, metadata.PriorityClassCritical)
+				critical = sendPriorityClassWireRequest(ctx, t, epp, tenant, metadata.PriorityClassCritical)
 			}
 			dropped, err := sheddable.Recv()
 			require.NoError(t, err)
@@ -109,8 +109,8 @@ dataLayer:
 			if critical != nil {
 				requirePriorityClassWireRoute(t, critical)
 			}
-			requirePriorityClassWireRoute(t, sendPriorityClassWireRequest(t, ctx, epp, tenant, metadata.PriorityClassSheddable))
-			requirePriorityClassWireRoute(t, sendPriorityClassWireRequest(t, ctx, epp, tenant, "medium"))
+			requirePriorityClassWireRoute(t, sendPriorityClassWireRequest(ctx, t, epp, tenant, metadata.PriorityClassSheddable))
+			requirePriorityClassWireRoute(t, sendPriorityClassWireRequest(ctx, t, epp, tenant, "medium"))
 
 			scrape := readPriorityClassMetrics(ctx, httpClient, metricsURL)
 			require.Contains(t, scrape, fmt.Sprintf(`llm_d_epp_requests_total{fairness_id=%q,priority_class="sheddable"}`, tenant))
@@ -125,7 +125,7 @@ dataLayer:
 	}
 }
 
-func sendPriorityClassWireRequest(t *testing.T, ctx context.Context, epp extproc.ExternalProcessorClient, tenant, class string) extproc.ExternalProcessor_ProcessClient {
+func sendPriorityClassWireRequest(ctx context.Context, t *testing.T, epp extproc.ExternalProcessorClient, tenant, class string) extproc.ExternalProcessor_ProcessClient {
 	t.Helper()
 	stream, err := epp.Process(ctx)
 	require.NoError(t, err)
