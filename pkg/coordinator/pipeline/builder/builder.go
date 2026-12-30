@@ -29,6 +29,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/asyncbroker"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/eppsplit"
 )
 
 // validatePipeline rejects configurations that cannot work before any step runs.
@@ -66,6 +67,11 @@ func validatePipeline(p config.PipelineConfig) error {
 		}
 		if s.Type == asyncbroker.StepName && i > 0 {
 			return fmt.Errorf("the %q step must be the first pipeline step, found it at position %d", asyncbroker.StepName, i+1)
+		}
+		// Every gateway hop must carry the version, so no earlier step may
+		// call the gateway; async-broker, which must be first, does not.
+		if s.Type == eppsplit.StepName && i > 0 && (i > 1 || p.Steps[0].Type != asyncbroker.StepName) {
+			return fmt.Errorf("the %q step must be the first pipeline step, or follow %q, found it at position %d", eppsplit.StepName, asyncbroker.StepName, i+1)
 		}
 		switch s.Type {
 		case steps.RenderStepName:
@@ -156,6 +162,10 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	loopback := cfg.Server.Loopback.Engine == config.LoopbackEngineSGLang
 	for i, stepCfg := range cfg.Pipeline.Steps {
 		params := mergePipelineDefaults(stepCfg.Type, stepCfg.Params, cfg.Pipeline)
+		// Loopback callbacks lack the client headers epp-split keys on.
+		if stepCfg.Type == eppsplit.StepName && cfg.Server.Loopback.Engine != "" {
+			return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
+		}
 		if loopback {
 			switch stepCfg.Type {
 			case steps.PrefillStepName, steps.DecodeStepName:
