@@ -38,6 +38,9 @@ const (
 	stallBurstSize     = 80
 	// engineQueueFull is the simulator's 429 body when its waiting queue is full.
 	engineQueueFull = "waiting requests queue is full"
+	// engineChannelFull is its 429 body when requests arrive faster than it
+	// moves them into that queue.
+	engineChannelFull = "newRequests: channel is full"
 )
 
 // stallBurstWords returns n words that start with seed, so two calls share a
@@ -82,7 +85,8 @@ func stallBurstSend(n, maxTokens int, prompt func(i int) string) func() int {
 				return
 			}
 			gomega.Expect(resp.StatusCode).To(gomega.Equal(http.StatusTooManyRequests), string(respBody))
-			gomega.Expect(string(respBody)).To(gomega.ContainSubstring(engineQueueFull))
+			gomega.Expect(string(respBody)).To(gomega.Or(
+				gomega.ContainSubstring(engineQueueFull), gomega.ContainSubstring(engineChannelFull)))
 			mu.Lock()
 			rejected++
 			mu.Unlock()
