@@ -720,6 +720,15 @@ func TestSkipsExternalKV(t *testing.T) {
 		{"generate_skip_cache_false", APITypeVLLMGenerate, `{"sampling_params":{"skip_reading_prefix_cache":false,"logprobs":1}}`, false},
 		{"sglang_generate", APITypeSGLangGenerate, `{"sampling_params":{"prompt_logprobs":1}}`, false},
 		{"messages_echo", APITypeMessages, `{"echo":true,"prompt_logprobs":1}`, false},
+		{"completions_beam_search", APITypeCompletions, `{"use_beam_search":true,"n":4}`, true},
+		{"completions_beam_search_false", APITypeCompletions, `{"use_beam_search":false,"n":4}`, false},
+		{"completions_beam_search_null", APITypeCompletions, `{"use_beam_search":null}`, false},
+		{"chat_beam_search", APITypeChatCompletions, `{"use_beam_search":true,"n":4}`, true},
+		{"chat_beam_search_single_beam", APITypeChatCompletions, `{"use_beam_search":true}`, true},
+		{"chat_beam_search_stream", APITypeChatCompletions, `{"use_beam_search":true,"stream":true}`, true},
+		{"chat_beam_search_false", APITypeChatCompletions, `{"use_beam_search":false}`, false},
+		{"chat_beam_search_number", APITypeChatCompletions, `{"use_beam_search":1}`, true},
+		{"generate_beam_search_ignored", APITypeVLLMGenerate, `{"use_beam_search":true,"sampling_params":{"use_beam_search":true}}`, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1334,6 +1343,7 @@ func TestSkipsPrefixCache(t *testing.T) {
 		{"completions_echo_logprobs_null", APITypeCompletions, `{"echo":true,"logprobs":null}`, false},
 		{"completions_echo_false_logprobs", APITypeCompletions, `{"echo":false,"logprobs":1}`, false},
 		{"completions_echo_logprobs_stream", APITypeCompletions, `{"echo":true,"logprobs":1,"stream":true}`, true},
+		{"completions_beam_search", APITypeCompletions, `{"use_beam_search":true}`, false},
 		{"completions_prompt_logprobs_beam_search", APITypeCompletions, `{"prompt_logprobs":1,"use_beam_search":true}`, false},
 		{"chat_plain", APITypeChatCompletions, `{"messages":[]}`, false},
 		{"chat_prompt_logprobs_zero_stream", APITypeChatCompletions, `{"prompt_logprobs":0,"stream":true}`, true},
@@ -1342,6 +1352,7 @@ func TestSkipsPrefixCache(t *testing.T) {
 		{"chat_echo_stream", APITypeChatCompletions, `{"echo":true,"stream":true}`, false},
 		{"chat_echo_false", APITypeChatCompletions, `{"echo":false}`, false},
 		{"chat_echo_beam_search_false", APITypeChatCompletions, `{"echo":true,"use_beam_search":false}`, true},
+		{"chat_beam_search", APITypeChatCompletions, `{"use_beam_search":true}`, false},
 		{"chat_prompt_logprobs_beam_search", APITypeChatCompletions, `{"prompt_logprobs":0,"use_beam_search":true}`, false},
 		{"chat_prompt_logprobs_beam_search_string", APITypeChatCompletions, `{"prompt_logprobs":0,"use_beam_search":"true"}`, false},
 		{"chat_echo_beam_search_number", APITypeChatCompletions, `{"echo":true,"use_beam_search":1}`, false},

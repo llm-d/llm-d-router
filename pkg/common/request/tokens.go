@@ -168,8 +168,10 @@ func OutputChoiceCount(body map[string]any, apiType APIType) int {
 
 // SkipsExternalKV reports whether vLLM computes the whole prompt of body
 // itself and does not load KV from its KV connector, as it does for a request
-// that asks for prompt logprobs. KV that a prefill pod transfers for such a
-// request goes unused. CapSingleToken removes the prompt logprob fields.
+// that asks for prompt logprobs or beam search. KV that a prefill pod transfers
+// for such a request goes unused, and vLLM's Rust frontend rejects a beam search
+// request that carries transfer params. CapSingleToken removes the prompt
+// logprob fields.
 func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 	switch apiType {
 	case APITypeVLLMGenerate:
@@ -181,14 +183,16 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 			fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
 	case APITypeCompletions:
 		// vLLM derives prompt_logprobs from logprobs when echo is set.
-		return fieldSet(body, FieldPromptLogprobs) ||
+		return BoolFieldEnabled(body, FieldUseBeamSearch) ||
+			fieldSet(body, FieldPromptLogprobs) ||
 			fieldTrue(body, FieldEcho) && fieldSet(body, FieldLogprobs)
 	case APITypeChatCompletions:
 		// vLLM derives prompt_logprobs from top_logprobs, which defaults to 0,
 		// when echo is set. Its Rust frontend does so only for a non-streaming
 		// request and loads connector KV for a streaming one, so a streaming
 		// echo keeps P/D.
-		return fieldSet(body, FieldPromptLogprobs) ||
+		return BoolFieldEnabled(body, FieldUseBeamSearch) ||
+			fieldSet(body, FieldPromptLogprobs) ||
 			fieldTrue(body, FieldEcho) && !fieldTrue(body, FieldStream)
 	default:
 		return false
@@ -253,7 +257,7 @@ func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
 		}
 		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
 	case APITypeCompletions, APITypeChatCompletions:
-		// Beam search computes no prompt logprobs.
+		// Beam search computes no prompt logprobs and reads the prefix cache.
 		return SkipsExternalKV(body, apiType) && !BoolFieldEnabled(body, FieldUseBeamSearch)
 	default:
 		return false
