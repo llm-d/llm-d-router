@@ -114,10 +114,11 @@ type prefillResponse struct {
 }
 
 type httpNIXLSerialLeg struct {
-	s          *Server
-	body       map[string]any
-	apiType    reqcommon.APIType
-	toolFields *toolCallingRequest
+	s            *Server
+	body         map[string]any
+	apiType      reqcommon.APIType
+	toolFields   *toolCallingRequest
+	prefillUsage *prefillUsageHeaders
 }
 
 func (l *httpNIXLSerialLeg) report(ctx context.Context) {
@@ -226,6 +227,13 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 		trace.Info("received prefiller response", fields...)
 	}
 	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
+	if l.streamingEnabled(r) {
+		if len(pKVParams) == 0 {
+			// Empty usage still clears sidecar-owned headers on the decode fallback.
+			pUsage = nil
+		}
+		l.prefillUsage = prefillUsageForAPI(l.apiType, pUsage)
+	}
 	return pKVTransferParams, cachedTokens, createdCacheTokens, true
 }
 
@@ -270,7 +278,9 @@ func (l *httpNIXLSerialLeg) prepareDecode(
 		return nil, nil, nil, 0, false
 	}
 	setRequestBody(dreq, dbody)
-	return decodeResponseWriter,
+	return func(w http.ResponseWriter, cached, created *int, streaming bool) (http.ResponseWriter, func() error) {
+			return decodeResponseWriter(l.prefillUsage.wrap(w), cached, created, streaming)
+		},
 		func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(dbody, span)
 		},
@@ -354,6 +364,7 @@ func (s *Server) runNIXLV2Serial(
 		s.config.MoRIIODPSizeLocal,
 	)
 	if s.config.MoRIIODPSize > 1 {
+		s.markRepinnedRanks(r)
 		preq.Header.Set(routing.DataParallelRankHeader, strconv.Itoa(localDPRank))
 	} else {
 		// The sidecar picks no rank, so the KV metadata names the rank the
@@ -617,6 +628,7 @@ type httpNIXLParallelLeg struct {
 	pbody      []byte
 	dbody      []byte
 	streaming  bool
+	apiType    reqcommon.APIType
 	toolFields *toolCallingRequest
 }
 
@@ -640,12 +652,17 @@ func (l *httpNIXLParallelLeg) checkPrefill(pw *bufferedResponseWriter) (bool, er
 }
 
 func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Request, uuidStr string, prefillResp *bufferedResponseWriter) (http.ResponseWriter, func() error) {
-	// Rewrite decode's usage with the prefill cache counts, as in serial dispatch.
 	var prefillerResponse prefillResponse
 	if err := json.Unmarshal(prefillResp.bodyBytes(), &prefillerResponse); err != nil {
 		log.FromContext(dreq.Context()).Error(jsonErrorForLog(err), "concurrent-dispatch: failed to parse prefill response", "request_id", uuidStr)
 	}
 	pUsage := prefillerResponse.Usage
+	// Parallel dispatch builds the KV handoff before either request is sent.
+	if l.streaming {
+		if prefillUsage := prefillUsageForAPI(l.apiType, pUsage); prefillUsage != nil {
+			return decodeResponseWriter(prefillUsage.wrap(w), prefillUsage.cachedTokens, prefillUsage.cacheWriteTokens, true)
+		}
+	}
 	pKVParams, _ := prefillerResponse.KVTransferParams.(map[string]any)
 	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
 	return decodeResponseWriter(w, cachedTokens, createdCacheTokens, l.streaming)
@@ -735,6 +752,7 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 		pbody:      pbody,
 		dbody:      dbody,
 		streaming:  streamingEnabled,
+		apiType:    apiType,
 		toolFields: toolFields,
 	})
 }
@@ -781,6 +799,7 @@ func (s *Server) executeNIXLV2WriteParallel(
 	setPrefillDPRank(preq)
 	preq.Header.Set(reqcommon.RequestIDHeaderKey, uuidStr)
 	if s.config.MoRIIODPSize > 1 {
+		s.markRepinnedRanks(r)
 		preq.Header.Set(routing.DataParallelRankHeader, strconv.Itoa(dpRank))
 	}
 	pbodyLen := leg.preparePrefill(preq, prefillSpan)
@@ -1021,6 +1040,23 @@ func (s *Server) executeNIXLV2WriteParallel(
 			logger.Error(err, "failed to send decode abort error to client (concurrent-dispatch)")
 		}
 	}
+}
+
+// markRepinnedRanks records which stages of r run on a data-parallel rank the
+// sidecar picks in place of the EPP's: prefill, and decode in WRITE mode. A stage
+// whose endpoint has no rank is left out, because that endpoint covers every
+// rank of its pod. Without prefillDPRankKey neither endpoint has a rank, and a
+// rank header on r is the client's.
+func (s *Server) markRepinnedRanks(r *http.Request) {
+	prefillRank, ranked := r.Context().Value(prefillDPRankKey).(string)
+	summary := requestSummaryFrom(r.Context())
+	if !ranked || summary == nil {
+		return
+	}
+	summary.mu.Lock()
+	defer summary.mu.Unlock()
+	summary.prefillRepinned = prefillRank != ""
+	summary.decodeRepinned = s.config.MoRIIOWriteMode && r.Header.Get(routing.DataParallelRankHeader) != ""
 }
 
 func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, transferKey string, globalDPRank int, source *kvSource) map[string]any {

@@ -806,7 +806,7 @@ func TestMooncakeBootstrapQueryFailureMarksPrefill(t *testing.T) {
 					require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
 				}
 				if clientGone {
-					require.Equal(t, routing.StageNone, rec.Header().Get(routing.FailedStageHeader))
+					require.Equal(t, routing.StageUnattributed, rec.Header().Get(routing.FailedStageHeader))
 					require.Equal(t, stageMetrics{}, delta)
 				} else {
 					require.Equal(t, routing.StagePrefill, rec.Header().Get(routing.FailedStageHeader))
@@ -830,4 +830,38 @@ func TestMooncakeBootstrapRejectsRedirect(t *testing.T) {
 	require.ErrorContains(t, err, "status 302")
 	_, cached := fx.proxy.mooncakeEngineIDs.Get(fx.prefillHost)
 	require.False(t, cached)
+}
+
+func TestMooncakeBootstrapResponseSizeLimit(t *testing.T) {
+	const small = `{"0":{"engine_id":"engine-dp0"}}`
+	padded := func(size int) string { return small + strings.Repeat(" ", size-len(small)) }
+
+	cases := []struct {
+		name              string
+		body              string
+		wantStatus        int
+		wantPrefillFailed bool
+		wantDecode        int
+		wantCached        bool
+	}{
+		{name: "at_limit", body: padded(1 << 20), wantStatus: http.StatusOK, wantDecode: 1, wantCached: true},
+		{name: "over_limit", body: padded(1<<20 + 1), wantStatus: http.StatusBadGateway, wantPrefillFailed: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bootstrap := startMooncakeBootstrapStub(t, tc.body)
+			path := startPrefillRankTestProxy(t, constants.KVConnectorMooncake, false, bootstrap.port)
+
+			resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+				routing.PrefillEndpointHeader: path.prefillHostPort,
+			})
+			defer resp.Body.Close()
+
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.wantPrefillFailed, resp.Header.Get(routing.FailedStageHeader) == routing.StagePrefill)
+			require.Len(t, path.decode.GetCompletionRequests(), tc.wantDecode)
+			require.Equal(t, tc.wantCached, path.srv.mooncakeEngineIDs.Contains(path.prefillHostPort))
+		})
+	}
 }

@@ -20,17 +20,21 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/test/utils"
@@ -223,6 +227,31 @@ func TestPrefixBasedPDDeciderConfigValidation(t *testing.T) {
 			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: -1},
 			expectErr: true,
 		},
+		{
+			name:      "negative_prefill_busy_tokens",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: -1},
+			expectErr: true,
+		},
+		{
+			name:      "decode_kv_cache_util_threshold_of_1",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: 1, DecodeKVCacheUtilThreshold: 1},
+			expectErr: false,
+		},
+		{
+			name:      "decode_kv_cache_util_threshold_without_prefill_busy_tokens",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, DecodeKVCacheUtilThreshold: 0.9},
+			expectErr: true,
+		},
+		{
+			name:      "decode_kv_cache_util_threshold_above_1",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: 1, DecodeKVCacheUtilThreshold: 80},
+			expectErr: true,
+		},
+		{
+			name:      "negative_decode_kv_cache_util_threshold",
+			config:    PrefixBasedPDDeciderConfig{NonCachedTokens: 100, PrefillBusyTokens: 1, DecodeKVCacheUtilThreshold: -0.1},
+			expectErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -344,11 +373,98 @@ func TestPrefixBasedPDDecider_Consumes(t *testing.T) {
 			consumed := decider.Consumes()
 			assert.Contains(t, consumed.Required, tt.expectedKey)
 			assert.Contains(t, consumed.Required, tokenproducer.TokenizedPromptDataKey)
+			assert.NotContains(t, consumed.Required, attrconcurrency.InFlightLoadDataKey)
 			if tt.expectedKey != attrprefix.PrefixCacheMatchInfoDataKey {
 				assert.NotContains(t, consumed.Required, attrprefix.PrefixCacheMatchInfoDataKey)
 			}
 		})
 	}
+}
+
+// Requiring the in-flight load makes the loader create its default producer,
+// and the startup data graph must accept the decider next to it.
+func TestPrefixBasedPDDecider_ConsumesInFlightLoadForPrefillBusyTokens(t *testing.T) {
+	decider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 4, PrefillBusyTokens: 100})
+	require.NoError(t, err)
+	assert.Contains(t, decider.Consumes().Required, attrconcurrency.InFlightLoadDataKey)
+
+	named, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 4, PrefillBusyTokens: 100, InFlightLoadProducerName: "admission-load"})
+	require.NoError(t, err)
+	assert.Contains(t, named.Consumes().Required, attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName("admission-load"))
+	assert.NotContains(t, named.Consumes().Required, attrconcurrency.InFlightLoadDataKey)
+
+	limited, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 4, PrefillBusyTokens: 100, DecodeKVCacheUtilThreshold: 0.8})
+	require.NoError(t, err)
+	kvCacheSample := attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent)
+	assert.Contains(t, limited.Consumes().Required, kvCacheSample)
+	assert.NotContains(t, decider.Consumes().Required, kvCacheSample)
+
+	h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, "", decider, nil)
+	_, err = datalayer.ValidateAndOrderDataDependencies([]fwkplugin.Plugin{
+		&tokenizedPromptTestProducer{}, &prefixMatchTestProducer{}, &inFlightLoadTestProducer{}, decider, h,
+	})
+	require.NoError(t, err)
+}
+
+func TestPrefixBasedPDDecider_AcceptPrefillPick(t *testing.T) {
+	on := PrefixBasedPDDeciderConfig{NonCachedTokens: 4, PrefillBusyTokens: 1000}
+	limited := on
+	limited.DecodeKVCacheUtilThreshold = 0.8
+	scrapedWithoutKVCache := scrapedKVCache(0.5)
+	scrapedWithoutKVCache.UpdateTime = scrapedWithoutKVCache.UpdateTime.Add(time.Second)
+	tests := []struct {
+		name   string
+		config PrefixBasedPDDeciderConfig
+		load   fwkdl.Cloneable
+		decode *fwkdl.Metrics
+		accept bool
+	}{
+		{name: "off", config: PrefixBasedPDDeciderConfig{NonCachedTokens: 4}, load: inFlight(1 << 20), accept: true},
+		{name: "below_the_threshold", config: on, load: inFlight(999), accept: true},
+		{name: "at_the_threshold", config: on, load: inFlight(1000), accept: false},
+		{name: "full_decode_cache_without_a_limit", config: on, load: inFlight(1000), decode: scrapedKVCache(1), accept: false},
+		{name: "decode_cache_below_the_limit", config: limited, load: inFlight(1000), decode: scrapedKVCache(0.79), accept: false},
+		{name: "decode_cache_at_the_limit", config: limited, load: inFlight(1000), decode: scrapedKVCache(0.8), accept: true},
+		{name: "decode_endpoint_never_scraped", config: limited, load: inFlight(1000), accept: true},
+		{name: "decode_cache_missing_in_the_latest_scrape", config: limited, load: inFlight(1000), decode: scrapedWithoutKVCache, accept: true},
+		{name: "no_load_on_the_prefill_endpoint", config: on, accept: true},
+		{name: "unexpected_load_type", config: on, load: &notPrefixCacheMatchInfo{}, accept: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decider, err := NewPrefixBasedPDDecider(tt.config)
+			require.NoError(t, err)
+			decode := scheduling.NewEndpoint(&fwkdl.EndpointMetadata{}, tt.decode, fwkdl.NewAttributes())
+			prefill := makeTestEndpointBase()
+			if tt.load != nil {
+				prefill.Put(attrconcurrency.InFlightLoadDataKey, tt.load)
+			}
+
+			assert.Equal(t, tt.accept, decider.acceptPrefillPick(t.Context(), decode, prefill))
+		})
+	}
+}
+
+// scrapedKVCache returns metrics as a scrape that reported usage writes them.
+func scrapedKVCache(usage float64) *fwkdl.Metrics {
+	at := time.Now()
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", at, 0)
+	samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, usage)
+	return &fwkdl.Metrics{KVCacheUsagePercent: usage, UpdateTime: at, ScalarSamples: samples.Result()}
+}
+
+func inFlight(tokens int64) *attrconcurrency.InFlightLoad {
+	return &attrconcurrency.InFlightLoad{Tokens: tokens}
+}
+
+type inFlightLoadTestProducer struct{}
+
+func (p *inFlightLoadTestProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "in-flight-load-test-producer", Name: "in-flight-load-test-producer"}
+}
+
+func (p *inFlightLoadTestProducer) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{attrconcurrency.InFlightLoadDataKey: attrconcurrency.InFlightLoad{}}
 }
 
 func TestDisaggregate(t *testing.T) {

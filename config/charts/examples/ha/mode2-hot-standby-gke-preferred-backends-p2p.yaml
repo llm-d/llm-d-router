@@ -12,7 +12,6 @@ provider:
   name: gke
   gke:
     preferredBackends:
-      enabled: true
       preferredReplicas: 1
       defaultReplicas: 1
 router:
@@ -20,6 +19,7 @@ router:
     matchLabels:
       app: vllm
   epp:
+    haMode: gke-preferred-backends
     crossReplica:
       enabled: true
       type: p2p

@@ -216,10 +216,10 @@ func TestRedisBatchEvictPreservesMappingAndPrunesNext(t *testing.T) {
 	require.Error(t, err)
 }
 
-// TestRedisIndexEngineEvictKeepsMappingAddedConcurrently holds pod B's HSET,
-// which Add sends after its ZADD, until pod A's engine-key eviction of the same
-// block has finished. Pod B's entry must stay reachable through its engine key,
-// or later removals and child stores for that engine key cannot resolve it.
+// TestRedisIndexEngineEvictKeepsMappingAddedConcurrently holds pod B's HSET
+// until pod A's engine-key eviction of the same block has finished. Pod B's
+// entry must stay reachable through its engine key, or later removals and child
+// stores for that engine key cannot resolve it.
 func TestRedisIndexEngineEvictKeepsMappingAddedConcurrently(t *testing.T) {
 	ctx := t.Context()
 	server, err := miniredis.Run()
@@ -320,6 +320,101 @@ func TestRedisIndexEngineEvictKeepsMappingChangedSinceRead(t *testing.T) {
 			require.Empty(t, result, "pod B's BlockRemoved must resolve the engine key to its request key")
 		})
 	}
+}
+
+// TestRedisIndexEngineEvictBetweenHSetAndZAddPreservesMapping holds pod B's
+// ZADD after pod B's HSET has already written to requestKey, while pod A's
+// engine-key Evict runs pruneEngineKeyScript. Because HSET ran first, HLEN > 0
+// keeps the engine key mapping alive without MULTI/EXEC.
+func TestRedisIndexEngineEvictBetweenHSetAndZAddPreservesMapping(t *testing.T) {
+	ctx := t.Context()
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	t.Cleanup(server.Close)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	const (
+		engineKey  BlockHash = 9001
+		requestKey BlockHash = 1
+	)
+	podA := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
+	podB := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}
+	require.NoError(t, index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{podA}))
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	releaseHook := sync.OnceFunc(func() { close(release) })
+	defer releaseHook()
+	var once sync.Once
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, args ...string) bool {
+		if command == "ZADD" && len(args) > 0 && args[0] == "engine:"+engineKey.String() {
+			once.Do(func() {
+				close(reached)
+				<-release
+			})
+		}
+		return false
+	})
+
+	added := make(chan error, 1)
+	go func() {
+		added <- index.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{podB})
+	}()
+	<-reached
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{engineKey}, []PodEntry{podA}))
+
+	// Verify BEFORE releasing pod B's ZADD: pod B's HSET already ran, so
+	// pruneEngineKeyScript must have kept engineKey alive without MULTI/EXEC.
+	got, err := index.GetRequestKey(ctx, engineKey)
+	require.NoError(t, err, "engine key mapping removed while pod B's HSET was already present")
+	require.Equal(t, requestKey, got)
+
+	releaseHook()
+	require.NoError(t, <-added)
+
+	result, err := index.Lookup(ctx, []BlockHash{requestKey}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []PodEntry{podB}, result[requestKey])
+	got, err = index.GetRequestKey(ctx, engineKey)
+	require.NoError(t, err, "engine key mapping removed while pod B's entry remains")
+	require.Equal(t, requestKey, got)
+}
+
+// TestRedisIndexAddUsesNonTransactionalPipeline verifies Add uses a plain
+// Pipeline (no MULTI/EXEC), sends one multi-field HSET per request key before
+// one variadic ZADD per engine key.
+func TestRedisIndexAddUsesNonTransactionalPipeline(t *testing.T) {
+	ctx := t.Context()
+	server, err := miniredis.Run()
+	require.NoError(t, err)
+	t.Cleanup(server.Close)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var cmds []string
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		mu.Lock()
+		cmds = append(cmds, command)
+		mu.Unlock()
+		return false
+	})
+
+	pods := []PodEntry{
+		{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"},
+		{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"},
+	}
+	// 1:many mapping (1 engine key -> 2 request keys) with 2 pod entries:
+	// expects 2 multi-field HSETs followed by 1 variadic ZADD and no MULTI/EXEC.
+	require.NoError(t, index.Add(ctx, []BlockHash{101}, []BlockHash{1, 2}, pods))
+
+	mu.Lock()
+	got := append([]string(nil), cmds...)
+	mu.Unlock()
+
+	require.NotContains(t, got, "MULTI")
+	require.NotContains(t, got, "EXEC")
+	require.Equal(t, []string{"HSET", "HSET", "ZADD"}, got)
 }
 
 // TestRedisLookup_OneBadKeyDoesNotDiscardOtherMatches verifies that a single

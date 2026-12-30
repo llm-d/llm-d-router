@@ -41,13 +41,15 @@ const ModelUnknown = "unknown"
 // responses from an upstream worker in those bands. UpstreamTransport is
 // a round-trip failure before headers arrive (connection refused, timeout,
 // TCP reset); no response was received. Internal is the fallthrough for
-// coordinator-owned code paths, never for reachability issues.
+// coordinator-owned code paths, never for reachability issues. Overloaded is a
+// request that the coordinator rejects at its own limit.
 const (
 	ErrorCodeBadRequest        = "bad_request"
 	ErrorCodeUpstream4xx       = "upstream_4xx"
 	ErrorCodeUpstream5xx       = "upstream_5xx"
 	ErrorCodeUpstreamTransport = "upstream_transport"
 	ErrorCodeInternal          = "internal"
+	ErrorCodeOverloaded        = "overloaded"
 	// ErrorCodePromptTokenMismatch is recorded on step_errors_total by the
 	// decode and conditional-decode steps when prompt_token_parity is "error"
 	// and the worker reported a prompt token count different from the expected
@@ -129,6 +131,12 @@ const (
 	DownloadResultCancelled = "cancelled"
 )
 
+// Reason label values for callback_unmatched_total.
+const (
+	CallbackUnmatchedMissingID = "missing_id"
+	CallbackUnmatchedUnknownID = "unknown_id"
+)
+
 // Stream label values for response_size_bytes. Fixed boolean-like strings, not
 // the request's raw stream field.
 const (
@@ -154,6 +162,9 @@ const (
 	MirrorStoreUpstreamError   = "upstream_error"
 	MirrorStoreError           = "store_error"
 	MirrorStoreSkippedOversize = "skipped_oversize"
+	// MirrorStoreSkippedIncomplete counts passthrough responses that were cut
+	// off, by the upstream or by a client that left, and so are not recorded.
+	MirrorStoreSkippedIncomplete = "skipped_incomplete"
 )
 
 var (
@@ -221,6 +232,8 @@ func allCollectors() []resettableCollector {
 		responseSize,
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
+		callbackUnmatchedTotal,
+		renderInflight,
 		mirrorRequestsTotal,
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,

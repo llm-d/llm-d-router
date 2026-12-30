@@ -428,7 +428,8 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 	}
 }
 
-// Clear removes every entry for the pod from the index, across all device tiers.
+// Clear removes the pod's entries on deviceTiers, or on every device tier when
+// none is given.
 // It is O(N) over the index but runs off the Lookup/Add hot path at a coarse
 // cadence. The scan is chunked: it snapshots the request keys, then processes them
 // in fixed-size chunks, each taking mu only briefly, so a Clear never blocks
@@ -442,7 +443,7 @@ func (m *CostAwareMemoryIndex) evictPodsFromRequestKey(
 // stale mapping resolves to an emptied request key that correctly breaks the
 // prefix chain in Lookup. Reverse-pruning it would need an O(M) scan for no
 // correctness gain.
-func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string) error {
+func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
 	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.CostAwareMemoryIndex.Clear")
 
 	keys := m.snapshotKeyIndex()
@@ -450,17 +451,17 @@ func (m *CostAwareMemoryIndex) Clear(ctx context.Context, podIdentifier string) 
 	const clearChunkSize = 1024
 	for start := 0; start < len(keys); start += clearChunkSize {
 		end := min(start+clearChunkSize, len(keys))
-		m.clearChunk(podIdentifier, keys[start:end])
+		m.clearChunk(podIdentifier, deviceTiers, keys[start:end])
 	}
 
 	m.data.Wait()
-	traceLogger.Info("cleared pod from index", "pod", podIdentifier, "scanned", len(keys))
+	traceLogger.Info("cleared pod from index", "pod", podIdentifier, "deviceTiers", deviceTiers, "scanned", len(keys))
 	return nil
 }
 
-// clearChunk removes the pod's entries from one chunk of request keys under a
-// single mu hold, bounding how long Clear blocks the Lookup/Add path.
-func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, keys []string) {
+// clearChunk removes the pod's entries on deviceTiers from one chunk of request
+// keys under a single mu hold, bounding how long Clear blocks the Lookup/Add path.
+func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, deviceTiers, keys []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -475,7 +476,7 @@ func (m *CostAwareMemoryIndex) clearChunk(podIdentifier string, keys []string) {
 		// first keeps the deletion explicit and the iteration simple.
 		var matched []PodEntry
 		podCache.cache.Range(func(k, _ any) bool {
-			if entry, ok := k.(PodEntry); ok && entry.PodIdentifier == podIdentifier {
+			if entry, ok := k.(PodEntry); ok && entry.PodIdentifier == podIdentifier && entry.onTiers(deviceTiers) {
 				matched = append(matched, entry)
 			}
 			return true

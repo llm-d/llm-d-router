@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/go-logr/logr"
 
@@ -68,6 +70,71 @@ func gatewayHeaders(reqCtx *pipeline.RequestContext, phase string) map[string]st
 	headers[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
 	headers[reqcommon.EPPProfileHeaderKey] = phase
 	return headers
+}
+
+// maxMMPlaceholderSpansBytes caps what the placeholder spans add to the request
+// headers: x-llm-d-mm-placeholder-spans itself and, when the gateway client
+// signs, the routing proof that repeats it URL-encoded. That is about 190 items
+// with SHA-256 hashes. A proxy in front of the EPP limits the size of all
+// headers (Envoy: 60 KiB by default), and the rest of it is for the others.
+const maxMMPlaceholderSpansBytes = 32 << 10
+
+// setMMPlaceholderSpans adds the header that tells the EPP what the collapsed
+// token_ids of a content_parts body stand for. The EPP honors the header only
+// from a trusted caller, so the value also joins the routing metadata when the
+// gateway client signs that. Without the header the EPP routes on the collapsed
+// prompt, so spans that do not fit are left out and the other metadata stays.
+func setMMPlaceholderSpans(logger logr.Logger, gwClient *gateway.Client, headers map[string]string, spans []reqcommon.MMPlaceholderSpan) {
+	signing := gwClient.SignsRoutingHeaders()
+	routing := ""
+	prefixLen := 0
+	maxValueLen := maxMMPlaceholderSpansBytes
+	if signing {
+		routing = headers[reqcommon.TrustedRoutingAuthHeaderKey]
+		prefixLen = len(reqcommon.MMPlaceholderSpansHeaderKey) + 1
+		if routing != "" {
+			prefixLen += len(routing) + 1
+		}
+		// The proof repeats the value, and escaping never makes it shorter.
+		maxValueLen = (maxMMPlaceholderSpansBytes - prefixLen) / 2
+	}
+	value, err := reqcommon.FormatMMPlaceholderSpans(spans, maxValueLen)
+	if err == nil && signing {
+		signedLen := prefixLen + queryEscapedLen(value)
+		if size := len(value) + signedLen; size > maxMMPlaceholderSpansBytes {
+			err = fmt.Errorf("%d spans need %d bytes with the routing proof, more than %d", len(spans), size, maxMMPlaceholderSpansBytes)
+		} else {
+			var signed strings.Builder
+			signed.Grow(signedLen)
+			if routing != "" {
+				signed.WriteString(routing)
+				signed.WriteByte('&')
+			}
+			signed.WriteString(reqcommon.MMPlaceholderSpansHeaderKey)
+			signed.WriteByte('=')
+			signed.WriteString(url.QueryEscape(value))
+			headers[reqcommon.TrustedRoutingAuthHeaderKey] = signed.String()
+		}
+	}
+	if err != nil {
+		logger.V(logutil.DEFAULT).Info("sending no "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
+		return
+	}
+	headers[reqcommon.MMPlaceholderSpansHeaderKey] = value
+}
+
+// queryEscapedLen returns the length of url.QueryEscape(s) without allocating it.
+func queryEscapedLen(s string) int {
+	n := len(s)
+	for i := range len(s) {
+		c := s[i]
+		unescaped := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || c == ' '
+		if !unescaped {
+			n += 2
+		}
+	}
+	return n
 }
 
 // checkStatus returns a pipeline.UpstreamError tagged with step when the status
@@ -224,7 +291,7 @@ func buildPrefillMMFeatures(entries []pipeline.MultimodalEntry, ecTransferParams
 			"offset": entry.Placeholder.Offset,
 			"length": entry.Placeholder.Length,
 		})
-		if _, ok := ecDescriptor(ecTransferParams, entry.Hash); ok && entry.MMMetadata != "" {
+		if _, ok := reqcommon.ECDescriptor(ecTransferParams, entry.Hash); ok && entry.MMMetadata != "" {
 			kwargsByMod[mod] = append(kwargsByMod[mod], nil)
 			metadataByMod[mod] = append(metadataByMod[mod], kwargsSentinel(entry.MMMetadata))
 		} else {
@@ -537,27 +604,37 @@ func checkUniformSpan(tokenIDs []uint32, span pipeline.PlaceholderRange) error {
 // collapsePlaceholders shrinks every entry's placeholder span in tokenIDs to
 // its first token. A generate request that carries content_parts takes an
 // unexpanded prompt: the worker's multimodal processor expands each
-// placeholder itself, so every span must pass checkUniformSpan.
-func collapsePlaceholders(tokenIDs []uint32, entries []pipeline.MultimodalEntry) ([]uint32, error) {
-	ranges := make([]pipeline.PlaceholderRange, len(entries))
-	for i, entry := range entries {
-		ranges[i] = entry.Placeholder
+// placeholder itself, so every span must pass checkUniformSpan. The returned
+// spans are in prompt order, with offsets into the collapsed prompt.
+func collapsePlaceholders(tokenIDs []uint32, entries []pipeline.MultimodalEntry) ([]uint32, []reqcommon.MMPlaceholderSpan, error) {
+	spans := make([]reqcommon.MMPlaceholderSpan, len(entries))
+	for i := range entries {
+		entry := &entries[i]
+		spans[i] = reqcommon.MMPlaceholderSpan{
+			CollapsedOffset: entry.Placeholder.Offset, // in tokenIDs until the loop below
+			ExpandedLength:  entry.Placeholder.Length,
+			Modality:        entry.Modality,
+			Hash:            entry.Hash,
+		}
 	}
-	slices.SortFunc(ranges, func(a, b pipeline.PlaceholderRange) int { return a.Offset - b.Offset })
+	slices.SortFunc(spans, func(a, b reqcommon.MMPlaceholderSpan) int { return a.CollapsedOffset - b.CollapsedOffset })
 	collapsed := make([]uint32, 0, len(tokenIDs))
 	pos := 0
-	for _, r := range ranges {
+	for i := range spans {
+		r := pipeline.PlaceholderRange{Offset: spans[i].CollapsedOffset, Length: spans[i].ExpandedLength}
 		if r.Offset < pos {
-			return nil, fmt.Errorf("placeholder (offset %d, length %d) overlaps another placeholder",
+			return nil, nil, fmt.Errorf("placeholder (offset %d, length %d) overlaps another placeholder",
 				r.Offset, r.Length)
 		}
 		if err := checkUniformSpan(tokenIDs, r); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		collapsed = append(collapsed, tokenIDs[pos:r.Offset+1]...)
+		collapsed = append(collapsed, tokenIDs[pos:r.Offset]...)
+		spans[i].CollapsedOffset = len(collapsed)
+		collapsed = append(collapsed, tokenIDs[r.Offset])
 		pos = r.Offset + r.Length
 	}
-	return append(collapsed, tokenIDs[pos:]...), nil
+	return append(collapsed, tokenIDs[pos:]...), spans, nil
 }
 
 // singleEntryKwargs builds a kwargs_data value for one entry: each encode

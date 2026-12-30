@@ -55,7 +55,7 @@ func chatRequest(headers map[string]string, messages ...fwkrequest.Message) *fwk
 	}
 	return &fwksched.InferenceRequest{
 		Headers: headers,
-		Body:    &fwkrequest.InferenceRequestBody{ChatCompletions: &fwkrequest.ChatCompletionsRequest{Messages: messages}},
+		Body:    &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages(messages)},
 	}
 }
 
@@ -346,7 +346,7 @@ func TestAffinityKeyFallsBackWhenUnkeyed(t *testing.T) {
 			}},
 		})},
 		{"chat tool calls before user", prefixAffinityConfig(), chatRequest(nil,
-			fwkrequest.Message{Role: "assistant", ToolCalls: []any{map[string]any{"id": "call_1"}}},
+			fwkrequest.Message{Role: "assistant", ToolCalls: []json.RawMessage{json.RawMessage(`{"id":"call_1"}`)}},
 			chatMessage("user", "next"),
 		)},
 		{"anthropic text and image", prefixAffinityConfig(), &fwksched.InferenceRequest{

@@ -47,6 +47,20 @@ func IncBodyFieldsSanitized(route, action string) {
 	bodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentCoordinator, boundRoute(route), action).Inc()
 }
 
+// IncCallbackUnmatched increments callback_unmatched_total for a
+// CallbackUnmatched* reason.
+func IncCallbackUnmatched(reason string) {
+	callbackUnmatchedTotal.WithLabelValues(reason).Inc()
+}
+
+func IncRenderInflight() {
+	renderInflight.WithLabelValues().Inc()
+}
+
+func DecRenderInflight() {
+	renderInflight.WithLabelValues().Dec()
+}
+
 // RecordRequestDuration observes an end-to-end request latency.
 func RecordRequestDuration(modelName string, d time.Duration) {
 	requestDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())

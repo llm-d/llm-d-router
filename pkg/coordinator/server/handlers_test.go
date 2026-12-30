@@ -256,7 +256,7 @@ func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {
 
 func TestHandleInference_Upstream5xxMapsTo502(t *testing.T) {
 	// An upstream 5xx is a gateway fault, not the client's; report 502.
-	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusServiceUnavailable, Body: "down"})
+	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError, Body: "down"})
 	rec := postInference(t, newTestServer(stepErr))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 for upstream 5xx, got %d", rec.Code)
@@ -1007,7 +1007,7 @@ func TestHandleInference_SuccessRecordsRequestFamily(t *testing.T) {
 func TestHandleInference_UpstreamErrorRecordsErrorCode(t *testing.T) {
 	reg := newMetricsRegistry(t)
 
-	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusServiceUnavailable, Body: "down"})
+	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError, Body: "down"})
 	rec := postInference(t, newTestServer(stepErr))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d", rec.Code)
@@ -1385,7 +1385,11 @@ func TestHandleInference_ParsedModelSwapsLabel(t *testing.T) {
 // cannot be mistaken for a legitimate 0 by promtestutil.ToFloat64.
 func mustRequestRunningGauge(t *testing.T, reg *prometheus.Registry, labels map[string]string) prometheus.Gauge {
 	t.Helper()
-	const name = "llm_d_coordinator_request_running"
+	return mustGauge(t, reg, "llm_d_coordinator_request_running", labels)
+}
+
+func mustGauge(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) prometheus.Gauge {
+	t.Helper()
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	for _, mf := range mfs {

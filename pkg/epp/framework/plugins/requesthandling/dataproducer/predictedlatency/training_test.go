@@ -346,8 +346,8 @@ func TestRecordTTFTTrainingData_LookupSelectedPredictedTTFT(t *testing.T) {
 	plCtx.ttft = 120
 	plCtx.targetMetadata = endpoint.GetMetadata()
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"selected-pod": {Endpoint: endpoint, TTFT: 80, TPOT: 10, TTFTValid: false, TPOTValid: false, IsValid: false},
-		"other-pod":    {TTFT: 999, TPOT: 10, TTFTValid: true, TPOTValid: true, IsValid: true},
+		"default/selected-pod": {Endpoint: endpoint, TTFT: 80, TPOT: 10, TTFTValid: false, TPOTValid: false, IsValid: false},
+		"default/other-pod":    {TTFT: 999, TPOT: 10, TTFTValid: true, TPOTValid: true, IsValid: true},
 	}
 
 	// Resolve selected prediction the same way PreRequest does. SLO-invalid
@@ -419,8 +419,8 @@ func TestRecordTTFTTrainingData_PrefillLookupSelectedPredictedTTFT(t *testing.T)
 	plCtx.targetMetadata = decode.GetMetadata()
 	plCtx.prefillTargetMetadata = prefill.GetMetadata()
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"prefill-pod": {Endpoint: prefill, TTFT: 95, TPOT: 0},
-		"decode-pod":  {Endpoint: decode, TTFT: 40, TPOT: 12},
+		"default/prefill-pod": {Endpoint: prefill, TTFT: 95, TPOT: 0},
+		"default/decode-pod":  {Endpoint: decode, TTFT: 40, TPOT: 12},
 	}
 
 	processPreRequestForLatencyPrediction(context.Background(), plCtx)
@@ -466,8 +466,8 @@ func TestResponseBody_TPOTTrainingIncludesSelectedPredictedTPOT(t *testing.T) {
 	plCtx.avgTPOT = 25
 	plCtx.generatedTokenCount = 1 // keep pre-set avgTPOT; do not recompute
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"decode-pod": {Endpoint: endpoint, TTFT: 85, TPOT: 22},
-		"other-pod":  {TTFT: 10, TPOT: 999},
+		"default/decode-pod": {Endpoint: endpoint, TTFT: 85, TPOT: 22},
+		"default/other-pod":  {TTFT: 10, TPOT: 999},
 	}
 	predictFirstTPOT(context.Background(), plCtx)
 	assert.Equal(t, 22.0, plCtx.avgPredictedTPOT)
@@ -532,9 +532,9 @@ func TestResponseBody_PDDecodeTPOTUsesSelectedDecodePrediction(t *testing.T) {
 	plCtx.avgTPOT = 25
 	plCtx.generatedTokenCount = 1
 	plCtx.predictionsForScheduling = map[string]endpointPredictionResult{
-		"prefill-pod":     {Endpoint: prefill, TTFT: 90, TPOT: 1},
-		"decode-selected": {Endpoint: decodeSelected, TTFT: 40, TPOT: 18},
-		"decode-other":    {Endpoint: decodeOther, TTFT: 35, TPOT: 777},
+		"default/prefill-pod":     {Endpoint: prefill, TTFT: 90, TPOT: 1},
+		"default/decode-selected": {Endpoint: decodeSelected, TTFT: 40, TPOT: 18},
+		"default/decode-other":    {Endpoint: decodeOther, TTFT: 35, TPOT: 777},
 	}
 	predictFirstTPOT(context.Background(), plCtx)
 	assert.Equal(t, 18.0, plCtx.avgPredictedTPOT, "TPOT must come from selected decode, not prefill/other")
