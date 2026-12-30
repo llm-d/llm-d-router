@@ -1189,12 +1189,32 @@ only when that plugin is configured and records the related prediction, observat
 | `llm_d_epp_request_predicted_tpot_seconds` | Histogram | `plugin_name`, `plugin_type`, `model_name`, `target_model_name` | Predicted time per output token. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_tpot_prediction_duration_seconds` | Histogram | `plugin_name`, `plugin_type`, `model_name`, `target_model_name` | Time spent computing the TPOT prediction. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_slo_violation_total` | Counter | `plugin_name`, `plugin_type`, `model_name`, `target_model_name`, `type` | SLO violations. |
+| `llm_d_epp_request_slo_evaluated_total` | Counter | `plugin_name`, `plugin_type`, `model_name`, `target_model_name`, `type` | Latency SLO evaluations, whether satisfied or violated. |
 | `llm_d_epp_request_prediction_failures_total` | Counter | `plugin_name`, `plugin_type`, `reason` | Failed latency prediction attempts (`request_error`, `nil_response`, `length_mismatch`, `predictor_unavailable`). |
 
 `model_name` is the model in the request body and `target_model_name` is the model after any
 InferenceModelRewrite. Both share the model label cap described in [Metrics catalog](#metrics-catalog):
-the histograms and the violation counter fold names past the cap into `other`, and the
+the histograms and the SLO counters fold names past the cap into `other`, and the
 `inference_request_metric` gauges skip them.
+
+The SLO counters use `type="ttft"` or `type="tpot"`. Each type is evaluated only when its
+request header (`x-llm-d-slo-ttft-ms` or `x-llm-d-slo-tpot-ms`) is positive and the plugin
+has a positive latency observation. Both counters are recorded at end of stream, with
+violations initialized to 0 on the first evaluation. A measurement strictly greater than
+the header value increments the violation counter; equality satisfies the SLO.
+
+TTFT includes the wait from request arrival at the EPP to dispatch. With
+`streamingMode: false`, the plugin evaluates end-to-end latency as TTFT and does not
+measure TPOT. Streaming TPOT requires observations after the first token. Responses
+classified as errors are excluded from both counters; interrupted responses with usable
+observations can still be evaluated. Requests rejected before response processing have
+no evaluation. These counters measure evaluated latency SLOs rather than availability
+or all admitted requests.
+
+For SLO violation ratios, divide increases of the violation counter by increases of the
+evaluation counter for the same labels and interval. `request_total` also counts requests
+without SLO headers and is not the SLO denominator. A request can contribute once to each
+type, so adding TTFT and TPOT violations does not yield a count of distinct bad requests.
 
 ### Disaggregation
 

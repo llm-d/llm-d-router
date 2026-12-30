@@ -22,6 +22,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -60,6 +61,7 @@ func TestRegisterMetrics(t *testing.T) {
 		"llm_d_epp_request_predicted_tpot_seconds":           false,
 		"llm_d_epp_request_tpot_prediction_duration_seconds": false,
 		"llm_d_epp_request_slo_violation_total":              false,
+		"llm_d_epp_request_slo_evaluated_total":              false,
 	}
 	for _, family := range families {
 		require.NotContains(t, family.GetName(), "inference_objective_")
@@ -129,6 +131,7 @@ func TestRecordRequestLatencyMetricsRejectNegativeValues(t *testing.T) {
 	require.False(t, recordRequestPredictedTPOT(ctx, "test-plugin", "test-type", "model", "target", -1))
 	require.False(t, recordRequestTPOTPredictionDuration(ctx, "test-plugin", "test-type", "model", "target", -1))
 	require.False(t, recordRequestTPOTWithSLO(ctx, "test-plugin", "test-type", "model", "target", -1, 1))
+	require.Empty(t, seriesFor(t, llmdSloEvaluatedCounter, "test-plugin"))
 }
 
 const (
@@ -187,7 +190,57 @@ func resetMetrics() {
 	llmdRequestPredictedTPOT.Reset()
 	llmdRequestTPOTPredictionDuration.Reset()
 	llmdSloViolationCounter.Reset()
+	llmdSloEvaluatedCounter.Reset()
 	llmdRequestPredictionFailures.Reset()
+}
+
+func TestSLOEvaluations(t *testing.T) {
+	recorders := []struct {
+		name   string
+		record func(context.Context, string, string, string, string, float64, float64) bool
+	}{
+		{typeTTFT, recordRequestTTFTWithSLO},
+		{typeTPOT, recordRequestTPOTWithSLO},
+	}
+	tests := []struct {
+		name       string
+		measured   float64
+		violations float64
+	}{
+		{name: "satisfied", measured: 0.5},
+		{name: "equal_threshold", measured: 1},
+		{name: "violated", measured: 2, violations: 1},
+	}
+	for _, recorder := range recorders {
+		for _, tt := range tests {
+			t.Run(recorder.name+"_"+tt.name, func(t *testing.T) {
+				resetMetrics()
+				t.Cleanup(resetMetrics)
+				registry := prometheus.NewRegistry()
+				require.NoError(t, registerMetrics(registry))
+				require.True(t, recorder.record(t.Context(), "slo-test", "test-type", "model", "target", tt.measured, 1))
+				expected := fmt.Sprintf(`
+# HELP llm_d_epp_request_slo_evaluated_total [ALPHA] Counter of latency SLO evaluations for each model, target model, and SLO type.
+# TYPE llm_d_epp_request_slo_evaluated_total counter
+llm_d_epp_request_slo_evaluated_total{model_name="model",plugin_name="slo-test",plugin_type="test-type",target_model_name="target",type="%s"} 1
+# HELP llm_d_epp_request_slo_violation_total [ALPHA] Counter of SLO violations for each model, target model, and violation type.
+# TYPE llm_d_epp_request_slo_violation_total counter
+llm_d_epp_request_slo_violation_total{model_name="model",plugin_name="slo-test",plugin_type="test-type",target_model_name="target",type="%s"} %g
+`, recorder.name, recorder.name, tt.violations)
+				require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected),
+					"llm_d_epp_request_slo_evaluated_total", "llm_d_epp_request_slo_violation_total"))
+			})
+		}
+	}
+}
+
+func BenchmarkSLOEvaluation(b *testing.B) {
+	ctx := b.Context()
+	recordRequestTTFTWithSLO(ctx, "slo-benchmark", "test-type", "model", "target", 0.5, 1)
+	b.ReportAllocs()
+	for b.Loop() {
+		recordRequestTTFTWithSLO(ctx, "slo-benchmark", "test-type", "model", "target", 0.5, 1)
+	}
 }
 
 func TestPredictedLatencyHistogramsTraceExemplars(t *testing.T) {

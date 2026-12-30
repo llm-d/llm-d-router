@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/jellydator/ttlcache/v3"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -716,6 +717,74 @@ func TestPredictedLatency_ResponseBody_TPOTSLOViolationWithoutTTFTSLO(t *testing
 	router.ResponseBody(context.Background(), request, &fwkrh.Response{EndOfStream: true}, endpoint.GetMetadata())
 
 	assert.Equal(t, 1.0, testutil.ToFloat64(violations)-before)
+}
+
+func TestResponseBodySLOEvaluations(t *testing.T) {
+	tests := []struct {
+		name        string
+		ttftSLO     float64
+		tpotSLO     float64
+		ttft        float64
+		tpot        float64
+		status      string
+		termination fwkrh.TerminationCause
+		wantTTFT    float64
+		wantTPOT    float64
+	}{
+		{name: "both", ttftSLO: 100, tpotSLO: 50, ttft: 80, tpot: 30, wantTTFT: 1, wantTPOT: 1},
+		{name: "ttft_only", ttftSLO: 100, ttft: 80, tpot: 30, wantTTFT: 1},
+		{name: "tpot_only", tpotSLO: 50, ttft: 80, tpot: 30, wantTPOT: 1},
+		{name: "no_slos", ttft: 80, tpot: 30},
+		{name: "negative_slos", ttftSLO: -1, tpotSLO: -1, ttft: 80, tpot: 30},
+		{name: "no_observation", ttftSLO: 100, tpotSLO: 50},
+		{name: "no_tpot_observation", ttftSLO: 100, tpotSLO: 50, ttft: 80, wantTTFT: 1},
+		{name: "error_response", ttftSLO: 100, tpotSLO: 50, ttft: 80, tpot: 30, status: "500"},
+		{name: "interrupted_with_observations", ttftSLO: 100, tpotSLO: 50, ttft: 80, tpot: 30,
+			termination: fwkrh.TerminationCauseClientDisconnect, wantTTFT: 1, wantTPOT: 1},
+		{name: "interrupted_without_observations", ttftSLO: 100, tpotSLO: 50,
+			termination: fwkrh.TerminationCauseClientDisconnect},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetMetrics()
+			t.Cleanup(resetMetrics)
+			router := createTestRouter()
+			router.latencypredictor = &mockPredictor{}
+			endpoint := createTestEndpoint("test-pod", 1, 1, 1)
+			request := createTestInferenceRequest("slo-evaluations", tt.ttftSLO, tt.tpotSLO)
+			plCtx := newPredictedLatencyContext(request)
+			plCtx.ttft, plCtx.avgTPOT = tt.ttft, tt.tpot
+			plCtx.ttftSLO, plCtx.avgTPOTSLO = tt.ttftSLO, tt.tpotSLO
+			plCtx.incomingModelName = testModelName
+			router.setPredictedLatencyContextForRequest(request, plCtx)
+			response := &fwkrh.Response{EndOfStream: true, Headers: statusHeaders(tt.status), TerminationCause: tt.termination}
+			router.ResponseBody(t.Context(), request, response, endpoint.GetMetadata())
+			router.ResponseBody(t.Context(), request, response, endpoint.GetMetadata())
+
+			registry := prometheus.NewRegistry()
+			require.NoError(t, registry.Register(llmdSloEvaluatedCounter))
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			counts := map[string]float64{}
+			for _, family := range families {
+				for _, metric := range family.GetMetric() {
+					for _, label := range metric.GetLabel() {
+						if label.GetName() == "type" {
+							counts[label.GetValue()] = metric.GetCounter().GetValue()
+						}
+					}
+				}
+			}
+			require.Equal(t, tt.wantTTFT, counts[typeTTFT])
+			require.Equal(t, tt.wantTPOT, counts[typeTPOT])
+			if tt.wantTTFT == 0 {
+				require.NotContains(t, counts, typeTTFT)
+			}
+			if tt.wantTPOT == 0 {
+				require.NotContains(t, counts, typeTPOT)
+			}
+		})
+	}
 }
 
 func TestPredictedLatency_StreamingMode_ResponseBody_FinalToken_NoSLOs(t *testing.T) {
