@@ -21,48 +21,57 @@ set -e
 # Use the first argument as the base, default to upstream/main
 BASE_BRANCH=${1:-upstream/main}
 
-# Mirrors the DCO step in .github/workflows/ci-signed-commits.yaml, the source
-# of truth for commit requirements. Merge commits from branch updates are not
-# checked, and the commit signature is not required. CI compares against the
-# current base, so fetch the base remote first: a stale ref pulls in newer
-# base commits.
+# Mirrors the DCO step in .github/workflows/ci-signed-commits.yaml.
+# Merge commits are skipped; the commits they bring in are checked.
+# Without a merge base, as in a shallow clone, the range can miss commits.
 RANGE="$BASE_BRANCH..HEAD"
-COMMITS=$(git rev-list --no-merges "$RANGE")
+COMMITS=$(git merge-base "$BASE_BRANCH" HEAD >/dev/null && git rev-list --no-merges "$RANGE" --) || {
+    echo "Cannot resolve commit range $RANGE. Fetch the base branch and the full history." >&2
+    exit 1
+}
 
 echo "Checking $(printf '%s' "$COMMITS" | wc -w | tr -d ' ') commits ($RANGE)..."
 
-ERR_DCO=""
+failed=0
+# Keep the pattern in a variable for Bash 3.2's conditional parser.
+email_pattern='([][A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)'
 
 for commit in $COMMITS; do
     HASH=$(git rev-parse --short "$commit")
     # tr instead of ${var,,}: macOS ships bash 3.2. --no-show-signature keeps
-    # log.showSignature=true from mixing signature text into the output.
-    author_email=$(git show -s --no-show-signature --format='%ae' "$commit" | tr '[:upper:]' '[:lower:]')
+    # log.showSignature=true from mixing signature text into the output, and
+    # trailer.separators is pinned to git's default so local config cannot
+    # change which trailers count.
+    author_email=$(git show -s --no-show-signature --format='%ae' "$commit")
+    author_email_lc=$(printf '%s' "$author_email" | tr '[:upper:]' '[:lower:]')
     author_name=$(git show -s --no-show-signature --format='%an' "$commit")
-    trailers=$(git show -s --no-show-signature --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
+    trailers=$(git -c trailer.separators=: show -s --no-show-signature --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
 
     # A Signed-off-by trailer must carry the author email, compared without
     # regard to case. dependabot signs off with an address other than its
     # author email, so its trailer is matched by name, as CI does.
     match=0
     while IFS= read -r line; do
-        if [[ "$line" =~ ([][A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+) ]] &&
-            [ "$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')" = "$author_email" ]; then
+        if [[ "$line" =~ $email_pattern ]] &&
+            [ "$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')" = "$author_email_lc" ]; then
             match=1
         fi
         if [ "$author_name" = "dependabot[bot]" ]; then
             case "$line" in "dependabot[bot] "*) match=1 ;; esac
         fi
     done <<<"$trailers"
-    [ "$match" -eq 1 ] || ERR_DCO="$ERR_DCO $HASH"
+    if [ "$match" -ne 1 ]; then
+        echo "Missing matching Signed-off-by for $HASH (author email: $author_email)"
+        failed=1
+    fi
 done
 
-if [ -z "$ERR_DCO" ]; then
-    echo "All commits have a Signed-off-by trailer matching the author email."
+if [ "$failed" -eq 0 ]; then
+    echo "All checked commits satisfy the DCO check."
     exit 0
 fi
-echo "Missing Signed-off-by matching the commit author email:$ERR_DCO"
 echo ""
-echo "To fix, use: git rebase --exec 'git commit --amend --no-edit -s' $BASE_BRANCH"
-echo "This signs off as you. A commit authored by someone else needs their own Signed-off-by."
+echo "If a listed commit came from the base branch, fetch the upstream base and re-run with the updated ref."
+echo "If $BASE_BRANCH points to a fork, pass the refreshed upstream ref as the base argument."
+echo "For commits you authored, add a Signed-off-by using the listed author email. Other authors must supply their own sign-off."
 exit 1

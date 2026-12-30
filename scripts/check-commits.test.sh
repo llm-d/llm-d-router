@@ -14,10 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# check-commits.sh must agree with the DCO step in
-# .github/workflows/ci-signed-commits.yaml, which is the source of truth:
-# non-merge commits in base..HEAD each need a Signed-off-by trailer whose
-# email matches the author email (case-insensitive); no signature required.
+# Expected verdicts follow the DCO step in .github/workflows/ci-signed-commits.yaml.
 
 set -euo pipefail
 
@@ -35,19 +32,19 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 FAILED=0
 
 assert_pass() {
-  local desc="$1" dir="$2"
+  local desc="$1" dir="$2" count="$3"
   local out
-  if ! out=$(cd "${dir}" && bash "${SCRIPT}" main 2>&1); then
-    echo "FAIL (${desc}): expected success, got:" >&2
+  if ! out=$(cd "${dir}" && bash "${SCRIPT}" main 2>&1) || [[ "${out}" != *"Checking ${count} commits ("* ]]; then
+    echo "FAIL (${desc}): expected success checking ${count} commits, got:" >&2
     echo "${out}" >&2
     FAILED=1
   fi
 }
 
 assert_fail_contains() {
-  local desc="$1" dir="$2" want="$3"
+  local desc="$1" dir="$2" want="$3" base="${4:-main}"
   local out
-  if out=$(cd "${dir}" && bash "${SCRIPT}" main 2>&1); then
+  if out=$(cd "${dir}" && bash "${SCRIPT}" "${base}" 2>&1); then
     echo "FAIL (${desc}): expected failure, got success" >&2
     FAILED=1
   elif [[ "${out}" != *"${want}"* ]]; then
@@ -60,6 +57,7 @@ assert_fail_contains() {
 # new_repo <name>: a repo whose main has one commit without a sign-off
 # (base commits are out of range), checked out on branch "feature".
 new_repo() {
+  set -e
   local dir="${TMP_DIR}/$1"
   git init -q -b main "${dir}"
   git -C "${dir}" config user.name Dev
@@ -73,7 +71,7 @@ new_repo() {
 # 1. Unsigned (no gpgsig) commit signed off by its author passes.
 r=$(new_repo signoff-only)
 git -C "$r" commit -q -s --allow-empty -m "feature work"
-assert_pass "signed off, no gpgsig" "$r"
+assert_pass "signed off, no gpgsig" "$r" 1
 
 # 2. A branch update merge commit (no trailer) is skipped.
 r=$(new_repo branch-update)
@@ -82,23 +80,23 @@ git -C "$r" checkout -q main
 git -C "$r" commit -q --allow-empty -m "main moves on, no sign-off"
 git -C "$r" checkout -q feature
 git -C "$r" merge -q --no-ff --no-edit main
-assert_pass "merge commit from main" "$r"
+assert_pass "merge commit from main" "$r" 1
 
 # 3. Trailer email differing from the author email only in case passes.
 r=$(new_repo case-insensitive)
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: Dev <DEV@Example.COM>"
 git -C "$r" commit -q --allow-empty -m "more work" -m "Signed-off-by: Dev <dev@example.com>" --author 'Dev <Dev@EXAMPLE.com>'
-assert_pass "trailer email case differs" "$r"
+assert_pass "trailer email case differs" "$r" 2
 
 # 4. Trailer naming a different email than the author fails and names the commit.
 r=$(new_repo wrong-email)
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: Other <other@example.com>"
-assert_fail_contains "trailer email mismatch" "$r" "Missing Signed-off-by matching the commit author email: $(git -C "$r" rev-parse --short HEAD)"
+assert_fail_contains "trailer email mismatch" "$r" "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
 
 # 5. Commit with no Signed-off-by trailer fails and names the commit.
 r=$(new_repo no-trailer)
 git -C "$r" commit -q --allow-empty -m "feature work"
-assert_fail_contains "missing trailer" "$r" "Missing Signed-off-by matching the commit author email: $(git -C "$r" rev-parse --short HEAD)"
+assert_fail_contains "missing trailer" "$r" "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
 
 # 6. An unsigned commit brought in by merging a side branch still fails.
 r=$(new_repo side-branch)
@@ -108,19 +106,92 @@ git -C "$r" commit -q --allow-empty -m "side work, no sign-off"
 side=$(git -C "$r" rev-parse --short HEAD)
 git -C "$r" checkout -q feature
 git -C "$r" merge -q --no-ff --no-edit side
-assert_fail_contains "unsigned commit from merged side branch" "$r" "Missing Signed-off-by matching the commit author email: ${side}"
+assert_fail_contains "unsigned commit from merged side branch" "$r" "${side} (author email: dev@example.com)"
 
 # 7. dependabot's trailer matches by name; the same trailer on a human commit fails.
 r=$(new_repo dependabot)
 git -C "$r" commit -q --allow-empty -m "bump deps" -m "Signed-off-by: dependabot[bot] <support@github.com>" \
   --author 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
-assert_pass "dependabot trailer matched by name" "$r"
+assert_pass "dependabot trailer matched by name" "$r" 1
 git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: dependabot[bot] <support@github.com>"
-assert_fail_contains "dependabot trailer on a human commit" "$r" "Missing Signed-off-by matching the commit author email: $(git -C "$r" rev-parse --short HEAD)"
+assert_fail_contains "dependabot trailer on a human commit" "$r" "$(git -C "$r" rev-parse --short HEAD) (author email: dev@example.com)"
 # CI's name match is case-sensitive.
 r=$(new_repo dependabot-case)
 git -C "$r" commit -q --allow-empty -m "bump deps" -m "Signed-off-by: Dependabot[bot] <support@github.com>" \
   --author 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
-assert_fail_contains "dependabot name match is case-sensitive" "$r" "Missing Signed-off-by matching the commit author email: $(git -C "$r" rev-parse --short HEAD)"
+assert_fail_contains "dependabot name match is case-sensitive" "$r" \
+  "$(git -C "$r" rev-parse --short HEAD) (author email: 49699333+dependabot[bot]@users.noreply.github.com)"
+
+r=$(new_repo author-email)
+git -C "$r" commit -q --allow-empty -m "cherry-picked work" -m "Signed-off-by: Author <123+author@users.noreply.github.com>" \
+  --author 'Author <123+author@users.noreply.github.com>'
+assert_pass "noreply author differs from committer" "$r" 1
+git -C "$r" commit -q --allow-empty -s -m "signed by committer" --author 'Other Author <Other@Example.com>'
+assert_fail_contains "committer sign-off cannot replace author sign-off" "$r" \
+  "$(git -C "$r" rev-parse --short HEAD) (author email: Other@Example.com)"
+
+r=$(new_repo bot-email)
+git -C "$r" commit -q --allow-empty -m "bot work" -m "Signed-off-by: release[bot] <123+release[bot]@users.noreply.github.com>" \
+  --author 'release[bot] <123+release[bot]@users.noreply.github.com>'
+assert_pass "non-allowlisted bot matches by email" "$r" 1
+
+r=$(new_repo multiple-trailers)
+git -C "$r" commit -qs --allow-empty -m "author signs last" -m "Signed-off-by: Other <other@example.com>"
+git -C "$r" commit -q --allow-empty -m "author signs first" \
+  -m $'Signed-off-by: Dev <dev@example.com>\nSigned-off-by: Other <other@example.com>'
+assert_pass "matching sign-off can be first or last" "$r" 2
+
+r=$(new_repo missing-base)
+assert_fail_contains "unresolvable base" "$r" "Cannot resolve commit range missing-base..HEAD" missing-base
+
+# add_gpgsig <repo>: put a signature on HEAD. The fake gpg prints a line with
+# the author email, which git shows when log.showSignature is on.
+cat >"${TMP_DIR}/gpg" <<'EOF'
+#!/bin/sh
+echo "gpg: Good signature from Dev <dev@example.com>" >&2
+EOF
+chmod +x "${TMP_DIR}/gpg"
+add_gpgsig() {
+  local signed
+  signed=$(
+    git -C "$1" cat-file commit HEAD |
+      sed '/^committer /a\
+gpgsig -----BEGIN PGP SIGNATURE-----\
+ fake signature\
+ -----END PGP SIGNATURE-----
+' |
+      git -C "$1" hash-object -t commit -w --stdin
+  )
+  git -C "$1" update-ref HEAD "${signed}"
+  git -C "$1" config gpg.program "${TMP_DIR}/gpg"
+  git -C "$1" config log.showSignature true
+}
+
+r=$(new_repo show-signature)
+git -C "$r" commit -qs --allow-empty -m "signed off with signature"
+add_gpgsig "$r"
+assert_pass "signature display does not hide the author email" "$r" 1
+
+r=$(new_repo show-signature-bot)
+git -C "$r" commit -q --allow-empty -m "bump deps" -m "Signed-off-by: dependabot[bot] <support@github.com>" \
+  --author 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
+add_gpgsig "$r"
+assert_pass "signature display does not hide the author name" "$r" 1
+
+r=$(new_repo show-signature-unsigned)
+git -C "$r" commit -q --allow-empty -m "signature but no sign-off"
+add_gpgsig "$r"
+assert_fail_contains "signature text is not a sign-off" "$r" "(author email: dev@example.com)"
+
+r=$(new_repo shallow-origin)
+git -C "$r" commit -q --allow-empty -m "missing sign-off"
+git -C "$r" commit -qs --allow-empty -m "signed off"
+git clone -q --depth 1 --no-single-branch "file://$r" "${TMP_DIR}/shallow"
+assert_fail_contains "shallow clone without a merge base" "${TMP_DIR}/shallow" "Cannot resolve commit range" origin/main
+
+r=$(new_repo trailer-separators)
+git -C "$r" config trailer.separators '#'
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Signed-off-by: Dev <dev@example.com>"
+assert_pass "local trailer.separators does not change the verdict" "$r" 1
 
 exit "${FAILED}"
