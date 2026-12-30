@@ -28,9 +28,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -53,6 +55,16 @@ func (r *recordingNotifier) Delete(id types.NamespacedName) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.deleted = append(r.deleted, id)
+}
+
+func (r *recordingNotifier) deletedNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	names := make([]string, len(r.deleted))
+	for i, id := range r.deleted {
+		names[i] = id.String()
+	}
+	return names
 }
 
 func (r *recordingNotifier) upsertedNames() []string {
@@ -81,6 +93,7 @@ func newFD(path string, watch bool) *FileDiscovery {
 		watchFile:       watch,
 		validateAddress: validateIPv4Address,
 		pollInterval:    defaultPollInterval,
+		settleInterval:  defaultSettleInterval,
 		endpoints:       make(map[types.NamespacedName]struct{}),
 		ready:           make(chan struct{}),
 	}
@@ -684,6 +697,69 @@ func TestStart_WatchFileReloadsAfterDeleteAndCreate(t *testing.T) {
 
 	cancel()
 	assert.NoError(t, <-done)
+}
+
+func TestStart_EmptyFileKeepsEndpoints(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	ticks := make(chan time.Time)
+	fd.pollTick = ticks
+	notifier := &recordingNotifier{}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+	<-fd.Ready()
+
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	// The second tick is received only after the reload of the first one has finished.
+	ticks <- time.Now()
+	ticks <- time.Now()
+	assert.Empty(t, notifier.deletedNames(), "an empty file must not remove the endpoints")
+
+	require.NoError(t, os.WriteFile(path, []byte("endpoints: []\n"), 0o600))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.ElementsMatch(c, []string{"ns1/ep1", "default/ep2"}, notifier.deletedNames())
+	}, 2*time.Second, 10*time.Millisecond, "an explicit empty list must remove the endpoints")
+
+	cancel()
+	assert.NoError(t, <-done)
+}
+
+func TestStart_RewriteInSeveralWritesKeepsEndpoints(t *testing.T) {
+	path := writeTemp(t, validYAML)
+	fd := newFD(path, true)
+	fd.settleInterval = 500 * time.Millisecond
+	notifier := &recordingNotifier{}
+
+	// Start logs its first line once the watch is attached.
+	attached := make(chan struct{})
+	var once sync.Once
+	logger := funcr.New(func(_, _ string) { once.Do(func() { close(attached) }) }, funcr.Options{})
+	ctx, cancel := context.WithCancel(log.IntoContext(t.Context(), logger))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(ctx, notifier) }()
+	<-attached
+
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	require.NoError(t, err)
+	defer file.Close()
+	_, err = file.WriteString("endpoints:\n  - {name: ep3, address: 10.0.0.3, port: \"8000\"}\n")
+	require.NoError(t, err)
+	require.Never(t, func() bool { return len(notifier.deletedNames()) > 0 },
+		50*time.Millisecond, 5*time.Millisecond, "a half-written file must not remove endpoints")
+	_, err = file.WriteString("  - {name: ep1, namespace: ns1, address: 10.0.0.1, port: \"8000\"}\n" +
+		"  - {name: ep2, address: 10.0.0.2, port: \"8001\"}\n")
+	require.NoError(t, err)
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Contains(c, notifier.upsertedNames(), "default/ep3")
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+	assert.Empty(t, notifier.deletedNames())
 }
 
 // TestStart_WatchFileReloadsAfterConfigMapSwap reproduces the kubelet ConfigMap

@@ -522,10 +522,15 @@ buffered tail on EPP exit unless the producer is wired to shut the pool down.
 ### Live reload
 
 When `watchFile: true` the plugin watches the file via `fsnotify`.  On a
-`Write` or `Create` event it re-reads the file, upserts all current
-endpoints, and deletes any endpoint that was present in the previous load
-but is absent from the new file.  Reload errors are logged but do not
-terminate the plugin -- the datastore retains its previous state.
+`Write` or `Create` event it waits 20 ms, re-reads the file, upserts all
+current endpoints, and deletes any endpoint that was present in the previous
+load but is absent from the new file.  Reload errors are logged but do not
+terminate the plugin -- the datastore retains its previous state.  An empty
+file counts as a reload error; write `endpoints: []` to remove all endpoints.
+
+A file rewritten in place is truncated first and can arrive in several writes.
+If the content takes more than 20 ms to arrive, a reload can still read an
+incomplete list. Use atomic file replacement to avoid this.
 
 Atomic file replacement (write to a temp file then rename) triggers a
 `Create` event and is handled correctly. The plugin also re-reads the file
