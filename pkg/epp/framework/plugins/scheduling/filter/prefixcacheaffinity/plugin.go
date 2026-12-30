@@ -338,7 +338,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 				p.decide(request, span, outcomeColdTargetGuard)
 				return sticky
 			}
-			p.decide(request, span, OutcomeQueueCapOverride)
+			p.decide(request, span, outcomeQueueCapOverride)
 			return targets
 		}
 		// The full endpoints are no candidates for the rest of the decision either.

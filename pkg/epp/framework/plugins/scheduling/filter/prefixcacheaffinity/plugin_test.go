@@ -769,7 +769,7 @@ func TestFilter_QueueCap(t *testing.T) {
 			endpoints: []fwksched.Endpoint{
 				cappedEndpoint("warm", 100, 16, 0, 0, 0.1), cappedEndpoint("cold-1", 0, 0, 0, 0, 0.1), cappedEndpoint("cold-2", 0, 3, 3, 0, 0.1),
 			},
-			want: []string{"cold-1", "cold-2"}, outcome: OutcomeQueueCapOverride,
+			want: []string{"cold-1", "cold-2"}, outcome: outcomeQueueCapOverride,
 		},
 		{
 			// Another replica sent the requests.
@@ -777,7 +777,7 @@ func TestFilter_QueueCap(t *testing.T) {
 			endpoints: []fwksched.Endpoint{
 				cappedEndpoint("warm", 100, 0, 8, 8, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
 			},
-			want: []string{"cold"}, outcome: OutcomeQueueCapOverride,
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
 		},
 		{
 			// Requests wait although slots are free, so new ones wait too.
@@ -785,7 +785,7 @@ func TestFilter_QueueCap(t *testing.T) {
 			endpoints: []fwksched.Endpoint{
 				cappedEndpoint("warm", 100, 10, 2, 1, 0.98), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
 			},
-			want: []string{"cold"}, outcome: OutcomeQueueCapOverride,
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
 		},
 		{
 			name: "one_warm_endpoint_has_room",
@@ -800,7 +800,7 @@ func TestFilter_QueueCap(t *testing.T) {
 				cappedEndpoint("warm", 100, 18, 8, 10, 0.1), cappedEndpoint("cold-full", 0, 18, 8, 10, 0.1),
 				cappedEndpoint("cold-kv", 0, 0, 0, 0, 0.85), cappedEndpoint("cold", 0, 0, 0, 0, 0.84),
 			},
-			want: []string{"cold"}, outcome: OutcomeQueueCapOverride,
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
 		},
 		{
 			name: "no_cold_target_keeps_the_warm_endpoint",
@@ -853,7 +853,7 @@ func TestFilter_QueueCap(t *testing.T) {
 			endpoints: []fwksched.Endpoint{
 				cappedEndpoint("warm", 100, 18, 8, 10, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
 			},
-			want: []string{"cold"}, outcome: OutcomeQueueCapOverride,
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
 		},
 		{
 			// 7 queued requests at one completion in 30 s are above maxTTFTPenaltyMs.

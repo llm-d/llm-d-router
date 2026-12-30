@@ -43,9 +43,9 @@ const (
 	// take the request (KV cache usage at or above MaxColdKVCacheUsage, or a full
 	// queue), so the sticky set was kept.
 	outcomeColdTargetGuard = "cold_target_guard"
-	// OutcomeQueueCapOverride: every sticky endpoint was at its engine's queue
+	// outcomeQueueCapOverride: every sticky endpoint was at its engine's queue
 	// cap, so only the non-sticky endpoints with room were kept.
-	OutcomeQueueCapOverride = "queue_cap_override"
+	outcomeQueueCapOverride = "queue_cap_override"
 	// outcomeExploration: the gate was skipped for exploration.
 	outcomeExploration = "exploration"
 	// outcomeNotApplicable: the filter had nothing to decide (a single
