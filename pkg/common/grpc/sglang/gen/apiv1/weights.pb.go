@@ -481,8 +481,7 @@ func (x *WeightGroupResponse) GetMessage() string {
 	return ""
 }
 
-// `/remote_instance_transfer_engine_info?rank=N` (and its deprecated alias
-// `/get_remote_instance_transfer_engine_info`): the transfer-engine info a
+// `/remote_instance_transfer_engine_info?rank=N`: the transfer-engine info a
 // rank registered with this node's engine-info bootstrap server, proxied.
 type RemoteInstanceTransferEngineInfoRequest struct {
 	state         protoimpl.MessageState

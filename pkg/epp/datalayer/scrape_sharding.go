@@ -21,6 +21,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 )
 
 // ShardedSource is a polling source whose endpoints EPP replicas that know each
@@ -77,7 +78,7 @@ func (s ShardedSource) Fallback() time.Duration {
 
 func effectiveSyncInterval(interval time.Duration) time.Duration {
 	if interval <= 0 {
-		return defaultCrossReplicaSyncInterval
+		return statesync.DefaultSyncInterval
 	}
 	return interval
 }

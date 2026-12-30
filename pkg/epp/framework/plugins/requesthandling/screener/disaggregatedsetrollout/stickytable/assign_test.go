@@ -374,7 +374,7 @@ func TestConcurrentDecisionsOnOneSessionAgree(t *testing.T) {
 				if slices.Sort(got); got[0] != got[len(got)-1] {
 					t.Fatalf("concurrent requests for one session got %q", got)
 				}
-				if entry, _ := table.Lookup(nil, 7); entry.Revision != got[0] {
+				if entry, _ := lookup(table, nil, 7); entry.Revision != got[0] {
 					t.Fatalf("the requests got %s and the table stores %+v", got[0], entry)
 				}
 			})

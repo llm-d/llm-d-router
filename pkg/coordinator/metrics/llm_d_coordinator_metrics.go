@@ -120,6 +120,15 @@ var (
 		},
 		[]string{"reason"},
 	)
+
+	renderInflight = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "render_inflight",
+			Help:      metricsutil.HelpMsgWithStability("Requests that hold a render slot of the loopback frontend.", compbasemetrics.ALPHA),
+		},
+		[]string{},
+	)
 )
 
 // Pipeline step family. Recorded by the pipeline executor around every

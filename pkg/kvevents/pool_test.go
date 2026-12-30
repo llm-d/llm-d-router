@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -1476,6 +1477,87 @@ func TestRealignExtraFeatures(t *testing.T) {
 	})
 }
 
+// sglangRawExtraKeys builds per-page [label, offset, length] extra keys as the SGLang adapter emits them.
+func sglangRawExtraKeys(items []kvblock.PlaceholderRange, labels []string, pageSize, numTokens int) [][]any {
+	raw := make([][]any, numTokens/pageSize)
+	for p := range raw {
+		pageStart := p * pageSize
+		for i, item := range items {
+			start := max(item.Offset, pageStart)
+			end := min(item.Offset+item.Length, pageStart+pageSize)
+			if start >= end {
+				continue
+			}
+			offset := start - pageStart
+			if item.Offset < pageStart {
+				offset = -1
+			}
+			raw[p] = append(raw[p], []any{labels[i], offset, end - start})
+		}
+	}
+	return raw
+}
+
+// blockLabels lists each block's MM hashes, nil for a block without any.
+func blockLabels(features []*kvblock.BlockExtraFeatures, numBlocks int) [][]string {
+	out := make([][]string, numBlocks)
+	for i, f := range features {
+		if f == nil {
+			continue
+		}
+		for _, h := range f.MMHashes {
+			out[i] = append(out[i], h.Hash)
+		}
+	}
+	return out
+}
+
+func TestRealignBySpanMatchesRequestSide(t *testing.T) {
+	const canonicalBlockSize = 16
+	rng := rand.New(rand.NewPCG(4342, 5093))
+	pageSizes := []int{3, 5, 6, 7, 12, 20, 24, 40}
+	for n := range 5000 {
+		pageSize := pageSizes[rng.IntN(len(pageSizes))]
+		numTokens := pageSize * (1 + rng.IntN(4+(canonicalBlockSize*4)/pageSize))
+		var items []kvblock.PlaceholderRange
+		var labels []string
+		for pos := rng.IntN(20); pos < numTokens && len(items) < 3; pos += 1 + rng.IntN(20) {
+			length := min(1+rng.IntN(30), numTokens-pos)
+			items = append(items, kvblock.PlaceholderRange{Offset: pos, Length: length})
+			labels = append(labels, fmt.Sprintf("img-%d", rng.IntN(2)))
+			pos += length
+		}
+		engine, err := kvblock.ParseRawExtraKeys(sglangRawExtraKeys(items, labels, pageSize, numTokens), "")
+		require.NoError(t, err)
+		numBlocks := numTokens / canonicalBlockSize
+		want := kvblock.ComputeBlockExtraFeatures(map[string][]string{"image": labels},
+			map[string][]kvblock.PlaceholderRange{"image": items}, canonicalBlockSize, numTokens)
+		got := realignExtraFeatures(engine, canonicalBlockSize, numTokens)
+		require.Equal(t, blockLabels(want, numBlocks), blockLabels(got, numBlocks),
+			"case %d: page %d, %d tokens, items %v %v", n, pageSize, numTokens, items, labels)
+	}
+}
+
+func TestRealignBySpanFallsBackWithoutLengths(t *testing.T) {
+	// vLLM events carry no item length, so a misaligned page keeps the per-engine-block placement.
+	engine, err := kvblock.ParseRawExtraKeys([][]any{nil, nil, nil, nil, nil, {[]any{"img", int64(2)}}, nil}, "")
+	require.NoError(t, err)
+	got := realignExtraFeatures(engine, 16, 21)
+	assert.Equal(t, [][]string{{"img"}}, blockLabels(got, 1))
+}
+
+func TestRealignBySpanCacheSalt(t *testing.T) {
+	// The salt stays on canonical block 0 while the item lands only on the blocks it overlaps.
+	raw := [][]any{{"salt"}, nil, nil, nil, {[]any{"img", 2, 3}}, nil, nil, nil}
+	engine, err := kvblock.ParseRawExtraKeys(raw, "")
+	require.NoError(t, err)
+	got := realignExtraFeatures(engine, 16, 24)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0])
+	assert.Equal(t, "salt", got[0].CacheSalt)
+	assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, got[0].MMHashes)
+}
+
 func TestDropOffsetsUnlessDense(t *testing.T) {
 	tupleShapes := []struct {
 		name        string
@@ -2745,6 +2827,63 @@ func TestPool_DuplicateCPUOffloadRemovalSurvivesFirstRemove(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result[ck], 1, "only the gpu entry should remain after the second CPU remove")
 		assert.Equal(t, "gpu", result[ck][0].DeviceTier, "surviving entry must be the untouched gpu copy")
+	}
+}
+
+// TestPool_OffloadedBlockIsRemovedByItsEngineKey offloads a block after its engine and another one have removed
+// it from their GPUs. Every engine hashes the block differently, and the index keeps few unused engine keys.
+func TestPool_OffloadedBlockIsRemovedByItsEngineKey(t *testing.T) {
+	const canonicalBlockSize = 64
+	for _, tc := range []struct {
+		name                       string
+		engineBlockSize, indexSize int
+	}{
+		{name: "equal_blocks", engineBlockSize: 64, indexSize: 3},
+		{name: "smaller_engine_blocks", engineBlockSize: 16, indexSize: 12},
+		{name: "larger_engine_blocks", engineBlockSize: 128, indexSize: 4},
+	} {
+		for _, withTokens := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_with_tokens_%t", tc.name, withTokens), func(t *testing.T) {
+				idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: tc.indexSize, PodCacheSize: 5})
+				require.NoError(t, err)
+				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: canonicalBlockSize, HashSeed: "test"})
+				require.NoError(t, err)
+				pool, err := NewPool(DefaultConfig(), idx, tp, nil)
+				require.NoError(t, err)
+				send := func(pod string, event GenericEvent) {
+					pool.processEventBatch(t.Context(), &EventBatch{Events: []GenericEvent{event}}, pod, "test-model")
+				}
+				tokens := makeTokens(max(canonicalBlockSize, tc.engineBlockSize))
+				hashes := func(seed uint64) []uint64 { return makeEngineKeys(len(tokens)/tc.engineBlockSize, 100*seed) }
+				store := func(pod, tier string, seed uint64, tokens []uint32) {
+					send(pod, &BlockStoredEvent{BlockHashes: hashes(seed), Tokens: tokens, BlockSize: tc.engineBlockSize, DeviceTier: tier})
+				}
+
+				store("pod-a", "GPU", 1, tokens)
+				store("pod-b", "GPU", 2, tokens)
+				store("pod-c", "GPU", 3, tokens)
+				send("pod-a", &BlockRemovedEvent{BlockHashes: hashes(1), DeviceTier: "GPU"})
+				send("pod-b", &BlockRemovedEvent{BlockHashes: hashes(2), DeviceTier: "GPU"})
+				if withTokens {
+					store("pod-a", "CPU", 1, tokens)
+				} else {
+					store("pod-a", "CPU", 1, nil)
+				}
+				other := make([]uint32, len(tokens))
+				store("pod-d", "GPU", 4, other)
+				store("pod-e", "GPU", 5, other)
+
+				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+				require.NoError(t, err)
+				for _, key := range keys {
+					require.Equal(t, map[string]bool{"cpu": true, "gpu": true}, entryTiers(t, idx, key))
+				}
+				send("pod-a", &BlockRemovedEvent{BlockHashes: hashes(1), DeviceTier: "CPU"})
+				for _, key := range keys {
+					require.Equal(t, map[string]bool{"gpu": true}, entryTiers(t, idx, key))
+				}
+			})
+		}
 	}
 }
 

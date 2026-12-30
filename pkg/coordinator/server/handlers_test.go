@@ -1385,7 +1385,11 @@ func TestHandleInference_ParsedModelSwapsLabel(t *testing.T) {
 // cannot be mistaken for a legitimate 0 by promtestutil.ToFloat64.
 func mustRequestRunningGauge(t *testing.T, reg *prometheus.Registry, labels map[string]string) prometheus.Gauge {
 	t.Helper()
-	const name = "llm_d_coordinator_request_running"
+	return mustGauge(t, reg, "llm_d_coordinator_request_running", labels)
+}
+
+func mustGauge(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) prometheus.Gauge {
+	t.Helper()
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	for _, mf := range mfs {

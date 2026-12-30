@@ -128,7 +128,7 @@ func TestStickyAffinityServesTheLocalPickWhenCoordinationFails(t *testing.T) {
 		lines, _ := logs.matching("Sticky first assignment failed")
 		require.Len(t, lines, 1, "the failed coordination was not logged once")
 		require.Contains(t, lines[0], errStoreUnavailable.Error())
-		entry, ok := screener.sticky.Lookup(nil, mustKey(t, screener, sessionTurn(s, 0)))
+		entry, ok := assignment(screener.sticky, nil, mustKey(t, screener, sessionTurn(s, 0)), time.Now(), time.Hour)
 		require.True(t, ok && entry.Revision == "v2", "the local pick was not stored")
 	})
 }
@@ -312,11 +312,9 @@ func TestStickyTheTableTakesTheConfiguredLimits(t *testing.T) {
 			_, _, err := table.Assign(t.Context(), nil, 7, everyRevision, pickRevision("v1"))
 			require.NoError(t, err)
 			time.Sleep(time.Minute)
-			_, live := table.Lookup(nil, 7)
-			require.True(t, live, "a session expired within idleTTL")
+			require.Equal(t, 1, table.Sessions(), "a session expired within idleTTL")
 			time.Sleep(time.Second)
-			_, live = table.Lookup(nil, 7)
-			require.False(t, live, "a session outlived idleTTL")
+			require.Zero(t, table.Sessions(), "a session outlived idleTTL")
 		})
 	})
 	t.Run("max_sessions", func(t *testing.T) {
@@ -354,7 +352,7 @@ func TestStickyEachScreenerAssignsUnderAReplicaIDOfItsOwn(t *testing.T) {
 		table := newStickyTable("test-screener", config)
 		_, _, err := table.Assign(t.Context(), nil, 7, everyRevision, pickRevision("v1"))
 		require.NoError(t, err)
-		entry, ok := table.Lookup(nil, 7)
+		entry, ok := assignment(table, nil, 7, time.Now(), time.Hour)
 		require.True(t, ok)
 		require.NotZero(t, entry.Replica, "an assignment carries no replica ID")
 		ids[entry.Replica] = true

@@ -132,6 +132,32 @@ func newSyncedTable(replica uint64, now func() time.Time, refresh time.Duration)
 	})
 }
 
+// assignment returns key's assignment used within idleTTL, from the entry the
+// table holds and, with a syncer, the peers' shard it last received.
+func assignment(table *stickytable.Table, syncer fwkdl.CrossReplicaSyncer, key uint64, now time.Time, idleTTL time.Duration) (stickytable.Entry, bool) {
+	id := stickytable.ShardID(key)
+	held, _ := table.Spec().Read(id).(stickytable.Shard)
+	shards := []stickytable.Shard{held}
+	if reader, ok := syncer.(fwkdl.CrossReplicaPeerReader); ok {
+		value, _, _ := reader.PeerSnapshot(table.Spec(), id)
+		received, _ := value.(stickytable.Shard)
+		shards = append(shards, received)
+	}
+	var found stickytable.Entry
+	live := false
+	for _, shard := range shards {
+		entry, ok := shard[key]
+		if !ok || now.UnixNano()-entry.UsedAt > idleTTL.Nanoseconds() {
+			continue
+		}
+		if live {
+			entry = stickytable.Merge(found, entry)
+		}
+		found, live = entry, true
+	}
+	return found, live
+}
+
 func publishAll(t *testing.T, pairs ...any) {
 	t.Helper()
 	for i := 0; i < len(pairs); i += 2 {
@@ -251,6 +277,10 @@ func (p *testPeers) Peers() []fwkdl.PeerMetadata {
 // The zero value says that the discovery does not report it.
 func (p *testPeers) SelfID() types.NamespacedName { return types.NamespacedName{} }
 
+// Ready implements fwkdl.PeerSource.
+// These peers are set by hand, so there is no discovery to wait for.
+func (p *testPeers) Ready() <-chan struct{} { return nil }
+
 func (p *testPeers) set(peers ...fwkdl.PeerMetadata) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -352,7 +382,7 @@ func (r *p2pReplica) publish(t *testing.T) {
 }
 
 func (r *p2pReplica) lookup(key uint64) string {
-	entry, ok := r.table.Lookup(r.syncer, key)
+	entry, ok := assignment(r.table, r.syncer, key, r.clock.now(), time.Hour)
 	if !ok {
 		return ""
 	}
@@ -712,7 +742,7 @@ func TestStickyP2PNewAssignmentDoesNotWaitForTheNextTick(t *testing.T) {
 		require.Equal(t, "v1", screenedRevision(t, a, sessionTurn(s, 0), pool))
 		assigned := time.Now()
 		key := mustKey(t, b, sessionTurn(s, 1))
-		require.Eventually(t, func() bool { _, ok := b.sticky.Lookup(syncerB.syncer, key); return ok }, 5*time.Second, time.Millisecond)
+		require.Eventually(t, func() bool { _, ok := assignment(b.sticky, syncerB.syncer, key, time.Now(), time.Hour); return ok }, 5*time.Second, time.Millisecond)
 		delays = append(delays, time.Since(assigned))
 	}
 	// The median leaves room for a slow runner, and is about half a tick when
@@ -804,7 +834,7 @@ func assertPeerKeepsAFrequentSession(t *testing.T, idleTTL time.Duration) {
 		if elapsed%(250*time.Millisecond) == 0 {
 			publishAll(t, a, syncerA, b, syncerB)
 			if elapsed >= 2*time.Second {
-				entry, ok := b.Lookup(syncerB, key)
+				entry, ok := assignment(b, syncerB, key, clock.now(), idleTTL)
 				require.True(t, ok && entry.Revision == "v1",
 					"a session used every %s on a looked expired on b after %s", step, elapsed)
 			}

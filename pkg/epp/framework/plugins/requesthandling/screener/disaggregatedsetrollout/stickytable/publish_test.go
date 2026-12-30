@@ -141,7 +141,7 @@ func TestAShardThatWasNotSentIsSentAgain(t *testing.T) {
 				}
 				fake.sending = nil
 				fake.takeSent()
-				want, _ := table.Lookup(nil, 7)
+				want, _ := lookup(table, nil, 7)
 				// Less than a RefreshInterval may have passed, and the shard is
 				// due all the same.
 				mustPublish(t, table, syncer)
@@ -266,7 +266,7 @@ func TestAPublishGivesUpOnHeldShards(t *testing.T) {
 				}
 				wantStored(t, table, 6, "v1", 0)
 				wantNotStored(t, table, 7)
-				if _, ok := table.Lookup(nil, 9); ok != tc.later {
+				if _, ok := lookup(table, nil, 9); ok != tc.later {
 					t.Fatalf("the shard after the held ones is adopted=%v, want %v", ok, tc.later)
 				}
 				if table.Loaded() {

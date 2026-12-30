@@ -55,6 +55,22 @@ func TestPrefixHashSetSequenceRoundTrip(t *testing.T) {
 	require.Equal(t, [][]uint64{{1, 2}, {1 << 63}, {}}, got.(*PrefixHashSet).Prompts)
 }
 
+func TestPrefixHashSetSequenceTipLimit(t *testing.T) {
+	src := &PrefixHashSet{}
+	last, err := src.NewSequence(math.MaxUint64-1, [][]byte{nil})
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), last.SequenceTip())
+
+	unchanged, err := last.Advance(last.SequenceBase(), nil)
+	require.NoError(t, err)
+	require.Equal(t, last.SequenceTip(), unchanged.SequenceTip())
+
+	_, err = src.NewSequence(math.MaxUint64-1, [][]byte{nil, nil})
+	require.Error(t, err)
+	_, err = src.Advance(math.MaxUint64, [][]byte{nil})
+	require.Error(t, err)
+}
+
 func TestPrefixHashSetDecodeErrors(t *testing.T) {
 	badRetract := encodeRetract(1)
 	badRetract[0] = 1
@@ -159,11 +175,15 @@ func TestPrefixHashSetRetractEvictedAndDropSlots(t *testing.T) {
 	require.Equal(t, encodeRetract(5), gotSet.AppendElement(nil, 12))
 	require.Equal(t, encodeRetract(11), gotSet.AppendElement(nil, 13))
 
-	// Retraction near math.MaxUint64 does not wrap Base+len(Prompts).
-	nearMax := &PrefixHashSet{Base: math.MaxUint64 - 2, Prompts: [][]uint64{{1}, {2}}}
-	cleared, err := nearMax.Advance(nearMax.Base, [][]byte{encodeRetract(math.MaxUint64 - 1)})
+	// The retraction consumes the last available generation.
+	nearMax := &PrefixHashSet{Base: math.MaxUint64 - 3, Prompts: [][]uint64{{1}, {2}}}
+	cleared, err := nearMax.Advance(nearMax.Base, [][]byte{encodeRetract(math.MaxUint64 - 2)})
 	require.NoError(t, err)
 	require.Equal(t, [][]uint64{{1}, {}, nil}, cleared.(*PrefixHashSet).Prompts)
+	require.Equal(t, uint64(math.MaxUint64), cleared.SequenceTip())
+
+	_, err = cleared.Advance(nearMax.Base, [][]byte{encodeRetract(nearMax.Base)})
+	require.Error(t, err)
 }
 
 func TestPrefixHashSetAppendElementPreservesPrefix(t *testing.T) {

@@ -174,7 +174,7 @@ func TestAdoptionFillsOnlyFreeSlots(t *testing.T) {
 			// A key sent under another shard's ID is not adopted.
 			syncer.peers[ShardID(9)] = Shard{8: recent}
 			mustPublish(t, table, syncer)
-			if _, ok := table.Lookup(nil, tc.want); !ok || table.Len() != 1 {
+			if _, ok := lookup(table, nil, tc.want); !ok || table.Len() != 1 {
 				t.Fatalf("key %d is held=%v among %d entries, want it alone", tc.want, ok, table.Len())
 			}
 		})

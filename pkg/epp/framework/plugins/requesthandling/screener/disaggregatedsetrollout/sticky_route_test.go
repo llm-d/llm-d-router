@@ -19,6 +19,7 @@ package disaggregatedsetrollout
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -60,7 +61,7 @@ func routedTurn(session, n int) *fwksched.InferenceRequest {
 
 func storedEntry(t *testing.T, screener *Screener, session int) stickytable.Entry {
 	t.Helper()
-	entry, ok := screener.sticky.Lookup(nil, mustKey(t, screener, sessionTurn(session, 0)))
+	entry, ok := assignment(screener.sticky, nil, mustKey(t, screener, sessionTurn(session, 0)), time.Now(), time.Hour)
 	require.True(t, ok, "session %d has no assignment", session)
 	return entry
 }

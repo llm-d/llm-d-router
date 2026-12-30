@@ -137,7 +137,7 @@ func TestAdoptingAPeersAssignmentIsNotAUse(t *testing.T) {
 	wantStored(t, table, 7, "v1", 0)
 	c.advance(25 * time.Second)
 	mustPublish(t, table, syncer)
-	if entry, ok := table.Lookup(syncer, 7); ok || table.Len() != 0 {
+	if entry, ok := lookup(table, syncer, 7); ok || table.Len() != 0 {
 		t.Fatalf("a session idle for 65s is still on %+v with %d entries held", entry, table.Len())
 	}
 }
@@ -149,8 +149,8 @@ func TestAPeersLiveAssignmentReplacesAnExpiredLocalOne(t *testing.T) {
 	c.advance(2 * time.Minute)
 	syncer := newFakeSyncer()
 	syncer.setPeer(Shard{7: madeAt(c.t, "v2", 0, 2)})
-	if entry, ok := table.Lookup(syncer, 7); !ok || entry.Revision != "v2" {
-		t.Fatalf("Lookup = %+v %v, want the peer's v2", entry, ok)
+	if entry, ok := lookup(table, syncer, 7); !ok || entry.Revision != "v2" {
+		t.Fatalf("lookup = %+v %v, want the peer's v2", entry, ok)
 	}
 	mustPublish(t, table, syncer)
 	wantStored(t, table, 7, "v2", 0)
@@ -205,6 +205,81 @@ func TestAShardReadIsACopy(t *testing.T) {
 	mustAssign(t, table, nil, 7, except("v1"), "v2", "v2")
 	if shard[7].Revision != "v1" {
 		t.Fatalf("a shard read before a re-pick changed to %+v", shard[7])
+	}
+}
+
+// keyedSyncer keeps the shards of each state key apart, as the syncers that
+// share a store do.
+type keyedSyncer struct {
+	*fakeSyncer
+	stored map[fwkdl.StateKey]map[string]Shard
+}
+
+func (s keyedSyncer) Set(_ context.Context, spec fwkdl.CrossReplicaSpec, id string) error {
+	shard := spec.Read(id).(Shard)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stored[spec.StateKey] == nil {
+		s.stored[spec.StateKey] = map[string]Shard{}
+	}
+	s.stored[spec.StateKey][id] = shard
+	return nil
+}
+
+func (s keyedSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, id string) (any, uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	shard, ok := s.stored[spec.StateKey][id]
+	return shard, 1, ok
+}
+
+func TestTablesPublishAndReadUnderTheirOwnStateKey(t *testing.T) {
+	c := newClock()
+	syncer := keyedSyncer{newFakeSyncer(), map[fwkdl.StateKey]map[string]Shard{}}
+	under := func(key fwkdl.StateKey, replica uint64) *Table {
+		return New(Config{StateKey: key, Replica: replica, IdleTTL: time.Minute, MaxSessions: 1024, Timeout: time.Second, Now: c.now})
+	}
+	for i, key := range []fwkdl.StateKey{"rollout-a", "rollout-b"} {
+		table, revision := under(key, uint64(i)), "of-"+string(key)
+		mustAssign(t, table, nil, 7, always, revision, revision)
+		mustPublish(t, table, syncer)
+	}
+	for _, key := range []fwkdl.StateKey{"rollout-a", "rollout-b"} {
+		if entry, ok := lookup(under(key, 9), syncer, 7); !ok || entry.Revision != "of-"+string(key) {
+			t.Fatalf("a table under %s read %+v %v from its peers", key, entry, ok)
+		}
+	}
+	if _, ok := lookup(under("rollout-c", 9), syncer, 7); ok {
+		t.Fatal("a table read an assignment published under another state key")
+	}
+}
+
+// onePeer is a syncer that answers PeerSnapshot with one shard and without
+// allocating.
+type onePeer struct {
+	fwkdl.CrossReplicaSyncer
+	shard any
+}
+
+func (p onePeer) PeerSnapshot(fwkdl.CrossReplicaSpec, string) (any, uint64, bool) {
+	return p.shard, 1, true
+}
+
+// TestReadingThePeersAllocatesNothing covers a read that every Assign makes.
+func TestReadingThePeersAllocatesNothing(t *testing.T) {
+	table := newTable(time.Now, 1, 1024)
+	want := madeAt(time.Unix(1000, 0), "v1", 0, 2)
+	var syncer fwkdl.CrossReplicaSyncer = onePeer{shard: Shard{7: want}}
+	var got Entry
+	if allocs := testing.AllocsPerRun(100, func() { got, _ = table.peerEntry(syncer, 7) }); allocs != 0 || got != want {
+		t.Fatalf("a read of the peers' entry returned %+v with %v allocations, want %+v with none", got, allocs, want)
+	}
+}
+
+func TestTheStateTTLFollowsTheRefreshInterval(t *testing.T) {
+	table := New(Config{StateKey: "test", RefreshInterval: 5 * time.Second})
+	if ttl := table.Spec().StateTTL; ttl != 15*time.Second {
+		t.Fatalf("the state TTL is %s, want three refresh intervals of 5s", ttl)
 	}
 }
 

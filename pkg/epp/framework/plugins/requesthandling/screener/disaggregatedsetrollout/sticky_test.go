@@ -629,7 +629,7 @@ func TestStickyAffinityUsesTheRequestsPodSnapshot(t *testing.T) {
 	if drawn != "v1" || got != sourceSticky {
 		t.Fatalf("the request got %s from %s, want v1 kept as its snapshot shows it covered", drawn, got)
 	}
-	if entry, _ := screener.sticky.Lookup(nil, key); entry.Revision != "v1" || entry.Generation != 0 {
+	if entry, _ := assignment(screener.sticky, nil, key, time.Now(), time.Hour); entry.Revision != "v1" || entry.Generation != 0 {
 		t.Fatalf("the table holds %+v, want v1 not re-picked by a request that served v1", entry)
 	}
 }
@@ -644,7 +644,7 @@ func TestStickyAffinityRoutedRequestLeavesTheAssignment(t *testing.T) {
 	first := sessionTurn(0, 0)
 	key, _ := screener.affinityKey(t.Context(), first)
 	assigned, _, _ := screener.chooseRevision(t.Context(), first, pool, shares, nil, shares, reachable)
-	before, _ := screener.sticky.Lookup(nil, key)
+	before, _ := assignment(screener.sticky, nil, key, time.Now(), time.Hour)
 	if before.Revision != assigned {
 		t.Fatalf("the first turn stored %+v, want %s", before, assigned)
 	}
@@ -659,7 +659,7 @@ func TestStickyAffinityRoutedRequestLeavesTheAssignment(t *testing.T) {
 		t.Fatalf("the routed turn got %s, want %s", drawn, other)
 	}
 	// The routed turn is a use of the session, so only UsedAt may move.
-	after, _ := screener.sticky.Lookup(nil, key)
+	after, _ := assignment(screener.sticky, nil, key, time.Now(), time.Hour)
 	if after.Revision != before.Revision || after.Generation != before.Generation || after.AssignedAt != before.AssignedAt {
 		t.Fatalf("the routed turn changed the assignment from %+v to %+v", before, after)
 	}

@@ -119,7 +119,7 @@ func TestFullPipeline_AllConnectorCombinations(t *testing.T) {
 
 			stepConfigs := []config.StepConfig{
 				{Type: "replace-media-urls", Params: map[string]any{"download_timeout": "5s"}},
-				{Type: "render", Params: map[string]any{"endpoint": reqcommon.PathChatCompletions + "/render"}},
+				{Type: "render"},
 				{Type: "encode", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamECConnector: tc.ecConnector}},
 				{Type: "prefill", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamKVConnector: tc.kvConnector, steps.ParamECConnector: tc.ecConnector}},
 				{Type: "decode", Params: map[string]any{steps.ParamKVConnector: tc.kvConnector, steps.ParamECConnector: tc.ecConnector}},
@@ -268,7 +268,7 @@ func TestFullPipeline_Integration(t *testing.T) {
 
 	stepConfigs := []config.StepConfig{
 		{Type: "replace-media-urls", Params: map[string]any{"download_timeout": "5s"}},
-		{Type: "render", Params: map[string]any{"endpoint": reqcommon.PathChatCompletions + "/render"}},
+		{Type: "render"},
 		{Type: "encode", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamECConnector: ec.NIXL}},
 		{Type: "prefill", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamECConnector: ec.NIXL}},
 		{Type: "decode"},
@@ -448,7 +448,7 @@ func TestFullPipeline_MetricsSmoke(t *testing.T) {
 
 	stepConfigs := []config.StepConfig{
 		{Type: "replace-media-urls", Params: map[string]any{"download_timeout": "5s"}},
-		{Type: "render", Params: map[string]any{"endpoint": reqcommon.PathChatCompletions + "/render"}},
+		{Type: "render"},
 		{Type: "encode", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamECConnector: ec.NIXL}},
 		{Type: "prefill", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens, steps.ParamECConnector: ec.NIXL}},
 		{Type: "decode"},
@@ -1002,7 +1002,7 @@ func TestEncodeDecodePipeline_ECTransferParams(t *testing.T) {
 			gwClient := gateway.New(config.GatewayConfig{Address: gatewayServer.URL, MaxIdleConnsPerHost: 10})
 			stepConfigs := []config.StepConfig{
 				{Type: "replace-media-urls", Params: map[string]any{"download_timeout": "5s"}},
-				{Type: "render", Params: map[string]any{"endpoint": reqcommon.PathChatCompletions + "/render"}},
+				{Type: "render"},
 				{Type: "encode", Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough, steps.ParamECConnector: tc.ecConnector}},
 				{Type: "decode", Params: map[string]any{steps.ParamKVConnector: kv.None, steps.ParamECConnector: tc.ecConnector}},
 			}
