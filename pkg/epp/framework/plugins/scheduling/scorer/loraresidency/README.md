@@ -14,6 +14,8 @@ The plugin keeps one recency order per pod, built from evidence that an adapter 
 - **Started** (first successful response chunk): the adapter executed and is touched.
 - **Finished** (end of stream): a started request touches the adapter again. A request that ends before it started leaves no trace.
 
+With disaggregated prefill, a request is recorded on the decode pod and on the pod the prefill profile picked, so the scorer can be used in either profile or in both. Decode output needs the prefill's result, so the first successful response chunk marks the request both started and finished on the prefill pod.
+
 The `max_lora` label of `vllm:lora_requests_info`, scraped as `MaxActiveModels`, sets each pod's GPU slots. Adapters reported active in `ActiveModels` (running or queued) are never chosen as GPU victims, and they count toward a pod being blocked. They do not make an adapter resident, because a queued adapter need not be loaded.
 
 Endpoint lifecycle events keep the estimate per endpoint object. A deleted or replaced pod starts empty, and callbacks for requests on it are dropped. A candidate snapshot whose metrics were scraped before its pod was replaced is neither observed nor recorded, and a deleted candidate is scored as a pod that holds nothing.
@@ -94,5 +96,7 @@ The plugin is alpha and needs `--allow-experimental-plugins`.
 
 - The estimate is never reconciled with what the pods hold. It covers only traffic this EPP routes: requests sent to the pods another way, adapters loaded through the vLLM API without a request, and evictions vLLM makes on its own are not seen, and the error they cause does not decay. An EPP restart, or a newly elected leader when there is more than one replica, starts empty.
 - Until a pod reports `max_lora`, it is treated as having one GPU slot. vLLM publishes the gauge only after a step, so an idle pod reports no value (see llm-d/llm-d-router#3361).
+- A prefill pod's adapter is touched when the response reaches the EPP. For a response that is not streamed, that is after decode ends, so adapters can be ranked in a different order than the prefill pod ran them.
+- A prefill that the sidecar skips, such as for a completions request with several prompts, is recorded as if it ran, because the response does not report the skip.
 - The scorer does not consider pod load. A hot adapter stays on its pod even when that pod is overloaded, and queue-depth scorers may not see it either, because vLLM grows its batches rather than queueing requests. Pair it with an `endpoint-attribute-scorer` on `RunningRequestsSize` if that matters.
 - The default costs were not tuned. On H100 with vLLM v0.31.0, a CPU-to-GPU copy measured 0.03 to 0.24 of a load from storage, falling with rank.
