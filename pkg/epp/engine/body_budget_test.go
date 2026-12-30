@@ -17,12 +17,19 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestEngine_CheckRequestBodyHeaderLimits(t *testing.T) {
@@ -144,4 +151,145 @@ func TestRequestBodyReservation(t *testing.T) {
 	noopRelease := res.Retain()
 	noopRelease()
 	assert.Zero(t, budget.UsedBytes())
+}
+
+func encodeBody(t *testing.T, w io.WriteCloser, buf *bytes.Buffer, body string) []byte {
+	t.Helper()
+	_, err := io.WriteString(w, body)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return buf.Bytes()
+}
+
+func gzipBody(t *testing.T, body string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	return encodeBody(t, gzip.NewWriter(&buf), &buf, body)
+}
+
+func deflateBody(t *testing.T, body string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	return encodeBody(t, zlib.NewWriter(&buf), &buf, body)
+}
+
+// newDecodeSession returns an engine with cfg and a session of it that received
+// the headers of a request for path with the given Content-Encoding.
+func newDecodeSession(t *testing.T, cfg Config, path, coding string, duplicates sets.Set[string]) (*Engine, *Session) {
+	t.Helper()
+	eng := NewWithDependencies(Dependencies{Config: cfg, ParserRegistry: grpcSessionRegistry(t)})
+	sess := eng.NewSession(t.Context())
+	headers := map[string]string{":method": "POST", ":path": path}
+	if coding != "" {
+		headers[reqcommon.HeaderContentEncoding] = coding
+	}
+	if strings.HasPrefix(path, "/vllm.") {
+		headers[reqcommon.HeaderContentType] = "application/grpc"
+	}
+	_, err := sess.OnRequestHeaders(t.Context(), RequestHeadersInput{Headers: headers, Duplicates: duplicates, HasBody: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { sess.Close(t.Context()) })
+	return eng, sess
+}
+
+func TestEngine_DecodeRequestBody(t *testing.T) {
+	t.Parallel()
+	// Longer than one decode chunk, so the reservation is the sum of several.
+	plain := `{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", 3*decodeChunkBytes) + `"}]}`
+	tests := []struct {
+		name   string
+		path   string
+		coding string
+		body   []byte
+	}{
+		{name: "gzip", path: reqcommon.PathMessages, coding: "gzip", body: gzipBody(t, plain)},
+		{name: "deflate", path: reqcommon.PathMessages, coding: "deflate", body: deflateBody(t, plain)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			eng, sess := newDecodeSession(t, Config{MaxRequestBodySize: len(plain), RequestBodyMemoryLimit: 1 << 20}, tt.path, tt.coding, nil)
+
+			decoded, reserved, err := eng.DecodeRequestBody(sess, tt.body)
+
+			require.NoError(t, err)
+			assert.Equal(t, plain, string(decoded))
+			assert.Equal(t, int64(len(plain)), reserved)
+			assert.Equal(t, int64(len(plain)), eng.RequestBodyBudget().UsedBytes())
+			assert.NotContains(t, sess.Request.Headers, reqcommon.HeaderContentEncoding)
+		})
+	}
+}
+
+func TestEngine_DecodeRequestBody_LeavesBody(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		path   string
+		coding string
+	}{
+		{name: "no_coding", path: reqcommon.PathMessages},
+		{name: "identity", path: reqcommon.PathMessages, coding: "identity"},
+		{name: "passthrough_parser", path: "/v1/score", coding: "gzip"},
+		{name: "passthrough_parser_with_unsupported_coding", path: "/v1/score", coding: "br"},
+		{name: "grpc", path: "/vllm.Inference/Generate", coding: "gzip"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			eng, sess := newDecodeSession(t, Config{RequestBodyMemoryLimit: 1 << 20}, tt.path, tt.coding, nil)
+
+			decoded, reserved, err := eng.DecodeRequestBody(sess, gzipBody(t, "{}"))
+
+			require.NoError(t, err)
+			assert.Nil(t, decoded)
+			assert.Zero(t, reserved)
+			assert.Equal(t, tt.coding, sess.Request.Headers[reqcommon.HeaderContentEncoding])
+		})
+	}
+}
+
+func TestEngine_DecodeRequestBody_Rejects(t *testing.T) {
+	t.Parallel()
+	const limit = 2 * decodeChunkBytes
+	bomb := gzipBody(t, strings.Repeat("a", 1<<20))
+	require.Less(t, len(bomb), limit, "the compressed body must fit the limit")
+	valid := gzipBody(t, "{}")
+	tests := []struct {
+		name       string
+		cfg        Config
+		coding     string
+		duplicates sets.Set[string]
+		body       []byte
+		wantCode   string
+		wantMsg    string
+	}{
+		{name: "unsupported_coding", coding: "br", body: valid, wantCode: errcommon.UnsupportedMediaType, wantMsg: "unsupported Content-Encoding, supported codings are gzip, deflate"},
+		{name: "stacked_codings", coding: "gzip, gzip", body: valid, wantCode: errcommon.UnsupportedMediaType, wantMsg: "unsupported Content-Encoding, supported codings are gzip, deflate"},
+		{name: "repeated_header", coding: "identity", duplicates: sets.New(reqcommon.HeaderContentEncoding), body: valid, wantCode: errcommon.UnsupportedMediaType, wantMsg: "unsupported Content-Encoding, supported codings are gzip, deflate"},
+		{name: "plain_body_named_gzip", coding: "gzip", body: []byte("{}"), wantCode: errcommon.BadRequest, wantMsg: "invalid gzip request body: unexpected EOF"},
+		{name: "truncated_body", coding: "gzip", body: bomb[:len(bomb)-1], wantCode: errcommon.BadRequest, wantMsg: "invalid gzip request body: unexpected EOF"},
+		{name: "empty_body", coding: "deflate", wantCode: errcommon.BadRequest, wantMsg: "invalid deflate request body: unexpected EOF"},
+		{name: "decoded_body_over_size_limit", cfg: Config{MaxRequestBodySize: limit}, coding: "gzip", body: bomb, wantCode: errcommon.PayloadTooLarge, wantMsg: "request body exceeds the 65536-byte limit"},
+		{name: "decoded_body_over_shared_budget", cfg: Config{RequestBodyMemoryLimit: limit}, coding: "gzip", body: bomb, wantCode: errcommon.ResourceExhausted, wantMsg: "EPP request body memory budget exhausted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if tt.cfg.RequestBodyMemoryLimit == 0 {
+				tt.cfg.RequestBodyMemoryLimit = 4 << 20
+			}
+			eng, sess := newDecodeSession(t, tt.cfg, reqcommon.PathMessages, tt.coding, tt.duplicates)
+
+			decoded, reserved, err := eng.DecodeRequestBody(sess, tt.body)
+
+			var epErr errcommon.Error
+			require.ErrorAs(t, err, &epErr)
+			assert.Equal(t, tt.wantCode, epErr.Code)
+			assert.Equal(t, tt.wantMsg, epErr.Msg)
+			assert.Nil(t, decoded)
+			assert.Zero(t, reserved)
+			assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
+		})
+	}
 }

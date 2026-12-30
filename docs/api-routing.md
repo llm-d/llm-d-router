@@ -44,6 +44,14 @@ itself.
   and no `Allow` header on every path.
 - **answered**: the component answers the request itself, without a backend.
 
+The EPP reads the body of a routed request before the sidecar does. On HTTP
+paths claimed by one of its parsers, it decodes a body sent with one `gzip` or
+`deflate` content coding and forwards the plain body without `Content-Encoding`.
+It answers any other coding except `identity`, and a stacked or repeated one,
+with a 415 whose `Accept-Encoding` header lists the supported codings. A body
+that does not decode gets a 400. Bodies handled by `passthrough-parser` and gRPC
+requests are forwarded as sent.
+
 When the sidecar reads a request body and refuses it, it answers in the error
 envelope of the request's API: Anthropic errors for `/v1/messages`, OpenAI
 errors for the other HTTP paths. On `/sglang.api.v1.SglangService/Generate`,

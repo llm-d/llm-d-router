@@ -352,15 +352,28 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				stopBodyTimer()
 				loggerTrace.Info("decoding")
 				inboundBody := buf.Bytes()
+				var decoded []byte
+				var decodedReserved int64
+				if decoded, decodedReserved, err = s.engine.DecodeRequestBody(sess, inboundBody); err != nil {
+					sess.RecordError(err)
+					break
+				}
 				// Parsers may return strings that point into rawBody without
 				// copying, so rawBody must not go back to the pool or be modified
-				// while the request is live: an oversized buffer leaves the pool,
-				// and a pooled buffer is copied.
+				// while the request is live: a decoded body has its own memory, an
+				// oversized buffer leaves the pool, and a pooled buffer is copied.
 				var rawBody []byte
-				if !s.poolKeeps(buf) {
+				switch {
+				case decoded != nil:
+					rawBody = decoded
+					s.putBuffer(buf)
+					buf = nil
+					s.requestBodyBudget.Release(reserved)
+					reserved = decodedReserved
+				case !s.poolKeeps(buf):
 					rawBody = inboundBody
 					buf = nil
-				} else {
+				default:
 					rawBody = make([]byte, len(inboundBody))
 					copy(rawBody, inboundBody)
 				}
