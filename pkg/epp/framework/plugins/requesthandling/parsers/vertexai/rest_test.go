@@ -153,6 +153,89 @@ func TestVertexAIRESTParserRejectsInvalidOpenAIPayloads(t *testing.T) {
 	}
 }
 
+// parsedPayload parses body as a request to path and returns its payload.
+func parsedPayload(t *testing.T, parser *VertexAIRESTParser, path, body string) fwkrequest.MarshalablePayload {
+	t.Helper()
+	res, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": path})
+	if err != nil {
+		t.Fatalf("ParseRequest: %v", err)
+	}
+	payload, ok := res.Body.Payload.(fwkrequest.MarshalablePayload)
+	if !ok {
+		t.Fatalf("payload = %T, want a MarshalablePayload", res.Body.Payload)
+	}
+	return payload
+}
+
+// TestVertexAIRESTParserRewritesOpenAIPayloads covers the Director's request
+// rewrites, which it applies only through interfaces on the resolved parser. A
+// payload the OpenAI parser parsed must be rewritten as openai-parser rewrites it,
+// whatever Vertex AI wire path carried it.
+func TestVertexAIRESTParserRewritesOpenAIPayloads(t *testing.T) {
+	const prioritizedChatBody = `{"model":"m","messages":[{"role":"user","content":"Hello"}],"stream":true,"priority":99}`
+	paths := []struct {
+		name string
+		path string
+	}{
+		{"rawPredict", restEndpoint + ":rawPredict"},
+		{"streamRawPredict", restEndpoint + ":streamRawPredict"},
+		{"chat completions route", restEndpoint + "/chat/completions"},
+		{"invoke v1/chat/completions", restEndpoint + "/invoke/v1/chat/completions"},
+		// The parser replaces openai-parser on the pool, so plain OpenAI traffic too.
+		{"plain OpenAI chat completions", "/v1/chat/completions"},
+	}
+	parser := NewVertexAIRESTParser()
+	for _, tc := range paths {
+		t.Run(tc.name+"/model name", func(t *testing.T) {
+			got, err := parser.RewriteModelName(parsedPayload(t, parser, tc.path, chatBody), "m2")
+			if err != nil {
+				t.Fatalf("RewriteModelName: %v", err)
+			}
+			if m := got.(fwkrequest.PayloadMap); m["model"] != "m2" {
+				t.Errorf("model = %v, want m2", m["model"])
+			}
+		})
+		t.Run(tc.name+"/priority", func(t *testing.T) {
+			got, changed, err := parser.RewritePriority(fwkrh.PriorityRewriteContext{RequestPath: tc.path},
+				parsedPayload(t, parser, tc.path, prioritizedChatBody), 5)
+			if err != nil {
+				t.Fatalf("RewritePriority: %v", err)
+			}
+			if m := got.(fwkrequest.PayloadMap); !changed || m["priority"] != 5 {
+				t.Errorf("RewritePriority = priority %v, changed %v; want the client priority replaced by 5", m["priority"], changed)
+			}
+		})
+		t.Run(tc.name+"/stream usage", func(t *testing.T) {
+			got, changed := parser.RequestStreamUsage(tc.path, parsedPayload(t, parser, tc.path, chatBody))
+			opts, _ := got.(fwkrequest.PayloadMap)["stream_options"].(map[string]any)
+			if !changed || opts["include_usage"] != true {
+				t.Errorf("RequestStreamUsage = stream_options %v, changed %v; want include_usage requested", opts, changed)
+			}
+		})
+	}
+
+	t.Run("completions on streamRawPredict/stream usage", func(t *testing.T) {
+		const streamedCompletionBody = `{"model":"m","prompt":"Hello","stream":true}`
+		path := restEndpoint + ":streamRawPredict"
+		if _, changed := parser.RequestStreamUsage(path, parsedPayload(t, parser, path, streamedCompletionBody)); !changed {
+			t.Error("RequestStreamUsage changed = false, want include_usage requested")
+		}
+	})
+
+	// Opaque requests carry a RawPayload, which the Director never hands to a
+	// rewriter. A map payload with no OpenAI route is left unchanged too.
+	t.Run("no OpenAI route", func(t *testing.T) {
+		path := restEndpoint + ":predict"
+		payload := fwkrequest.PayloadMap{"instances": []any{1}, "priority": 99}
+		if _, changed, err := parser.RewritePriority(fwkrh.PriorityRewriteContext{RequestPath: path}, payload, 5); changed || err != nil || payload["priority"] != 99 {
+			t.Errorf("RewritePriority changed = %v, err = %v, priority = %v; want unchanged", changed, err, payload["priority"])
+		}
+		if _, changed := parser.RequestStreamUsage(path, payload); changed {
+			t.Error("RequestStreamUsage changed = true, want unchanged")
+		}
+	})
+}
+
 func TestVertexAIRESTParserParseResponse(t *testing.T) {
 	const usageJSON = `{"object":"chat.completion","usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`
 	parser := NewVertexAIRESTParser()

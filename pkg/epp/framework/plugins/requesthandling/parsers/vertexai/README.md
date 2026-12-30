@@ -46,6 +46,8 @@ A request identified as an OpenAI API call is delegated to the OpenAI parser, an
 2. by the endpoint's `chat/completions` route;
 3. by an unambiguous payload field: `messages` → `/chat/completions`, `prompt` → `/completions`. A bare `input` is shared by embeddings and Responses, so it does not identify a request.
 
+Requests delegated to the OpenAI parser get the same request rewrites as with `openai-parser`: model-name rewrites, priority rewriting (`propagatePriority`), and stream-usage injection (`requestStreamUsage`). The parser translates the Vertex AI wire path to the OpenAI route above before delegating.
+
 Any other request (for example a TensorFlow `{"instances": [...]}` body) is forwarded unchanged as an opaque response. EPP still tracks the request until its response ends, so in-flight load scorers can tell busy replicas from idle ones.
 
 ## Configuration

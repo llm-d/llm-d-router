@@ -66,7 +66,12 @@ var invokeOpenAIRoutes = map[string]string{
 }
 
 // compile-time type validation
-var _ fwkrh.Parser = &VertexAIRESTParser{}
+var (
+	_ fwkrh.Parser               = &VertexAIRESTParser{}
+	_ fwkrh.ModelNameRewriter    = &VertexAIRESTParser{}
+	_ fwkrh.PriorityRewriter     = &VertexAIRESTParser{}
+	_ fwkrh.StreamUsageRequester = &VertexAIRESTParser{}
+)
 
 // VertexAIRESTParser implements fwkrh.Parser for the Vertex AI prediction REST API,
 // where the request body is the model server's payload itself. It is the HTTP
@@ -135,7 +140,7 @@ func (p *VertexAIRESTParser) Claims() fwkrh.Claims {
 // scheduling would degrade to a random pick, sending requests to busy replicas of
 // single-request containers while others sit idle.
 func (p *VertexAIRESTParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
-	targetPath := openAIRoute(fwkrequest.GetRequestPath(headers), body)
+	targetPath := openAIRoute(fwkrequest.GetRequestPath(headers), jsonFields(body))
 	if targetPath == "" {
 		return opaquePassthrough(body), nil
 	}
@@ -149,7 +154,8 @@ func (p *VertexAIRESTParser) ParseRequest(ctx context.Context, body []byte, head
 }
 
 // openAIRoute returns the OpenAI API path a request is identified as, or "" when
-// it is not identified as an OpenAI call. In order:
+// it is not identified as an OpenAI call. has reports whether the payload has a
+// top-level field. In order:
 //
 //  1. An invoke path whose container-defined tail names an OpenAI API, e.g.
 //     .../invoke/v1/embeddings, is that API.
@@ -158,7 +164,7 @@ func (p *VertexAIRESTParser) ParseRequest(ctx context.Context, body []byte, head
 //  3. Otherwise the payload's shape decides, but only where it is unambiguous:
 //     "messages" is chat completions and "prompt" is completions. A bare "input"
 //     is shared by embeddings and Responses, so it is not identified.
-func openAIRoute(path string, body []byte) string {
+func openAIRoute(path string, has func(field string) bool) string {
 	if tail, ok := invokeTail(path); ok {
 		if route, ok := invokeOpenAIRoutes[strings.Trim(tail, "/")]; ok {
 			return route
@@ -166,7 +172,56 @@ func openAIRoute(path string, body []byte) string {
 	} else if fwkrequest.MatchPathSuffix(path, chatCompletionsPathSuffix) {
 		return openAIChatCompletionsPath
 	}
-	return openAIRouteFromShape(body)
+	switch {
+	case has("messages"):
+		return openAIChatCompletionsPath
+	case has("prompt"):
+		return openAICompletionsPath
+	default:
+		return ""
+	}
+}
+
+// RewriteModelName writes model into a payload the OpenAI parser parsed.
+func (p *VertexAIRESTParser) RewriteModelName(payload fwkrequest.MarshalablePayload, model string) (fwkrequest.MarshalablePayload, error) {
+	return p.openAIParser.RewriteModelName(payload, model)
+}
+
+// RewritePriority rewrites priority in a payload the OpenAI parser parsed. The
+// OpenAI parser selects its behavior by request path, so ctx.RequestPath, the
+// Vertex AI wire path, is translated to the OpenAI route ParseRequest resolved.
+// A payload with no OpenAI route is left unchanged.
+func (p *VertexAIRESTParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error) {
+	route := openAIRouteForPayload(ctx.RequestPath, payload)
+	if route == "" {
+		return payload, false, nil
+	}
+	ctx.RequestPath = route
+	return p.openAIParser.RewritePriority(ctx, payload, priority)
+}
+
+// RequestStreamUsage asks for usage in the streamed response of a payload the
+// OpenAI parser parsed, translating requestPath as RewritePriority does.
+func (p *VertexAIRESTParser) RequestStreamUsage(requestPath string, payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, bool) {
+	route := openAIRouteForPayload(requestPath, payload)
+	if route == "" {
+		return payload, false
+	}
+	return p.openAIParser.RequestStreamUsage(route, payload)
+}
+
+// openAIRouteForPayload resolves the OpenAI route of a parsed payload with the
+// same rules ParseRequest uses. Only a PayloadMap carries an OpenAI request; the
+// Director never hands an opaque RawPayload to a rewriter.
+func openAIRouteForPayload(path string, payload fwkrequest.MarshalablePayload) string {
+	m, ok := payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return ""
+	}
+	return openAIRoute(path, func(field string) bool {
+		_, ok := m[field]
+		return ok
+	})
 }
 
 // ParseResponse extracts usage from the model server's JSON or SSE response. It
@@ -200,20 +255,16 @@ func invokeTail(path string) (string, bool) {
 	return path[at+len(segment):], true
 }
 
-// openAIRouteFromShape identifies an OpenAI payload by an unambiguous top-level
-// field: "messages" -> /chat/completions, "prompt" -> /completions. It returns ""
-// for anything else, including a payload that is not a JSON object.
-func openAIRouteFromShape(payload []byte) string {
+// jsonFields returns a field-presence check over the top-level fields of a JSON
+// object payload. Anything else, including a payload that is not a JSON object,
+// has no fields.
+func jsonFields(payload []byte) func(field string) bool {
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &probe); err != nil {
-		return ""
+		return func(string) bool { return false }
 	}
-	switch {
-	case probe["messages"] != nil:
-		return openAIChatCompletionsPath
-	case probe["prompt"] != nil:
-		return openAICompletionsPath
-	default:
-		return ""
+	return func(field string) bool {
+		_, ok := probe[field]
+		return ok
 	}
 }
