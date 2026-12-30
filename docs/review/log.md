@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-29
+
+* **Update**: Recorded in [flow_control_opt_in_feature_gate_posture.md](decisions/flow_control_opt_in_feature_gate_posture.md) and [decisions/index.md](decisions/index.md) that the `flowControl` gate is on by default (`#6178`).
+
 ## 2026-12-24
 
 * **Update**: Dropped the `llm-d.ai/v1` migration clause from the N+2 deprecation rule in [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md) and the `v1alpha1` test clause from its consequence in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) when removing the `llm-d.ai/v1alpha1` EndpointPickerConfig apiVersion (`#5723`).

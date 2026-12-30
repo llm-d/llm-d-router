@@ -32,30 +32,30 @@ high load.
 
 ### Enabling, disabling, and tuning
 
-Flow control is disabled by default and is enabled explicitly, via the `flowControl` feature gate
-in the EPP config:
+Flow control is on by default. The `flowControl` feature gate in the EPP config turns it off:
 
 ```yaml
-featureGates: ["flowControl"]
+featureGates: ["flowControl=false"]
 ```
 
 With the gate off, the legacy saturation-only admission path is used. With it on, saturation no
 longer pushes excess requests into each model server's local queue: they wait in the EPP and
 dispatch by priority as capacity frees, with queue wait bounded by a TTL. Sheddable
 (negative-priority) requests buffer under the same TTL and capacity rules instead of being
-rejected immediately on saturation. Enabling the layer changes queueing behavior under load, so
-review the tuning knobs below as part of turning it on.
+rejected immediately on saturation. A deployment that ran without the gate queues differently under
+load after an upgrade, so review the tuning knobs below first.
 
 Setting a `flowControl:` config section while the gate is disabled logs a warning: everything in it
 except `saturationDetector` (which the legacy admission path also uses) is ignored.
 
 Operationally, dispatch decisions depend on fresh endpoint metrics: saturation detection reads the
-model-server metrics that the EPP's own data layer scrapes from endpoints. Endpoints whose metrics
-are older than the detector's `metricsStalenessThreshold` count as fully saturated, so if the EPP
-loses its scrape path to all endpoints (network policy, metrics port change, a starved refresh
-loop), dispatch halts and queued requests eventually shed at their TTL. Keep the refresh interval
-comfortably inside the staleness threshold and monitor scrape health when running with flow
-control on.
+model-server metrics that the EPP's own data layer scrapes from endpoints. An endpoint whose metrics
+are older than the detector's `metricsStalenessThreshold` keeps its last score for
+`stalenessHoldDuration` and then no longer counts, so if the EPP loses its scrape path to all
+endpoints (network policy, metrics port change, a starved refresh loop), it dispatches without
+backpressure. With `stalenessPolicy: saturated`, dispatch halts instead and queued requests
+eventually shed at their TTL. Keep the refresh interval comfortably inside the staleness threshold
+and monitor scrape health.
 
 Tuning knobs, all under the `flowControl:` config section:
 

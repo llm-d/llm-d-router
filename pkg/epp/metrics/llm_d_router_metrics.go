@@ -518,7 +518,8 @@ var (
 			Help: metricsutil.HelpMsgWithStability(
 				"Number of candidate endpoints whose metrics are missing or older than the staleness threshold, as of "+
 					"the most recent saturation evaluation. Recorded by the utilization saturation detector, which scores "+
-					"these endpoints according to stalenessPolicy: saturated by default or excluded under ignore. A nonzero "+
+					"these endpoints according to stalenessPolicy: with their last metrics for stalenessHoldDuration under "+
+					"hold (default), as fully saturated under saturated, or not at all under ignore. A nonzero "+
 					"value during a dispatch stall indicates a metrics collection problem rather than genuine overload. "+
 					"Labeled by the pipeline stage ('prefill' or 'decode') whose endpoints were evaluated; the stage "+
 					"label is empty when the detector is evaluated without stage partitioning.",
