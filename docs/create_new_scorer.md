@@ -58,7 +58,7 @@ returns, because the profile reuses the wrappers.
 
 The walkthrough follows
 [`lora_affinity.go`](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/framework/plugins/scheduling/scorer/loraaffinity/lora_affinity.go),
-with comments shortened.
+with comments shortened and declarations reordered.
 
 ```go
 package loraaffinity
