@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -186,6 +187,10 @@ func TestDrainHeldAcrossRanksUntilMatchingRelease(t *testing.T) {
 	require.Equal(t, http.StatusOK, health.Code)
 	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain/release/"+firstAttempt))
 	require.Equal(t, http.StatusOK, inferenceRequest(rank).Code)
+	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain/release/"+firstAttempt), "release retry")
+	require.Equal(t, http.StatusConflict, drainPost(t, addr, "/drain/release/"+secondAttempt))
+	require.Equal(t, http.StatusConflict, drainPost(t, addr, "/drain/hold/"+firstAttempt), "hold after its release")
+	require.Equal(t, http.StatusOK, inferenceRequest(rank).Code)
 	require.Equal(t, http.StatusOK, drainPost(t, addr, "/drain/hold/"+secondAttempt))
 	require.Equal(t, http.StatusConflict, drainPost(t, addr, "/drain/release/"+firstAttempt))
 	require.Equal(t, http.StatusServiceUnavailable, inferenceRequest(rank).Code)
@@ -217,7 +222,6 @@ func TestDrainCanceledHoldRequiresAnotherWait(t *testing.T) {
 		require.Equal(t, http.StatusConflict, heldRequest(t.Context(), s, local, true))
 		cancel()
 		require.Equal(t, http.StatusRequestTimeout, <-result)
-		require.Equal(t, http.StatusConflict, heldRequest(t.Context(), s, local, true))
 		close(release)
 		synctest.Wait()
 		require.Equal(t, http.StatusServiceUnavailable, inferenceRequest(h).Code)
@@ -227,4 +231,69 @@ func TestDrainCanceledHoldRequiresAnotherWait(t *testing.T) {
 		require.Equal(t, http.StatusOK, heldRequest(t.Context(), s, local, true))
 		require.Equal(t, http.StatusOK, inferenceRequest(h).Code)
 	})
+}
+
+func TestDrainReleaseAbandonsUnfinishedHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewProxy(Config{EnableHeldDrain: true})
+		const local = "[::1]:5000"
+		release := make(chan struct{})
+		defer close(release)
+		stuck := s.drain.track(func(http.ResponseWriter, *http.Request) { <-release })
+		admitted := s.drain.track(func(http.ResponseWriter, *http.Request) {})
+		go inferenceRequest(stuck)
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.Equal(t, http.StatusRequestTimeout, heldRequest(ctx, s, local, false))
+		require.Equal(t, http.StatusServiceUnavailable, inferenceRequest(admitted).Code)
+
+		require.Equal(t, http.StatusOK, heldRequest(t.Context(), s, local, true))
+		require.Equal(t, http.StatusOK, inferenceRequest(admitted).Code)
+		require.Zero(t, s.drain.waiting.Load())
+
+		late, cancelLate := context.WithTimeout(t.Context(), time.Second)
+		defer cancelLate()
+		require.Equal(t, http.StatusConflict, heldRequest(late, s, local, false), "late hold")
+		require.Equal(t, http.StatusOK, inferenceRequest(admitted).Code)
+	})
+}
+
+func TestHeldDrainForwardsOnlyReadOnlyPaths(t *testing.T) {
+	var s *Server
+	decoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Active", strconv.FormatInt(s.drain.active.Load(), 10))
+	}))
+	defer decoder.Close()
+	decoderURL, err := url.Parse(decoder.URL)
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name, healthPath, method, target string
+		want                             int
+	}{
+		{"get_metrics", "/sidecar", http.MethodGet, "/metrics", http.StatusOK},
+		{"head_metrics", "/sidecar", http.MethodHead, "/metrics", http.StatusOK},
+		{"get_models", "/sidecar", http.MethodGet, "/v1/models", http.StatusOK},
+		{"get_sglang_loads", "/sidecar", http.MethodGet, "/v1/loads?format=prometheus", http.StatusOK},
+		{"get_engine_health", "/sidecar", http.MethodGet, "/health", http.StatusOK},
+		{"health_path_is_a_read_path", "/v1/models", http.MethodGet, "/metrics", http.StatusOK},
+		{"post_metrics", "/sidecar", http.MethodPost, "/metrics", http.StatusServiceUnavailable},
+		{"get_health_generate", "/sidecar", http.MethodGet, "/health_generate", http.StatusServiceUnavailable},
+		{"get_realtime", "/sidecar", http.MethodGet, "/v1/realtime", http.StatusServiceUnavailable},
+		{"get_release_memory", "/sidecar", http.MethodGet, "/release_memory_occupation", http.StatusServiceUnavailable},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s = NewProxy(Config{DecoderURL: decoderURL, EnableHeldDrain: true, HealthPath: tt.healthPath})
+			routes := s.createRoutes()
+			require.Equal(t, http.StatusOK, heldRequest(t.Context(), s, "[::1]:5000", false))
+			w := httptest.NewRecorder()
+			routes.ServeHTTP(w, httptest.NewRequest(tt.method, tt.target, nil))
+			require.Equal(t, tt.want, w.Code)
+			if tt.want == http.StatusOK {
+				require.Equal(t, "0", w.Header().Get("Active"), "a read delays the drain")
+			}
+		})
+	}
 }

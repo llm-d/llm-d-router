@@ -334,14 +334,20 @@ Keep an independent routing fence in place throughout the operation.
    from every sidecar before pausing an engine. The call closes admission on
    all local ranks, including decode-only proxy forwards, and waits for active
    handlers to finish. New calls receive 503. The sidecar's own health check
-   stays available. Probe the engine directly while the hold is active.
+   stays available, and `GET` and `HEAD` on `/metrics`, `/v1/loads` and
+   `/v1/models` still reach the engine. So do those on `/health` when
+   `--health-path` is another path; SGLang then generates a token for each one
+   unless `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0`. The drain does not wait
+   for these reads.
 3. If a call is interrupted, keep the Pod isolated and retry with the same
    UUID. A canceled wait retains the hold. A different owner or concurrent
    transition returns 409. Do not treat either outcome as a completed drain.
+   To give up instead, release the attempt. Requests may still be running.
 4. Verify engine recovery and rank identity independently, then send
-   `POST /drain/release/{attempt}` for the same completed attempt. Wait for
-   200 before re-admission. On an ambiguous release, reconcile under the
-   external fence or recycle the Pod. Never reuse an attempt ID.
+   `POST /drain/release/{attempt}` for the same attempt. Wait for 200 before
+   re-admission. If the response is lost, retry it: the last released attempt
+   returns 200 until another hold starts. Never reuse an attempt ID; a hold
+   for the last released attempt returns 409.
 
 This state is local to one sidecar process and is lost on restart. A UUID
 correlates operations and grants no authentication. Track Pod and container

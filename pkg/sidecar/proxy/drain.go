@@ -38,10 +38,16 @@ type drainGate struct {
 	waiting atomic.Int64 // open drain calls plus one while a hold exists
 
 	// Only lifecycle requests take this lock. The data plane uses waiting.
-	mu      sync.Mutex
-	owner   uuid.UUID
-	drained bool
+	mu       sync.Mutex
+	owner    uuid.UUID
+	drained  bool
+	released uuid.UUID // last released attempt
 }
+
+// heldDrainReadPaths stay readable while admission is held: the EPP scrapes
+// them and probes use them. Other GET routes stay closed, because some of them
+// start engine work, such as /v1/realtime and /health_generate.
+var heldDrainReadPaths = []string{defaultHealthPath, "/metrics", "/v1/loads", "/v1/models"}
 
 // track counts a request for the lifetime of its handler and rejects it while a
 // drain call is open.
@@ -91,8 +97,10 @@ func (g *drainGate) wait(r *http.Request, logger logr.Logger) bool {
 	return r.Context().Err() == nil
 }
 
-// held serializes the two transitions. A lost or canceled response leaves the
-// gate closed. The controller must retry the same hold before releasing it.
+// held serializes the two transitions. A lost or canceled hold leaves the gate
+// closed until its owner retries or releases it. Repeating the last release
+// succeeds while no hold exists, and a hold that arrives after its own release
+// is refused.
 func (g *drainGate) held(w http.ResponseWriter, r *http.Request, logger logr.Logger, release bool) {
 	if !localDrainCaller(w, r) {
 		return
@@ -109,13 +117,21 @@ func (g *drainGate) held(w http.ResponseWriter, r *http.Request, logger logr.Log
 	}
 	defer g.mu.Unlock()
 	if release {
-		if g.owner != id || !g.drained {
-			http.Error(w, "no matching completed hold", http.StatusConflict)
+		if g.owner == uuid.Nil && g.released == id {
+			return
+		}
+		if g.owner != id {
+			http.Error(w, "no matching hold", http.StatusConflict)
 			return
 		}
 		g.owner = uuid.Nil
 		g.drained = false
+		g.released = id
 		g.waiting.Add(-1)
+		return
+	}
+	if g.released == id {
+		http.Error(w, "attempt already released", http.StatusConflict)
 		return
 	}
 	if g.owner != uuid.Nil && g.owner != id {

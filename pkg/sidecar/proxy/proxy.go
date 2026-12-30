@@ -662,8 +662,13 @@ func (s *Server) createRoutes() http.Handler {
 
 	if s.config.EnableHeldDrain {
 		// Include decode-only forwards in the barrier. The sidecar's own
-		// health endpoint remains available while the engine is paused.
+		// health endpoint and the read-only paths remain available.
 		mux.Handle("/", s.drain.track(s.decoderProxy.ServeHTTP))
+		for _, p := range heldDrainReadPaths {
+			if p != hp {
+				mux.Handle("GET "+p, s.decoderProxy)
+			}
+		}
 	} else {
 		mux.Handle("/", s.decoderProxy)
 	}
