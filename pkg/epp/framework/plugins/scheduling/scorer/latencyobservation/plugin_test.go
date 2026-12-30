@@ -164,6 +164,14 @@ func TestPredict(t *testing.T) {
 			m.Floor = 0.05027991
 			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.05027991)}
 		}), 5, 0.05027991, true, false},
+		{"rise_within_floor_tolerance_is_not_trusted", with(func(m *pct) {
+			m.Floor = 0.05
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.05*(1+1e-13))}
+		}), 5, 0.05, true, false},
+		{"rise_above_floor_tolerance_is_trusted", with(func(m *pct) {
+			m.Floor = 0.05
+			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.05*(1+2e-12))}
+		}), 5, 0.05, true, true},
 		{"pooled_curve_below_the_floor_is_not_trusted", with(func(m *pct) {
 			m.Floor = 0.08
 			m.Buckets = []attrlatency.BucketPercentiles{bucket(1, 0.09), bucket(4, 0.05)}
@@ -198,6 +206,16 @@ func TestPredict(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A bucket that is not pooled must keep its published P50 bit-exact: refitting it
+// as weight*P50/weight can round it up by an ulp, which turns a P50 equal to the
+// floor into a spurious rise.
+func TestIsotonicCurveKeepsSingleBucketP50Exact(t *testing.T) {
+	p50 := 0.05027991
+	curve := isotonicCurve([]attrlatency.BucketPercentiles{bucket(1, p50)}, nil, nil)
+	require.Len(t, curve, 1)
+	assert.Equal(t, p50, curve[0].P50)
 }
 
 // The curve must be monotone non-decreasing in load: more in-flight can never
