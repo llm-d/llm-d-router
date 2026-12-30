@@ -18,6 +18,7 @@ package celfilter
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -109,6 +110,7 @@ func TestFactory_InvalidConfig(t *testing.T) {
 		"guard reads an endpoint":          {raw: `{"when":"endpoint.kvCacheUsage < 0.5","expression":"true"}`, wantErr: "may not read endpoint variables"},
 		"timestamp function":               {raw: `{"expression":"timestamp('2020-01-01T00:00:00Z') > timestamp('2019-01-01T00:00:00Z')"}`, wantErr: "undeclared reference to 'timestamp'"},
 		"has on a namespace":               {raw: `{"expression":"has(request.headers)"}`, wantErr: "has() tests the presence of a field"},
+		"capital letter in a header key":   {raw: `{"expression":"request.headers['X-Team'] == 'a'"}`, wantErr: "the request header keys are lowercased"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -287,6 +289,25 @@ func TestFilter_GuardError(t *testing.T) {
 			assert.InDelta(t, 1, promtestutil.ToFloat64(evalErrors.WithLabelValues("cel", tc.onError)), 1e-9)
 		})
 	}
+}
+
+// TestFilter_RuntimeCostLimit verifies that an expression whose cost depends on the request is
+// cancelled when it exceeds the ceiling, and that the cancellation is an evaluation error.
+func TestFilter_RuntimeCostLimit(t *testing.T) {
+	resetMetrics()
+	headers := map[string]string{}
+	for i := range 50 {
+		headers[fmt.Sprintf("x-header-%d", i)] = fmt.Sprintf("value-%d", i)
+	}
+	p := newTestPlugin(t, parameters{
+		Expression:  "request.headers.all(a, request.headers.all(b, a == b || request.headers[a] != request.headers[b]))",
+		MaxEvalCost: 1000,
+		OnError:     onErrorFail,
+	})
+	endpoints := []fwksched.Endpoint{newTestEndpoint("a", nil, scrapedMetrics(0.1))}
+	kept := p.Filter(t.Context(), newTestRequest(headers), endpoints)
+	assert.Empty(t, endpointNames(kept), "the endpoint is dropped")
+	assert.InDelta(t, 1, promtestutil.ToFloat64(evalErrors.WithLabelValues("cel", onErrorFail)), 1e-9)
 }
 
 func TestFilter_FallbackOnEmpty(t *testing.T) {

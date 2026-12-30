@@ -41,6 +41,8 @@ The variable set is closed: a version adds variables and never removes or change
 
 A CEL identifier cannot contain a hyphen, so a header and a label are read through the map index: `request.headers['x-team']` and `endpoint.labels['track']`. A key the request or the endpoint does not carry reads as the empty string, so the comparison is false rather than an error. The `in` operator tests for the presence of a key: `'x-team' in request.headers`. The `has()` macro tests the presence of a field and not of a map key, so it does not apply to a header or a label.
 
+The header keys are lowercased, so a literal key with a capital letter never matches. The plugin refuses such a key when the configuration loads and names the lowercased key to use. The endpoint labels keep the case they carry.
+
 ### Metrics and freshness
 
 An endpoint that was never scraped reports `0` for every metric and the maximum int64 for `endpoint.metricsAgeSeconds`. A predicate that reads a metric and cares about freshness pairs the two: `endpoint.metricsAgeSeconds < 30 && endpoint.kvCacheUsage <= 0.7`. A predicate that reads a metric without the age accepts an endpoint that was never scraped.
@@ -89,7 +91,7 @@ The expression text is never a metric label or a log field.
 | `when` | no | The request-scope guard, evaluated once per request. An absent guard matches every request. A guard that is false keeps every candidate unchanged. The guard may not read endpoint variables. |
 | `onError` | no | The action taken on an evaluation error, at either scope: `pass` keeps the endpoint, `fail` drops it. Default `pass`. |
 | `fallbackOnEmpty` | no | When `true`, return the unfiltered candidates if every endpoint was dropped, so the request can still be routed somewhere. Default `false`. |
-| `maxEvalCost` | no | The compile-time cost ceiling of an expression. An expression above the ceiling fails the load. Default `10000`. |
+| `maxEvalCost` | no | The cost ceiling of an expression. An expression whose estimated cost is above the ceiling fails the load, and an evaluation that exceeds it is cancelled. Default `10000`. |
 | `attributes` | no | The request-store attributes the expression may read. Each entry has a `name`, a `key` and a `type`. |
 
 **Configuration example:**
@@ -123,11 +125,13 @@ The `qos-contract` plugin publishes the service class a request is served at und
         - { name: qosClass, key: request-qos-class, type: string }
 ```
 
-A predicate that drops every endpoint needs `onError: fail` together with `fallbackOnEmpty: true`, or a request the predicate rejects becomes unroutable.
+A predicate that drops every endpoint needs `fallbackOnEmpty: true`, or the request the predicate rejects becomes unroutable. `onError` decides what an evaluation error does, and plays no part in a predicate that evaluates to false.
 
 ## Cost ceiling
 
 `maxEvalCost` bounds the work an expression may do. The cost of a compiled expression is estimated when the configuration loads, and the estimate's lower bound is compared against the ceiling: an expression above the ceiling fails the load. The lower bound is the work the expression always does, so the ceiling rejects a long expression rather than a long string operation. The upper bound of the estimate is not used: for a string operation on a value whose size is unknown at compile time, such as `endpoint.labels['track'].contains('canary')`, the upper bound is the maximum representable size, which would reject ordinary label and header expressions.
+
+The ceiling bounds the runtime cost of one evaluation as well. An expression whose cost depends on the request, such as a scan of the headers, is cancelled when it exceeds the ceiling, and the cancellation is an evaluation error: `onError` decides whether the endpoint is kept or dropped.
 
 The standard library is available, and the `timestamp`, `duration` and `now` functions are not: the endpoint metrics carry an age in seconds, so a timestamp or a duration has nothing to compare, and the clock would make a predicate change its verdict over time.
 

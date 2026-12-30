@@ -19,11 +19,14 @@ package celfilter
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/checker"
 	celast "github.com/google/cel-go/common/ast"
 	"github.com/google/cel-go/common/env"
+	"github.com/google/cel-go/common/operators"
+	"github.com/google/cel-go/common/types"
 )
 
 // The namespaces an expression reads its variables under.
@@ -110,6 +113,8 @@ type environment struct {
 	fields map[string]string
 	// endpointScoped reports whether the environment declares the endpoint-scope variables.
 	endpointScoped bool
+	// indexErr is the error an index key produced, if any.
+	indexErr error
 }
 
 // newEnvironment builds the environment for one scope. The request scope declares the core
@@ -169,7 +174,10 @@ func (e *environment) compile(src, label string, maxCost uint64) (cel.Program, e
 	if estimate.Min > maxCost {
 		return nil, fmt.Errorf("%s: estimated cost %d exceeds maxEvalCost %d", label, estimate.Min, maxCost)
 	}
-	program, err := e.env.Program(checked)
+	// The ceiling bounds the runtime cost of one evaluation as well: an expression whose cost
+	// depends on the request, such as a scan of the headers, is cancelled when it exceeds it,
+	// and the cancellation is an evaluation error.
+	program, err := e.env.Program(checked, cel.CostLimit(maxCost))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
@@ -184,6 +192,10 @@ func (e *environment) rewrite(root celast.Expr) error {
 	var rewriteErr error
 	celast.PostOrderVisit(root, celast.NewExprVisitor(func(node celast.Expr) {
 		if rewriteErr != nil {
+			return
+		}
+		if node.Kind() == celast.CallKind {
+			e.checkIndexKey(node)
 			return
 		}
 		if node.Kind() != celast.SelectKind {
@@ -215,5 +227,32 @@ func (e *environment) rewrite(root celast.Expr) error {
 		}
 		node.SetKindCase(factory.NewIdent(node.ID(), internal))
 	}))
-	return rewriteErr
+	if rewriteErr != nil {
+		return rewriteErr
+	}
+	return e.indexErr
+}
+
+// checkIndexKey refuses a literal header key that carries a capital letter. The request headers
+// are keyed in lower case, so such a key never matches.
+func (e *environment) checkIndexKey(node celast.Expr) {
+	call := node.AsCall()
+	if call.IsMemberFunction() || call.FunctionName() != operators.Index {
+		return
+	}
+	args := call.Args()
+	if len(args) != 2 || args[0].Kind() != celast.IdentKind || args[0].AsIdent() != varRequestHeaders {
+		return
+	}
+	if args[1].Kind() != celast.LiteralKind {
+		return
+	}
+	key, ok := args[1].AsLiteral().(types.String)
+	if !ok {
+		return
+	}
+	if string(key) != strings.ToLower(string(key)) {
+		e.indexErr = fmt.Errorf("the request header keys are lowercased: %q never matches, use %q",
+			string(key), strings.ToLower(string(key)))
+	}
 }
