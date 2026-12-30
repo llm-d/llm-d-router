@@ -149,7 +149,7 @@ lifecycle handled by the router.
 | `llm_d_epp_request_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Requests processed after successful parsing and scheduling. |
 | `llm_d_epp_requests_total` | Counter | `priority_class`, `fairness_id` | Requests by priority class (`critical` or `sheddable`). See [Priority class](#priority-class). |
 | `llm_d_epp_priority_class_shed_total` | Counter | `priority_class`, `fairness_id` | Sheddable-band requests dropped under load. See [Priority class](#priority-class). |
-| `llm_d_epp_priority_class_unknown_total` | Counter | `reason` | Empty or unrecognized `x-llm-d-inference-priority-class` values. `reason` is `invalid`. |
+| `llm_d_epp_priority_class_unknown_total` | Counter | `reason` | Empty, unrecognized, or repeated `x-llm-d-inference-priority-class` headers. `reason` is `invalid`. |
 | `llm_d_epp_request_error_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `error_code` | Errored requests, including early rejections. A request evicted after dispatch is counted with `error_code="ResourceExhausted"`. A model server response with a 5xx status is counted with `error_code="ModelServerError"`, and one with a 4xx status with `error_code="ModelServerClientError"`. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_outcome_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `outcome`, `reason` | Requests by how they ended. See [Request outcomes](#request-outcomes). |
 | `llm_d_epp_request_duration_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | End-to-end request latency on response completion. Carries a trace exemplar; see [Exemplars](#exemplars). |
@@ -275,15 +275,16 @@ Longer ladders increase series cardinality and can affect rolling-upgrade query 
 ### Priority class
 
 `x-llm-d-inference-priority-class` selects the class. `sheddable` is admitted at priority `-1`.
-`critical`, a missing header, and an empty or unrecognized header keep the InferenceObjective
-priority. An empty or unrecognized header also increments
+`critical`, a missing header, and an invalid header keep the InferenceObjective priority. Values
+are lowercase and matched exactly. An empty, unrecognized, or repeated header is invalid and
+increments
 `llm_d_epp_priority_class_unknown_total{reason="invalid"}`. The raw header text is not a label.
 
 `llm_d_epp_requests_total` counts each request once. `priority_class` is the class after that
-normalization, not the admission priority. `llm_d_epp_priority_class_shed_total` increments when
-the admission priority is below zero and the request is dropped under load: a saturated pool, a
-flow-control capacity reject, or a queue wait that expires. A missing pool, a client disconnect,
-and an internal error do not increment it. The label is the class, so a `critical` request that
+resolution, not the admission priority. `llm_d_epp_priority_class_shed_total` increments when
+the admission priority is below zero and the request is rejected with `rejected-saturated`: a
+saturated pool, or a full flow-control queue. A queue wait that expires, a per-flow limit, a
+missing pool, a client disconnect, and an internal error do not increment it. The label is the class, so a `critical` request that
 kept a negative objective priority and was dropped is `critical` and is not part of the sheddable
 shed rate.
 

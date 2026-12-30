@@ -102,6 +102,7 @@ Custom llm-d router trace attributes.
 | `llm_d.epp.picker.target_endpoints` | `string[]` | The endpoint names selected by the picker. | `LLMDEPPPickerTargetEndpoints` |
 | `llm_d.epp.picker.top_endpoints` | `string[]` | The top scored endpoint names. | `LLMDEPPPickerTopEndpoints` |
 | `llm_d.epp.picker.top_scores` | `double[]` | The top scored endpoint values. | `LLMDEPPPickerTopScores` |
+| `llm_d.epp.priority_class` | `string` | The resolved priority class, critical or sheddable. | `LLMDEPPPriorityClass` |
 | `llm_d.epp.producer.candidate_endpoints` | `int` | Producer candidate endpoints count. | `LLMDEPPProducerCandidateEndpoints` |
 | `llm_d.epp.producer.max_match_blocks` | `int` | Max matched blocks in producer. | `LLMDEPPProducerMaxMatchBlocks` |
 | `llm_d.epp.producer.result` | `string` | Producer result. | `LLMDEPPProducerResult` |

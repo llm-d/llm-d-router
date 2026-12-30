@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -56,15 +57,11 @@ type RequestContext struct {
 	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
 	// every endpoint the primary profile scored rather than only those in TargetEndpoint.
 	// Nil when the primary profile ran no scorers or EmitEndpointScores is false.
-	TargetEndpointScores map[string]float64
-	IncomingModelName    string
-	TargetModelName      string
-	ObjectiveKey         string
-	Priority             int
-	// PriorityClass is the resolved x-llm-d-inference-priority-class value.
-	// Missing and invalid headers resolve to critical. Sheddable replaces the
-	// admission priority with the negative band; critical never raises it.
-	PriorityClass            string
+	TargetEndpointScores     map[string]float64
+	IncomingModelName        string
+	TargetModelName          string
+	ObjectiveKey             string
+	Priority                 int
 	RequestReceivedTimestamp time.Time
 	RequestSize              int
 	Usage                    fwkrequest.Usage
@@ -98,6 +95,9 @@ type RequestContext struct {
 	SkipResponseProcessing bool
 	batchPrefill           fwkrh.BatchPrefillProgress
 	Request                *Request
+	// RepeatedRequestHeaders holds the lowercase names of the inbound headers that
+	// appeared more than once. Request.Headers keeps only the last value of each.
+	RepeatedRequestHeaders sets.Set[string]
 	Response               *Response
 	Parser                 fwkrh.Parser
 	SchedulingRequest      *fwksched.InferenceRequest

@@ -179,6 +179,25 @@ func TestRecordRequestCounterSurvivesNonUTF8AndOversizedLabels(t *testing.T) {
 		metricsutil.OverflowValue, metricsutil.OverflowValue, metricsutil.OverflowValue, "0", reqcommon.APISurfaceUnknown.String())))
 }
 
+func TestPriorityClassMetricsShareFairnessCap(t *testing.T) {
+	const testCap = 2
+	Reset()
+	resetFairnessLabelLimit(t)
+	metricsutil.SetFairnessIDLabelLimit(testCap)
+	t.Cleanup(Reset)
+
+	for i := range 10 {
+		id := fmt.Sprintf("tenant-%d", i)
+		RecordPriorityClassRequest(id, "sheddable")
+		RecordPriorityClassShed(id, "sheddable")
+	}
+
+	// The cap plus the overflow value.
+	require.Equal(t, testCap+1, promtestutil.CollectAndCount(LlmdPriorityClassRequestsTotal))
+	require.Equal(t, testCap+1, promtestutil.CollectAndCount(LlmdPriorityClassShedTotal))
+	require.Equal(t, float64(10-testCap), promtestutil.ToFloat64(LlmdPriorityClassShedTotal.WithLabelValues("sheddable", metricsutil.OverflowValue)))
+}
+
 func TestPriorityClassMetricsFoldInvalidFairnessID(t *testing.T) {
 	Reset()
 	resetFairnessLabelLimit(t)

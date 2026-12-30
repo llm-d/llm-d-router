@@ -18,7 +18,6 @@ package requestcontrol
 
 import (
 	"errors"
-	"strings"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -29,9 +28,9 @@ import (
 // zero is sheddable, and every over-quota request shares this one band.
 const sheddableAdmissionPriority = metadata.SheddableAdmissionPriority
 
-// parsedPriorityClass is the priority-class hint after header normalization.
+// parsedPriorityClass is the resolved priority-class hint.
 // class is always critical or sheddable. invalid means the header was present
-// but empty or unrecognized, so class was forced to critical.
+// but empty, unrecognized, or repeated, so class was forced to critical.
 type parsedPriorityClass struct {
 	class   string
 	invalid bool
@@ -48,14 +47,18 @@ func admissionPriority(objectivePriority int, class parsedPriorityClass) int {
 }
 
 // parsePriorityClass reads x-llm-d-inference-priority-class.
-// A missing header is critical. An empty or unrecognized value is critical and invalid.
-// The raw header value is not retained.
-func parsePriorityClass(headers map[string]string) parsedPriorityClass {
+// Values match exactly and in lowercase. A missing header is critical. An empty or
+// unrecognized value is critical and invalid, and so is a repeated header, whatever its
+// values. The raw header value is not retained.
+func parsePriorityClass(headers map[string]string, repeated bool) parsedPriorityClass {
+	if repeated {
+		return parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true}
+	}
 	value, ok := metadata.GetLowerCaseHeaderValue(headers, metadata.PriorityClassKey)
 	if !ok {
 		return parsedPriorityClass{class: metadata.PriorityClassCritical}
 	}
-	switch strings.ToLower(strings.TrimSpace(value)) {
+	switch value {
 	case metadata.PriorityClassCritical:
 		return parsedPriorityClass{class: metadata.PriorityClassCritical}
 	case metadata.PriorityClassSheddable:
@@ -65,21 +68,12 @@ func parsePriorityClass(headers map[string]string) parsedPriorityClass {
 	}
 }
 
-// priorityClassShed reports whether admission dropped a sheddable request under load.
-// A saturated pool and a flow-control capacity reject both return ResourceExhausted.
-// A sheddable request that expires while waiting in its band is the same shed.
-// A missing pool, a client disconnect, and an internal error are not.
+// priorityClassShed reports whether admission rejected a request because the pool, or the
+// flow-control queue in front of it, was full. Both rejections carry rejected-saturated.
+// A queue-wait expiry, a per-flow limit, a missing pool, a client disconnect, and an internal
+// error are not sheds.
 func priorityClassShed(err error) bool {
 	var admissionErr errcommon.Error
-	if !errors.As(err, &admissionErr) {
-		return false
-	}
-	switch admissionErr.Code {
-	case errcommon.ResourceExhausted:
-		return true
-	case errcommon.ServiceUnavailable:
-		return admissionErr.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonTTLExpired)
-	default:
-		return false
-	}
+	return errors.As(err, &admissionErr) &&
+		admissionErr.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonSaturated)
 }

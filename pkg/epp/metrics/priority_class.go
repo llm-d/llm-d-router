@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	// PriorityClassUnknownReasonInvalid is the only reason label for an empty or unrecognized priority-class header.
+	// PriorityClassUnknownReasonInvalid is the only reason label for an empty, unrecognized, or repeated priority-class header.
 	PriorityClassUnknownReasonInvalid = "invalid"
 )
 
@@ -42,9 +42,9 @@ var (
 
 	// LlmdPriorityClassShedTotal counts requests dropped by the sheddable rule.
 	// Exposed as llm_d_epp_priority_class_shed_total{priority_class,fairness_id}.
-	// The priority_class label is the class the gateway sent. A saturated pool and a
-	// flow-control capacity or queue-expiry drop of a negative-band request both count.
-	// A missing pool, a client disconnect, and an internal error do not.
+	// The priority_class label is the resolved class. A saturated pool and a flow-control
+	// capacity reject of a negative-band request both count. A queue-wait expiry, a per-flow
+	// limit, a missing pool, a client disconnect, and an internal error do not.
 	LlmdPriorityClassShedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -54,13 +54,13 @@ var (
 		[]string{"priority_class", "fairness_id"},
 	)
 
-	// LlmdPriorityClassUnknownTotal counts empty or unrecognized priority-class headers.
+	// LlmdPriorityClassUnknownTotal counts empty, unrecognized, or repeated priority-class headers.
 	// The reason label is a bounded category. The raw header value is never a label.
 	LlmdPriorityClassUnknownTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "priority_class_unknown_total",
-			Help:      metricsutil.HelpMsgWithStability("Priority-class headers that were empty or unrecognized.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Priority-class headers that were empty, unrecognized, or repeated.", compbasemetrics.ALPHA),
 		},
 		[]string{"reason"},
 	)

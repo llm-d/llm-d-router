@@ -31,9 +31,10 @@ func TestParsePriorityClass(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		headers map[string]string
-		want    parsedPriorityClass
+		name     string
+		headers  map[string]string
+		repeated bool
+		want     parsedPriorityClass
 	}{
 		{
 			name: "missing header is critical",
@@ -45,19 +46,41 @@ func TestParsePriorityClass(t *testing.T) {
 			want:    parsedPriorityClass{class: metadata.PriorityClassCritical},
 		},
 		{
-			name:    "critical is case insensitive and trimmed",
-			headers: map[string]string{metadata.PriorityClassKey: "  Critical  "},
-			want:    parsedPriorityClass{class: metadata.PriorityClassCritical},
-		},
-		{
 			name:    "sheddable",
 			headers: map[string]string{metadata.PriorityClassKey: "sheddable"},
 			want:    parsedPriorityClass{class: metadata.PriorityClassSheddable},
 		},
 		{
-			name:    "sheddable is case insensitive",
-			headers: map[string]string{metadata.PriorityClassKey: "SHEDDABLE"},
-			want:    parsedPriorityClass{class: metadata.PriorityClassSheddable},
+			name:    "another_case_of_critical_is_invalid",
+			headers: map[string]string{metadata.PriorityClassKey: "Critical"},
+			want:    parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true},
+		},
+		{
+			name:    "another_case_of_sheddable_is_invalid",
+			headers: map[string]string{metadata.PriorityClassKey: "Sheddable"},
+			want:    parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true},
+		},
+		{
+			name:    "surrounding_space_is_invalid",
+			headers: map[string]string{metadata.PriorityClassKey: " sheddable "},
+			want:    parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true},
+		},
+		{
+			name:    "comma_joined_values_are_invalid",
+			headers: map[string]string{metadata.PriorityClassKey: "sheddable,critical"},
+			want:    parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true},
+		},
+		{
+			name:     "repeated_header_ending_in_sheddable_is_invalid",
+			headers:  map[string]string{metadata.PriorityClassKey: "sheddable"},
+			repeated: true,
+			want:     parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true},
+		},
+		{
+			name:     "repeated_header_ending_in_critical_is_invalid",
+			headers:  map[string]string{metadata.PriorityClassKey: "critical"},
+			repeated: true,
+			want:     parsedPriorityClass{class: metadata.PriorityClassCritical, invalid: true},
 		},
 		{
 			name:    "empty value is critical and invalid",
@@ -79,7 +102,7 @@ func TestParsePriorityClass(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, test.want, parsePriorityClass(test.headers))
+			assert.Equal(t, test.want, parsePriorityClass(test.headers, test.repeated))
 		})
 	}
 }
@@ -101,7 +124,9 @@ func TestAdmissionPriority(t *testing.T) {
 		{name: "sheddable replaces an already negative objective", objectivePriority: -5, class: sheddable, want: sheddableAdmissionPriority},
 		{name: "critical keeps a positive objective", objectivePriority: 2, class: critical, want: 2},
 		{name: "critical does not promote a negative objective", objectivePriority: -1, class: critical, want: -1},
+		{name: "critical_keeps_a_priority_below_the_sheddable_band", objectivePriority: -5, class: critical, want: -5},
 		{name: "invalid keeps the objective priority", objectivePriority: 2, class: invalid, want: 2},
+		{name: "invalid_keeps_a_priority_below_the_sheddable_band", objectivePriority: -5, class: invalid, want: -5},
 	}
 
 	for _, test := range tests {
@@ -122,7 +147,11 @@ func TestPriorityClassShed(t *testing.T) {
 	}{
 		{
 			name: "saturated pool",
-			err:  errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "system saturated, sheddable request dropped"},
+			err: errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Msg:     "system saturated, sheddable request dropped",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			},
 			want: true,
 		},
 		{
@@ -137,11 +166,18 @@ func TestPriorityClassShed(t *testing.T) {
 		{
 			name: "queue expiry",
 			err: errcommon.Error{
-				Code:    errcommon.ServiceUnavailable,
+				Code:    errcommon.ResourceExhausted,
 				Msg:     "request timed out in queue",
 				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonTTLExpired)},
 			},
-			want: true,
+		},
+		{
+			name: "per_flow_limit",
+			err: errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Msg:     "request rejected by flow control",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonFlowLimit)},
+			},
 		},
 		{
 			name: "no endpoints",
@@ -161,7 +197,10 @@ func TestPriorityClassShed(t *testing.T) {
 		},
 		{
 			name: "wrapped saturated drop",
-			err:  fmt.Errorf("admit: %w", errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "system saturated, sheddable request dropped"}),
+			err: fmt.Errorf("admit: %w", errcommon.Error{
+				Code:    errcommon.ResourceExhausted,
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+			}),
 			want: true,
 		},
 		{

@@ -301,8 +301,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 
 	infObjective := d.getInferenceObjective(ctx, reqCtx)
 	objectivePriority := int(*infObjective.Spec.Priority)
-	priorityClass := parsePriorityClass(reqCtx.Request.Headers)
-	reqCtx.PriorityClass = priorityClass.class
+	priorityClass := parsePriorityClass(reqCtx.Request.Headers, reqCtx.RepeatedRequestHeaders.Has(metadata.PriorityClassKey))
 	priority := admissionPriority(objectivePriority, priorityClass)
 	reqCtx.Priority = priority
 	requestObjectives := fwksched.RequestObjectives{Priority: priority}
@@ -310,7 +309,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	span.SetAttributes(
 		attribute.String("target_model", reqCtx.TargetModelName),
 		attribute.Int("request_prio", priority),
-		attribute.String("llm_d.epp.priority_class", priorityClass.class),
+		semconv.LLMDEPPPriorityClass(priorityClass.class),
 	)
 
 	if reqCtx.Request.Headers == nil {

@@ -2695,13 +2695,13 @@ func TestDirector_HandleRequest(t *testing.T) {
 			wantShed:               true,
 		},
 		{
-			name: "flow control queue expiry of a sheddable request is a shed",
+			name: "flow control queue expiry of a sheddable request is not a shed",
 			reqBodyMap: map[string]any{
 				"model":  model,
 				"prompt": "sheddable prompt",
 			},
 			mockAdmissionController: &mockAdmissionController{admitErr: errcommon.Error{
-				Code:    errcommon.ServiceUnavailable,
+				Code:    errcommon.ResourceExhausted,
 				Msg:     "request timed out in queue",
 				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonTTLExpired)},
 			}},
@@ -2714,9 +2714,8 @@ func TestDirector_HandleRequest(t *testing.T) {
 			priorityClassHeader:    ptr.To(metadata.PriorityClassSheddable),
 			wantPriorityClass:      metadata.PriorityClassSheddable,
 			wantAdmitPriority:      ptr.To(sheddableAdmissionPriority),
-			wantErrCode:            errcommon.ServiceUnavailable,
+			wantErrCode:            errcommon.ResourceExhausted,
 			wantErrSubstr:          "request timed out in queue",
-			wantShed:               true,
 		},
 		{
 			name: "client disconnect of a sheddable request is not a shed",
@@ -3015,10 +3014,8 @@ func TestDirector_HandleRequest(t *testing.T) {
 
 				if test.wantPriorityClass != "" {
 					require.NotNil(t, returnedReqCtx)
-					assert.Equal(t, test.wantPriorityClass, returnedReqCtx.PriorityClass)
-					if returnedReqCtx.SchedulingRequest != nil {
-						assert.Equal(t, test.wantPriorityClass, returnedReqCtx.SchedulingRequest.PriorityClass)
-					}
+					require.NotNil(t, returnedReqCtx.SchedulingRequest)
+					assert.Equal(t, test.wantPriorityClass, returnedReqCtx.SchedulingRequest.PriorityClass)
 					if test.wantAdmitPriority != nil {
 						assert.Equal(t, *test.wantAdmitPriority, returnedReqCtx.Priority)
 					}

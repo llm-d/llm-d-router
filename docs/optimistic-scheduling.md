@@ -14,16 +14,16 @@ request that has already been dispatched is not recalled because its class is `s
 
 ## Critical and sheddable
 
-The header is `x-llm-d-inference-priority-class`. Matching ignores case and surrounding spaces,
-so `Critical` and `SHEDDABLE` are accepted. Any other text, including an empty value, is
-unrecognized.
+The header is `x-llm-d-inference-priority-class`. The header name is case-insensitive. The value
+is lowercase and matched exactly, and a request carries one value. An empty value, another case
+such as `Sheddable`, any other text, or a repeated header is invalid.
 
 | Header | Admission priority | What the operator sees |
 |---|---|---|
 | `sheddable` | `-1`, for this request only | Served while the pool has spare capacity. Shed first when the pool is saturated. |
 | `critical` | The request's InferenceObjective priority, unchanged | Same scheduling as today for that objective, including when the objective priority is already negative. |
 | Missing | The InferenceObjective priority, unchanged | Treated as `critical`. Traffic with no stamp keeps today's scheduling. |
-| Empty or unrecognized | The InferenceObjective priority, unchanged | Treated as `critical`. `llm_d_epp_priority_class_unknown_total{reason="invalid"}` increases. The raw text is not a metric label. |
+| Invalid | The InferenceObjective priority, unchanged | Treated as `critical`. `llm_d_epp_priority_class_unknown_total{reason="invalid"}` increases. The raw text is not a metric label. |
 
 `sheddable` does not edit the InferenceObjective object. Every request that names one objective
 still shares that object's priority. Only the over-quota requests move to `-1`. An unset
@@ -47,8 +47,10 @@ When saturation is at least `1.0`, the picker rejects it with HTTP 429. The body
 With flow control on, the same `-1` request waits in the lower band. It is dispatched only
 after every queued request whose kept objective priority is greater than `-1`, and it is shed
 first when that band is over capacity. A queued request that waits longer than
-`defaultRequestTTL` (60s when unset) is also shed, with HTTP 429 and
-`x-llm-d-request-dropped-reason: rejected-ttl-expired`, as long as the pool has endpoints.
+`defaultRequestTTL` (60s when unset) is dropped with HTTP 429 and
+`x-llm-d-request-dropped-reason: rejected-ttl-expired`, as long as the pool has endpoints. That
+expiry is not in `llm_d_epp_priority_class_shed_total`. It is in
+`llm_d_epp_flow_control_requests_total` by outcome, under `priority="-1"`.
 
 Queued burst, where over-quota traffic waits instead of being rejected at the first saturated
 sample, requires the `flowControl` feature gate:
@@ -102,7 +104,7 @@ See the [utilization detector](../pkg/epp/framework/plugins/flowcontrol/saturati
 With flow control off there is no queue. One saturated reading is an immediate 429, not a wait
 for the next scrape to show the pool has drained.
 
-With flow control on, a `sheddable` request can also be shed because its band hit
+With flow control on, a `sheddable` request can also be dropped because its band hit
 `maxRequests` or `maxBytes`, or because it waited out `defaultRequestTTL`, while pool saturation
 is still below `1.0`. The response header is `rejected-flow-limit`, `rejected-saturated`, or
 `rejected-ttl-expired`. That is the lower band's own budget, not a claim that every GPU is busy.
@@ -112,7 +114,7 @@ is still below `1.0`. The response header is `rejected-flow-limit`, `rejected-sa
 If `x-llm-d-inference-priority-class` does not reach the picker, the request is `critical` and
 keeps the InferenceObjective priority. It is not moved to `-1`, so a full pool does not shed it
 on this path. Check `llm_d_epp_requests_total` for that fairness id: the requests appear under
-`priority_class="critical"`, and `sheddable` does not increase. An empty or unrecognized value
+`priority_class="critical"`, and `sheddable` does not increase. An invalid value
 also stays `critical` and increases `llm_d_epp_priority_class_unknown_total{reason="invalid"}`.
 
 The usual cause is a hop in front of the picker that dropped the header, or a gateway that
