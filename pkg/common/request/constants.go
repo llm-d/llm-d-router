@@ -107,6 +107,7 @@ const (
 	FieldMaxOutputTokens      = "max_output_tokens" // Used by Responses API
 	FieldMaxNewTokens         = "max_new_tokens"    // Used by vLLM-Omni audio/speech
 	FieldMinTokens            = "min_tokens"
+	FieldStopTokenIDs         = "stop_token_ids" //#nosec G101 -- request field name, not a credential
 	FieldPrompt               = "prompt"
 	FieldStream               = "stream"
 	FieldStreamOptions        = "stream_options"

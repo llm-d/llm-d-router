@@ -555,8 +555,10 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 		promptIsText       bool
 		prefillCachedCount uint32
 		wantCachedCount    uint32
-		extraHeaders       func(prefillAddr string) map[string]string
-		verifyLegs         func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, prefillAddr string)
+		// prefillEndsOnLength expects a prefill request that no stop token can end.
+		prefillEndsOnLength bool
+		extraHeaders        func(prefillAddr string) map[string]string
+		verifyLegs          func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, prefillAddr string)
 	}{
 		{
 			name:               "nixlv2_read_tok_tok",
@@ -633,10 +635,11 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			},
 		},
 		{
-			name:               "mooncake",
-			connector:          constants.KVConnectorMooncake,
-			prefillCachedCount: 10,
-			wantCachedCount:    3, // concurrent P/D streams decode directly
+			name:                "mooncake",
+			connector:           constants.KVConnectorMooncake,
+			prefillCachedCount:  10,
+			wantCachedCount:     3, // concurrent P/D streams decode directly
+			prefillEndsOnLength: true,
 			verifyLegs: func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, _ string) {
 				pkv := prefillCall.Request.GetKv().GetKvTransferParams().AsMap()
 				dkv := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
@@ -793,6 +796,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 					Stopping: &vllmpb.StoppingCriteria{
 						MaxNewTokens:       64,
 						MinNewTokens:       12,
+						StopTokenIds:       []uint32{128009},
 						StopStrings:        []string{"<|eot_id|>"},
 						IncludeStopStrings: true,
 					},
@@ -867,15 +871,22 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 				pReq := pCalls[0].Request
 				dReq := dCalls[0].Request
 
-				// Prefill leg must cap max_new_tokens=1 and clear min_new_tokens=0.
+				// Prefill leg must cap max_new_tokens=1 and drop the client's min_new_tokens.
 				assert.Equal(t, uint32(1), pReq.GetStopping().GetMaxNewTokens())
-				assert.Equal(t, uint32(0), pReq.GetStopping().GetMinNewTokens())
+				if tc.prefillEndsOnLength {
+					assert.Equal(t, uint32(1), pReq.GetStopping().GetMinNewTokens())
+					assert.Empty(t, pReq.GetStopping().GetStopTokenIds())
+				} else {
+					assert.Equal(t, uint32(0), pReq.GetStopping().GetMinNewTokens())
+					assert.Equal(t, []uint32{128009}, pReq.GetStopping().GetStopTokenIds())
+				}
 				assert.Equal(t, []string{"<|eot_id|>"}, pReq.GetStopping().GetStopStrings())
 				assert.True(t, pReq.GetStopping().GetIncludeStopStrings())
 
 				// Decode leg must preserve client stopping criteria verbatim.
 				assert.Equal(t, uint32(64), dReq.GetStopping().GetMaxNewTokens())
 				assert.Equal(t, uint32(12), dReq.GetStopping().GetMinNewTokens())
+				assert.Equal(t, []uint32{128009}, dReq.GetStopping().GetStopTokenIds())
 
 				// Both legs must preserve kv.cache_salt, kv.bypass_prefix_cache, lora_name, priority, and strip untrusted keys.
 				for _, legReq := range []*vllmpb.GenerateRequest{pReq, dReq} {

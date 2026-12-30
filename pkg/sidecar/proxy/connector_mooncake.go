@@ -73,7 +73,12 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 	promptTokenIDs := s.clientPromptTokenIDs(requestData)
 	setPromptTokenIDs(prefillKV, promptTokenIDs)
 	// update fields from original body; return asap.
-	reqcommon.CapSingleToken(prefillData, apiType)
+	limits := reqcommon.CapSingleToken(prefillData, apiType)
+	// vLLM's MooncakeConnector sends the KV only when prefill ends on length.
+	// min_tokens keeps vLLM from sampling EOS. It would mask stop_token_ids too,
+	// but the engine fails above 128 masked IDs, so the client's are dropped.
+	limits[reqcommon.FieldMinTokens] = 1
+	delete(limits, reqcommon.FieldStopTokenIDs)
 
 	prefillBody, err := json.Marshal(prefillData)
 	if err != nil {

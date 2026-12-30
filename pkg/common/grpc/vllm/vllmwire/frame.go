@@ -19,6 +19,7 @@ package vllmwire
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"google.golang.org/protobuf/encoding/protowire"
 
@@ -35,6 +36,11 @@ type LegOptions struct {
 	// CapSingleToken sets stopping.max_new_tokens to 1 and clears
 	// stopping.min_new_tokens and client response options.
 	CapSingleToken bool
+	// EndOnLength makes a CapSingleToken leg finish on length. It sets
+	// stopping.min_new_tokens to 1, which keeps vLLM from sampling EOS, and
+	// clears stopping.stop_token_ids, which vLLM limits to 128 when
+	// min_new_tokens is set.
+	EndOnLength bool
 	// RequestPromptTokenIDs and RequestPromptMedia set response.prompt_token_ids
 	// and response.prompt_media so an encode leg returns its prepared prompt.
 	RequestPromptTokenIDs bool
@@ -78,7 +84,7 @@ func (r *Request) planTail(opts LegOptions, p *legPlan) error {
 		p.tailLen += protowire.SizeTag(reqResponse) + protowire.SizeBytes(p.responseBodyLen)
 	}
 
-	p.stopBodyLen, p.emitStop = r.stoppingBodySize(opts.CapSingleToken)
+	p.stopBodyLen, p.emitStop = r.stoppingBodySize(opts)
 	if p.emitStop {
 		p.tailLen += protowire.SizeTag(reqStopping) + protowire.SizeBytes(p.stopBodyLen)
 	}
@@ -333,7 +339,7 @@ func (r *Request) appendTail(dst []byte, opts LegOptions, p *legPlan) []byte {
 	if p.emitStop {
 		dst = protowire.AppendTag(dst, reqStopping, protowire.BytesType)
 		dst = protoscan.AppendLen(dst, p.stopBodyLen)
-		dst = r.appendStoppingBody(dst, opts.CapSingleToken)
+		dst = r.appendStoppingBody(dst, opts)
 	}
 	if p.emitKV {
 		dst = protowire.AppendTag(dst, reqKV, protowire.BytesType)
@@ -343,27 +349,41 @@ func (r *Request) appendTail(dst []byte, opts LegOptions, p *legPlan) []byte {
 	return dst
 }
 
-func (r *Request) stoppingBodySize(capSingleToken bool) (int, bool) {
-	if !capSingleToken {
+func (r *Request) stoppingBodySize(opts LegOptions) (int, bool) {
+	if !opts.CapSingleToken {
 		return len(r.stoppingBody), r.hasStopping
 	}
-	kept := 0
+	size := protowire.SizeTag(stopMaxNewTokens) + protowire.SizeVarint(1)
+	drop := cappedStopFields
+	if opts.EndOnLength {
+		size += protowire.SizeTag(stopMinNewTokens) + protowire.SizeVarint(1)
+		drop = endOnLengthStopFields
+	}
 	_ = protoscan.ForEachField(r.stoppingBody, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
-		if num != stopMaxNewTokens && num != stopMinNewTokens {
-			kept += len(field)
+		if !slices.Contains(drop, num) {
+			size += len(field)
 		}
 		return nil
 	})
-	return kept + protowire.SizeTag(stopMaxNewTokens) + protowire.SizeVarint(1), true
+	return size, true
 }
 
-func (r *Request) appendStoppingBody(dst []byte, capSingleToken bool) []byte {
-	if !capSingleToken {
+func (r *Request) appendStoppingBody(dst []byte, opts LegOptions) []byte {
+	if !opts.CapSingleToken {
 		return append(dst, r.stoppingBody...)
 	}
-	dst, _ = protoscan.AppendWithout(dst, r.stoppingBody, stopMaxNewTokens, stopMinNewTokens)
+	drop := cappedStopFields
+	if opts.EndOnLength {
+		drop = endOnLengthStopFields
+	}
+	dst, _ = protoscan.AppendWithout(dst, r.stoppingBody, drop...)
 	dst = protowire.AppendTag(dst, stopMaxNewTokens, protowire.VarintType)
-	return protowire.AppendVarint(dst, 1)
+	dst = protowire.AppendVarint(dst, 1)
+	if opts.EndOnLength {
+		dst = protowire.AppendTag(dst, stopMinNewTokens, protowire.VarintType)
+		dst = protowire.AppendVarint(dst, 1)
+	}
+	return dst
 }
 
 func (r *Request) kvBodySize(kvParams, ecParams map[string]any) (bodyLen, kvStructLen, ecStructLen int, err error) {

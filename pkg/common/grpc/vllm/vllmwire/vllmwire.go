@@ -87,6 +87,12 @@ var (
 
 	stopMaxNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "max_new_tokens")
 	stopMinNewTokens = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "min_new_tokens")
+	stopTokenIDs     = protoscan.FieldNum(&vllmpb.StoppingCriteria{}, "stop_token_ids")
+
+	// cappedStopFields and endOnLengthStopFields are the client stopping fields
+	// that LegOptions.CapSingleToken and LegOptions.EndOnLength drop.
+	cappedStopFields      = []protowire.Number{stopMaxNewTokens, stopMinNewTokens}
+	endOnLengthStopFields = []protowire.Number{stopMaxNewTokens, stopMinNewTokens, stopTokenIDs}
 
 	kvBypassPrefixCache  = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "bypass_prefix_cache")
 	kvCacheSalt          = protoscan.FieldNum(&vllmpb.KVCacheParameters{}, "cache_salt")

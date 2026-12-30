@@ -701,6 +701,7 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 
 	psegs, pok := s.buildLegSegmentsOrWriteError(w, r, scanned, vllmwire.LegOptions{
 		CapSingleToken:   true,
+		EndOnLength:      true, // see handleMooncake
 		PreparedPrompt:   p2p.preparedPrompt,
 		KVTransferParams: prefillKV,
 		ECTransferParams: p2p.ecParams,
