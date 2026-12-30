@@ -54,7 +54,7 @@ attributes:
 - { name: qosClass, key: request-qos-class, type: string }
 ```
 
-The attribute above is read as `request.qosClass`. Its type is one of `string`, `int`, `double` and `bool`, and its key is the data-type component of a request-store DataKey with an empty producer name, following `request-priority` and `request-tenant`. The `qos-contract` plugin publishes the service class the request is served at under `request-qos-class`, in report-only mode as well as in enforce-limits mode.
+The attribute above is read as `request.qosClass`. Its type is one of `string`, `int`, `double` and `bool`, and its key is the data-type component of a request-store DataKey with an empty producer name, following `request-priority` and `request-tenant`. The `qos-contract` plugin publishes the service class the request is served at under `request-qos-class`, in report-only mode as well as in enforce-limits mode. In report-only mode it names the class enforcement would serve, and for a request enforcement would reject it names the class the team is committed to.
 
 The endpoint attributes of the metrics extraction layer and the producer-scoped request attributes are not in this set. A follow-up adds them, either as a scope and a producer on each attribute entry, or as a registry in which each attribute's owner declares its CEL name and type in the key it produces.
 
