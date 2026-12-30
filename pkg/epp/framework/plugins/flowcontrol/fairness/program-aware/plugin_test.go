@@ -582,3 +582,42 @@ func TestDataDependencies_TurnPriorityConsumesNamedSessionStateProducer(t *testi
 		fairness.TypedName().String(),
 	}, ordered)
 }
+
+// BenchmarkPick picks among programs that each have one waiting request.
+func BenchmarkPick(b *testing.B) {
+	for _, strategy := range []string{"las", "turn-priority"} {
+		for _, numQueues := range []int{8, 64} {
+			b.Run(fmt.Sprintf("%s/queues=%d", strategy, numQueues), func(b *testing.B) {
+				p, err := ProgramAwarePluginFactory("test", decoder(fmt.Sprintf(`{"strategy":%q}`, strategy)), nil)
+				require.NoError(b, err)
+				policy := p.(flowcontrol.FairnessPolicy)
+				queues := make([]flowcontrol.FlowQueueAccessor, numQueues)
+				for i := range queues {
+					id := fmt.Sprintf("program-%d", i)
+					queues[i] = &fwkfcmocks.MockFlowQueueAccessor{
+						LenV:     1,
+						FlowKeyV: flowcontrol.FlowKey{ID: id},
+						PeekV: &fwkfcmocks.MockQueueItemAccessor{
+							EnqueueTimeV:     time.Now(),
+							OriginalRequestV: &fwkfcmocks.MockFlowControlRequest{InferenceRequestV: &fwksched.InferenceRequest{FairnessID: id}},
+						},
+					}
+				}
+				band := &fwkfcmocks.MockPriorityBandAccessor{
+					IterateQueuesFunc: func(callback func(flowcontrol.FlowQueueAccessor) bool) {
+						for _, q := range queues {
+							callback(q)
+						}
+					},
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					picked, err := policy.Pick(b.Context(), band)
+					if err != nil || picked == nil {
+						b.Fatal("no queue was picked", err)
+					}
+				}
+			})
+		}
+	}
+}

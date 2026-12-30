@@ -1,0 +1,29 @@
+# Runnable example for the priority-holdback-policy Beta graduation, listed in
+# ../beta_maturity.yaml. Every parameter except minCeiling, which has no default, is
+# written out at its default. While both priorities have requests, priority 10 can
+# use the whole pool, and priority 0 is held back from a saturation of 0.6 on. See
+# the policy's README.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- type: single-profile-handler
+- type: max-score-picker
+- type: queue-scorer
+- type: priority-holdback-policy
+  parameters:
+    shape: linear
+    domain: rank
+    minCeiling: 0.6
+    maxCeiling: 1.0
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: queue-scorer
+  - pluginRef: max-score-picker
+flowControl:
+  usageLimitPolicyPluginRef: priority-holdback-policy
+  priorityBands:
+  - priority: 10
+  - priority: 0

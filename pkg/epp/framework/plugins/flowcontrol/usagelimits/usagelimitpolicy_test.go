@@ -168,3 +168,13 @@ func TestNewPolicyFuncTypeIsNotStatic(t *testing.T) {
 		t.Errorf("TypedName.Type = %q, a func policy must not report the static policy type", tn.Type)
 	}
 }
+
+// BenchmarkStaticPolicyComputeLimit sets the ceilings of 16 priorities.
+func BenchmarkStaticPolicyComputeLimit(b *testing.B) {
+	policy := NewConstPolicy("", 0.8)
+	priorities, ceilings := make([]int, 16), make([]float64, 16)
+	b.ReportAllocs()
+	for b.Loop() {
+		policy.ComputeLimit(b.Context(), 0.5, priorities, ceilings)
+	}
+}
