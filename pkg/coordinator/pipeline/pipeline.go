@@ -402,15 +402,14 @@ func classifyExecutionPath(reqCtx *RequestContext, started, executed map[string]
 	if !started["decode"] && !probeIsDecode {
 		return "", false
 	}
+	prefilled := started["prefill"] && !reqCtx.PrefillSkipped
 	switch {
-	case reqCtx.PrefillSkipped && reqCtx.EncodeFanout > 0:
-		return metricsutil.DisaggPathEncodeDecode, true
-	case reqCtx.PrefillSkipped:
-		return metricsutil.DisaggPathDecodeOnly, true
-	case started["encode"] && started["prefill"]:
+	case prefilled && started["encode"]:
 		return metricsutil.DisaggPathEncodePrefillDecode, true
-	case started["prefill"]:
+	case prefilled:
 		return metricsutil.DisaggPathPrefillDecode, true
+	case reqCtx.EncodeFanout > 0:
+		return metricsutil.DisaggPathEncodeDecode, true
 	default:
 		return metricsutil.DisaggPathDecodeOnly, true
 	}

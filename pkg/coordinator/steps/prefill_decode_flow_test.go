@@ -348,6 +348,7 @@ func TestPromptLogprobs_RunDecodeAlone(t *testing.T) {
 		kvConnector  string
 		path         string
 		body         map[string]any
+		forceStream  bool
 		wantPrefills int32
 		wantCached   int
 		wantCreated  int
@@ -359,6 +360,10 @@ func TestPromptLogprobs_RunDecodeAlone(t *testing.T) {
 		{
 			name: "chat_echo", kvConnector: kv.NIXL, path: reqcommon.PathChatCompletions,
 			body: chatBody(map[string]any{reqcommon.FieldEcho: true}), wantCreated: 64,
+		},
+		{
+			name: "chat_echo_force_stream", kvConnector: kv.NIXL, path: reqcommon.PathChatCompletions,
+			body: chatBody(map[string]any{reqcommon.FieldEcho: true, "max_tokens": 16}), forceStream: true, wantCreated: 64,
 		},
 		{
 			name: "completions_prompt_logprobs", kvConnector: kv.NIXL, path: reqcommon.PathCompletions,
@@ -427,6 +432,10 @@ func TestPromptLogprobs_RunDecodeAlone(t *testing.T) {
 			decodeStep, err := NewDecodeStep(gwClient, params)
 			require.NoError(t, err)
 
+			if tc.forceStream {
+				require.NoError(t, EnableForceStream([]pipeline.Step{decodeStep}, "1GiB", "256KiB", "buffered"))
+			}
+
 			recorder := httptest.NewRecorder()
 			reqCtx := &pipeline.RequestContext{
 				RequestID:        "test-prompt-logprobs",
@@ -446,6 +455,7 @@ func TestPromptLogprobs_RunDecodeAlone(t *testing.T) {
 			require.Equal(t, tc.wantCreated, clientUsageCount(t, recorder.Body.String(), usage.CreatedCacheTokens))
 			kvParams, _ := decodeBody[reqcommon.FieldKVTransferParams].(map[string]any)
 			require.Equal(t, tc.wantPrefills > 0, reqcommon.NIXLHasRemoteBlockIDs(kvParams))
+			require.NotContains(t, decodeBody, reqcommon.FieldStream)
 		})
 	}
 }

@@ -751,6 +751,10 @@ func forceStreamLossy(shape sseShape, body map[string]any) bool {
 	if boolField(body, reqcommon.FieldUseBeamSearch) {
 		return true
 	}
+	// vLLM returns prompt logprobs in a non-streaming chat reply when echo is set.
+	if shape == sseShapeChat && boolField(body, reqcommon.FieldEcho) {
+		return true
+	}
 	// return_token_ids adds token ids to every choice and the prompt's token ids to
 	// the reply, and chat's return_prompt_text adds the rendered prompt; the fold
 	// keeps neither.

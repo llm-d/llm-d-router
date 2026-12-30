@@ -155,7 +155,7 @@ Recorded by every step that calls out: render to the renderer service, replace-m
 
 #### `execution_path_total` (Counter)
 *   **Labels:** `model_name`, `path` (`decode-only`, `prefill-decode`, `encode-decode`, `encode-prefill-decode`)
-*   **Description:** Records which set of disaggregation phases actually ran for a client request. A request whose prefill step is [skipped](coordinator_architecture.md#requests-that-skip-prefill) records `decode-only`, or `encode-decode` when it sent encode requests. A conditional-decode probe counts as the decode phase unless the probe is a cache miss or the client abandons the probe before the worker answers; in those cases a path is recorded only once the decode step starts.
+*   **Description:** Records which set of disaggregation phases actually ran for a client request. A request that sends no prefill request, because the pipeline has no `prefill` step or the step is [skipped](coordinator_architecture.md#requests-that-skip-prefill), records `encode-decode` when it sent encode requests and `decode-only` otherwise. A conditional-decode probe counts as the decode phase unless the probe is a cache miss or the client abandons the probe before the worker answers; in those cases a path is recorded only once the decode step starts.
 
 #### `conditional_decode_probes_total` (Counter)
 *   **Labels:** `result` (`served`, `deferred`, `error`, or `transport_error`)

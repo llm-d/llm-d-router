@@ -270,6 +270,12 @@ func TestForceStreamLossy(t *testing.T) {
 		require.False(t, forceStreamLossy(shape, map[string]any{"use_beam_search": false}))
 	}
 
+	// Chat echo adds prompt logprobs to the reply; completions echo only prefixes
+	// the prompt to the generated text.
+	require.True(t, forceStreamLossy(sseShapeChat, map[string]any{"echo": true}))
+	require.False(t, forceStreamLossy(sseShapeChat, map[string]any{"echo": false}))
+	require.False(t, forceStreamLossy(sseShapeText, map[string]any{"echo": true}))
+
 	// return_prompt_text adds the rendered prompt to the chat reply, which the fold
 	// does not keep; generate's top-level return_token_ids adds the prompt's token
 	// ids and multimodal placeholders the same way.
@@ -326,6 +332,7 @@ func TestForceStreamLossy_RawMessageFields(t *testing.T) {
 		{"enable_thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"enable_thinking":true}}`},
 		{"thinking", `{"model":"m","stream":false,"chat_template_kwargs":{"thinking":true}}`},
 		{"reasoning_effort", `{"model":"m","stream":false,"reasoning_effort":"high"}`},
+		{"echo", `{"model":"m","stream":false,"echo":true}`},
 	}
 	for _, tc := range lossy {
 		t.Run("lossy/"+tc.name, func(t *testing.T) {
