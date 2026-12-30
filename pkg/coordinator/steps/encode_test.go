@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -367,8 +368,8 @@ func TestEncodeStep_FailureLogRecord(t *testing.T) {
 		requestMsg = `"msg"="encode fanout request"`
 	)
 	tests := []struct {
-		name string
-		// status 0 is a transport failure: the server is closed before the request.
+		name    string
+		dialErr error
 		status  int
 		wantMsg string
 		wantKey string
@@ -377,6 +378,7 @@ func TestEncodeStep_FailureLogRecord(t *testing.T) {
 		{name: "client error status", status: http.StatusBadRequest, wantMsg: statusMsg, wantKey: `"status"=400`},
 		{name: "success status other than 200", status: http.StatusAccepted, wantMsg: statusMsg, wantKey: `"status"=202`},
 		{name: "transport failure", wantMsg: requestMsg, wantKey: `"path"=`},
+		{name: "transport_timeout", dialErr: backendTimeoutErr{}, wantMsg: requestMsg, wantKey: `"path"=`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -390,7 +392,13 @@ func TestEncodeStep_FailureLogRecord(t *testing.T) {
 				server.Close()
 			}
 
-			step, err := NewEncodeStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens})
+			gw := gateway.New(config.GatewayConfig{Address: server.URL})
+			if tt.dialErr != nil {
+				gw = gateway.NewWithTransport(&http.Transport{
+					DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, tt.dialErr },
+				}, server.URL)
+			}
+			step, err := NewEncodeStep(gw, map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens})
 			if err != nil {
 				t.Fatal(err)
 			}
