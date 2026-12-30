@@ -115,7 +115,7 @@ A replica stops at its share even while another replica is idle, so traffic spre
 - Syncers that do not implement `ReplicaCounter` never report a count: set `expectedReplicas`, or the detector stays on the full limit and aggregate load.
 
 > [!WARNING]
-> With `redis-syncer`, standby replicas in an active-passive deployment also publish, so they count toward `LiveReplicas`. With `p2p-syncer`, they count when peer discovery includes replicas that are not Ready (`includeNotReady`). With one active and one standby, the active replica would only use half the capacity. Prefer active-active for `dynamicBudget`, or set `expectedReplicas` to the number of replicas that take traffic.
+> Standby replicas in an active-passive deployment count toward `LiveReplicas`. With `redis-syncer` they publish like the active one. With `p2p-syncer` every standby that peer discovery finds counts, including a Ready one in priority-routing mode. With one active and one standby, the active replica would only use half the capacity. `expectedReplicas` does not change that, because it applies only until the syncer reports a count. Use `dynamicBudget` in active-active deployments.
 >
 > With `redis-syncer`, a replica that crashes without draining drops out of the count after `stateTTL`. During a graceful shutdown the syncer publishes a draining marker so peers stop dividing by it while its in-flight load still reaches the aggregate. With `p2p-syncer`, a replica drops out when it leaves the peer set, so one on a failed node counts until Kubernetes marks its pod NotReady.
 
