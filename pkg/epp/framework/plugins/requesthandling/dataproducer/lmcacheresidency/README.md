@@ -176,6 +176,12 @@ plugins:
 
 ## Deployment Requirements
 
+- LMCache 0.5.9 or later, on the engines, the LMCache servers and the coordinator. The
+  match gives credit for a placement that starts after the prefix on GPU and does not start
+  at the first token of the prompt. With LMCache 0.5.9 and vLLM 0.34.0 the engine loads
+  such a placement. With LMCache 0.5.6 and vLLM 0.31.0 the engine loads nothing from it,
+  so the match gives credit for tokens that the engine computes. Versions 0.5.7 and 0.5.8
+  are not tested.
 - `token-producer` must render tokens exactly as the serving model does. The plugin
   requires exact tokens and gives no result for an estimate.
 - The EPP must reach the coordinator.
