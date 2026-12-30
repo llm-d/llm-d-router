@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -316,6 +317,10 @@ func (b *eppResponseBody) drain() {
 	defer stop.Stop()
 	for total := 0; total < drainLimit; {
 		n, err := b.upstream.Read(b.drainBuf[:])
+		if err != nil && err != io.EOF && context.Cause(b.c.ctx) != errDrainTimeout {
+			// The pod broke off. One that only sent nothing for drainTimeout did not fail.
+			b.err = err
+		}
 		data := b.drainBuf[:n]
 		if !isBlank(data) {
 			return
@@ -332,7 +337,6 @@ func (b *eppResponseBody) drain() {
 			return
 		}
 		if err != nil {
-			b.err = err
 			return
 		}
 	}

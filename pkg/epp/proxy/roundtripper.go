@@ -634,20 +634,24 @@ func (c *call) setCorrelationHeaders(h http.Header) {
 // the caller context, so a timeout or drain cancel of c.ctx does not read as a
 // client disconnect.
 func (c *call) end() {
-	c.endWith(c.req.Context())
+	c.endWith(false)
 }
 
 // abandon ends a call whose caller stopped reading before the response ended. The session sees a cancelled
 // context, as in cmd/epp when the client of the gateway goes away.
 func (c *call) abandon() {
-	ctx, cancel := context.WithCancel(c.req.Context())
-	cancel()
-	c.endWith(ctx)
+	c.endWith(true)
 }
 
-func (c *call) endWith(ctx context.Context) {
+func (c *call) endWith(abandoned bool) {
 	c.endOnce.Do(func() {
 		c.stopTimer()
+		ctx := c.req.Context()
+		if abandoned {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			cancel()
+		}
 		c.sess.Close(ctx)
 		c.releaseBody()
 		c.cancel(nil)

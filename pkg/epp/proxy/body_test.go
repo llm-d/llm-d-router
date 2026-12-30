@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -403,52 +404,83 @@ func TestResponseBody_CloseBeforePayloadEndsIsIncomplete(t *testing.T) {
 	assert.Equal(t, fwkrh.TerminationCauseClientDisconnect, cause, "an unread event is not a complete response, and the pod did not fail")
 }
 
-// TestResponseBody_UnfinishedStreamOutcome closes a stream that did not end. A caller that leaves a healthy pod,
-// as force_stream does with a reply it cannot buffer, is cancelled. A pod that breaks off is a failure, also when
-// it does so while Close drains the body.
-func TestResponseBody_UnfinishedStreamOutcome(t *testing.T) {
+const streamEvent = "data: {\"choices\":[]}\n\n"
+
+// silentReader sends nothing until ctx ends.
+type silentReader struct{ ctx context.Context }
+
+func (r silentReader) Read([]byte) (int, error) {
+	<-r.ctx.Done()
+	return 0, r.ctx.Err()
+}
+
+// readFirstEvent calls a pod that streams streamEvent and then rest, and reads that event. A nil rest stands for a pod
+// that is silent after the event.
+func readFirstEvent(t *testing.T, model string, rest io.Reader) (*director, *http.Response) {
+	t.Helper()
+	d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, incoming: model, target: model}
+	pod := podFunc(func(req *http.Request) (*http.Response, error) {
+		if rest == nil {
+			rest = silentReader{ctx: req.Context()}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(io.MultiReader(strings.NewReader(streamEvent), rest)),
+		}, nil
+	})
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod})
+	resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
+	require.NoError(t, err)
+	_, err = io.ReadFull(resp.Body, make([]byte, len(streamEvent)))
+	require.NoError(t, err)
+	return d, resp
+}
+
+// TestResponseBody_CloseOutcome closes a stream after its first event. A caller that leaves a healthy pod, as
+// force_stream does with a reply it cannot buffer, is cancelled. A pod that breaks off while Close drains the body is a
+// failure.
+func TestResponseBody_CloseOutcome(t *testing.T) {
 	metrics.Register()
-	const event = "data: {\"choices\":[]}\n\n"
 	broken := iotest.ErrReader(io.ErrUnexpectedEOF)
 	for _, tc := range []struct {
 		name        string
-		rest        io.Reader // what the pod sends after the first event
-		readAll     bool
+		rest        io.Reader
 		wantCause   fwkrh.TerminationCause
 		wantOutcome string
 	}{
-		{name: "caller_leaves", rest: strings.NewReader(event), wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeCancelled},
-		{name: "pod_breaks_off", rest: broken, readAll: true, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
-		{name: "pod_breaks_off_during_close", rest: broken, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
+		{name: "caller_leaves", rest: strings.NewReader(streamEvent), wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeCancelled},
+		{name: "pod_is_silent", wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeCancelled},
+		{name: "pod_breaks_off", rest: broken, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
+		{name: "pod_breaks_off_with_an_event", rest: iotest.DataErrReader(io.MultiReader(strings.NewReader(streamEvent), broken)), wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			model := "unfinished-" + tc.name
-			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, incoming: model, target: model}
-			pod := podFunc(func(*http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-					Body:       io.NopCloser(io.MultiReader(strings.NewReader(event), tc.rest)),
-				}, nil
+			synctest.Test(t, func(t *testing.T) {
+				model := "close-" + tc.name
+				d, resp := readFirstEvent(t, model, tc.rest)
+				require.NoError(t, resp.Body.Close())
+
+				ends, cause := d.ended()
+				assert.Equal(t, 1, ends)
+				assert.Equal(t, tc.wantCause, cause)
+				assert.Equal(t, []string{tc.wantOutcome}, outcomesOf(t, model))
 			})
-			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod})
-
-			resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
-			require.NoError(t, err)
-			_, err = io.ReadFull(resp.Body, make([]byte, len(event)))
-			require.NoError(t, err)
-			if tc.readAll {
-				_, err = io.ReadAll(resp.Body)
-				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-			}
-			require.NoError(t, resp.Body.Close())
-
-			ends, cause := d.ended()
-			assert.Equal(t, 1, ends)
-			assert.Equal(t, tc.wantCause, cause)
-			assert.Equal(t, []string{tc.wantOutcome}, outcomesOf(t, model))
 		})
 	}
+}
+
+func TestResponseBody_ReadErrorIsFailed(t *testing.T) {
+	metrics.Register()
+	const model = "read-error"
+	d, resp := readFirstEvent(t, model, iotest.ErrReader(io.ErrUnexpectedEOF))
+	_, err := io.ReadAll(resp.Body)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NoError(t, resp.Body.Close())
+
+	ends, cause := d.ended()
+	assert.Equal(t, 1, ends)
+	assert.Equal(t, fwkrh.TerminationCauseError, cause)
+	assert.Equal(t, []string{engine.OutcomeFailed}, outcomesOf(t, model))
 }
 
 // outcomesOf returns the outcome labels that llm_d_epp_request_outcome_total has for model.
