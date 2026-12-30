@@ -76,17 +76,25 @@ func TestReleaseCaptures(t *testing.T) {
 				for _, event := range batch.Events {
 					if s, ok := event.(*kvevents.BlockStoredEvent); ok {
 						stored++
-						assert.NotEmpty(t, s.BlockHashes, path)
 						assert.NotEmpty(t, s.Tokens, path)
 						assert.Positive(t, s.BlockSize, path)
 						if s.GroupIdx == nil {
+							assert.NotEmpty(t, s.BlockHashes, path)
 							indexable++
 							continue
 						}
-						assert.Len(t, s.Tokens, len(s.BlockHashes)*s.BlockSize, path)
 						switch s.KVCacheSpecKind {
 						case kvevents.KVCacheSpecKindFullAttention, kvevents.KVCacheSpecKindMlaAttention, kvevents.KVCacheSpecKindSinkFull:
+							assert.NotEmpty(t, s.BlockHashes, path)
+							assert.Len(t, s.Tokens, len(s.BlockHashes)*s.BlockSize, path)
 							indexable++
+						case kvevents.KVCacheSpecKindSlidingWindow:
+							// The tokens cover every block, the hashes only those that a
+							// later hit can need, which can be none.
+							assert.LessOrEqual(t, len(s.BlockHashes)*s.BlockSize, len(s.Tokens), path)
+							if assert.NotNil(t, s.KVCacheSpecSlidingWindowSize, path) {
+								assert.Positive(t, *s.KVCacheSpecSlidingWindowSize, path)
+							}
 						}
 					}
 				}

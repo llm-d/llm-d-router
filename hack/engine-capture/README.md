@@ -14,6 +14,12 @@ adapter must decode every batch with no skipped event and at least one
 `BlockStored`. CI needs no engine, and a release that renames a metric or
 changes the event format fails the subtest named for that release.
 
+`VARIANT=<name>` records only the KV events, into `v<version>-<name>`, for a
+further model of the same release. `v<version>-window` holds those of
+`unsloth/gemma-3-270m`, which has sliding-window groups next to a full-attention
+group. `TestWindowModelCapture` in `pkg/kvevents` replays them: of the generated
+tokens, only the blocks of the full-attention group may reach the index.
+
 Requires Docker, `curl`, and network access to the image registry and
 Hugging Face. The default model is `Qwen/Qwen3-0.6B`.
 
@@ -27,6 +33,8 @@ version. To capture a release on your own host:
 ```sh
 ENGINE_ARGS="--dtype float32" EXPECT_VERSION=0.35.0 \
   hack/engine-capture/capture.sh vllm vllm/vllm-openai-cpu:v0.35.0-arm64
+ENGINE_ARGS="--dtype float32" EXPECT_VERSION=0.35.0 VARIANT=window MAX_TOKENS=300 \
+  hack/engine-capture/capture.sh vllm vllm/vllm-openai-cpu:v0.35.0-arm64 unsloth/gemma-3-270m
 ```
 
 On an x86 host, use the x86 tag of the same release.
