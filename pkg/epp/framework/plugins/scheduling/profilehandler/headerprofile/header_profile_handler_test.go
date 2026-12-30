@@ -189,7 +189,7 @@ func TestHeaderProfileHandlerFactory(t *testing.T) {
 			// (DisallowUnknownFields), so use it here too rather than a plain decoder.
 			decoder := fwkplugin.StrictDecoder(json.RawMessage(tt.rawParameters))
 
-			plugin, err := HeaderProfileHandlerFactory("custom-name", decoder, nil)
+			plugin, err := HeaderProfileHandlerFactory("custom-name", decoder, fwkplugin.NewEppHandle(t.Context(), nil))
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("Factory() expected error, got nil")
@@ -738,7 +738,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 		plugin, err := HeaderProfileHandlerFactory(
 			"hp",
 			json.NewDecoder(strings.NewReader(`{"prefillProfile":"prefill","reportPrefillRank":true}`)),
-			nil,
+			fwkplugin.NewEppHandle(t.Context(), nil),
 		)
 		if err != nil {
 			t.Fatalf("HeaderProfileHandlerFactory(reportPrefillRank=true): %v", err)

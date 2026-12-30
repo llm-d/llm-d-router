@@ -460,12 +460,16 @@ func TestSpeculativeIndexRelease_RemovesSingleRequestAndIsIdempotent(t *testing.
 
 	s.Release("req-1")
 	assert.Nil(t, s.Match(keys, nil))
-	assert.Equal(t, 0, s.Len())
 
 	// Second release and unknown/empty IDs are no-ops.
 	s.Release("req-1")
 	s.Release("unknown")
 	s.Release("")
+	assert.Nil(t, s.Match(keys, nil))
+
+	// Released hints remain counted in Len until two rotations drop the generation.
+	s.Rotate()
+	s.Rotate()
 	assert.Equal(t, 0, s.Len())
 }
 
@@ -481,11 +485,13 @@ func TestSpeculativeIndexRelease_SharedPrefixRefcountingAndAsymmetricLengths(t *
 	// Releasing req-long withdraws [3,4] while preserving [1,2] for req-short.
 	s.Release("req-long")
 	assert.Equal(t, map[string]int{hintPodA: 2}, s.Match(keys, nil))
-	assert.Equal(t, 2, s.Len())
 
 	// Releasing req-short clears the remaining shared prefix.
 	s.Release("req-short")
 	assert.Nil(t, s.Match(keys, nil))
+
+	s.Rotate()
+	s.Rotate()
 	assert.Equal(t, 0, s.Len())
 }
 
@@ -618,4 +624,193 @@ func TestRedisSpeculativeRowDoesNotOutliveTTL(t *testing.T) {
 		assert.Equal(c, want.ConfirmedBlocks, match.ConfirmedBlocks)
 		assert.Equal(c, want.BlocksByTier, match.BlocksByTier)
 	}, time.Second, 5*time.Millisecond)
+}
+
+func TestSpeculativeIndexRelease_ExpiredPriorLeaseDoesNotBlockAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		go s.Run(ctx)
+
+		keys := []kvblock.BlockHash{101, 102, 103, 104, 105, 106, 107, 108}
+
+		// t=10ms: req-A adds keys (expires at 210ms) and completes naturally without Release.
+		time.Sleep(10 * time.Millisecond)
+		s.AddForRequest("req-A", keys, hintPodA)
+
+		// t=150ms: req-B renews the same keys in the same generation (expires at 350ms).
+		time.Sleep(140 * time.Millisecond)
+		s.AddForRequest("req-B", keys, hintPodA)
+
+		// t=200ms: Run rotates generation 0 -> previous.
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		// t=220ms: req-A is already expired (210ms < 220ms), and req-B aborts.
+		time.Sleep(20 * time.Millisecond)
+		before := s.Match(keys, nil)
+		s.Release("req-B")
+		after220 := s.Match(keys, nil)
+
+		time.Sleep(120 * time.Millisecond) // t=340ms, still before 350ms
+		after340 := s.Match(keys, nil)
+
+		time.Sleep(20 * time.Millisecond) // t=360ms, past 350ms
+		after360 := s.Match(keys, nil)
+
+		assert.Equal(t, len(keys), before[hintPodA])
+		assert.Zero(t, after220[hintPodA])
+		assert.Zero(t, after340[hintPodA])
+		assert.Zero(t, after360[hintPodA])
+	})
+}
+
+func TestSpeculativeIndexRelease_ExpiredHintInCurrentBeforeRotate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		keys := []kvblock.BlockHash{1, 2, 3, 4}
+
+		// t=0: untracked Add and req-A both expire at 200ms without rotate() running.
+		s.Add(keys[:2], hintPodA)
+		s.AddForRequest("req-A", keys, hintPodA)
+
+		// t=220ms: prior entries in current are expired; req-B renews.
+		time.Sleep(220 * time.Millisecond)
+		s.AddForRequest("req-B", keys, hintPodA)
+		assert.Equal(t, map[string]int{hintPodA: 4}, s.Match(keys, nil))
+
+		// Releasing req-B must immediately withdraw all 4 blocks.
+		s.Release("req-B")
+		assert.Nil(t, s.Match(keys, nil))
+	})
+}
+
+func TestSpeculativeIndexRelease_AbortDoesNotExtendEarlierTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 200 * time.Millisecond
+		s := kvcache.NewSpeculativeIndex(ttl)
+		keys := []kvblock.BlockHash{1, 2, 3, 4}
+
+		// t=0: req-A holds [1..4] until 200ms.
+		s.AddForRequest("req-A", keys, hintPodA)
+		// t=150ms: req-B renews [1..2] until 350ms, then aborts at 160ms.
+		time.Sleep(150 * time.Millisecond)
+		s.AddForRequest("req-B", keys[:2], hintPodA)
+		time.Sleep(10 * time.Millisecond)
+		s.Release("req-B")
+
+		// At t=160ms, req-A is still live across all 4 blocks.
+		assert.Equal(t, map[string]int{hintPodA: 4}, s.Match(keys, nil))
+
+		// At t=210ms, req-A has expired and must not be extended to 350ms by aborted req-B.
+		time.Sleep(50 * time.Millisecond)
+		assert.Nil(t, s.Match(keys, nil))
+	})
+}
+
+func TestSpeculativeIndexRelease_DuplicateKeysInSingleCallPreservesFallback(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.AddForRequest("req-B", []kvblock.BlockHash{1, 1}, hintPodA)
+	s.Release("req-B")
+
+	// req-A's fallback lease on key 1 must survive req-B's duplicate key and release.
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_CompactionPreservesLiveFallback(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.AddForRequest("req-B", keys, hintPodA)
+	s.Release("req-B")
+	// Adding req-C compacts released req-B out of the chain while keeping live req-A.
+	s.AddForRequest("req-C", keys, hintPodA)
+	s.Release("req-C")
+
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+	s.Release("req-A")
+	assert.Nil(t, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_UntrackedAddOverwritesTracked(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-A", keys, hintPodA)
+	s.Add(keys, hintPodA)
+	s.Release("req-A")
+
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ReusedRequestIDAfterRelease(t *testing.T) {
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := []kvblock.BlockHash{1, 2, 3}
+
+	s.AddForRequest("req-reuse", keys, hintPodA)
+	s.Release("req-reuse")
+	assert.Nil(t, s.Match(keys, nil))
+
+	s.AddForRequest("req-reuse", keys, hintPodA)
+	assert.Equal(t, map[string]int{hintPodA: 3}, s.Match(keys, nil))
+
+	s.Release("req-reuse")
+	assert.Nil(t, s.Match(keys, nil))
+}
+
+func TestSpeculativeIndexRelease_ConcurrentMatchAndReleaseMultiLeaseChain(t *testing.T) {
+	const numLeases = 64
+	const numReaders = 8
+	s := kvcache.NewSpeculativeIndex(time.Minute)
+	keys := make([]kvblock.BlockHash, 16)
+	for i := range keys {
+		keys[i] = kvblock.BlockHash(i + 1)
+	}
+
+	// Seed a multi-lease chain on the same prefix, keeping lease 0 live at the tail.
+	for i := range numLeases {
+		s.AddForRequest(fmt.Sprintf("chain-req-%d", i), keys, hintPodA)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range numReaders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 200 {
+				got := s.Match(keys, nil)
+				assert.Equal(t, map[string]int{hintPodA: len(keys)}, got)
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := numLeases - 1; i >= 1; i-- {
+			s.Release(fmt.Sprintf("chain-req-%d", i))
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+
+	// Tail lease 0 must still be live after concurrent path compression.
+	assert.Equal(t, map[string]int{hintPodA: len(keys)}, s.Match(keys, nil))
+	s.Release("chain-req-0")
+	assert.Nil(t, s.Match(keys, nil))
 }

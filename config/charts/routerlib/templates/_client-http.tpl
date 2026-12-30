@@ -16,6 +16,7 @@ Keep the HTTP defaults in sync with pkg/common/request/http_paths.go.
     "/v1/conversations" "/v1/decisions" "/v1/systemone"
     "/v1/messages" "/v1/messages/" "/v1/messages/count_tokens" "/v1/messages/render" "/v1/messages/batches"
     "/v1/embeddings" "/v1/files"
+    "/rerank" "/v1/rerank" "/v2/rerank" "/score" "/v1/score" "/pooling" "/classify" "/v1/classify"
     "/v1/audio/generate" "/v1/audio/speech" "/v1/audio/transcriptions" "/v1/audio/translations"
     "/v1/images/edits" "/v1/images/generations"
     "/v1/videos" "/v1/videos/sync" "/v1/realtime"

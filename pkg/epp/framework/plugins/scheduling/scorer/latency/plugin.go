@@ -262,8 +262,9 @@ func (s *Plugin) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoi
 		}
 	}
 
-	// Score the best non-empty bucket. Force "least" strategy for negative
-	// headroom: "least" deficit = closest to meeting SLO.
+	// Score the best non-empty bucket. Negative-tier buckets prefer higher
+	// signed headroom: smaller deficits on violated dimensions and larger
+	// margins on satisfied dimensions.
 	buckets := [][]epData{negTPOTonly, negTTFTonly, bothNeg}
 	for _, bucket := range buckets {
 		if len(bucket) > 0 {
@@ -278,31 +279,30 @@ func (s *Plugin) Score(ctx context.Context, _ *fwksched.InferenceRequest, endpoi
 	return scores
 }
 
-// scoreBucket normalizes headroom within a bucket and assigns scores.
-// If forceLeast is true, the "least" strategy is used regardless of config
-// (needed for negative headroom where "most" would incorrectly prefer the most overloaded).
-func (s *Plugin) scoreBucket(ctx context.Context, data []epData, scores map[fwksched.Endpoint]float64, forceLeast bool) {
+// scoreBucket normalizes signed headroom within a bucket and assigns scores.
+// When negativeTier is true, higher signed headroom is always preferred regardless
+// of HeadroomSelectionStrategy: smaller deficits on violated dimensions, larger
+// margins on satisfied dimensions, and satisfied dimensions ahead of violated ones.
+func (s *Plugin) scoreBucket(ctx context.Context, data []epData, scores map[fwksched.Endpoint]float64, negativeTier bool) {
 	logger := log.FromContext(ctx)
 
 	alpha, beta := normalizedWeights(s.config.TTFTWeight, s.config.TPOTWeight)
 
-	// Compute min/max for normalization.
+	// Compute min/max over signed headroom for normalization.
 	minTTFT, maxTTFT := math.MaxFloat64, -math.MaxFloat64
 	minTPOT, maxTPOT := math.MaxFloat64, -math.MaxFloat64
 	for _, d := range data {
-		h := math.Abs(d.ttftHeadroom)
-		if h < minTTFT {
-			minTTFT = h
+		if d.ttftHeadroom < minTTFT {
+			minTTFT = d.ttftHeadroom
 		}
-		if h > maxTTFT {
-			maxTTFT = h
+		if d.ttftHeadroom > maxTTFT {
+			maxTTFT = d.ttftHeadroom
 		}
-		h = math.Abs(d.tpotHeadroom)
-		if h < minTPOT {
-			minTPOT = h
+		if d.tpotHeadroom < minTPOT {
+			minTPOT = d.tpotHeadroom
 		}
-		if h > maxTPOT {
-			maxTPOT = h
+		if d.tpotHeadroom > maxTPOT {
+			maxTPOT = d.tpotHeadroom
 		}
 	}
 
@@ -321,12 +321,12 @@ func (s *Plugin) scoreBucket(ctx context.Context, data []epData, scores map[fwks
 	for _, d := range data {
 		var nTTFT, nTPOT float64
 		if ttftRange > eps {
-			nTTFT = (math.Abs(d.ttftHeadroom) - minTTFT) / ttftRange
+			nTTFT = (d.ttftHeadroom - minTTFT) / ttftRange
 		} else {
 			nTTFT = 0.5
 		}
 		if tpotRange > eps {
-			nTPOT = (math.Abs(d.tpotHeadroom) - minTPOT) / tpotRange
+			nTPOT = (d.tpotHeadroom - minTPOT) / tpotRange
 		} else {
 			nTPOT = 0.5
 		}
@@ -335,12 +335,12 @@ func (s *Plugin) scoreBucket(ctx context.Context, data []epData, scores map[fwks
 
 		var w float64
 		strategy := s.config.HeadroomSelectionStrategy
-		if forceLeast {
-			strategy = StrategyLeast
+		if negativeTier {
+			strategy = StrategyMost
 		}
 		switch strategy {
 		case StrategyMost:
-			// Prefer endpoints with the most headroom (conservative approach for max safety margin).
+			// Prefer endpoints with higher signed headroom (most safety margin, or least deficit).
 			w = float64(int(combined*float64(wMax-minWeight)) + minWeight + 1)
 		default: // "least"
 			// Prefer endpoints closest to the SLO (bin-packing approach to preserve fully idle nodes).

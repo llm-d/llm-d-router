@@ -47,6 +47,20 @@ func IncBodyFieldsSanitized(route, action string) {
 	bodyFieldsSanitizedTotal.WithLabelValues(metricsutil.SanitizeComponentCoordinator, boundRoute(route), action).Inc()
 }
 
+// IncCallbackUnmatched increments callback_unmatched_total for a
+// CallbackUnmatched* reason.
+func IncCallbackUnmatched(reason string) {
+	callbackUnmatchedTotal.WithLabelValues(reason).Inc()
+}
+
+func IncRenderInflight() {
+	renderInflight.WithLabelValues().Inc()
+}
+
+func DecRenderInflight() {
+	renderInflight.WithLabelValues().Dec()
+}
+
 // RecordRequestDuration observes an end-to-end request latency.
 func RecordRequestDuration(modelName string, d time.Duration) {
 	requestDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
@@ -201,4 +215,36 @@ func streamLabelValue(stream bool) string {
 // IDs (rendered IDs on HTTP legs, or client IDs on gRPC legs) or forwarded text.
 func IncPromptTokenMismatch(modelName, apiType string, idsForwarded bool) {
 	promptTokenMismatchTotal.WithLabelValues(boundModel(modelName), apiType, strconv.FormatBool(idsForwarded)).Inc()
+}
+
+// IncMirrorRequests increments mirror_requests_total for one mirroring decision.
+func IncMirrorRequests(modelName, mode, status string) {
+	mirrorRequestsTotal.WithLabelValues(boundModel(modelName), mode, status).Inc()
+}
+
+// IncMirrorResultsStored increments mirror_results_stored_total for one durable evaluation write.
+func IncMirrorResultsStored(pool, status string) {
+	mirrorResultsStoredTotal.WithLabelValues(pool, status).Inc()
+}
+
+// RecordMirrorShadowDuration observes the end-to-end shadow execution and collection latency.
+func RecordMirrorShadowDuration(modelName string, d time.Duration) {
+	mirrorShadowDuration.WithLabelValues(boundModel(modelName)).Observe(d.Seconds())
+}
+
+// AddMirrorEvalEvicted adds evicted unread evaluation records to mirror_eval_evicted_total.
+func AddMirrorEvalEvicted(pool string, count int64) {
+	if count > 0 {
+		mirrorEvalEvictedTotal.WithLabelValues(pool).Add(float64(count))
+	}
+}
+
+// IncMirrorInflight increments the in-flight mirrored shadow submission gauge.
+func IncMirrorInflight() {
+	mirrorInflight.WithLabelValues().Inc()
+}
+
+// DecMirrorInflight decrements the in-flight mirrored shadow submission gauge.
+func DecMirrorInflight() {
+	mirrorInflight.WithLabelValues().Dec()
 }

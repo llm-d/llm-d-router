@@ -17,14 +17,27 @@ limitations under the License.
 package proxy
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
 
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 var _ = Describe("sendError", func() {
@@ -97,3 +110,93 @@ var _ = Describe("errorBadGateway", func() {
 		Expect(w.Body.String()).To(MatchJSON(`{"error":{"message":"internal error","type":"server_error","code":502}}`))
 	})
 })
+
+// A sidecar error response echoes x-request-id only when reqcommon.ValidRequestID
+// accepts it, as every other error path does. Invalid and absent IDs produce the
+// same message.
+func TestBadGatewayErrorOmitsInvalidClientRequestID(t *testing.T) {
+	ids := []struct {
+		name    string
+		id      string // "" sends no x-request-id header
+		wantMsg string
+	}{
+		{name: "invalid_id_is_omitted", id: "bad id <script>", wantMsg: "internal error"},
+		{name: "valid_id_is_echoed", id: "req-123", wantMsg: "internal error (request_id: req-123)"},
+		{name: "no_id", id: "", wantMsg: "internal error"},
+	}
+	handlers := []struct {
+		name   string
+		cfg    Config
+		handle func(s *Server, w http.ResponseWriter, r *http.Request, prefill string)
+	}{
+		{
+			name: "shared_storage",
+			cfg:  Config{Port: "0", KVConnector: constants.KVConnectorSharedStorage},
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, prefill string) {
+				s.handleSharedStorage(w, r, prefill, reqcommon.APITypeChatCompletions)
+			},
+		},
+		{
+			name: "p2p",
+			cfg:  Config{Port: "0", KVConnector: constants.KVConnectorOffloading},
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request, prefill string) {
+				peer := &p2pPeer{host: routing.ExtractHost(prefill), port: p2pConnectorPort}
+				s.handleP2P(w, r, prefill, p2pRouting{prefill: peer}, reqcommon.APITypeChatCompletions)
+			},
+		},
+	}
+
+	for _, h := range handlers {
+		for _, tc := range ids {
+			t.Run(h.name+"_"+tc.name, func(t *testing.T) {
+				// A closed listener gives a prefill address that refuses connections.
+				prefill := httptest.NewServer(http.NotFoundHandler())
+				prefillHostPort := prefill.Listener.Addr().String()
+				prefill.Close()
+
+				r := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions,
+					strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+				if tc.id != "" {
+					r.Header.Set(reqcommon.RequestIDHeaderKey, tc.id)
+				}
+				w := httptest.NewRecorder()
+
+				h.handle(NewProxy(h.cfg), w, r, prefillHostPort)
+
+				require.Equal(t, http.StatusBadGateway, w.Code, "body: %s", w.Body.String())
+				var body struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), "body: %s", w.Body.String())
+				assert.Equal(t, tc.wantMsg, body.Error.Message)
+			})
+		}
+	}
+
+	// A vLLM gRPC stream cut mid-frame ends with an Unavailable trailer.
+	for _, tc := range ids {
+		t.Run("vllm_grpc_truncated_stream_"+tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			rw := newVLLMCachedTokensResponseWriter(rec, 10)
+			rw.WriteHeader(http.StatusOK)
+			_, err := rw.Write([]byte{0, 0, 0, 0, 20, 1, 2})
+			require.NoError(t, err)
+
+			r := httptest.NewRequest(http.MethodPost, vllmpb.Inference_Generate_FullMethodName, nil)
+			if tc.id != "" {
+				r.Header.Set(reqcommon.RequestIDHeaderKey, tc.id)
+			}
+			rw.finish(r)
+
+			trailer := rec.Result().Trailer
+			code, ok := grpcframe.Status(trailer)
+			require.True(t, ok, "grpc-status must be sent as a trailer")
+			assert.Equal(t, strconv.Itoa(int(codes.Unavailable)), code)
+			msg, err := url.PathUnescape(grpcframe.Message(trailer))
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMsg, msg)
+		})
+	}
+}

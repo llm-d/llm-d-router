@@ -241,11 +241,14 @@ func TestPrefixCacheMatchInfo_CachedBlocksForTierAndOverflow(t *testing.T) {
 func TestPrefixCacheMatchInfo_ResetClearsPriorState(t *testing.T) {
 	info := NewPrefixCacheMatchInfo(5, 10, 16).
 		WithCachedBlockCount(8).
+		WithCachedTokens(0).
 		WithConfirmedCachedBlockCount(6).
 		WithCachedBlocksByTier(map[string]int{"gpu": 3, "storage": 2}).
 		WithMM(MMMatchInfo{MatchBlocks: 2, MatchTokens: 32})
 
+	assert.Zero(t, info.CachedTokens())
 	info.Reset(1, 4, 64)
+	assert.Equal(t, 64, info.CachedTokens())
 	assert.Equal(t, 1, info.MatchBlocks())
 	assert.Equal(t, 4, info.TotalBlocks())
 	assert.Equal(t, 64, info.BlockSizeTokens())

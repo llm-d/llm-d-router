@@ -34,9 +34,24 @@ import (
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
+// scraped returns m as a scrape that reported WaitingQueueSize writes it.
 func scraped(m fwkdl.Metrics) *fwkdl.Metrics {
 	m.UpdateTime = time.Now()
+	samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", m.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldWaitingQueueSize, float64(m.WaitingQueueSize))
+	m.ScalarSamples = samples.Result()
 	return &m
+}
+
+// scrapedWithoutQueue returns prev after a later scrape that reported running
+// requests but no waiting queue.
+func scrapedWithoutQueue(prev *fwkdl.Metrics) *fwkdl.Metrics {
+	m := prev.Clone()
+	m.UpdateTime = time.Now().Add(time.Second)
+	samples := fwkdl.NewScalarSampleUpdate(m.ScalarSamples, "vllm", m.UpdateTime, 0)
+	samples.Observe(fwkdl.ScalarFieldRunningRequestsSize, 12)
+	m.ScalarSamples = samples.Result()
+	return m
 }
 
 func TestLoadBasedScorer(t *testing.T) {
@@ -135,5 +150,33 @@ func TestLoadBasedScorerOmitsNeverScraped(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Unexpected output (-want +got): %v", diff)
+	}
+}
+
+func TestLoadBasedScorerNeedsReportedQueue(t *testing.T) {
+	tests := []struct {
+		name      string
+		metrics   *fwkdl.Metrics
+		wantScore float64
+		wantSkip  bool
+	}{
+		{name: "queue never reported", metrics: scrapedWithoutQueue(&fwkdl.Metrics{}), wantSkip: true},
+		{name: "queue missing from the latest scrape", metrics: scrapedWithoutQueue(scraped(fwkdl.Metrics{WaitingQueueSize: 32})), wantSkip: true},
+		{name: "empty queue reported", metrics: scraped(fwkdl.Metrics{WaitingQueueSize: 0}), wantScore: 0.5},
+		{name: "queued requests reported", metrics: scraped(fwkdl.Metrics{WaitingQueueSize: 32}), wantScore: 0.375},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := scheduling.NewEndpoint(
+				&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod"}}, tt.metrics, nil)
+			scorer := loadaware.NewLoadAware(utils.NewTestContext(t), loadaware.QueueThresholdDefault)
+
+			got := scorer.Score(context.Background(), nil, []scheduling.Endpoint{endpoint})
+
+			score, scored := got[endpoint]
+			if scored == tt.wantSkip || score != tt.wantScore {
+				t.Errorf("score = %v, scored = %v; want score %v, scored %v", score, scored, tt.wantScore, !tt.wantSkip)
+			}
+		})
 	}
 }

@@ -36,7 +36,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
@@ -50,7 +49,7 @@ type AdmissionController interface {
 	//
 	// Args:
 	//   ctx: The request context, carrying deadlines, cancellation signals, and logger.
-	//   reqCtx: The handlers.RequestContext containing details about the incoming request.
+	//   reqCtx: The RequestContext containing details about the incoming request.
 	//   priority: The priority level of the request, as determined by the InferenceObjective.
 	//
 	// Returns:
@@ -58,7 +57,7 @@ type AdmissionController interface {
 	//   - errcommon.Error: If the request is rejected.
 	Admit(
 		ctx context.Context,
-		reqCtx *handlers.RequestContext,
+		reqCtx *RequestContext,
 		priority int,
 	) error
 }
@@ -78,7 +77,7 @@ func rejectIfSheddableAndSaturated(
 	ctx context.Context,
 	sd flowcontrol.SaturationDetector,
 	endpointCandidates contracts.EndpointCandidates,
-	reqCtx *handlers.RequestContext,
+	reqCtx *RequestContext,
 	priority int,
 	logger logr.Logger,
 ) error {
@@ -194,7 +193,7 @@ func NewLegacyAdmissionController(
 // It checks for saturation only for requests with priority < 0.
 func (lac *LegacyAdmissionController) Admit(
 	ctx context.Context,
-	reqCtx *handlers.RequestContext,
+	reqCtx *RequestContext,
 	priority int,
 ) error {
 	logger := log.FromContext(ctx)
@@ -241,7 +240,7 @@ func NewFlowControlAdmissionController(
 // pool saturation approaches their usage limits; queued requests may be rejected on capacity or evicted on TTL expiry.
 func (fcac *FlowControlAdmissionController) Admit(
 	ctx context.Context,
-	reqCtx *handlers.RequestContext,
+	reqCtx *RequestContext,
 	priority int,
 ) error {
 	logger := log.FromContext(ctx)

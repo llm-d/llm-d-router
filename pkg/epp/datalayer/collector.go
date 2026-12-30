@@ -105,6 +105,12 @@ func (c *Collector) Start(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint,
 	for _, d := range dispatchers {
 		metrics.InitDataLayerPollMetrics(d.TypedName().Type)
 	}
+	now := time.Now()
+	for _, d := range dispatchers {
+		if aligned, ok := d.(*alignedDispatcher); ok {
+			aligned.start(now)
+		}
+	}
 	go c.run(ctx, ticker, ep, dispatchers)
 	return nil
 }
@@ -120,8 +126,18 @@ func (c *Collector) Stop() {
 	}
 }
 
+// pollAddresses returns the addresses in meta that a source can poll.
+func pollAddresses(meta *fwkdl.EndpointMetadata) [4]string {
+	return [4]string{meta.GetMetricsHost(), meta.GetNodeAddress(), meta.GetIPAddress(), meta.GetPort()}
+}
+
 func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, dispatchers []fwkdl.PollingDispatcher) {
 	defer func() {
+		for _, d := range dispatchers {
+			if aligned, ok := d.(*alignedDispatcher); ok {
+				aligned.leave()
+			}
+		}
 		close(c.done)
 		ticker.Stop()
 	}()
@@ -132,31 +148,75 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 		statuses[i].slot = fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(disp.TypedName().Name))
 	}
 
+	hasClock := false // the dispatchers are aligned
+	for _, disp := range dispatchers {
+		if _, ok := disp.(*alignedDispatcher); ok {
+			hasClock = true
+			break
+		}
+	}
+	var lastPolled [][4]string // the addresses each dispatcher last polled, or the first ones
+	if hasClock {
+		addresses := pollAddresses(ep.GetMetadata())
+		lastPolled = make([][4]string, len(dispatchers))
+		for i := range lastPolled {
+			lastPolled[i] = addresses
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.Channel():
+			var ticked time.Time
+			if hasClock {
+				ticked = time.Now()
+			}
 			for i, disp := range dispatchers {
 				if ctx.Err() != nil {
 					return
 				}
 				// Only polls that run are recorded, so a source with a longer
 				// interval does not report a success on the ticks it skips.
-				if interval, ok := disp.(*intervalDispatcher); ok {
-					if !interval.due() {
+				// due records the tick, so the source is dispatched without its
+				// wrapper, whose Dispatch would record it again.
+				var aligned *alignedDispatcher
+				switch d := disp.(type) {
+				case *intervalDispatcher:
+					if !d.due() {
 						continue
 					}
-					// due has advanced the countdown for this tick, and the
-					// wrapper's Dispatch would advance it again.
-					disp = interval.PollingDispatcher
+					disp = d.PollingDispatcher
+				case *alignedDispatcher:
+					if !d.due(ticked) {
+						continue
+					}
+					aligned, disp = d, d.PollingDispatcher
 				}
 				dispCtx, cancel := context.WithTimeout(ctx, defaultCollectionTimeout)
+				var addresses [4]string
+				if aligned != nil && aligned.peers != nil {
+					// The first poll after a change of address does not share,
+					// because the last scrape can be from the server that had the
+					// address before.
+					meta := ep.GetMetadata()
+					addresses = pollAddresses(meta)
+					if lastPolled[i] == addresses && aligned.shared {
+						slot := aligned.slot
+						slot.Metadata = meta
+						dispCtx = fwkdl.WithScrapeSlot(dispCtx, slot)
+					}
+				}
 				deadline, _ := dispCtx.Deadline()
 				start := time.Now()
 				err := disp.Dispatch(dispCtx, ep)
 				end := time.Now()
 				cancel()
+				skipped := errors.Is(err, fwkdl.ErrPollSkipped)
+				if !skipped && aligned != nil && aligned.peers != nil {
+					lastPolled[i] = addresses
+					aligned.polled(end)
+				}
 				// Classified against the same instant the duration uses, so a
 				// deadline that passes after Dispatch returned is not charged
 				// to this poll.
@@ -164,6 +224,12 @@ func (c *Collector) run(ctx context.Context, ticker Ticker, ep fwkdl.Endpoint, d
 				// A poll cut short by Stop says nothing about the endpoint.
 				if ctx.Err() != nil {
 					return
+				}
+				if skipped {
+					// No poll to count. The endpoint answers another replica, so an
+					// earlier failure run of this one is over.
+					statuses[i].record(ep, nil, end)
+					continue
 				}
 				tn := disp.TypedName()
 				metrics.RecordDataLayerPoll(tn.Type, pollOutcome(err, timedOut), end.Sub(start))

@@ -566,7 +566,7 @@ func TestAutoMessagesDiscoveryRetry(t *testing.T) {
 }
 
 func TestAutoMessagesDiscoveryWarmup(t *testing.T) {
-	t.Setenv(vllmAPIKeyEnvVar, "warmup-secret")
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "warmup-secret")
 	var calls, auth []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls = append(calls, r.URL.Path)
@@ -1051,7 +1051,7 @@ func TestLegacyMessagesRenderFieldChanges(t *testing.T) {
 		{"changed projected tools", "tools", "changed", "private_replaced_tool", ""},
 		{"dropped choice", "tool_choice", "dropped", nil, ""},
 		{"changed choice", "tool_choice", "changed", "none", ""},
-		{"uppercase tools after canonical", "tools", "changed", "private_replaced_tool", `"tools":[{"name":"private_tool","input_schema":{"type":"object"}}],"TOOLS":[{"name":"private_replaced_tool","input_schema":{"type":"object"}}]`},
+		{"uppercase tools after canonical", "tools", "preserved", "private_tool", `"tools":[{"name":"private_tool","input_schema":{"type":"object"}}],"TOOLS":[{"name":"private_replaced_tool","input_schema":{"type":"object"}}]`},
 		{"uppercase tools before canonical", "tools", "preserved", "private_tool", `"TOOLS":[{"name":"private_replaced_tool","input_schema":{"type":"object"}}],"tools":[{"name":"private_tool","input_schema":{"type":"object"}}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -71,7 +71,7 @@ llm-d Router. Go service that routes inference requests to model-serving pods vi
 - Docs and comments describe the current state on its own terms. No "previously", "now", "recently", "renamed from", "added to fix", "this PR", "see above", or other temporal, deictic, or conversational framing. A reader with no context for the change must still understand the text.
 - State each fact once, in its canonical location. Do not duplicate across struct docs, prose, tables, inline comments, and examples.
 - Do not use Unicode symbols or special characters in general, unless explicitly requested.
-- Do not alias an import to the name Go already infers from the package. `make lint` enforces this via revive's `redundant-import-alias`, except for version-suffixed packages (`v1`, `v1alpha1`, ...): `goimports` always writes that alias, so the rule excludes them rather than fight `make format`.
+- Do not alias an import to the name Go already infers from the package. `make lint` enforces this via revive's `redundant-import-alias`, except for version-suffixed packages (`v1`, ...): `goimports` always writes that alias, so the rule excludes them rather than fight `make format`.
 
 ### Constructions to delete
 

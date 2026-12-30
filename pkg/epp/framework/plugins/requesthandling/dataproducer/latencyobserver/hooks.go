@@ -35,6 +35,7 @@ import (
 var (
 	_ fwkrh.DataProducer          = &Observer{}
 	_ fwkrh.PreRequest            = &Observer{}
+	_ fwkrh.RequestAbandoned      = &Observer{}
 	_ fwkrh.ResponseBodyProcessor = &Observer{}
 )
 
@@ -96,6 +97,15 @@ func (p *Observer) Produce(_ context.Context, request *fwksched.InferenceRequest
 	}
 	p.PluginState.Write(request.RequestID, inflightStateKey, pinned)
 	return nil
+}
+
+// RequestAbandoned releases the pin Produce wrote for a request that leaves
+// before PreRequest, for example when an Admitter denies it or scheduling fails.
+func (p *Observer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil || request.RequestID == "" || p.PluginState == nil {
+		return
+	}
+	p.PluginState.Delete(request.RequestID)
 }
 
 // readInFlightRequests returns the endpoint's request count under key, or zero

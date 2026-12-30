@@ -56,10 +56,11 @@ type Connector interface {
 	// concurrently; the encode step serializes calls after gathering parallel
 	// responses.
 	MergeEncodeResponse(ctx context.Context, reqCtx *pipeline.RequestContext, encResp map[string]any)
-	// PreparePrefillECParams returns the ec_transfer_params map for the
-	// prefill request body. A nil/empty return means no ec_transfer_params
-	// field should be emitted. It errors when encoder responses carry
-	// conflicting descriptors for the same mm_hash.
+	// PreparePrefillECParams returns the ec_transfer_params map for the EC
+	// consumer request body (prefill, or decode when no prefill step ran). A
+	// nil/empty return means no ec_transfer_params field should be emitted. It
+	// errors when encoder responses carry conflicting descriptors for the same
+	// mm_hash.
 	PreparePrefillECParams(ctx context.Context, reqCtx *pipeline.RequestContext) (map[string]any, error)
 }
 

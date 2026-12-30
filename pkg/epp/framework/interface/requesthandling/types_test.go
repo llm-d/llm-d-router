@@ -124,3 +124,28 @@ func TestResponseChargedTokens_NilResponse(t *testing.T) {
 	assert.Zero(t, prompt)
 	assert.Zero(t, completion)
 }
+
+func TestResponseIsErrorResponse(t *testing.T) {
+	var nilResp *Response
+	assert.False(t, nilResp.IsErrorResponse())
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		want    bool
+	}{
+		{name: "empty_headers", headers: nil, want: false},
+		{name: "http_200_ok", headers: map[string]string{":status": "200"}, want: false},
+		{name: "grpc_ok", headers: map[string]string{":status": "200", "grpc-status": "0"}, want: false},
+		{name: "http_400", headers: map[string]string{":status": "400"}, want: true},
+		{name: "http_503_status_header", headers: map[string]string{"status": "503"}, want: true},
+		{name: "non_numeric_status", headers: map[string]string{":status": "bad"}, want: true},
+		{name: "grpc_error", headers: map[string]string{":status": "200", "grpc-status": "13"}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Response{Headers: tc.headers}
+			assert.Equal(t, tc.want, r.IsErrorResponse())
+		})
+	}
+}

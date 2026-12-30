@@ -140,7 +140,7 @@ func TestEndpointAttributeScorerScoreAdaptiveRange(t *testing.T) {
 	}{
 		{
 			name:          "lower_is_better",
-			algorithmType: algorithmLinearLowerIsBetter,
+			algorithmType: AlgorithmLinearLowerIsBetter,
 			endpoints: []fwksched.Endpoint{
 				newEndpointWithValue(10),
 				newEndpointWithValue(5),
@@ -154,7 +154,7 @@ func TestEndpointAttributeScorerScoreAdaptiveRange(t *testing.T) {
 		},
 		{
 			name:          "higher_is_better",
-			algorithmType: algorithmLinearHigherIsBetter,
+			algorithmType: AlgorithmLinearHigherIsBetter,
 			endpoints: []fwksched.Endpoint{
 				newEndpointWithValue(10),
 				newEndpointWithValue(5),
@@ -168,7 +168,7 @@ func TestEndpointAttributeScorerScoreAdaptiveRange(t *testing.T) {
 		},
 		{
 			name:          "equal values get neutral score",
-			algorithmType: algorithmLinearLowerIsBetter,
+			algorithmType: AlgorithmLinearLowerIsBetter,
 			endpoints: []fwksched.Endpoint{
 				newEndpointWithValue(7),
 				newEndpointWithValue(7),
@@ -180,7 +180,7 @@ func TestEndpointAttributeScorerScoreAdaptiveRange(t *testing.T) {
 		},
 		{
 			name:          "endpoint missing the attribute scores zero",
-			algorithmType: algorithmLinearLowerIsBetter,
+			algorithmType: AlgorithmLinearLowerIsBetter,
 			endpoints: []fwksched.Endpoint{
 				newEndpointWithValue(10),
 				newEndpointWithoutValue(),
@@ -194,7 +194,7 @@ func TestEndpointAttributeScorerScoreAdaptiveRange(t *testing.T) {
 		},
 		{
 			name:          "all endpoints missing the attribute score zero",
-			algorithmType: algorithmLinearLowerIsBetter,
+			algorithmType: AlgorithmLinearLowerIsBetter,
 			endpoints: []fwksched.Endpoint{
 				newEndpointWithoutValue(),
 				newEndpointWithoutValue(),
@@ -237,7 +237,7 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 	}{
 		{
 			name:          "lower_is_better",
-			algorithmType: algorithmLinearLowerIsBetter,
+			algorithmType: AlgorithmLinearLowerIsBetter,
 			min:           0,
 			max:           10,
 			endpoints: []fwksched.Endpoint{
@@ -253,7 +253,7 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 		},
 		{
 			name:          "higher_is_better",
-			algorithmType: algorithmLinearHigherIsBetter,
+			algorithmType: AlgorithmLinearHigherIsBetter,
 			min:           0,
 			max:           10,
 			endpoints: []fwksched.Endpoint{
@@ -269,7 +269,7 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 		},
 		{
 			name:          "equal values score by range position, not neutrally",
-			algorithmType: algorithmLinearLowerIsBetter,
+			algorithmType: AlgorithmLinearLowerIsBetter,
 			min:           0,
 			max:           10,
 			endpoints: []fwksched.Endpoint{
@@ -283,7 +283,7 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 		},
 		{
 			name:          "values outside the range are clamped",
-			algorithmType: algorithmLinearLowerIsBetter,
+			algorithmType: AlgorithmLinearLowerIsBetter,
 			min:           0,
 			max:           10,
 			endpoints: []fwksched.Endpoint{
@@ -297,7 +297,7 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 		},
 		{
 			name:          "endpoint missing the attribute scores zero",
-			algorithmType: algorithmLinearHigherIsBetter,
+			algorithmType: AlgorithmLinearHigherIsBetter,
 			min:           0,
 			max:           10,
 			endpoints: []fwksched.Endpoint{

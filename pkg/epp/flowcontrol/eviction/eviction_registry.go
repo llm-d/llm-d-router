@@ -24,10 +24,13 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 )
 
-// evictionEntry holds the eviction channel and an optional reason for the eviction.
+// evictionEntry holds the eviction channel, an optional cancel hook, and the eviction reason.
 type evictionEntry struct {
-	ch     chan struct{}
-	reason atomic.Value // stores errcommon.RequestDroppedReason
+	mu      sync.Mutex
+	ch      chan struct{}
+	cancel  func()
+	reason  atomic.Value // stores errcommon.RequestDroppedReason
+	evicted bool
 }
 
 // EvictionRegistry is a shared registry that maps request IDs to eviction channels.
@@ -66,15 +69,6 @@ func (r *EvictionRegistry) Get(requestID string) chan struct{} {
 	return v.(*evictionEntry).ch
 }
 
-// SetReason records the eviction reason for a request before the channel is closed.
-func (r *EvictionRegistry) SetReason(requestID string, reason errcommon.RequestDroppedReason) {
-	v, ok := r.entries.Load(requestID)
-	if !ok {
-		return
-	}
-	v.(*evictionEntry).reason.Store(reason)
-}
-
 // GetReason returns the eviction reason for a request, or empty string if not found.
 func (r *EvictionRegistry) GetReason(requestID string) errcommon.RequestDroppedReason {
 	v, ok := r.entries.Load(requestID)
@@ -88,4 +82,57 @@ func (r *EvictionRegistry) GetReason(requestID string) errcommon.RequestDroppedR
 // Deregister removes the eviction entry for the given request ID.
 func (r *EvictionRegistry) Deregister(requestID string) {
 	r.entries.Delete(requestID)
+}
+
+// BindCancel attaches cancel to the registered entry for requestID so eviction
+// invokes it after recording the reason and closing the eviction channel. If
+// the entry is already evicted (or its channel is already closed), BindCancel
+// calls cancel immediately outside the entry lock. A nil cancel or missing
+// entry is a no-op.
+func (r *EvictionRegistry) BindCancel(requestID string, cancel func()) {
+	if cancel == nil {
+		return
+	}
+	v, ok := r.entries.Load(requestID)
+	if !ok {
+		return
+	}
+	entry := v.(*evictionEntry)
+	entry.mu.Lock()
+	alreadyEvicted := entry.evicted
+	if !alreadyEvicted && entry.ch != nil {
+		select {
+		case <-entry.ch:
+			alreadyEvicted = true
+		default:
+		}
+	}
+	if !alreadyEvicted {
+		entry.cancel = cancel
+	}
+	entry.mu.Unlock()
+	if alreadyEvicted {
+		cancel()
+	}
+}
+
+// markEvicted records reason, marks the entry evicted, and closes ch under the
+// entry lock so a concurrent BindCancel either observes evicted or stores its
+// cancel hook before this call returns it. Callers must invoke the returned
+// function, if non-nil, outside the lock.
+func (r *EvictionRegistry) markEvicted(requestID string, reason errcommon.RequestDroppedReason, ch chan struct{}) func() {
+	v, ok := r.entries.Load(requestID)
+	if !ok {
+		close(ch)
+		return nil
+	}
+	entry := v.(*evictionEntry)
+	entry.mu.Lock()
+	entry.reason.Store(reason)
+	entry.evicted = true
+	close(ch)
+	cancel := entry.cancel
+	entry.cancel = nil
+	entry.mu.Unlock()
+	return cancel
 }

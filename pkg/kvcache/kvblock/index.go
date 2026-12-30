@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -132,6 +133,8 @@ type Index interface {
 	//   many:1 (engine=16, canonical=64) -> 16 eng, 4 req -> E0..E3->R0, E4..E7->R1, ...
 	//   1:many (engine=128, canonical=64) -> 2 eng, 4 req -> E0->[R0,R1], E1->[R2,R3]
 	//
+	// Equal lengths pair the keys up, so E0,E0,E1,E1 is the same as E0,E1 in the last case.
+	//
 	// In the many:1 case only an engine key that ends a canonical block names one.
 	// The others end inside it, so their mapping holds the request key followed by
 	// EmptyBlockHash and GetRequestKey rejects them: a child chained on such a key
@@ -155,12 +158,13 @@ type Index interface {
 	// yields an empty slice, and one that ends inside a canonical block yields
 	// the requestKey of that block. Callers must not modify the result.
 	GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error)
-	// Clear removes all index entries for the given pod, across every device tier.
+	// Clear removes the given pod's index entries on deviceTiers, or on every device
+	// tier when none is given. A tier is named as in PodEntry.DeviceTier.
 	// It backs the AllBlocksCleared KV-event (a vLLM prefix-cache reset, e.g. after
-	// an RLHF weight update), which is pod-wide — vLLM emits it with no tier. Clear is
+	// an RLHF weight update), which vLLM emits with no tier. Clear is
 	// O(N) over the index but runs off the Lookup/Add hot path, at a coarse cadence
 	// (typically once per weight sync).
-	Clear(ctx context.Context, podIdentifier string) error
+	Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error
 }
 
 // KeyType indicates whether a key passed to Evict is an engine key or a request key.
@@ -211,6 +215,12 @@ func (e *PodEntry) String() string {
 		suffix += fmt.Sprintf("[group=%d]", e.GroupIdx)
 	}
 	return fmt.Sprintf("%s@%s%s", e.PodIdentifier, e.DeviceTier, suffix)
+}
+
+// onTiers reports whether Clear with deviceTiers covers the entry's tier. An
+// empty list covers every tier.
+func (e *PodEntry) onTiers(deviceTiers []string) bool {
+	return len(deviceTiers) == 0 || slices.Contains(deviceTiers, e.DeviceTier)
 }
 
 // EngineGeometry carries the block sizes behind an Add call: the engine block

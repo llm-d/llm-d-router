@@ -348,7 +348,7 @@ func TestEnsureSaturationDetector_InFlightLoadProducer(t *testing.T) {
 		// names of the configured inflight-load-producers
 		producers   []string
 		detectorRef string
-		// reload passes registerDefaults false, as BuildSchedulerForReload does
+		// reload passes registerDefaults false, as BuildReload does
 		reload bool
 		// whether the loader adds the default producer
 		wantProducer bool

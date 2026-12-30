@@ -53,13 +53,15 @@ class TrendConfigTests(unittest.TestCase):
     def test_nightly_target_config(self):
         self.assertEqual(CONFIG.target_id, "optimized-baseline-job1")
         self.assertEqual((CONFIG.window_days, CONFIG.min_baseline_runs), (7, 4))
-        self.assertEqual(len(CONFIG.metrics), 16)
+        self.assertEqual(len(CONFIG.metrics), 31)
         self.assertEqual(sum(metric.alerts for metric in CONFIG.metrics), 7)
         self.assertEqual(CONFIG.metrics[1].path, ("containers", "epp", "peak_cpu_m"))
         metrics = {metric.name: metric for metric in CONFIG.metrics}
         self.assertFalse(metrics["epp idle CPU (m)"].alerts)
         for statistic in ("p50", "p95", "p99", "mean"):
             self.assertEqual(metrics[f"scheduler {statistic} latency (ms)"].threshold, 0.25)
+        self.assertEqual(metrics["client TTFT p95 (ms)"].path, ("client_metrics", "ttft_ms", "p95"))
+        self.assertEqual(metrics["client throughput (req/s)"].direction, "higher")
 
     def test_metric_defaults_and_validation(self):
         metric = trend.parse_metric({"name": "m", "path": "a.b"})

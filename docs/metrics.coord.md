@@ -59,13 +59,14 @@ The `step` and `upstream` labels carry the same values, but measure different bo
 
 ## Error classes
 
-The `error_code` label on `request_error_total` and `step_errors_total` uses six values:
+The `error_code` label on `request_error_total` and `step_errors_total` uses seven values:
 
 - **`bad_request`**: Client-side errors (e.g., malformed body).
 - **`upstream_4xx`**: 4xx errors from upstream (e.g., render, prefill, encode).
 - **`upstream_5xx`**: 5xx errors from upstream.
 - **`upstream_transport`**: The round trip failed before a response arrived (connection refused, timeout, TCP reset), so no status code was received.
 - **`internal`**: All other coordinator-internal faults. Not used for reachability failures, which are `upstream_transport`.
+- **`overloaded`**: Recorded on `request_error_total` only, for a request answered with HTTP 503 at `server.loopback.max_inflight`.
 - **`prompt_token_mismatch`**: Recorded on `step_errors_total` only, by the decode and conditional-decode steps with `prompt_token_parity: error`, when the worker's prompt token count differed from the expected count. The request itself succeeds. See `prompt_token_mismatch_total`.
 
 **Key behaviors:**
@@ -109,6 +110,19 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 *   It is recorded for a request with `stream: true`, a vLLM gRPC `GenerateStream` call, or an SGLang gRPC `Generate` call with `stream: true`, whose response has a 2xx status. SGLang's `Generate` streams its response on the wire for every request, so the request's `stream` field decides. A non-streamed request, an error response, and a stream that ends before its first body byte record no observation, so its count is below `request_total`.
 *   The first body byte stands for the first token, as it does for `llm_d_epp_request_ttft_seconds`, and the stream is not parsed. A worker that sends a frame ahead of its first generated token is timed at that frame.
 *   It is observed when the request ends, together with `request_duration_seconds`.
+
+### Loopback frontend
+
+#### `render_inflight` (Gauge)
+*   **Labels:** none
+*   **Description:** Client requests that hold a render slot of the loopback frontend. Recorded with or without `server.loopback.max_inflight`. See [Loopback in-flight limit](coordinator_architecture.md#loopback-in-flight-limit).
+
+#### `callback_unmatched_total` (Counter)
+
+Recorded by the SGLang loopback callback listener. With `engine: vllm`, callbacks are not joined to client requests and are not counted.
+
+*   **Labels:** `reason` (`missing_id` when the callback has no `x-request-id`, or `unknown_id`)
+*   **Description:** `POST /generate` callbacks that match no open client request and are answered with HTTP 403. See [Loopback callback join](coordinator_architecture.md#loopback-callback-join).
 
 ### Pipeline step family
 
@@ -163,7 +177,7 @@ Recorded by every step that calls out: render to the renderer service, replace-m
 #### `prompt_token_mismatch_total` (Counter)
 *   **Labels:** `model_name`, `api_type` (`chat_completions`, `completions`, `responses`, `messages`, `vllm_generate`, `sglang_generate`: the values of `APIType.String()` for the routes the coordinator serves), `ids_forwarded` (`true` when the leg's body carried token IDs: on HTTP legs, the rendered token IDs on the generate route, completions with the IDs as the prompt, or `kv_transfer_params.prompt_token_ids` on the chat-shaped routes, and on gRPC legs, client token IDs. `false` when the leg forwarded text)
 *   **Description:** Decode responses whose reported prompt token count differed from the expected count. The decode step, and conditional-decode on a served probe, record this counter when `prompt_token_parity` is `warn` (default) or `error`. In `error` mode, the step also records `step_errors_total{error_code="prompt_token_mismatch"}` under its own `step` label. For a rate, divide by `upstream_request_total{upstream="decode"}` plus `conditional_decode_probes_total{result="served"}`: a served probe counts under `upstream="conditional-decode"`, together with deferred probes, so `upstream="decode"` alone undercounts the checked responses.
-*   **HTTP worker legs:** The check compares the worker's `usage` prompt token count (`prompt_tokens`, `input_tokens` on Responses, or on Messages `input_tokens` plus `cache_read_input_tokens` and `cache_creation_input_tokens`, since vLLM reports the cached part separately there) with the number of token IDs the `render` step produced. With `ids_forwarded=true`, the worker ignored the IDs. With `false`, the render service and the worker rendered the prompt differently. Either way, the worker computed a prompt other than the rendered one, so a prefilled KV cache did not match it. On HTTP legs, the check needs a `render` step ahead of it: without rendered token IDs, there is nothing to compare and the parameter does nothing.
+*   **HTTP worker legs:** The check compares the worker's `usage` prompt token count (`prompt_tokens`, `input_tokens` on Responses, or on Messages `input_tokens` plus `cache_read_input_tokens` and `cache_creation_input_tokens`, since vLLM reports the cached part separately there) with the number of token IDs the `render` step produced. With `ids_forwarded=true`, the worker ignored the IDs. With `false`, the render service and the worker rendered the prompt differently. Either way, the worker computed a prompt other than the rendered one, so a prefilled KV cache did not match it. On HTTP legs, the check needs a `render` step ahead of it: without rendered token IDs, there is nothing to compare and the parameter does nothing. A `/inference/v1/generate` request with `content_parts` is not checked, because the worker expands the media placeholders in its `token_ids`.
 *   **gRPC worker legs:** The check needs no `render` step. The reference is the number of token IDs in the client request. When prefill ran, a worker that matches that count is also compared with the prefill worker's count. Some requests have no fixed client token count and keep only the comparison with the prefill worker: a text prompt or a request with media on both engines, a request that sets `truncate_prompt_tokens` on `vllm.Inference`, and a batch on `sglang.api.v1`. The decode step runs the check on both engines. On `vllm.Inference`, a served conditional-decode probe runs it too.
 
 ### Force-stream
@@ -172,7 +186,7 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 
 #### `force_stream_total` (Counter)
 *   **Labels:** `model_name`, `step` (`decode` or `conditional-decode`), `result`
-*   **Description:** Counts force-stream candidates, the non-streaming requests on a route the step can reassemble, by outcome. The metric's Help string defines each `result` value. `forced` is a reassembled reply. The `fallback_*` values and `error_ceiling` take the non-forced pass-through. `error_upstream` (an upstream 4xx/5xx, or an error frame streamed after the 200) and `error_transport` fail the request and are also counted by `step_errors_total`.
+*   **Description:** Counts force-stream candidates, the non-streaming requests on a route the step can reassemble, by outcome. The metric's Help string defines each `result` value. `forced` is a reassembled reply. The `fallback_*` values and `error_ceiling` take the non-forced pass-through. `error_upstream` (an upstream 4xx/5xx, or an error frame streamed after the 200) and `error_transport` fail the request and are also counted by `step_errors_total`. `error_after_commit` is an incremental reply (`pipeline.force_stream_delivery: incremental`) that failed after it began reaching the client; its connection is aborted, as the pass-through's is when its body copy fails, and `step_errors_total` and `request_error_total` count the abort as `internal`.
 *   When the forced attempt already consumed a one-shot KV block handoff (`kv-nixl`, `kv-offloading`), the fallback pass-through drops the handoff and the decode worker recomputes the prompt. The request is slower but still served, and is counted under its fallback outcome.
 *   A decline or fallback outcome is recorded once the worker answers the pass-through, so a request whose client leaves before then records none.
 *   With a vLLM gRPC worker (native vLLM gRPC, or `/inference/v1/generate` with `worker_protocol: grpc`), `error_ceiling` fails the request instead of taking the pass-through, and a forced call that fails for another reason records no outcome here; `step_errors_total` counts it.
@@ -180,7 +194,7 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 
 #### `force_stream_buffered_bytes` (Gauge)
 *   **Labels:** `step` (`decode` or `conditional-decode`)
-*   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
+*   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. Under incremental delivery (`pipeline.force_stream_delivery: incremental`), a single-choice chat, completions or generate reply, or a Messages reply, sends its first content as soon as it folds and each further 16KiB as it accumulates, so it reserves one frame and its envelope instead. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
 
 ## Relationship to EPP metrics
 

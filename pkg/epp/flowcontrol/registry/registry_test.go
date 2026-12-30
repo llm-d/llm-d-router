@@ -1572,3 +1572,61 @@ func TestFlowRegistry_FlowIdleTimeStartsWhenConnectionCloses(t *testing.T) {
 	h.fr.ExecuteGCCycle()
 	h.assertFlowDoesNotExist(key, "Flow should be collected after the idle timeout")
 }
+
+// TestFlowRegistry_LiveRequestCapacity covers the queue capacities that follow the pool's live
+// intake request capacity: limits left unset resolve from the published capacity, explicitly
+// configured limits stay authoritative, and without a published capacity the static defaults
+// apply.
+func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
+	t.Parallel()
+
+	newRegistry := func(t *testing.T, globalMaxRequests, bandMaxRequests uint64) *registryTestHarness {
+		t.Helper()
+		cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(),
+			WithMaxRequests(globalMaxRequests),
+			WithPriorityBand(&PriorityBandConfig{Priority: highPriority, MaxRequests: bandMaxRequests}),
+		)
+		require.NoError(t, err)
+		return newRegistryTestHarness(t, harnessOptions{config: cfg})
+	}
+
+	t.Run("unset limits follow the published live capacity", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, 0, 0)
+		h.fr.SetLiveRequestCapacity(768)
+		snapshot, err := h.fr.CapacitySnapshot(highPriority)
+		require.NoError(t, err)
+		require.Equal(t, uint64(768), snapshot.Global.CapacityRequests)
+		require.Equal(t, uint64(768), snapshot.Band.CapacityRequests)
+	})
+
+	t.Run("configured limits stay authoritative", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, 100, 50)
+		h.fr.SetLiveRequestCapacity(768)
+		snapshot, err := h.fr.CapacitySnapshot(highPriority)
+		require.NoError(t, err)
+		require.Equal(t, uint64(100), snapshot.Global.CapacityRequests)
+		require.Equal(t, uint64(50), snapshot.Band.CapacityRequests)
+	})
+
+	t.Run("without published capacity the static defaults apply", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, 0, 0)
+		snapshot, err := h.fr.CapacitySnapshot(highPriority)
+		require.NoError(t, err)
+		require.Zero(t, snapshot.Global.CapacityRequests, "an unpublished global limit stays unlimited")
+		require.Equal(t, defaultPriorityBandMaxRequests, snapshot.Band.CapacityRequests)
+	})
+
+	t.Run("clearing the published capacity restores the defaults", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, 0, 0)
+		h.fr.SetLiveRequestCapacity(768)
+		h.fr.SetLiveRequestCapacity(0)
+		snapshot, err := h.fr.CapacitySnapshot(highPriority)
+		require.NoError(t, err)
+		require.Zero(t, snapshot.Global.CapacityRequests)
+		require.Equal(t, defaultPriorityBandMaxRequests, snapshot.Band.CapacityRequests)
+	})
+}

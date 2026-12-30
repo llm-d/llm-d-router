@@ -13,7 +13,9 @@ Python server.
 - **Prediction.** Issues bulk HTTP prediction calls to one or more
   prediction server URLs (`PredictionURLs`), with a coalescing layer that
   merges concurrent callers of `PredictBulkStrict` into a single batched
-  HTTP request (`CoalesceWindow`, `MaxBulkSize`).
+  HTTP request (`CoalesceWindow`, `MaxBulkSize`). After acquiring a dispatch
+  slot, the client skips callers whose contexts are already canceled. If
+  all callers have canceled, it skips the HTTP request.
 - **Training.** Buffers `TrainingEntry` samples locally and periodically
   flushes them to the training server (`TrainingURL`) on `FlushInterval`,
   downsampling to `MaxSampleSize` when the buffer grows large.

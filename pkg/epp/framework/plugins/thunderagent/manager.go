@@ -39,15 +39,16 @@ type sessionClass int
 
 const (
 	// classAdmitted is a session already admitted to a pod: bound to it,
-	// at least one turn dispatched, not paused. Its footprint is already
-	// counted and finishing its trajectory is what frees capacity, so its
-	// turns always dispatch.
+	// with a turn in flight or accepted by the model server, not paused. Its
+	// footprint is already counted and finishing its trajectory is what
+	// frees capacity, so its turns always dispatch.
 	classAdmitted sessionClass = iota
 	// classPaused gave its room to another session's turn: its next turn
 	// must fit its own pod again, but it outranks never-admitted sessions.
 	classPaused
-	// classNew is not admitted to any pod: it never dispatched, or its pod
-	// left the pool. Admitted only when a pod has room.
+	// classNew is not admitted to any pod: it never dispatched, the model
+	// server rejected every turn it dispatched, or its pod left the pool.
+	// Admitted only when a pod has room.
 	classNew
 )
 
@@ -73,7 +74,6 @@ type session struct {
 	inflightTokens int64
 	lastActivity   time.Time
 	lastResponseAt time.Time
-	turnCount      int64
 	// paused is set when Pick reclaims the session's room for another turn:
 	// the session stops counting against its endpoint, and its next turn
 	// must pass the fit check again before it dispatches.
@@ -97,8 +97,9 @@ func (s *session) size() float64 {
 
 // class ranks the session for admission. The order of the checks matters: a
 // session whose pod left the pool re-enters as new even if it was paused.
+// A zero size means no turn is in flight and none was accepted.
 func (s *session) class() sessionClass {
-	if s.endpoint == nil || s.turnCount == 0 {
+	if s.endpoint == nil || s.size() == 0 {
 		return classNew
 	}
 	if s.paused {
@@ -143,7 +144,7 @@ func (p *endpointState) occupancy(now time.Time) float64 {
 // another turn: it is admitted and counted in full, has no turn in flight,
 // and has been idle for at least idleGracePeriod since its last response.
 func (m *sessionManager) reclaimableLocked(s *session, now time.Time) bool {
-	return s.turnCount > 0 && !s.paused && !now.Before(s.reservedUntil) && s.inflightTokens == 0 &&
+	return s.committedTokens > 0 && !s.paused && !now.Before(s.reservedUntil) && s.inflightTokens == 0 &&
 		now.Sub(s.lastResponseAt) >= m.idleGracePeriod
 }
 
@@ -327,15 +328,22 @@ type endpointGauge struct {
 	capacity   float64
 }
 
-// sweep drops sessions with no turn in flight or pending that have been idle
-// past the TTL, and empty endpoints not seen for endpointStaleAfter.
+// sweep drops sessions that hold no KV once their reservation expires,
+// sessions with no turn in flight or pending that have been idle past the
+// TTL, and empty endpoints not seen for endpointStaleAfter.
 func (m *sessionManager) sweep(now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, s := range m.sessions {
-		// Keep live reservations: a session Pick admitted has no activity yet,
-		// so once its reservation expires unconfirmed the TTL below drops it.
+		// Keep live reservations: a session Pick admitted holds no KV until
+		// PreRequest charges its turn.
 		if now.Before(s.reservedUntil) {
+			continue
+		}
+		// A session that holds no KV is dropped even with a turn queued, so
+		// that turn is placed like a session never seen.
+		if s.size() == 0 {
+			m.removeLocked(id)
 			continue
 		}
 		if s.inflightTokens > 0 || m.pendingBySession[id] > 0 {

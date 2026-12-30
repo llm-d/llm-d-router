@@ -395,11 +395,19 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 		encodeStart := time.Now()
 		items, err := s.fanoutEncoderMooncake(r.Context(), r, body, encodeEndPoints, requestID, apiType, prefillEndPoint)
 		if err != nil {
+			// A client that disconnects during encode fails it without an
+			// encoder failure: the encoder proxy answers 502 itself before the
+			// response headers and aborts the body copy after them.
+			if r.Context().Err() != nil {
+				logger.V(logging.DEFAULT).Info("client disconnected during encode", "requestID", requestID)
+				return
+			}
 			fail(err)
 			return
 		}
 		// No items means there was no multimodal input, so no encoder ran.
 		if len(items) > 0 {
+			p2p.encodeRan = true
 			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 			rewritten, transfers, err := applyECMooncakeItems(body, items, apiType)
 			if err != nil {

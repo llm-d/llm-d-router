@@ -1,0 +1,27 @@
+# Mode 2a (leader-elected): Hot standby with peer-to-peer (P2P) state sync
+# using Kubernetes Lease leader election. The chart sets includeNotReady: true
+# on k8s-peer-discovery so the leader streams state to NotReady standbys over
+# gRPC port 9005.
+#
+# Isolate TCP port 9005 to EPP pods with a Kubernetes NetworkPolicy.
+#
+# Install with llm-d-router-gateway (or llm-d-router-standalone with
+# --set router.inferencePool.create=false):
+#   helm install my-router config/charts/llm-d-router-gateway \
+#     -f config/charts/examples/ha/mode2-hot-standby-leader-elected-p2p.yaml
+router:
+  modelServers:
+    matchLabels:
+      app: vllm
+  epp:
+    replicas: 2
+    haMode: leader-elected
+    # Allow Helm --wait to succeed while standby replicas report NotReady.
+    deploymentStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxUnavailable: 1
+        maxSurge: 0
+    crossReplica:
+      enabled: true
+      type: p2p

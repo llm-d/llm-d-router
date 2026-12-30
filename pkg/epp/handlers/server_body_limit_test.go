@@ -27,9 +27,11 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 func TestProcessRejectsOversizedRequestBody(t *testing.T) {
@@ -101,11 +103,14 @@ func TestProcessRejectsOversizedRequestBody(t *testing.T) {
 				})
 			}
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: reqs}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			director := &rejectingDirector{err: errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "no endpoints"}}
 
-			s := NewStreamingServer(nil, director, registry, 0)
-			s.SetMaxRequestBodySize(tt.limit)
+			s := newTestStreamingServer(engine.Dependencies{
+				Config:         engine.Config{MaxRequestBodySize: tt.limit},
+				Director:       director,
+				ParserRegistry: registry,
+			})
 			require.NoError(t, s.Process(srv))
 
 			require.Len(t, srv.sentResponses, 1)

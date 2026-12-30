@@ -37,11 +37,14 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 // inFlightProcessServer replays reqs and then blocks in Recv until finish is
@@ -127,16 +130,18 @@ func TestProcessReleasesRequestBufferAfterRequestPhase(t *testing.T) {
 	tests := []struct {
 		name      string
 		telemetry bool
-		wantHeld  bool
 	}{
 		{name: "released once the request body is forwarded"},
-		{name: "held while the tool-calling snapshot references it", telemetry: true, wantHeld: true},
+		{name: "released with a tool-calling snapshot", telemetry: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
-			server.SetToolCallingTelemetryEnabled(tt.telemetry)
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			server := newTestStreamingServer(engine.Dependencies{
+				Config:         engine.Config{EnableToolCallingTelemetry: tt.telemetry},
+				Director:       &mockDirector{},
+				ParserRegistry: registry,
+			})
 			var data weak.Pointer[byte]
 			server.bufferPool.New = func() any {
 				backing := make([]byte, 0, 4<<10)
@@ -150,10 +155,70 @@ func TestProcessReleasesRequestBufferAfterRequestPhase(t *testing.T) {
 			for range 3 {
 				runtime.GC()
 			}
-			require.Equal(t, tt.wantHeld, data.Value() != nil, "request buffer reachable while the stream waits for the response")
+			require.Nil(t, data.Value(), "request buffer reachable while the stream waits for the response")
 			require.NoError(t, srv.finish())
 		})
 	}
+}
+
+// snapshotReaderDirector keeps the context of the last request it handled, so
+// the test can read that request's tool-calling snapshot later, as a tokenizer
+// producer that outlived its timeout can.
+type snapshotReaderDirector struct {
+	mockDirector
+	ctx context.Context
+}
+
+func (d *snapshotReaderDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	d.ctx = ctx
+	return reqCtx, nil
+}
+
+func TestProcessToolCallingSnapshotSurvivesBufferReuse(t *testing.T) {
+	// One P and no GC, so the buffer the first request puts back is the one the
+	// second request gets from the pool.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	first := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"first"}]}`)
+	second := []byte(`{"model":"m","tools":[],"messages":[{"role":"user","content":"other"}]}`)
+
+	// The race detector drops some pool Puts. Each try uses a new server, whose
+	// pool can hand the second request no buffer but the first request's.
+	for range 32 {
+		director := &snapshotReaderDirector{}
+		server := newTestStreamingServer(engine.Dependencies{
+			Config:         engine.Config{EnableToolCallingTelemetry: true},
+			Director:       director,
+			ParserRegistry: registry,
+		})
+		created := 0
+		server.bufferPool.New = func() any {
+			created++
+			return bytes.NewBuffer(make([]byte, 0, max(len(first), len(second))))
+		}
+
+		srv := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, first, len(first)))
+		srv.start(t, server)
+		firstCtx := director.ctx
+		// The second request runs while the first stream is open.
+		next := newInFlightProcessServer(requestMessages(reqcommon.PathChatCompletions, second, len(second)))
+		next.start(t, server)
+		require.NoError(t, next.finish())
+		if created != 1 {
+			require.NoError(t, srv.finish())
+			continue
+		}
+
+		// The second request wrote its body over the first one's buffer.
+		_, ok := toolcalling.RequestSnapshotForBody(firstCtx, reqcommon.APITypeChatCompletions, first)
+		require.True(t, ok, "the first request's snapshot no longer matches its body")
+		_, ok = toolcalling.RequestSnapshotForBody(firstCtx, reqcommon.APITypeChatCompletions, second)
+		require.False(t, ok, "the first request's snapshot matches the body that reused its buffer")
+		require.NoError(t, srv.finish())
+		return
+	}
+	t.Fatal("no try reused the first request's buffer: the request buffer is not pooled")
 }
 
 // streamingResponse returns the response headers and a first response body chunk
@@ -186,7 +251,7 @@ type responsePhaseDirector struct {
 	responseBodies int
 }
 
-func (d *responsePhaseDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *responsePhaseDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	// A DataProducer sets TokenizedRequest before scheduling.
 	body.TokenizedRequest = d.tokenized
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
@@ -197,12 +262,12 @@ func (d *responsePhaseDirector) HandleRequest(_ context.Context, reqCtx *Request
 	return reqCtx, nil
 }
 
-func (d *responsePhaseDirector) HandleResponseHeader(_ context.Context, reqCtx *RequestContext) *RequestContext {
+func (d *responsePhaseDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
 	d.headerBody = *reqCtx.SchedulingRequest.Body
 	return reqCtx
 }
 
-func (d *responsePhaseDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, _ bool) *RequestContext {
+func (d *responsePhaseDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) *requestcontrol.RequestContext {
 	if d.responseBodies == 0 {
 		d.bodyChunkBody = *reqCtx.SchedulingRequest.Body
 	}
@@ -213,11 +278,11 @@ func (d *responsePhaseDirector) HandleResponseBody(_ context.Context, reqCtx *Re
 func TestProcessReleasesRequestContentAfterForwarding(t *testing.T) {
 	const prefix, suffix = `{"model":"m","stream":true,"max_tokens":16,"prompt":"`, `"}`
 	body := []byte(prefix + strings.Repeat("a", 64<<10) + suffix)
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	director := &responsePhaseDirector{
 		tokenized: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3}}}},
 	}
-	server := NewStreamingServer(nil, director, registry, 0)
+	server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
 
 	reqs := append(requestMessages(reqcommon.PathCompletions, body, 16<<10), streamingResponse()...)
 	srv := newInFlightProcessServer(reqs)
@@ -253,7 +318,7 @@ type stragglerDirector struct {
 	contentKept     bool
 }
 
-func (d *stragglerDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *stragglerDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
 	producerRequest := *reqCtx.SchedulingRequest
 	go func() {
@@ -273,20 +338,20 @@ func (d *stragglerDirector) HandleRequest(_ context.Context, reqCtx *RequestCont
 	return reqCtx, nil
 }
 
-func (d *stragglerDirector) HandleResponseHeader(_ context.Context, reqCtx *RequestContext) *RequestContext {
+func (d *stragglerDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
 	close(d.responseStarted)
 	return reqCtx
 }
 
 func TestProcessReleaseKeepsBodyForStragglingProducer(t *testing.T) {
 	body := []byte(`{"model":"m","stream":true,"prompt":"hello"}`)
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	director := &stragglerDirector{
 		responseStarted: make(chan struct{}),
 		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
-	server := NewStreamingServer(nil, director, registry, 0)
+	server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
 
 	reqs := append(requestMessages(reqcommon.PathCompletions, body, len(body)), streamingResponse()...)
 	srv := newInFlightProcessServer(reqs)
@@ -304,7 +369,7 @@ type rawBodyDirector struct {
 	rawBody []byte
 }
 
-func (d *rawBodyDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *rawBodyDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.rawBody = reqCtx.Request.RawBody
 	return reqCtx, nil
 }
@@ -323,9 +388,9 @@ func TestProcessRawBodyUsesBufferAbovePoolCap(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 			director := &rawBodyDirector{}
-			server := NewStreamingServer(nil, director, registry, tt.poolCap)
+			server := newStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{Director: director, ParserRegistry: registry}), tt.poolCap, 0)
 			var backing []byte
 			server.bufferPool.New = func() any {
 				backing = make([]byte, 0, bufferCap)
@@ -348,10 +413,13 @@ func TestProcessToolCallingSnapshotWithBufferAbovePoolCap(t *testing.T) {
 	eppmetrics.Reset()
 	const prefix, suffix = `{"model":"m","tools":[],"messages":[{"role":"user","content":"`, `"}]}`
 	body := []byte(prefix + strings.Repeat("a", 40<<10) + suffix)
-	registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	director := &rawBodyDirector{}
-	server := NewStreamingServer(nil, director, registry, bufferCap/2)
-	server.SetToolCallingTelemetryEnabled(true)
+	server := newStreamingServerWithEngine(engine.NewWithDependencies(engine.Dependencies{
+		Config:         engine.Config{EnableToolCallingTelemetry: true},
+		Director:       director,
+		ParserRegistry: registry,
+	}), bufferCap/2, 0)
 	var backing []byte
 	server.bufferPool.New = func() any {
 		backing = make([]byte, 0, bufferCap)
@@ -388,7 +456,7 @@ func TestProcessToolCallingSnapshotWithBufferAbovePoolCap(t *testing.T) {
 // for scheduling.
 type retainingDirector struct{ mockDirector }
 
-func (d *retainingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *retainingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{Body: body}
 	return reqCtx, nil
 }
@@ -418,8 +486,8 @@ func BenchmarkProcessInFlightRetainedHeap(b *testing.B) {
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	for _, bm := range benchmarks {
 		b.Run(bm.name, func(b *testing.B) {
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			server := NewStreamingServer(nil, &retainingDirector{}, registry, 0)
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			server := newTestStreamingServer(engine.Dependencies{Director: &retainingDirector{}, ParserRegistry: registry})
 			// Process clears the body of each message it buffers, so every stream
 			// gets messages of its own. They share the body's memory.
 			streamMessages := func(body []byte) [][]*extProcPb.ProcessingRequest {

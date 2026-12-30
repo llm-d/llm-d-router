@@ -80,3 +80,22 @@ func TestMultiClusterScorer_Score(t *testing.T) {
 		})
 	}
 }
+
+// A pool with no ready pods reports utilization 0, which says nothing about load, so the
+// cluster is left unscored instead of scoring best. An unreported count (-1) is still scored.
+func TestMultiClusterScorer_NoReadyEndpoints(t *testing.T) {
+	newEP := func(util, ready float64) fwksched.Endpoint {
+		attr := fwkdl.NewAttributes()
+		attr.Put(attrmetrics.MultiClusterKVCacheUtilizationDataKey, attrmetrics.ScalarMetricValue(util))
+		attr.Put(attrmetrics.MultiClusterReadyEndpointsDataKey, attrmetrics.ScalarMetricValue(ready))
+		return fwksched.NewEndpoint(nil, nil, attr)
+	}
+	empty, busy, unreported := newEP(0, 0), newEP(0.5, 3), newEP(0.4, -1)
+
+	scores := (&MultiClusterScorer{}).Score(context.Background(), nil, []fwksched.Endpoint{empty, busy, unreported})
+
+	_, ok := scores[empty]
+	assert.False(t, ok, "a cluster with no ready pods should be unscored")
+	assert.InDelta(t, 0.5, scores[busy], 1e-9)
+	assert.InDelta(t, 0.6, scores[unreported], 1e-9)
+}

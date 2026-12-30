@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -140,9 +141,13 @@ func newDataProducer(_ context.Context, name string, cfg config) (*dataProducer,
 // assignment: a full match on the assigned replica and zero elsewhere.
 func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error {
 	hashes := prefixhash.GetBlockHashes(ctx, request, p.config.BlockSizeTokens, p.maxBlocks)
-	e := &entry{hashes: hashes, pods: pods, enqueued: time.Now()}
+	e := &entry{hashes: hashes, candidates: snapshotCandidates(pods), enqueued: time.Now()}
 
 	p.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	if p.batch == nil {
 		p.batch = &batch{sealed: make(chan struct{})}
 		b := p.batch
@@ -158,8 +163,16 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 
 	select {
 	case <-b.sealed:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	case <-ctx.Done():
-		// Timed out or cancelled before the batch sealed; leave no affinity.
+		p.mu.Lock()
+		// Once sealed, assign owns the entries outside the lock.
+		if !b.closed {
+			b.entries = slices.DeleteFunc(b.entries, func(candidate *entry) bool { return candidate == e })
+		}
+		p.mu.Unlock()
 		return ctx.Err()
 	}
 
@@ -170,9 +183,12 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, pod := range pods {
 		matchLen := 0
-		if e.assigned != nil && pod.GetMetadata().ID == e.assigned.GetMetadata().ID {
+		if e.assigned != nil && pod.GetMetadata().ID == *e.assigned {
 			matchLen = total
 			matched = true
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(matchLen, total, p.config.BlockSizeTokens))
 	}
@@ -181,7 +197,7 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		// scale event): the assigned replica is not among this request's pods, so
 		// no affinity is produced. Surface it rather than degrading silently.
 		log.FromContext(ctx).V(logutil.DEBUG).Info("assigned replica absent from request pods; producing zero affinity",
-			"assigned", e.assigned.GetMetadata().ID.String())
+			"assigned", e.assigned.String())
 	}
 	return nil
 }

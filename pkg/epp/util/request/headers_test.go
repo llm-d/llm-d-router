@@ -53,6 +53,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
 		reqcommon.TrustedCallerAuthHeaderKey,
+		reqcommon.TrustedRoutingAuthHeaderKey,
 		routing.EndpointPinHeader,
 		metadata.DestinationEndpointKey,
 		metadata.DestinationEndpointServedKey,
@@ -79,4 +80,6 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 	// hub with forwardInputControlHeaders never forwards the per-hop signature.
 	assert.True(t, CallerAuthHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
 	assert.False(t, InputControlHeaders.Has(reqcommon.TrustedCallerAuthHeaderKey))
+	// The coordinator's placeholder spans describe the prompt for the EPP only.
+	assert.True(t, InputControlHeaders.Has(reqcommon.MMPlaceholderSpansHeaderKey))
 }

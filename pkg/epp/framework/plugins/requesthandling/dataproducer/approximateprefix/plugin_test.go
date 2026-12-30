@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -41,6 +43,8 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
 )
 
 func testHandle() plugin.Handle {
@@ -314,6 +318,22 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 			"a client disconnect after the first chunk leaves the prefilled prefix indexed")
 	})
 
+	t.Run("error_status_after_first_chunk_removes_the_entries", func(t *testing.T) {
+		p, _ := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		p.ResponseBody(t.Context(), req, &fwkrh.Response{
+			RequestID:        req.RequestID,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseError,
+			Headers:          map[string]string{reqcommon.PseudoHeaderStatus: "502"},
+		}, nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"an error status removes the entries even after the first chunk")
+	})
+
 	t.Run("rollback keeps blocks an earlier request contributed", func(t *testing.T) {
 		p, _ := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
 		_, hashesA := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
@@ -382,6 +402,93 @@ func TestPreRequestFailedResponseRollback(t *testing.T) {
 
 		assert.Empty(t, p.recent.snapshot(decodeID.String()), "a failed request stops being published to peers")
 		assert.Empty(t, p.recent.snapshot(prefillID.String()))
+	})
+}
+
+// TestRequestAbandonedRollback checks that abandonment before PreRequest
+// leaves the index intact and abandonment afterward undoes the optimistic update.
+func TestRequestAbandonedRollback(t *testing.T) {
+	disableMinBlockSizeClamp(t)
+	cfg := config{
+		BlockSizeTokens:        1,
+		MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+		LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+	}
+	decode, prefill := namedEndpoint("decode"), namedEndpoint("prefill")
+	decodeID := ServerID(decode.GetMetadata().ID)
+	prefillID := ServerID(prefill.GetMetadata().ID)
+	candidates := []ServerID{decodeID, prefillID}
+
+	newProducer := func(t *testing.T, handle plugin.Handle) *dataProducer {
+		t.Helper()
+		p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, handle)
+		require.NoError(t, err)
+		return p
+	}
+
+	t.Run("abandon_after_async_add_removes_the_entries", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		require.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"both endpoints hold the prompt after PreRequest")
+
+		p.RequestAbandoned(t.Context(), req)
+		// The handler still forces an end of stream because the target pod is set.
+		p.ResponseBody(t.Context(), req, failedResponse(req.RequestID), nil)
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates),
+			"a request rejected after PreRequest leaves no cached prefix on either endpoint")
+		_, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.PluginState(), req.RequestID, indexUpdateStateKey)
+		assert.Error(t, err, "the index-update record is released")
+	})
+
+	t.Run("abandonment_races_the_queued_add", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		req, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{7, 8})
+		p.RequestAbandoned(t.Context(), req)
+		p.wg.Wait()
+
+		assert.Equal(t, []int{0, 0}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates))
+	})
+
+	t.Run("abandon_keeps_blocks_an_earlier_request_contributed", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		_, hashesA := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		reqB, hashesB := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 9})
+		p.wg.Wait()
+
+		p.RequestAbandoned(t.Context(), reqB)
+
+		assert.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashesA[0], candidates),
+			"the earlier request's full prefix stays indexed")
+		assert.Equal(t, []int{2, 2}, p.indexerInst.MatchLongestPrefix(hashesB[0], candidates),
+			"only the abandoned request's own block is removed")
+	})
+
+	t.Run("abandon_drops_the_prompt_from_the_synced_recent_window", func(t *testing.T) {
+		p := newProducer(t, testHandleWithSyncer())
+		req, _ := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+		require.NotEmpty(t, p.recent.snapshot(decodeID.String()))
+
+		p.RequestAbandoned(t.Context(), req)
+
+		assert.Empty(t, p.recent.snapshot(decodeID.String()), "an abandoned request stops being published to peers")
+		assert.Empty(t, p.recent.snapshot(prefillID.String()))
+	})
+
+	t.Run("abandon_before_pre_request_keeps_the_index", func(t *testing.T) {
+		p := newProducer(t, testHandle())
+		_, hashes := dispatchPrompt(p, cfg, decode, prefill, []uint32{1, 2, 3})
+		p.wg.Wait()
+
+		abandoned := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model1", Body: tokenizedBody([]uint32{1, 2, 3})}
+		require.NoError(t, p.Produce(t.Context(), abandoned, []fwksched.Endpoint{decode, prefill}))
+		p.RequestAbandoned(t.Context(), abandoned)
+
+		assert.Equal(t, []int{3, 3}, p.indexerInst.MatchLongestPrefix(hashes[0], candidates))
 	})
 }
 
@@ -635,6 +742,65 @@ func TestPrefixPluginAutoTune(t *testing.T) {
 
 	// Check indexer state - should be in tracked pods
 	assert.Contains(t, p.indexer().Pods(), ServerID(endpoint.GetMetadata().ID))
+}
+
+// TestProduceAutoTuneBlockSizeIgnoresCandidateOrder verifies that an endpoint
+// whose metrics have not been scraped yet does not change the block size used
+// to hash the prompt when it happens to be the first candidate. See #5491.
+func TestProduceAutoTuneBlockSizeIgnoresCandidateOrder(t *testing.T) {
+	// 2048 tokens at the engine block size of 256 -> 8 blocks.
+	tokenIDs := make([]uint32, 2048)
+	for i := range tokenIDs {
+		tokenIDs[i] = uint32(i + 1)
+	}
+
+	tests := []struct {
+		name         string
+		unscrapedIdx int
+	}{
+		{name: "warm_endpoint_first", unscrapedIdx: 1},
+		{name: "unscraped_endpoint_first", unscrapedIdx: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config{
+				AutoTune:               true,
+				BlockSizeTokens:        defaultBlockSizeTokens,
+				MaxPrefixBlocksToMatch: defaultMaxPrefixBlocks,
+				LRUCapacityPerServer:   defaultLRUCapacityPerServer,
+			}
+			p, err := newDataProducer(t.Context(), ApproxPrefixCachePluginType, cfg, testHandle())
+			require.NoError(t, err)
+
+			warm := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "warm"}},
+				&fwkdl.Metrics{CacheBlockSize: 256, CacheNumBlocks: 1000}, fwkdl.NewAttributes())
+			unscraped := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "unscraped"}},
+				fwkdl.NewMetrics(), fwkdl.NewAttributes())
+
+			// Seed the index: the prompt is served by the warm endpoint.
+			seed := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
+			require.NoError(t, p.Produce(t.Context(), seed, []fwksched.Endpoint{warm}))
+			require.NoError(t, p.PreRequest(t.Context(), seed, &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: []fwksched.Endpoint{warm}},
+				},
+			}))
+			p.wg.Wait()
+
+			candidates := []fwksched.Endpoint{warm}
+			candidates = slices.Insert(candidates, tc.unscrapedIdx, unscraped)
+			req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "test-model", Body: tokenizedBody(tokenIDs)}
+			require.NoError(t, p.Produce(t.Context(), req, candidates))
+
+			key := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(ApproxPrefixCachePluginType)
+			info, ok := warm.Get(key)
+			require.True(t, ok)
+			matchInfo := info.(*attrprefix.PrefixCacheMatchInfo)
+			assert.Equal(t, 8, matchInfo.MatchBlocks(), "warm endpoint should match the whole prompt")
+			assert.Equal(t, 8, matchInfo.TotalBlocks(), "prompt should be hashed at the warm endpoint's block size")
+		})
+	}
 }
 
 // TestMakeserver_AutotuneCapacityInRouterBlocks verifies that the autotuned LRU
@@ -1624,6 +1790,61 @@ func TestProduce_ExceedsStackCandidateLimitAndColdCache(t *testing.T) {
 				assert.Equal(t, want, info.MatchBlocks(), "endpoint %d match blocks", i)
 				assert.Equal(t, 4, info.TotalBlocks())
 			}
+		})
+	}
+}
+
+func TestBatchedPromptPrefillDecision(t *testing.T) {
+	p := producerForPrediction(t, ApproxPrefixCachePluginType, 64)
+	tokens, err := tokenizer.PluginFactory(tokenizer.PluginType, nil, testHandle())
+	require.NoError(t, err)
+	decider, err := disagg.NewPrefixBasedPDDecider(disagg.PrefixBasedPDDeciderConfig{
+		NonCachedTokens: 32, PrefixMatchInfoProducerName: p.TypedName().Name,
+	})
+	require.NoError(t, err)
+
+	endpoints := []fwksched.Endpoint{namedEndpoint("short"), namedEndpoint("long")}
+	prompts := [][]uint32{{7}, make([]uint32, 64)}
+	produce := func(t *testing.T, id string, prompts [][]uint32) *fwksched.InferenceRequest {
+		t.Helper()
+		req := &fwksched.InferenceRequest{
+			RequestID: id, TargetModel: "m",
+			Headers: map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			Body: &fwkrequest.InferenceRequestBody{
+				ParsedPath:  reqcommon.PathCompletions,
+				Completions: &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{TokenIDs: prompts}},
+			},
+		}
+		require.NoError(t, tokens.(*tokenizer.Plugin).Produce(t.Context(), req, endpoints))
+		require.NoError(t, p.Produce(t.Context(), req, endpoints))
+		return req
+	}
+	for i, endpoint := range endpoints {
+		req := produce(t, "seed-"+endpoint.GetMetadata().ID.Name, [][]uint32{prompts[i]})
+		require.NoError(t, p.PreRequest(t.Context(), req, resultWith(endpoint)))
+		p.wg.Wait()
+	}
+	for i, want := range []fwkrh.ConditionalDecodeDecision{fwkrh.ConditionalDecodeMiss, fwkrh.ConditionalDecodeForward} {
+		endpoint := endpoints[i]
+		t.Run(endpoint.GetMetadata().ID.Name, func(t *testing.T) {
+			req := produce(t, t.Name(), prompts)
+			require.Equal(t, 65, req.Body.TokenizedRequest.TokenCount())
+			raw, ok := endpoint.Get(p.dk)
+			require.True(t, ok)
+			info := raw.(*attrprefix.PrefixCacheMatchInfo)
+			assert.Equal(t, len(prompts[i]), info.CachedTokens())
+			assert.Equal(t, 1, info.MatchBlocks())
+			assert.Equal(t, 2, info.TotalBlocks())
+			result := resultWith(endpoint)
+			handler := disagg.NewDisaggProfileHandler(result.PrimaryProfileName, fwksched.DefaultPrefillProfile, "", decider, nil)
+			profiles := map[string]fwksched.SchedulerProfile{fwksched.DefaultPrefillProfile: nil}
+			next := handler.Pick(t.Context(), req, profiles, result.ProfileResults)
+			_, prefill := next[fwksched.DefaultPrefillProfile]
+			assert.Equal(t, want == fwkrh.ConditionalDecodeMiss, prefill)
+			require.NoError(t, decider.PreRequest(t.Context(), req, result))
+			got, ok := req.GetAttribute(fwkrh.ConditionalDecodeHandledAttributeKey)
+			require.True(t, ok)
+			assert.Equal(t, want, got)
 		})
 	}
 }

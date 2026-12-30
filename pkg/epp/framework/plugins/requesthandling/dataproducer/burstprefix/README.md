@@ -25,6 +25,9 @@ Requests arriving within a configurable window are assigned jointly:
    blocks with some other request in the batch.
 3. Units are steered onto a replica (or a bounded set of replicas), filling one
    replica up to `maxPerReplica` before spilling to the next least-loaded replica.
+   A unit is placed only on endpoints its requests can reach; members with
+   different candidates each go to their own, and all count toward the unit's
+   `maxPerReplica`.
    Identical groups are placed first and kept whole, so the proven same-prompt
    co-location is the firm structure; prefix-sharing units then attach to it. A
    unit prefers a replica that already holds a unit sharing at least

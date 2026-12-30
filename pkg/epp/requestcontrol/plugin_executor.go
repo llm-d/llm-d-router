@@ -22,10 +22,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime/debug"
 	"time"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -37,46 +40,60 @@ import (
 // So, a plugin is executed only after all its dependencies have been executed.
 // If there is a cycle or any plugin fails with error, it returns an error.
 func executePluginsAsDAG(ctx context.Context, plugins []fwkrh.DataProducer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
-	return runProducers(ctx, fwkrh.DataProducerExtensionPoint, scopeProducers(ctx, fwkrh.DataProducerExtensionPoint, plugins, request, endpoints))
-}
-
-// producerInvocation is one DataProducer with the request and endpoints
-// confined to its declarations.
-type producerInvocation struct {
-	plugin     fwkrh.DataProducer
-	request    *fwksched.InferenceRequest
-	endpoints  []fwksched.Endpoint
-	violations *datalayer.Violations
-}
-
-// scopeProducers confines each producer to its declarations. Scoping copies
-// the request, so it runs on the caller's goroutine rather than on one the
-// timeout path may abandon while the director keeps writing request fields.
-func scopeProducers(ctx context.Context, extensionPoint string, plugins []fwkrh.DataProducer, request *fwksched.InferenceRequest,
-	endpoints []fwksched.Endpoint) []producerInvocation {
 	logger := log.FromContext(ctx)
-	invocations := make([]producerInvocation, len(plugins))
-	for i, plugin := range plugins {
-		scopedRequest, scopedEndpoints, violations := datalayer.ScopeInvocation(logger, extensionPoint, plugin, request, endpoints)
-		invocations[i] = producerInvocation{plugin: plugin, request: scopedRequest, endpoints: scopedEndpoints, violations: violations}
-	}
-	return invocations
-}
-
-func runProducers(ctx context.Context, extensionPoint string, invocations []producerInvocation) error {
-	for _, inv := range invocations {
-		plugin := inv.plugin
-		before := time.Now()
-		err := plugin.Produce(ctx, inv.request, inv.endpoints)
-		metrics.RecordPluginProcessingLatency(extensionPoint, plugin.TypedName().Type, plugin.TypedName().Name, time.Since(before))
-		if err != nil {
-			return fmt.Errorf("DataProducer %q failed: %w", plugin.TypedName().String(), err)
-		}
-		if err := inv.violations.Write(); err != nil {
-			return fmt.Errorf("DataProducer %q failed: %w", plugin.TypedName().String(), err)
+	var scopeBuf datalayer.ScopeBuffer
+	for _, plugin := range plugins {
+		scopedRequest, scopedEndpoints, violations := scopeBuf.ScopeInvocation(logger, fwkrh.DataProducerExtensionPoint, plugin, request, endpoints)
+		if err := runProducer(ctx, fwkrh.DataProducerExtensionPoint, plugin, scopedRequest, scopedEndpoints, violations); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func runProducer(ctx context.Context, extensionPoint string, plugin fwkrh.DataProducer,
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, violations *datalayer.Violations) error {
+	before := time.Now()
+	err := produce(ctx, extensionPoint, plugin, request, endpoints)
+	name := plugin.TypedName()
+	metrics.RecordPluginProcessingLatency(extensionPoint, name.Type, name.Name, time.Since(before))
+	if err != nil {
+		return fmt.Errorf("DataProducer %q failed: %w", name.String(), err)
+	}
+	if err := violations.Write(); err != nil {
+		return fmt.Errorf("DataProducer %q failed: %w", name.String(), err)
+	}
+	return nil
+}
+
+// producerPanicError is the error of a producer that panicked. Unlike the error
+// a producer returns, it fails the request, which is answered with err.
+type producerPanicError struct {
+	err errcommon.Error
+}
+
+func (e *producerPanicError) Error() string { return e.err.Error() }
+
+// produce calls p.Produce. A panic is logged with its stack, counted in
+// plugin_panics_total and returned as a *producerPanicError, which does not
+// carry the panic value because the client gets its message.
+func produce(ctx context.Context, extensionPoint string, p fwkrh.DataProducer,
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (err error) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		name := p.TypedName()
+		metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
+		log.FromContext(ctx).Error(fmt.Errorf("%v", r), "Plugin panicked",
+			"extensionPoint", extensionPoint, "plugin", name, "stack", string(debug.Stack()))
+		err = &producerPanicError{err: errcommon.Error{
+			Code: errcommon.Internal,
+			Msg:  fmt.Sprintf("%s plugin %s panicked", extensionPoint, name),
+		}}
+	}()
+	return p.Produce(ctx, request, endpoints)
 }
 
 // producerTimeout returns the producer's declared timeout when it implements
@@ -94,13 +111,13 @@ func producerTimeout(p fwkrh.DataProducer) time.Duration {
 // The child context is cancelled when the timeout fires so plugins can observe cancellation
 // (e.g. abort outbound HTTP calls) and avoid committing state after the director has moved on.
 // extensionPoint names the phase in latency metrics and scope violations.
-func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, timeout time.Duration, plugins []fwkrh.DataProducer,
-	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, extensionPoint string, timeout time.Duration, scopeBuf *datalayer.ScopeBuffer,
+	plugins []fwkrh.DataProducer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	// The timeout path does not join the producer goroutine. Allocate the
 	// sync.Map before launching it so any cancellation-aware producer finishing
 	// a write cannot race with scheduling over lazy store initialization.
 	request.InitializeAttributeStore()
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	// Snapshot Body and TokenizedRequest struct fields before launching the
@@ -118,30 +135,40 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 		}
 	}
 
-	invocations := scopeProducers(ctx, extensionPoint, plugins, request, endpoints)
 	errCh := make(chan error, 1)
-	release := fwkrequest.RetainRequestBody(ctx)
-	go func() {
-		defer release()
-		errCh <- runProducers(ctx, extensionPoint, invocations)
-	}()
+	for _, plugin := range plugins {
+		// Scoping copies the request and populates scopeBuf, so it runs on the
+		// caller's goroutine rather than on one the timeout path may abandon
+		// while the director keeps writing request fields.
+		scopedRequest, scopedEndpoints, violations := scopeBuf.ScopeInvocation(logger, extensionPoint, plugin, request, endpoints)
+		release := fwkrequest.RetainRequestBody(timeoutCtx)
+		go func() {
+			defer release()
+			errCh <- runProducer(timeoutCtx, extensionPoint, plugin, scopedRequest, scopedEndpoints, violations)
+		}()
 
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		// A producer may still be reading its scoped headers or body, or
-		// finishing a TokenizedRequest write. Detach both before subsequent
-		// stages can mutate or read them.
-		request.Headers = maps.Clone(request.Headers)
-		if hasBody {
-			request.Body = detachRequestBody(bodySnapshot, tokenizedSnapshot)
+		select {
+		case err := <-errCh:
+			if err != nil {
+				*scopeBuf = datalayer.ScopeBuffer{}
+				return err
+			}
+		case <-timeoutCtx.Done():
+			// A producer may still be reading its scoped headers, body, or
+			// endpoints, or finishing a TokenizedRequest write. Detach all
+			// three before subsequent stages can mutate or read them.
+			request.Headers = maps.Clone(request.Headers)
+			if hasBody {
+				request.Body = detachRequestBody(bodySnapshot, tokenizedSnapshot)
+			}
+			*scopeBuf = datalayer.ScopeBuffer{}
+			if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("DataProducer execution timed out: %w", timeoutCtx.Err())
+			}
+			return timeoutCtx.Err()
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("DataProducer execution timed out: %w", ctx.Err())
-		}
-		return ctx.Err()
 	}
+	return nil
 }
 
 func detachRequestBody(snapshot fwkrequest.InferenceRequestBody, tokenizedSnapshot fwkrequest.TokenizedRequest) *fwkrequest.InferenceRequestBody {

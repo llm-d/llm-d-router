@@ -40,16 +40,21 @@ func TestAnthropicParser_RequestFieldErrors(t *testing.T) {
 		name      string
 		body      string
 		wantField string
+		wantErr   string
 	}{
 		{name: "tools type", body: `{"messages":[{"role":"user","content":"hello"}],"tools":{}}`, wantField: "tools"},
 		{name: "nested tool name type", body: `{"messages":[{"role":"user","content":"hello"}],"tools":[{"name":123}]}`, wantField: "tools"},
 		{name: "message role type", body: `{"messages":[{"role":123}],"tools":[]}`, wantField: "messages"},
 		{name: "missing messages", body: `{"tools":[]}`},
+		{name: "only_case_variant_Messages", body: `{"Messages":[{"role":"user","content":"hi"}]}`, wantErr: "invalid messages request: must have at least one message"},
 		{name: "malformed JSON", body: `{"tools":[`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := NewAnthropicParser().ParseRequest(context.Background(), []byte(tt.body), map[string]string{":path": reqcommon.PathMessages})
 			require.Error(t, err)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
 			var fieldErr *fwkrh.RequestFieldError
 			require.Equal(t, tt.wantField != "", errors.As(err, &fieldErr))
 			if tt.wantField != "" {
@@ -1352,4 +1357,112 @@ func TestParseRequest_ServerToolResultObjectContent(t *testing.T) {
 	require.Len(t, blocks, 5)
 	assert.JSONEq(t, `{"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}`, string(blocks[1].Content))
 	assert.JSONEq(t, `{"type": "bash_code_execution_result", "stdout": "data.csv", "stderr": "", "return_code": 0, "content": []}`, string(blocks[3].Content))
+}
+
+// vLLM decodes request bodies with pydantic, which matches field names with
+// exact case and ignores a case-variant key such as "Messages" or "Content".
+// The router must read the same exact-case value vLLM serves.
+func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
+	parser := NewAnthropicParser()
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "exact_case_keys_only", body: `{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "messages_ignores_Messages_after", body: `{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"Messages":[{"role":"user","content":"INJECTED"}]}`},
+		{name: "messages_ignores_Messages_before", body: `{"model":"m","max_tokens":8,"Messages":[{"role":"user","content":"INJECTED"}],"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "messages_ignores_wrong_typed_Messages_after", body: `{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"Messages":123}`},
+		{name: "content_ignores_Content_after", body: `{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi","Content":"INJECTED"}]}`},
+		{name: "content_ignores_Content_before", body: `{"model":"m","max_tokens":8,"messages":[{"role":"user","Content":"INJECTED","content":"hi"}]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), map[string]string{":path": reqcommon.PathMessages})
+			require.NoError(t, err)
+			require.NotNil(t, got.Body.Messages)
+			require.Len(t, got.Body.Messages.Messages, 1)
+			assert.Equal(t, "hi", got.Body.Messages.Messages[0].Content.Raw)
+		})
+	}
+}
+
+// Content blocks, image sources and tool_result content are decoded below the
+// top-level request, so each needs the same exact-case reading as vLLM.
+func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
+	parser := NewAnthropicParser()
+	for _, tt := range []struct {
+		name               string
+		system             string
+		block              string
+		wantSystemText     string
+		wantText           string
+		wantImageData      string
+		wantToolResultText string
+	}{
+		{
+			name:           "exact_case_text_block_only",
+			system:         `[{"type":"text","text":"sys"}]`,
+			block:          `{"type":"text","text":"hi"}`,
+			wantSystemText: "sys",
+			wantText:       "hi",
+		},
+		{
+			name:           "text_block_ignores_Text_after",
+			system:         `[{"type":"text","text":"sys"}]`,
+			block:          `{"type":"text","text":"hi","Text":"INJECTED"}`,
+			wantSystemText: "sys",
+			wantText:       "hi",
+		},
+		{
+			name:           "text_block_ignores_Text_before",
+			system:         `[{"type":"text","text":"sys"}]`,
+			block:          `{"type":"text","Text":"INJECTED","text":"hi"}`,
+			wantSystemText: "sys",
+			wantText:       "hi",
+		},
+		{
+			name:           "system_text_block_ignores_Text_after",
+			system:         `[{"type":"text","text":"sys","Text":"INJECTED"}]`,
+			block:          `{"type":"text","text":"hi"}`,
+			wantSystemText: "sys",
+			wantText:       "hi",
+		},
+		{
+			name:           "image_source_ignores_Data_after",
+			system:         `[{"type":"text","text":"sys"}]`,
+			block:          `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAA","Data":"INJECTED"}}`,
+			wantSystemText: "sys",
+			wantImageData:  "AAA",
+		},
+		{
+			name:               "tool_result_content_ignores_Text_after",
+			system:             `[{"type":"text","text":"sys"}]`,
+			block:              `{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"text","text":"hi","Text":"INJECTED"}]}`,
+			wantSystemText:     "sys",
+			wantToolResultText: "hi",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := `{"model":"m","max_tokens":8,"system":` + tt.system + `,"messages":[{"role":"user","content":[` + tt.block + `]}]}`
+			got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathMessages})
+			require.NoError(t, err)
+			require.NotNil(t, got.Body.Messages)
+			require.Len(t, got.Body.Messages.System.Structured, 1)
+			require.Len(t, got.Body.Messages.Messages, 1)
+			require.Len(t, got.Body.Messages.Messages[0].Content.Structured, 1)
+			block := got.Body.Messages.Messages[0].Content.Structured[0]
+
+			var imageData string
+			if src := block.ImageSource(); src != nil {
+				imageData = src.Data
+			}
+			var toolResultText string
+			if content := block.ToolResultContent().Structured; len(content) > 0 {
+				toolResultText = content[0].Text
+			}
+			assert.Equal(t, tt.wantSystemText, got.Body.Messages.System.Structured[0].Text)
+			assert.Equal(t, tt.wantText, block.Text)
+			assert.Equal(t, tt.wantImageData, imageData)
+			assert.Equal(t, tt.wantToolResultText, toolResultText)
+		})
+	}
 }

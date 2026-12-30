@@ -123,7 +123,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   assert_yaml "${TEMP_DIR}/config.yaml" '[.plugins[] | select(.name == "shared-guard")] | length == 0'
 
   # crossReplica applies after the shared plugins.
-  sync=(--set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.replicas=3)
+  sync=(--set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.haMode=all-active --set router.epp.replicas=3)
   render -f "${TEMP_DIR}/shared.yaml" "${sync[@]}"
   selected_config "${TEMP_DIR}/config.yaml"
   assert_yaml "${TEMP_DIR}/config.yaml" '[.plugins[] | select(.name == "shared-tokens" or .type == "redis-syncer")] | length == 2'
@@ -132,8 +132,8 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   assert_rejected 'sharedPlugins.shared-tokens must be a map' --set router.epp.sharedPlugins.shared-tokens=invalid
   assert_rejected 'sharedPlugins.shared-tokens.type is required' --set router.epp.sharedPlugins.shared-tokens.parameters.modelName=m
   assert_rejected 'sharedPlugins.shared-tokens.name is not supported' --set router.epp.sharedPlugins.shared-tokens.type=token-producer --set router.epp.sharedPlugins.shared-tokens.name=other
-  # The bundled default config declares queue-scorer without a name.
-  assert_rejected 'sharedPlugins.queue-scorer conflicts with a plugin of the same name' --set router.epp.sharedPlugins.queue-scorer.type=queue-scorer
+  # The bundled default config declares a plugin named queue-scorer.
+  assert_rejected 'sharedPlugins.queue-scorer conflicts with a plugin of the same name' --set router.epp.sharedPlugins.queue-scorer.type=prefix-cache-scorer
   assert_rejected 'already configures redis-syncer' "${sync[@]}" --set router.epp.sharedPlugins.redis-syncer.type=redis-syncer
   assert_rejected 'requires the selected pluginsConfigFile to be an llm-d.ai/v1 EndpointPickerConfig' -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.kind=Other -f "${TEMP_DIR}/shared.yaml"
   assert_rejected 'requires the selected pluginsConfigFile to be an llm-d.ai/v1 EndpointPickerConfig' -f "${SCRIPT_ROOT}/hack/testdata/plugins-config-base.yaml" --set router.epp.pluginsConfigFile=custom.yaml --set router.epp.pluginsConfig.apiVersion=other/v1 -f "${TEMP_DIR}/shared.yaml"

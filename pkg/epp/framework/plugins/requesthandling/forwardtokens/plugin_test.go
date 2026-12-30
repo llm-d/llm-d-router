@@ -203,7 +203,7 @@ func TestStatefulResponsesBackgroundAndFiles(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := &fwkrequest.InferenceRequestBody{
-				Responses: &fwkrequest.ResponsesRequest{Input: payload["input"]},
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInput(payload["input"]),
 				Payload:   payload, TokenizedRequest: tokenized(1, 2),
 			}
 			run(t, p, body)
@@ -218,7 +218,7 @@ func TestStatefulResponsesBackgroundEmptyString(t *testing.T) {
 	p, _ := New("fwd", Config{})
 	payload := fwkrequest.PayloadMap{"input": "hi", "background": ""}
 	body := &fwkrequest.InferenceRequestBody{
-		Responses: &fwkrequest.ResponsesRequest{Input: "hi"},
+		Responses: (&fwkrequest.ResponsesRequest{}).WithInput("hi"),
 		Payload:   payload, TokenizedRequest: tokenized(1, 2),
 	}
 	run(t, p, body)
@@ -334,7 +334,7 @@ func TestSkipsStatefulResponses(t *testing.T) {
 		"conversation":         {"input": "hi", "conversation": "conv-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			responses := &fwkrequest.ResponsesRequest{Input: "hi"}
+			responses := (&fwkrequest.ResponsesRequest{}).WithInput("hi")
 			if name == "previous_response_id" {
 				responses.PreviousResponseID = "resp-1"
 			} else {

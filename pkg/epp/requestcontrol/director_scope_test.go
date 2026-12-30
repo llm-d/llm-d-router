@@ -31,7 +31,6 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 var (
@@ -121,7 +120,7 @@ func scopeTestEndpoint(name string) fwksched.Endpoint {
 // the plugin consumes resolves, a key it does not reads as absent, on the
 // request and on every endpoint the point hands it.
 func TestDirector_ScopesPluginsToTheirDeclarations(t *testing.T) {
-	newResponseContext := func(request *fwksched.InferenceRequest) *handlers.RequestContext {
+	newResponseContext := func(request *fwksched.InferenceRequest) *RequestContext {
 		reqCtx := newResponseBodyTestRequestContext("scope-request")
 		reqCtx.SchedulingRequest = request
 		return reqCtx
@@ -151,7 +150,8 @@ func TestDirector_ScopesPluginsToTheirDeclarations(t *testing.T) {
 				return c.WithScreeners(p)
 			},
 			run: func(ctx context.Context, d *Director, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) {
-				d.runScreeners(ctx, request, endpoints)
+				_, err := d.runScreeners(ctx, request, endpoints)
+				require.NoError(t, err)
 			},
 			wantCalls:     1,
 			withEndpoints: true,
@@ -296,7 +296,8 @@ func TestRunScreeners_ReturnsUnderlyingEndpoints(t *testing.T) {
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{plugin})
 	director := &Director{requestControlPlugins: *NewConfig().WithScreeners(plugin)}
 
-	result := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	result, err := director.runScreeners(context.Background(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
 
 	require.Len(t, result, len(endpoints))
 	for i := range endpoints {

@@ -53,12 +53,15 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const (
@@ -121,7 +124,7 @@ func runProcessWithContext(ctx context.Context, t *testing.T, headers map[string
 		ctx:  log.IntoContext(ctx, capture),
 		reqs: []*extProcPb.ProcessingRequest{newRequestHeaders(headers)},
 	}
-	require.NoError(t, NewStreamingServer(nil, nil, nil, 0).Process(srv))
+	require.NoError(t, newTestStreamingServer(engine.Dependencies{}).Process(srv))
 
 	return logged
 }
@@ -197,9 +200,9 @@ func TestProcessAttributesAPISurface(t *testing.T) {
 					Body: []byte(tt.body), EndOfStream: true,
 				}}})
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
 			srv := &scriptedProcessServer{ctx: context.Background(), reqs: reqs}
-			_ = NewStreamingServer(nil, &agentIdentityDirector{}, registry, 0).Process(srv)
+			_ = newTestStreamingServer(engine.Dependencies{Director: &agentIdentityDirector{}, ParserRegistry: registry}).Process(srv)
 
 			var requestSpans []sdktrace.ReadOnlySpan
 			for _, span := range recorder.Ended() {
@@ -217,6 +220,68 @@ func TestProcessAttributesAPISurface(t *testing.T) {
 	}
 }
 
+// Searching a request ID in the trace backend must find the request's trace, so
+// the root request span carries it whether the client supplied one or EPP
+// generated it. The span records the validated ID, the one a reply and an error
+// body quote, so a client header the EPP refuses never reaches the backend.
+func TestProcessAttributesRequestIDOnRequestSpan(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		headers   map[string]string
+		wantExact string
+	}{
+		{
+			name:      "client supplied",
+			headers:   map[string]string{":path": reqcommon.PathChatCompletions, reqcommon.RequestIDHeaderKey: "req-from-client"},
+			wantExact: "req-from-client",
+		},
+		{
+			name:    "generated when absent",
+			headers: map[string]string{":path": reqcommon.PathChatCompletions},
+		},
+		{
+			name:    "generated when the client value is invalid",
+			headers: map[string]string{":path": reqcommon.PathChatCompletions, reqcommon.RequestIDHeaderKey: "bad id <script>"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			useTracerProvider(t, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+
+			srv := &scriptedProcessServer{
+				ctx: context.Background(),
+				reqs: []*extProcPb.ProcessingRequest{
+					newRequestHeaders(tt.headers),
+					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
+						Body:        []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+						EndOfStream: true,
+					}}},
+				},
+			}
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			_ = newTestStreamingServer(engine.Dependencies{Director: &agentIdentityDirector{}, ParserRegistry: registry}).Process(srv)
+
+			var requestSpans []sdktrace.ReadOnlySpan
+			for _, span := range recorder.Ended() {
+				if span.Name() == "request" {
+					requestSpans = append(requestSpans, span)
+				}
+			}
+			require.Len(t, requestSpans, 1)
+
+			attrs := attribute.NewSet(requestSpans[0].Attributes()...)
+			got, ok := attrs.Value(semconv.GenAIRequestIDKey)
+			require.True(t, ok, "root request span must carry gen_ai.request.id")
+			if tt.wantExact != "" {
+				require.Equal(t, tt.wantExact, got.AsString())
+				return
+			}
+			require.NotEmpty(t, got.AsString(), "EPP must attribute the request ID it generated")
+			require.NotEqual(t, tt.headers[reqcommon.RequestIDHeaderKey], got.AsString())
+		})
+	}
+}
+
 // agentIdentityDirector resolves the fairness identity inside HandleRequest, as
 // the real Director does after the request span opened.
 type agentIdentityDirector struct {
@@ -224,7 +289,7 @@ type agentIdentityDirector struct {
 	err error
 }
 
-func (d *agentIdentityDirector) HandleRequest(ctx context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *agentIdentityDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	tracing.SetRequestAttribution(ctx, "agent-7", tracing.AttributionSourceAgentIdentity)
 	return reqCtx, d.err
 }
@@ -253,8 +318,8 @@ func TestProcessRefreshesRequestSpanAfterDirectorResolvesFairness(t *testing.T) 
 					}}},
 				},
 			}
-			registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
-			_ = NewStreamingServer(nil, &agentIdentityDirector{err: directorErr}, registry, 0).Process(srv)
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			_ = newTestStreamingServer(engine.Dependencies{Director: &agentIdentityDirector{err: directorErr}, ParserRegistry: registry}).Process(srv)
 
 			var requestSpans []sdktrace.ReadOnlySpan
 			for _, span := range recorder.Ended() {
@@ -277,7 +342,7 @@ func TestProcessRefreshesRequestSpanAfterDirectorResolvesFairness(t *testing.T) 
 // Baggage is client-controlled, so only allowlisted entries reach the request
 // span, and they leave the attributes the EPP sets alone.
 func TestProcessRecordsAllowlistedBaggageOnRequestSpan(t *testing.T) {
-	longValue := strings.Repeat("v", maxBaggageAttributeValueLen+10)
+	longValue := strings.Repeat("v", engine.MaxBaggageAttributeValueLen+10)
 	clientBaggage := "focus.workload.id=support_bot,focus.task.id=" + longValue + ",other.key=ignored"
 
 	for _, tt := range []struct {
@@ -293,7 +358,7 @@ func TestProcessRecordsAllowlistedBaggageOnRequestSpan(t *testing.T) {
 			baggage: []string{clientBaggage},
 			want: map[string]string{
 				"focus.workload.id": "support_bot",
-				"focus.task.id":     longValue[:maxBaggageAttributeValueLen],
+				"focus.task.id":     longValue[:engine.MaxBaggageAttributeValueLen],
 			},
 		},
 		{
@@ -317,8 +382,8 @@ func TestProcessRecordsAllowlistedBaggageOnRequestSpan(t *testing.T) {
 			// The cap falls inside the two-byte rune, which is dropped whole.
 			name:    "value cut on a rune boundary",
 			keys:    []string{"focus.workload.id"},
-			baggage: []string{"focus.workload.id=" + strings.Repeat("v", maxBaggageAttributeValueLen-1) + "%C3%A9"},
-			want:    map[string]string{"focus.workload.id": strings.Repeat("v", maxBaggageAttributeValueLen-1)},
+			baggage: []string{"focus.workload.id=" + strings.Repeat("v", engine.MaxBaggageAttributeValueLen-1) + "%C3%A9"},
+			want:    map[string]string{"focus.workload.id": strings.Repeat("v", engine.MaxBaggageAttributeValueLen-1)},
 		},
 		{
 			name:    "allowlisted EPP attribute names",
@@ -343,8 +408,9 @@ func TestProcessRecordsAllowlistedBaggageOnRequestSpan(t *testing.T) {
 				reqHeaders = append(reqHeaders, &configPb.HeaderValue{Key: "baggage", RawValue: []byte(value)})
 			}
 
-			server := NewStreamingServer(nil, nil, nil, 0)
-			server.SetTraceBaggageKeys(tt.keys)
+			server := newTestStreamingServer(engine.Dependencies{
+				Config: engine.Config{TraceBaggageKeys: tt.keys},
+			})
 			srv := &scriptedProcessServer{ctx: context.Background(), reqs: []*extProcPb.ProcessingRequest{{
 				Request: &extProcPb.ProcessingRequest_RequestHeaders{
 					RequestHeaders: &extProcPb.HttpHeaders{
@@ -390,7 +456,7 @@ func TestProcessAssignsUniqueEPPRequestID(t *testing.T) {
 
 	require.Contains(t, first, "req-duplicate")
 	require.Contains(t, second, "req-duplicate")
-	firstID, secondID := loggedValue(t, first, logKeyEPPRequestID), loggedValue(t, second, logKeyEPPRequestID)
+	firstID, secondID := loggedValue(t, first, engine.LogKeyEPPRequestID), loggedValue(t, second, engine.LogKeyEPPRequestID)
 	require.NotEmpty(t, firstID)
 	require.NotEqual(t, firstID, secondID)
 }
@@ -455,9 +521,12 @@ func TestProcessToolCallingPassthroughWithNonRecordingSpan(t *testing.T) {
 						for i, chunk := range chunks {
 							srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk), EndOfStream: i == len(chunks)-1}}})
 						}
-						registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
-						server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
-						server.SetToolCallingTelemetryEnabled(true)
+						registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+						server := newTestStreamingServer(engine.Dependencies{
+							Config:         engine.Config{EnableToolCallingTelemetry: true},
+							Director:       &mockDirector{},
+							ParserRegistry: registry,
+						})
 						require.NoError(t, server.Process(srv))
 
 						var forwardedRequest, forwardedResponse []byte
@@ -622,9 +691,12 @@ func TestProcessExportsToolCallingTelemetryOverOTLP(t *testing.T) {
 				for i, chunk := range chunks {
 					srv.reqs = append(srv.reqs, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk), EndOfStream: i == len(chunks)-1}}})
 				}
-				registry := NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
-				server := NewStreamingServer(nil, &mockDirector{}, registry, 0)
-				server.SetToolCallingTelemetryEnabled(true)
+				registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard())
+				server := newTestStreamingServer(engine.Dependencies{
+					Config:         engine.Config{EnableToolCallingTelemetry: true},
+					Director:       &mockDirector{},
+					ParserRegistry: registry,
+				})
 				require.NoError(t, server.Process(srv))
 
 				var forwardedRequest, forwardedResponse []byte

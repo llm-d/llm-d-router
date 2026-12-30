@@ -67,12 +67,22 @@ type priorityBand struct {
 	activeQueues sync.Map
 }
 
-// capacityDimension returns this band's current occupancy against its configured limits.
-func (b *priorityBand) capacityDimension() contracts.CapacityDimension {
+// capacityDimension returns this band's current occupancy against its configured limits. The
+// request-count capacity resolves from the band's configured value, else the published live
+// intake capacity, else the static default.
+func (b *priorityBand) capacityDimension(liveRequestCapacity uint64) contracts.CapacityDimension {
+	requests := b.config.MaxRequests
+	if requests == 0 {
+		if liveRequestCapacity > 0 {
+			requests = liveRequestCapacity
+		} else {
+			requests = defaultPriorityBandMaxRequests
+		}
+	}
 	return contracts.CapacityDimension{
 		Len:              clamp.Uint64(b.stats.len.Load()),
 		ByteSize:         clamp.Uint64(b.stats.byteSize.Load()),
-		CapacityRequests: b.config.MaxRequests,
+		CapacityRequests: requests,
 		CapacityBytes:    b.config.MaxBytes,
 	}
 }

@@ -51,15 +51,17 @@ const (
 // thresholdParameters keeps endpoints whose attribute value compares true
 // against the configured value.
 type thresholdParameters struct {
-	Operator string  `json:"operator"`
-	Value    float64 `json:"value"`
+	Operator string `json:"operator"`
+	// Value is required: a plain float64 would decode an omitted field to 0.
+	Value *float64 `json:"value"`
 }
 
 // rangeParameters keeps endpoints whose attribute value is within the
 // inclusive [Min, Max] range.
 type rangeParameters struct {
-	Min float64 `json:"min"`
-	Max float64 `json:"max"`
+	// Min and Max are required: a plain float64 would decode an omitted field to 0.
+	Min *float64 `json:"min"`
+	Max *float64 `json:"max"`
 }
 
 // topKParameters keeps the K endpoints with the highest (or lowest) attribute
@@ -77,7 +79,8 @@ type topKParameters struct {
 // (or at or below) the configured percentile of the values observed across
 // the candidate endpoints. Percentile is specified as a number in [0, 100].
 type percentileParameters struct {
-	Percentile float64 `json:"percentile"`
+	// Percentile is required: a plain float64 would decode an omitted field to 0.
+	Percentile *float64 `json:"percentile"`
 	// HigherIsBetter is required: a plain bool would decode an omitted field
 	// to false, silently keeping the lowest percentile instead of the highest.
 	HigherIsBetter *bool `json:"higherIsBetter"` // true keeps values >= percentile, false keeps values <= percentile
@@ -198,6 +201,9 @@ func validateThreshold(t *thresholdParameters) error {
 			operatorLessThan, operatorLessThanOrEqual, operatorGreaterThan,
 			operatorGreaterThanOrEqual, operatorEqual, operatorNotEqual, t.Operator)
 	}
+	if t.Value == nil {
+		return errors.New("endpoint attribute filter threshold.value is required")
+	}
 	return nil
 }
 
@@ -206,9 +212,15 @@ func validateRange(r *rangeParameters) error {
 		return fmt.Errorf("endpoint attribute filter requires algorithm.range when algorithm.type is %q",
 			algorithmRange)
 	}
-	if r.Min > r.Max {
+	if r.Min == nil {
+		return errors.New("endpoint attribute filter range.min is required")
+	}
+	if r.Max == nil {
+		return errors.New("endpoint attribute filter range.max is required")
+	}
+	if *r.Min > *r.Max {
 		return fmt.Errorf("endpoint attribute filter range requires min <= max, got min %v, max %v",
-			r.Min, r.Max)
+			*r.Min, *r.Max)
 	}
 	return nil
 }
@@ -233,9 +245,12 @@ func validatePercentile(p *percentileParameters) error {
 		return fmt.Errorf("endpoint attribute filter requires algorithm.percentile when algorithm.type is %q",
 			algorithmPercentile)
 	}
-	if p.Percentile < 0 || p.Percentile > 100 {
+	if p.Percentile == nil {
+		return errors.New("endpoint attribute filter percentile.percentile is required")
+	}
+	if *p.Percentile < 0 || *p.Percentile > 100 {
 		return fmt.Errorf("endpoint attribute filter percentile.percentile must be in [0, 100], got %v",
-			p.Percentile)
+			*p.Percentile)
 	}
 	if p.HigherIsBetter == nil {
 		return errors.New("endpoint attribute filter percentile.higherIsBetter is required")
@@ -347,7 +362,7 @@ func (f *EndpointAttributeFilter) filterRange(endpoints []scheduling.Endpoint) [
 			continue
 		}
 		v := float64(value)
-		if v >= r.Min && v <= r.Max {
+		if v >= *r.Min && v <= *r.Max {
 			filtered = append(filtered, endpoint)
 		}
 	}
@@ -439,7 +454,7 @@ func (f *EndpointAttributeFilter) filterPercentile(endpoints []scheduling.Endpoi
 	// return 8. The epsilon absorbs both directions of that representation
 	// error (which stays orders of magnitude below 1e-6 for any realistic
 	// fleet size) while still rounding any true fraction up.
-	rank := int((p.Percentile/100.0)*float64(len(valued)) + 0.999999)
+	rank := int((*p.Percentile/100.0)*float64(len(valued)) + 0.999999)
 	if rank < 1 {
 		rank = 1
 	}
@@ -483,19 +498,20 @@ func rankedToEndpoints(ranked []epVal) []scheduling.Endpoint {
 
 // matches reports whether the value satisfies the configured threshold.
 func (f *EndpointAttributeFilter) matches(value float64) bool {
+	limit := *f.threshold.Value
 	switch f.threshold.Operator {
 	case operatorLessThan:
-		return value < f.threshold.Value
+		return value < limit
 	case operatorLessThanOrEqual:
-		return value <= f.threshold.Value
+		return value <= limit
 	case operatorGreaterThan:
-		return value > f.threshold.Value
+		return value > limit
 	case operatorGreaterThanOrEqual:
-		return value >= f.threshold.Value
+		return value >= limit
 	case operatorEqual:
-		return value == f.threshold.Value
+		return value == limit
 	case operatorNotEqual:
-		return value != f.threshold.Value
+		return value != limit
 	default:
 		// Unreachable: the operator is validated at construction time.
 		return false
