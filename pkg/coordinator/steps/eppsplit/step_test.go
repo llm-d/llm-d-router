@@ -171,6 +171,8 @@ func TestNewRejectsInvalidSplit(t *testing.T) {
 		"unknown_field":      {map[string]any{"percents": map[string]any{"a": 1}}, "unknown field"},
 		"version_header":     {map[string]any{"header": "x-team"}, "unknown field"},
 		"percent_case_twice": {map[string]any{"percent": map[string]any{"Canary": 5, "canary": 5}}, "twice"},
+		"kv_connector":       {map[string]any{"kv_connector": "x"}, "unknown field"},
+		"ec_connector":       {map[string]any{"ec_connector": "x"}, "unknown field"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := New(nil, tc.params)
@@ -314,12 +316,11 @@ func TestRouteMatching(t *testing.T) {
 
 // Version names are lowercased as the config loader lowercases percent
 // keys, so a route, default and percent naming one version in other case
-// send one header value. A client-sent version header never reaches the
-// gateway.
+// send one header value.
 func TestVersionNamesAreLowercased(t *testing.T) {
 	step := newStep(t, map[string]any{
 		"default": "Stable-V1",
-		"percent": map[string]any{"Canary-V2": 10, "stable-v1": 90},
+		"percent": map[string]any{"Canary-V2": 10, "stable-v1": 80},
 		"routes":  []any{map[string]any{"values": []any{"team-a"}, "to": "Canary-V2"}},
 	})
 	if want := map[string]float64{"canary-v2": 10, "stable-v1": 90}; fmt.Sprint(step.state.split.shares) != fmt.Sprint(want) {

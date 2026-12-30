@@ -508,6 +508,7 @@ func TestBuildAcceptsPipelineSettingsWithEveryStep(t *testing.T) {
 		"    - type: async-broker\n"+
 		"      params:\n"+
 		"        redis_url: redis://"+miniredis.RunT(t).Addr()+"\n"+
+		"    - type: epp-split\n"+
 		"    - type: replace-media-urls\n"+
 		"    - type: render\n"+
 		"    - type: conditional-decode\n"+
@@ -956,23 +957,6 @@ func TestBuildAcceptsSupportedHandoff(t *testing.T) {
 				t.Fatalf("Build: %v", err)
 			}
 		})
-	}
-}
-
-// The builder merges the pipeline's connector defaults into every step's
-// params, epp-split included, which must ignore them.
-func TestBuildEPPSplitIgnoresPipelineConnectorDefaults(t *testing.T) {
-	cfg := &config.Config{Pipeline: config.PipelineConfig{
-		KVConnector:       kv.SGLang,
-		KVConnectorParams: map[string]any{"bootstrap_port": 8998},
-		Steps: []config.StepConfig{
-			{Type: eppsplit.StepName, Params: map[string]any{"percent": map[string]any{"canary": 5}}},
-			{Type: steps.PrefillStepName},
-			{Type: steps.DecodeStepName},
-		},
-	}}
-	if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
-		t.Fatalf("Build: %v", err)
 	}
 }
 

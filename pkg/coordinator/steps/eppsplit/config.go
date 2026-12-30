@@ -24,7 +24,6 @@ import (
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
-	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -62,17 +61,7 @@ type Config struct {
 }
 
 func parseConfig(params map[string]any) (*Config, error) {
-	clean := make(map[string]any, len(params))
-	for k, v := range params {
-		clean[k] = v
-	}
-	// The builder merges the pipeline's connector defaults into every
-	// step's params; they are not epp-split settings.
-	delete(clean, steps.ParamKVConnector)
-	delete(clean, steps.ParamKVConnectorParams)
-	delete(clean, steps.ParamECConnector)
-
-	raw, err := json.Marshal(clean)
+	raw, err := json.Marshal(params)
 	if err != nil {
 		return nil, fmt.Errorf("invalid params: %w", err)
 	}
