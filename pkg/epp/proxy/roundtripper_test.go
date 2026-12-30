@@ -17,15 +17,20 @@ limitations under the License.
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -46,6 +51,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -84,20 +90,26 @@ type director struct {
 	waitQueue     bool
 	evictions     *eviction.EvictionRegistry
 
-	mu            sync.Mutex
-	trusted       bool
-	headers       map[string]string
-	response      map[string]string
-	rawBody       []byte
-	onRequestHook func()
-	item          *fwkfc.EvictionItem
-	queueDone     bool
-	ends          int
-	cause         fwkrh.TerminationCause
-	respHeaders   map[string]string
-	grpcStatus    string
-	traceID       string
-	baggage       string
+	mu              sync.Mutex
+	trusted         bool
+	headers         map[string]string
+	response        map[string]string
+	rawBody         []byte
+	onRequestHook   func()
+	item            *fwkfc.EvictionItem
+	queueDone       bool
+	ends            int
+	cause           fwkrh.TerminationCause
+	respHeaders     map[string]string
+	grpcStatus      string
+	usage           fwkrequest.Usage
+	streamedEvents  int
+	streamErrStatus int
+	responseSize    int
+	firstTokenAt    time.Time
+	completedAt     time.Time
+	traceID         string
+	baggage         string
 }
 
 func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
@@ -163,6 +175,12 @@ func (d *director) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.
 		d.cause = reqCtx.TerminationCause
 		d.respHeaders = maps.Clone(reqCtx.Response.Headers)
 		d.grpcStatus = reqCtx.ResponseGRPCStatus
+		d.usage = reqCtx.Usage
+		d.streamedEvents = reqCtx.StreamedEvents
+		d.streamErrStatus = reqCtx.ResponseStreamErrorStatus
+		d.responseSize = reqCtx.ResponseSize
+		d.firstTokenAt = reqCtx.FirstTokenTimestamp
+		d.completedAt = reqCtx.ResponseCompleteTimestamp
 		d.mu.Unlock()
 	}
 	return reqCtx
@@ -1150,4 +1168,385 @@ func TestRoundTrip_RepeatedResponseHeaders(t *testing.T) {
 	assert.Equal(t, []string{"first", "last"}, resp.Header.Values("X-Repeated"))
 	assert.Equal(t, []string{"a=1", "b=2"}, resp.Header.Values("Set-Cookie"))
 	assert.Equal(t, []string{"by-plugin"}, resp.Header.Values("X-Added"))
+}
+
+// oneReadBody returns all of data and io.EOF from its first Read.
+type oneReadBody struct {
+	data []byte
+	read bool
+}
+
+func (b *oneReadBody) Read(p []byte) (int, error) {
+	if b.read {
+		return 0, io.EOF
+	}
+	b.read = true
+	return copy(p, b.data), io.EOF
+}
+
+func (b *oneReadBody) Close() error { return nil }
+
+// pausedBody returns first from its first Read; a later Read blocks for pause
+// and then reports io.EOF.
+type pausedBody struct {
+	first []byte
+	pause time.Duration
+	reads int
+}
+
+func (b *pausedBody) Read(p []byte) (int, error) {
+	b.reads++
+	if b.reads == 1 {
+		return copy(p, b.first), nil
+	}
+	time.Sleep(b.pause)
+	return 0, io.EOF
+}
+
+func (b *pausedBody) Close() error { return nil }
+
+func TestRoundTripper_SSEResponseObserver(t *testing.T) {
+	t.Run("prompt_token_parity_reverse_proxy_with_unterminated_tail", func(t *testing.T) {
+		// Final usage line has no trailing newline so usage.NewResponseWriter buffers
+		// it until Close() triggers obs.Flush(), then finalize() flushes to client.
+		stream := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			`data: {"id":"1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":35}}}`
+
+		pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, stream)
+		}))
+		defer pod.Close()
+
+		d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport, TrustToken: trustToken})
+
+		obs := usage.NewSSEResponseObserver()
+		ctx := usage.WithSSEResponseObserver(t.Context(), obs)
+		targetURL, err := url.Parse("http://gateway")
+		require.NoError(t, err)
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(targetURL)
+			},
+			Transport: rt,
+		}
+
+		rec := httptest.NewRecorder()
+		prefillCached := 90
+		rw, finalize := usage.NewResponseWriter(rec, usage.Options{
+			CachedTokens: &prefillCached,
+			SSEObserver:  obs,
+		}, true)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, bytes.NewReader(chatBody))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+
+		rp.ServeHTTP(rw, req)
+		require.NoError(t, finalize())
+
+		require.Contains(t, rec.Body.String(), `"cached_tokens":90`)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.Equal(t, 1, d.ends)
+		require.Equal(t, 2, d.streamedEvents)
+		require.Equal(t, 100, d.usage.PromptTokens)
+		require.Equal(t, 20, d.usage.CompletionTokens)
+		require.Equal(t, 120, d.usage.TotalTokens)
+		require.NotNil(t, d.usage.PromptTokenDetails)
+		require.Equal(t, 35, d.usage.PromptTokenDetails.CachedTokens, "EPP must observe pre-rewrite worker cached tokens")
+		require.Equal(t, len(stream), d.responseSize)
+		require.False(t, d.firstTokenAt.IsZero())
+		require.False(t, d.completedAt.IsZero())
+	})
+
+	t.Run("force_stream_scanner_breaks_on_done_and_drains_on_close", func(t *testing.T) {
+		stream := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" +
+			"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":8,\"total_tokens\":48}}\n\n" +
+			"data: [DONE]\n\n"
+
+		pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			// Write [DONE] and trailing newline in separate flushes so scanner stops
+			// before EOF and Close() drains the trailing whitespace.
+			idx := strings.Index(stream, "[DONE]\n") + len("[DONE]\n")
+			_, _ = io.WriteString(w, stream[:idx])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = io.WriteString(w, stream[idx:])
+		}))
+		defer pod.Close()
+
+		d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport, TrustToken: trustToken})
+
+		obs := usage.NewSSEResponseObserver()
+		ctx := usage.WithSSEResponseObserver(t.Context(), obs)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, bytes.NewReader(chatBody))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			payload, ok := reqcommon.SSEDataPayload(scanner.Bytes())
+			if !ok {
+				continue
+			}
+			payload = bytes.TrimSpace(payload)
+			if len(payload) == 0 {
+				continue
+			}
+			if reqcommon.SSEIsDone(payload) {
+				break
+			}
+			obs.RecordDataEvent()
+			var frame map[string]any
+			require.NoError(t, json.Unmarshal(payload, &frame))
+			if block, ok := frame["usage"].(map[string]any); ok {
+				obs.RecordUsageBlock(block, "", "")
+			}
+		}
+		require.NoError(t, resp.Body.Close())
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.Equal(t, 1, d.ends)
+		require.Empty(t, d.cause, "natural completion leaves TerminationCause empty")
+		require.Equal(t, 2, d.streamedEvents)
+		require.Equal(t, 40, d.usage.PromptTokens)
+		require.Equal(t, 8, d.usage.CompletionTokens)
+		require.Equal(t, 48, d.usage.TotalTokens)
+	})
+
+	t.Run("force_stream_early_close_on_mid_stream_error_syncs_status", func(t *testing.T) {
+		// The handler holds [DONE] until the caller stopped scanning, so the
+		// caller reads the error frame without io.EOF.
+		release := make(chan struct{})
+		pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n")
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		defer pod.Close()
+
+		d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport, TrustToken: trustToken})
+
+		obs := usage.NewSSEResponseObserver()
+		ctx := usage.WithSSEResponseObserver(t.Context(), obs)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, bytes.NewReader(chatBody))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			payload, ok := reqcommon.SSEDataPayload(scanner.Bytes())
+			if !ok {
+				continue
+			}
+			obs.RecordDataEvent()
+			if status := reqcommon.SSEPayloadErrorStatus(payload); status != 0 {
+				obs.RecordStreamError(status)
+				obs.MarkAborted()
+				break
+			}
+		}
+		close(release)
+		require.NoError(t, resp.Body.Close())
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.Equal(t, 1, d.ends)
+		require.Equal(t, fwkrh.TerminationCauseError, d.cause)
+		require.Equal(t, 503, d.streamErrStatus)
+		require.Equal(t, 1, d.streamedEvents)
+	})
+
+	t.Run("coalesced_eof_then_aborted_scan_is_not_completed", func(t *testing.T) {
+		// One upstream read returns every frame and io.EOF; the caller stops
+		// after the first frame, so the usage frame is never recorded.
+		stream := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" +
+			"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":8,\"total_tokens\":48}}\n\n" +
+			"data: [DONE]\n\n"
+		pod := podFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       &oneReadBody{data: []byte(stream)},
+			}, nil
+		})
+		d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pod, TrustToken: trustToken})
+
+		obs := usage.NewSSEResponseObserver()
+		ctx := usage.WithSSEResponseObserver(t.Context(), obs)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, bytes.NewReader(chatBody))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			if _, ok := reqcommon.SSEDataPayload(scanner.Bytes()); ok {
+				obs.RecordDataEvent()
+				obs.MarkAborted()
+				break
+			}
+		}
+		require.NoError(t, resp.Body.Close())
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.Equal(t, 1, d.ends)
+		require.Equal(t, fwkrh.TerminationCauseError, d.cause)
+		require.True(t, d.completedAt.IsZero(), "an aborted scan must not record a natural completion")
+		require.Equal(t, 1, d.streamedEvents)
+		require.Zero(t, d.usage.PromptTokens)
+	})
+
+	t.Run("aborted_scan_closes_without_drain", func(t *testing.T) {
+		// The upstream pauses after the first frame; an aborted scan must not
+		// wait for the rest of the stream on Close.
+		synctest.Test(t, func(t *testing.T) {
+			body := &pausedBody{
+				first: []byte("data: {\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n"),
+				pause: 2 * drainTimeout,
+			}
+			pod := podFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       body,
+				}, nil
+			})
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+			eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+			rt := NewRoundTripper(eng, Config{PodTransport: pod, TrustToken: trustToken})
+
+			obs := usage.NewSSEResponseObserver()
+			ctx := usage.WithSSEResponseObserver(t.Context(), obs)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, bytes.NewReader(chatBody))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			buf := make([]byte, 4096)
+			n, err := resp.Body.Read(buf)
+			require.NoError(t, err)
+			payload, ok := reqcommon.SSEDataPayload(bytes.TrimSpace(buf[:n]))
+			require.True(t, ok)
+			obs.RecordDataEvent()
+			obs.RecordStreamError(reqcommon.SSEPayloadErrorStatus(payload))
+			obs.MarkAborted()
+
+			start := time.Now()
+			require.NoError(t, resp.Body.Close())
+			require.Zero(t, time.Since(start), "Close must not wait for the paused upstream")
+			require.Equal(t, 1, body.reads)
+
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			require.Equal(t, 1, d.ends)
+			require.Equal(t, fwkrh.TerminationCauseError, d.cause)
+			require.Equal(t, 503, d.streamErrStatus)
+		})
+	})
+
+	t.Run("finish_on_close_records_upstream_eof_time", func(t *testing.T) {
+		// The fake clock of synctest makes the sleep before Close instant.
+		synctest.Test(t, func(t *testing.T) {
+			stream := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" +
+				"data: [DONE]\n\n"
+			pod := podFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       &oneReadBody{data: []byte(stream)},
+				}, nil
+			})
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}}
+			eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+			rt := NewRoundTripper(eng, Config{PodTransport: pod, TrustToken: trustToken})
+
+			obs := usage.NewSSEResponseObserver()
+			ctx := usage.WithSSEResponseObserver(t.Context(), obs)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+chatPath, bytes.NewReader(chatBody))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+
+			resp, err := rt.RoundTrip(req)
+			require.NoError(t, err)
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			obs.RecordDataEvent()
+			time.Sleep(20 * time.Millisecond)
+			closeAt := time.Now()
+			require.NoError(t, resp.Body.Close())
+
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			require.Equal(t, 1, d.ends)
+			require.Empty(t, d.cause)
+			require.False(t, d.completedAt.IsZero())
+			require.True(t, d.completedAt.Before(closeAt), "completion is recorded at upstream EOF, not at Close")
+		})
+	})
+
+	t.Run("normal_streaming_decode_without_observer_keeps_epp_parsing", func(t *testing.T) {
+		stream := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":77,\"completion_tokens\":11,\"total_tokens\":88,\"prompt_tokens_details\":{\"cached_tokens\":22}}}\n\n" +
+			"data: [DONE]\n\n"
+
+		pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, stream)
+		}))
+		defer pod.Close()
+
+		d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+		eng := newEngine(t, d, engine.Config{MaxRequestBodySize: 1 << 20})
+		rt := NewRoundTripper(eng, Config{PodTransport: pod.Client().Transport, TrustToken: trustToken})
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, bytes.NewReader(chatBody))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, trustToken)
+
+		resp, err := rt.RoundTrip(req)
+		require.NoError(t, err)
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.Equal(t, 1, d.ends)
+		require.Equal(t, 2, d.streamedEvents)
+		require.Equal(t, 77, d.usage.PromptTokens)
+		require.Equal(t, 11, d.usage.CompletionTokens)
+		require.Equal(t, 88, d.usage.TotalTokens)
+		require.NotNil(t, d.usage.PromptTokenDetails)
+		require.Equal(t, 22, d.usage.PromptTokenDetails.CachedTokens)
+	})
 }

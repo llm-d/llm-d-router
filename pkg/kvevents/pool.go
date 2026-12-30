@@ -1209,16 +1209,27 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	seen := make(map[kvblock.BlockHash]struct{})
-	var resolvedKeys []kvblock.BlockHash
+	// An engine key that ends inside a canonical block does not name the block.
+	named := make([]kvblock.BlockHash, 0, len(engineKeys))
 	for _, ek := range engineKeys {
-		rk, err := p.index.GetRequestKey(ctx, ek)
-		if err != nil {
-			continue
+		if _, err := p.index.GetRequestKey(ctx, ek); err == nil {
+			named = append(named, ek)
 		}
-		if _, ok := seen[rk]; !ok {
-			seen[rk] = struct{}{}
-			resolvedKeys = append(resolvedKeys, rk)
+	}
+	groups, err := p.index.GetRequestKeys(ctx, named)
+	if err != nil {
+		debugLogger.Error(err, "Failed to resolve engine keys of device-tier update", "podIdentifier", podIdentifier)
+		return false
+	}
+	seen := make(map[kvblock.BlockHash]struct{})
+	var storedKeys, resolvedKeys []kvblock.BlockHash
+	for i, requestKeys := range groups {
+		for _, rk := range requestKeys {
+			if _, ok := seen[rk]; !ok {
+				seen[rk] = struct{}{}
+				storedKeys = append(storedKeys, named[i])
+				resolvedKeys = append(resolvedKeys, rk)
+			}
 		}
 	}
 
@@ -1232,7 +1243,8 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	if err := p.indexFor(ctx).Add(ctx, nil, resolvedKeys, podEntries); err != nil {
+	// The engine removes the block from the tier by the same engine keys.
+	if err := p.indexFor(ctx).Add(ctx, storedKeys, resolvedKeys, podEntries); err != nil {
 		debugLogger.Error(err, "Failed to add device-tier update to index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
@@ -1248,11 +1260,11 @@ func (p *Pool) addToMappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
 ) bool {
-	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	storedKeys, requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.indexFor(ctx).Add(ctx, nil, requestKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, storedKeys, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
@@ -1265,36 +1277,37 @@ func (p *Pool) addToMappedRequestKeys(
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
 // the canonical blocks ev holds every token of. An engine block smaller than
 // the canonical block holds part of one, and its request key counts only when
-// ev carries the rest of that block. The result is nil unless those keys
-// account for every whole canonical block in ev's tokens.
+// ev carries the rest of that block. storedKeys holds the engine key that
+// completes each of them. The results are nil unless the request keys account
+// for every whole canonical block in ev's tokens.
 func (p *Pool) mappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
-) []kvblock.BlockHash {
+) (storedKeys, requestKeys []kvblock.BlockHash) {
 	want := len(ev.Tokens) / canonicalBlockSize
 	size := engineBlockSize(ev)
 	if want == 0 || size <= 0 {
-		return nil
+		return nil, nil
 	}
 	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
 	if err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
-		return nil
+		return nil, nil
 	}
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
-	var requestKeys []kvblock.BlockHash
-	for _, rks := range groups {
+	for i, rks := range groups {
 		for _, rk := range rks {
 			before := held[rk]
 			held[rk] = before + size/len(rks)
 			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
+				storedKeys = append(storedKeys, engineKeys[i])
 				requestKeys = append(requestKeys, rk)
 			}
 		}
 	}
 	if len(requestKeys) != want {
-		return nil
+		return nil, nil
 	}
-	return requestKeys
+	return storedKeys, requestKeys
 }
 
 // windowStore is a sliding-window store that processEventBatch holds for

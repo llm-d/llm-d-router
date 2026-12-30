@@ -58,39 +58,46 @@ const maxFloat64SafeDigits = 300
 // fn stops iteration immediately and returns (true, err) without validating
 // the remaining bytes of data.
 func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plainASCII bool) error) (bool, error) {
-	return visitJSONObject(data, nil, func(quoted []byte, plain bool, raw json.RawMessage, valPlain bool) error {
-		return fn(DecodeValidJSONString(quoted, plain), raw, valPlain)
+	return visitJSONObject(data, nil, nil, func(key []byte, raw json.RawMessage, plainASCII bool) error {
+		return fn(string(key), raw, plainASCII)
 	})
 }
 
-// VisitJSONObjectNumbers is VisitJSONObject for callers that decode values
-// later. It also reports whether every number in data is certain to fit in
-// float64, which json.Unmarshal requires when it decodes into an any. The
-// check is conservative: it fails for some numbers that fit, such as those with
-// more than maxFloat64SafeDigits integer digits.
-func VisitJSONObjectNumbers(data []byte, fn func(key string, raw json.RawMessage, plainASCII bool) error) (ok, float64Safe bool, err error) {
+// FieldScanner reads the value of an object member in place of the generic
+// scan, so that a caller that checks or decodes the value reads it only once.
+// The value starts at index i of the scanned data. A FieldScanner returns the
+// index after the value, or i to leave the value to the generic scan. It returns
+// false if the value is invalid or has the wrong type.
+type FieldScanner func(key []byte, i int) (end int, ok bool)
+
+// VisitJSONObjectNumbers is VisitJSONObjectBytes for callers that decode values
+// later. If scan is not nil, it can read values itself; when it returns false,
+// data counts as invalid. plainASCII is false for the values it reads.
+//
+// VisitJSONObjectNumbers also reports whether every number in data, except in
+// the values scan reads, is certain to fit in float64, which json.Unmarshal
+// requires when it decodes into an any. The check is conservative: it fails for
+// some numbers that fit, such as those with more than maxFloat64SafeDigits
+// integer digits.
+func VisitJSONObjectNumbers(data []byte, scan FieldScanner,
+	fn func(key []byte, raw json.RawMessage, plainASCII bool) error) (ok, float64Safe bool, err error) {
 	var unsafeNumber bool
-	ok, err = visitJSONObject(data, &unsafeNumber, func(quoted []byte, plain bool, raw json.RawMessage, valPlain bool) error {
-		return fn(DecodeValidJSONString(quoted, plain), raw, valPlain)
-	})
+	ok, err = visitJSONObject(data, scan, &unsafeNumber, fn)
 	return ok, !unsafeNumber, err
 }
 
 // VisitJSONObjectBytes follows VisitJSONObject's validation rules and passes
 // decoded keys as read-only bytes. Plain ASCII keys and values alias data.
 func VisitJSONObjectBytes(data []byte, fn func(key []byte, raw json.RawMessage) error) (bool, error) {
-	return visitJSONObject(data, nil, func(quoted []byte, plain bool, raw json.RawMessage, _ bool) error {
-		if plain {
-			return fn(quoted[1:len(quoted)-1:len(quoted)-1], raw)
-		}
-		key := []byte(DecodeValidJSONString(quoted, false))
-		return fn(key[:len(key):len(key)], raw)
+	return visitJSONObject(data, nil, nil, func(key []byte, raw json.RawMessage, _ bool) error {
+		return fn(key, raw)
 	})
 }
 
 // visitJSONObject implements the exported visitors. If unsafeNumber is not nil,
 // it is set to true when data holds a number that may not fit in float64.
-func visitJSONObject(data []byte, unsafeNumber *bool, fn func(quoted []byte, keyPlain bool, raw json.RawMessage, valPlain bool) error) (bool, error) {
+func visitJSONObject(data []byte, scan FieldScanner, unsafeNumber *bool,
+	fn func(key []byte, raw json.RawMessage, plainASCII bool) error) (bool, error) {
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '{' {
 		return false, nil
@@ -107,17 +114,30 @@ func visitJSONObject(data []byte, unsafeNumber *bool, fn func(quoted []byte, key
 		if !ok {
 			return false, nil
 		}
-		key := data[i:keyEnd:keyEnd]
+		key := data[i+1 : keyEnd-1 : keyEnd-1]
+		if !keyPlain {
+			key = []byte(DecodeValidJSONString(data[i:keyEnd], false))
+			key = key[:len(key):len(key)]
+		}
 		i = skipJSONSpace(data, keyEnd)
 		if i >= len(data) || data[i] != ':' {
 			return false, nil
 		}
 		i = skipJSONSpace(data, i+1)
-		valueEnd, valPlain, ok := scanJSONValue(data, i, 1, unsafeNumber)
+		if i >= len(data) {
+			return false, nil
+		}
+		valueEnd, valPlain := i, false
+		if scan != nil {
+			valueEnd, ok = scan(key, i)
+		}
+		if ok && valueEnd == i {
+			valueEnd, valPlain, ok = scanJSONValue(data, i, 1, unsafeNumber)
+		}
 		if !ok {
 			return false, nil
 		}
-		if err := fn(key, keyPlain, json.RawMessage(data[i:valueEnd:valueEnd]), valPlain); err != nil {
+		if err := fn(key, json.RawMessage(data[i:valueEnd:valueEnd]), valPlain); err != nil {
 			return true, err
 		}
 		i = skipJSONSpace(data, valueEnd)

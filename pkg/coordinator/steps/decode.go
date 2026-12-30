@@ -29,6 +29,7 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
@@ -65,6 +66,10 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 		return nil, err
 	}
 	if err := rejectForceStreamParams(DecodeStepName, params); err != nil {
+		return nil, err
+	}
+	if err := rejectUnknownParams(DecodeStepName, params, ParamPromptTokenParity, ParamForwardPromptTokenIDs,
+		ParamKVConnector, ParamKVConnectorParams, ParamECConnector); err != nil {
 		return nil, err
 	}
 	kvConn, err := buildKVConnector(params)
@@ -193,6 +198,11 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	if reqCtx.Stream && ps == nil {
 		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
 	}
+	var sseObs *usage.SSEResponseObserver
+	if s.gwClient.IsInProcess() && willScanSSEStream(reqCtx, parity) {
+		sseObs = usage.NewSSEResponseObserver()
+		sendCtx = usage.WithSSEResponseObserver(sendCtx, sseObs)
+	}
 	proxyReq, err := newDecodeProxyRequest(sendCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
 	if err != nil {
 		return err
@@ -208,7 +218,7 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		}
 	}
 
-	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage)
+	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage, sseObs)
 	out := serveDecode(logger, s.gwClient.Transport(), writer, proxyReq, coordmetrics.UpstreamDecode, onResponse)
 	if err := finalize(); err != nil {
 		// The buffered tail could not be forwarded, so the client holds a

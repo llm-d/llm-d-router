@@ -41,6 +41,7 @@ type cachedTokensUsageRewriter struct {
 	observeOverflow bool
 	wroteHeader     bool
 	streaming       bool
+	tailObserved    bool
 	streamBuffer    []byte
 	jsonBuffer      []byte
 }
@@ -70,6 +71,11 @@ type Options struct {
 	// chunk that carries usage and no choices, for a stream whose include_usage
 	// the coordinator added itself so the client never asked for that frame.
 	DropUsageOnlyFrame bool
+	// SSEObserver, when set on a streaming response writer, receives observed
+	// data-event counts, mid-stream SSE error statuses, and decoded usage blocks
+	// (prior to any cached-token rewrite) so an in-process EPP session can reuse
+	// this scan instead of rescanning the SSE body.
+	SSEObserver *SSEResponseObserver
 }
 
 // usageKey is the JSON key that must be present before a frame can carry usage.
@@ -104,6 +110,9 @@ func NewResponseWriter(
 		opts:        opts,
 		passthrough: opts.CachedTokens == nil && opts.CreatedCacheTokens == nil && !opts.DropUsageOnlyFrame,
 		streaming:   streaming,
+	}
+	if streaming && opts.SSEObserver != nil {
+		opts.SSEObserver.SetFlush(rewriter.observeStreamTail)
 	}
 	// httpsnoop preserves optional ResponseWriter interfaces such as
 	// http.Flusher, http.Hijacker, http.Pusher, and io.ReaderFrom.
@@ -229,6 +238,9 @@ func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
 		return
 	}
 	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
+		if r.opts.SSEObserver != nil {
+			r.opts.SSEObserver.ObserveNonUsageChunk(body)
+		}
 		return
 	}
 	r.streamBuffer = append(r.streamBuffer, body...)
@@ -250,6 +262,9 @@ func (r *cachedTokensUsageRewriter) rewriteSSEChunk(body []byte) []byte {
 		return body
 	}
 	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
+		if r.opts.SSEObserver != nil {
+			r.opts.SSEObserver.ObserveNonUsageChunk(body)
+		}
 		return body
 	}
 	r.streamBuffer = append(r.streamBuffer, body...)
@@ -291,6 +306,55 @@ func sseChunkPassThrough(body []byte) bool {
 		body = body[lineEnd+1:]
 	}
 	return true
+}
+
+// observeStreamTail inspects any buffered unterminated SSE line into
+// opts.SSEObserver without mutating or writing it. Called when the upstream
+// response body closes before flushSSEBuffer runs, so the observer captures the
+// final frame before EPP finalizes response metrics.
+func (r *cachedTokensUsageRewriter) observeStreamTail() {
+	if r.tailObserved || r.opts.SSEObserver == nil || len(r.streamBuffer) == 0 {
+		return
+	}
+	r.tailObserved = true
+	trimmedLine := bytes.TrimRight(r.streamBuffer, "\r\n")
+	data, ok := reqcommon.SSEDataPayload(trimmedLine)
+	if !ok || reqcommon.SSEIsDone(data) {
+		return
+	}
+	r.decodeAndObserveSSEData(data, true)
+}
+
+// decodeAndObserveSSEData decodes the usage block of one data payload other
+// than [DONE]. It returns a nil response when the payload carries no usage
+// key or is not a JSON object. When observe is set, it records the payload in
+// opts.SSEObserver: the event, its error status unless an earlier frame
+// carried one, and its usage block with the frame's event type.
+func (r *cachedTokensUsageRewriter) decodeAndObserveSSEData(data []byte, observe bool) (response map[string]json.RawMessage, block map[string]any, wrapper string) {
+	obs := r.opts.SSEObserver
+	if observe {
+		obs.RecordDataEvent()
+		if !obs.HasStreamError() {
+			if status := reqcommon.SSEPayloadErrorStatus(data); status != 0 {
+				obs.RecordStreamError(status)
+			}
+		}
+	}
+	if !bytes.Contains(data, usageKey) {
+		return nil, nil, ""
+	}
+	if err := json.Unmarshal(data, &response); err != nil || response == nil {
+		return nil, nil, ""
+	}
+	block, wrapper = decodeUsage(response)
+	if observe && block != nil {
+		var eventType string
+		if rawType, ok := response[reqcommon.FieldType]; ok {
+			_ = json.Unmarshal(rawType, &eventType)
+		}
+		obs.RecordUsageBlock(block, wrapper, eventType)
+	}
+	return response, block, wrapper
 }
 
 func (r *cachedTokensUsageRewriter) flushSSEBuffer(next httpsnoop.WriteFunc) error {
@@ -497,16 +561,12 @@ func (r *cachedTokensUsageRewriter) processSSELine(line []byte) (out []byte, isD
 	if reqcommon.SSEIsDone(data) {
 		return line, true, false
 	}
-	if !bytes.Contains(data, usageKey) {
-		// No usage in this frame, so unmarshalling it could not change anything.
+	response, block, wrapper := r.decodeAndObserveSSEData(data, r.opts.SSEObserver != nil && !r.tailObserved)
+	if response == nil {
+		// Only JSON data frames with a usage key can carry usage; other SSE
+		// frames pass through.
 		return line, true, false
 	}
-	// Only JSON data frames can carry usage; other SSE frames pass through.
-	var response map[string]json.RawMessage
-	if err := json.Unmarshal(data, &response); err != nil || response == nil {
-		return line, true, false
-	}
-	block, wrapper := decodeUsage(response)
 	changed := r.opts.apply(block, rewritable(wrapper))
 	if r.opts.DropUsageOnlyFrame && block != nil && wrapper == "" && hasEmptyChoices(response) {
 		return nil, true, true
