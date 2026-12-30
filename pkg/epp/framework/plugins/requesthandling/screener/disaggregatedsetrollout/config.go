@@ -75,13 +75,17 @@ type RevisionGating struct {
 	RoleLabelKey        string            `json:"roleLabelKey,omitempty"`
 	DisableCoordination bool              `json:"disableCoordination,omitempty"`
 	LocalCoordination   bool              `json:"localCoordination,omitempty"`
-	WaiveScaledToZero   bool              `json:"waiveScaledToZero,omitempty"`
 	Mode                GatingMode        `json:"mode"`
 	RequiredRoles       []string          `json:"requiredRoles,omitempty"`
 	ShareRole           string            `json:"shareRole,omitempty"`
 	Overflow            *RevisionOverflow `json:"overflow,omitempty"`
 	Affinity            *RevisionAffinity `json:"affinity,omitempty"`
 	TrafficSplit        *TrafficSplit     `json:"trafficSplit,omitempty"`
+
+	// WaiveScaledToZero lets a required role stop blocking revisions while no
+	// revision covers every required role, based on the DisaggregatedSet's
+	// desired replica counts; see the README's Roles Scaled to Zero.
+	WaiveScaledToZero bool `json:"waiveScaledToZero,omitempty"`
 }
 
 // TrafficSplit routes requests to a class, the value of LabelKey on a
@@ -289,6 +293,10 @@ func (c *Config) Validate() error {
 		if !slices.Contains(c.RevisionGating.RequiredRoles, shareRole) {
 			return fmt.Errorf("revisionGating.shareRole %q must be one of revisionGating.requiredRoles", shareRole)
 		}
+	}
+
+	if c.RevisionGating.WaiveScaledToZero && !c.RevisionGating.Active() {
+		return fmt.Errorf("revisionGating.waiveScaledToZero requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
 	}
 
 	if overflow := c.RevisionGating.Overflow; overflow != nil {
