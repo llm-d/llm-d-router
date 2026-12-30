@@ -261,6 +261,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	var st streamState
 	var respBodyMode engine.BodyMode
 	var headersReceived bool
+	var bodyStarted bool
 	var requestEnded bool
 
 	// An unbuffered handoff bounds in-flight decoded chunks to one per stream so
@@ -329,27 +330,21 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				continue
 			}
 		} else {
-			// A frame that is already waiting is taken without the multi-way
-			// select; only an idle stream waits on the timer and cancellation.
 			select {
 			case result = <-recvCh:
-			default:
-				select {
-				case result = <-recvCh:
-				case <-bodyTimeoutC:
-					stopBodyTimer()
-					err := errcommon.Error{
-						Code: errcommon.RequestTimeout,
-						Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
-					}
-					sess.RecordError(err)
-					return sendRequestError(ctx, srv, sess, logger, err)
-				case <-stopCh:
-					if stop, err := stopStream(); stop {
-						return err
-					}
-					continue
+			case <-bodyTimeoutC:
+				stopBodyTimer()
+				err := errcommon.Error{
+					Code: errcommon.RequestTimeout,
+					Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
 				}
+				sess.RecordError(err)
+				return sendRequestError(ctx, srv, sess, logger, err)
+			case <-stopCh:
+				if stop, err := stopStream(); stop {
+					return err
+				}
+				continue
 			}
 		}
 		req := result.req
@@ -372,7 +367,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		var err error
 		switch v := req.GetRequest().(type) {
 		case *extProcPb.ProcessingRequest_RequestHeaders:
-			if headersReceived || requestEnded || buf != nil {
+			if headersReceived || requestEnded || bodyStarted {
 				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request headers"}
 				sess.RecordError(err)
 				break
@@ -413,6 +408,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				sess.RecordError(err)
 				break
 			}
+			bodyStarted = true
 			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
 			trailers := req.GetRequestTrailers() != nil
 			chunk := req.GetRequestBody().GetBody()
@@ -429,23 +425,25 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				break
 			}
 			reserved += added
-			if buf == nil {
-				chunks = append(chunks, chunk)
-				chunksSize += len(chunk)
-				if len(chunks) > maxBufferedChunks {
-					// Many tiny chunks: continue in the pooled buffer so the
-					// slice headers stay bounded.
-					buf = s.bufferPool.Get().(*bytes.Buffer)
-					buf.Reset()
-					for _, c := range chunks {
-						buf.Write(c)
+			if len(chunk) > 0 {
+				if buf == nil {
+					chunks = append(chunks, chunk)
+					chunksSize += len(chunk)
+					if len(chunks) > maxBufferedChunks {
+						// Many tiny chunks: continue in the pooled buffer so the
+						// slice headers stay bounded.
+						buf = s.bufferPool.Get().(*bytes.Buffer)
+						buf.Reset()
+						for _, c := range chunks {
+							buf.Write(c)
+						}
+						clear(chunks)
+						chunks = nil
+						chunksSize = 0
 					}
-					clear(chunks)
-					chunks = nil
-					chunksSize = 0
+				} else {
+					buf.Write(chunk)
 				}
-			} else {
-				buf.Write(chunk)
 			}
 			if rb := req.GetRequestBody(); rb != nil {
 				rb.Body = nil
@@ -487,7 +485,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					default:
 						rawBody = joinChunks(chunks, chunksSize)
 						if needsBaseline {
-							baseline = joinChunks(chunks, chunksSize)
+							baseline = bytes.Clone(rawBody)
 						}
 					}
 					if baseline != nil {
@@ -534,12 +532,13 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					return nil
 				}
 				if !decision.SkipResponseProcessing {
-					stopCh = sess.Context().Done()
+					evictCh := sess.Context().Done()
+					stopCh = evictCh
 					evictionWatched = true
 					watchedReceive = true
-					go func() {
+					go func(evictCh, callerDone <-chan struct{}) {
 						select {
-						case <-stopCh:
+						case <-evictCh:
 						case <-readerDone:
 							return
 						}
@@ -551,14 +550,14 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 						// After an eviction with no reply the caller context
 						// is still watched, as before.
 						select {
-						case <-ctxDone:
+						case <-callerDone:
 							select {
 							case recvCh <- recvResult{ctrl: true}:
 							case <-readerDone:
 							}
 						case <-readerDone:
 						}
-					}()
+					}(evictCh, ctxDone)
 				}
 				st.reqHeaderResp = decisionToRequestHeaderResponse(&decision)
 				bodyToSend := decision.MutatedBody

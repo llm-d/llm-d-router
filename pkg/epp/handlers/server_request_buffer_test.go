@@ -668,3 +668,46 @@ func TestProcessSingleChunkBodyKeepsBaselineForTelemetry(t *testing.T) {
 		"the telemetry baseline keeps the inbound chunk, so the request body must be a separate copy")
 	require.NoError(t, srv.finish())
 }
+
+func TestProcessRejectsRequestHeadersAfterBufferedBodyChunk(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	director := &rawBodyDirector{}
+	server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
+	srv := &replayProcessServer{
+		ctx: context.Background(),
+		reqs: []*extProcPb.ProcessingRequest{
+			{Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m"}`), EndOfStream: false},
+			}},
+			newRequestHeaders(map[string]string{":path": reqcommon.PathChatCompletions}),
+		},
+	}
+	require.NoError(t, server.Process(srv))
+	require.Len(t, srv.sentResponses, 1)
+	imm := srv.sentResponses[0].GetImmediateResponse()
+	require.NotNil(t, imm, "out-of-order RequestHeaders after a body chunk must return an immediate BadRequest")
+	require.EqualValues(t, 400, imm.GetStatus().GetCode())
+}
+
+func TestProcessSingleChunkWithTrailingEmptyFrameAvoidsCopy(t *testing.T) {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+	director := &rawBodyDirector{}
+	server := newTestStreamingServer(engine.Dependencies{Director: director, ParserRegistry: registry})
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`)
+	chunk := bytes.Clone(body)
+	reqs := []*extProcPb.ProcessingRequest{
+		newRequestHeaders(map[string]string{":path": reqcommon.PathChatCompletions}),
+		{Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: chunk, EndOfStream: false},
+		}},
+		{Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{EndOfStream: true},
+		}},
+	}
+	srv := newInFlightProcessServer(reqs)
+	srv.start(t, server)
+	require.Equal(t, body, director.rawBody)
+	require.Same(t, &chunk[0], &director.rawBody[0],
+		"a trailing empty EndOfStream frame must not force copying a single non-empty chunk")
+	require.NoError(t, srv.finish())
+}

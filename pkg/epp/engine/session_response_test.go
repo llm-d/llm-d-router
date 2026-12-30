@@ -2157,3 +2157,23 @@ func BenchmarkHandleResponseBody_Streaming(b *testing.B) {
 		})
 	}
 }
+
+func TestSessionSingleChunkStreamingTimestampsNotInverted(t *testing.T) {
+	t.Parallel()
+	sess := NewSession(t.Context(), SessionDeps{
+		ParserRegistry: newTestParserRegistry(),
+		Director:       &noopDirector{},
+	})
+	sess.ModelServerStreaming = true
+	sess.Response.Headers = map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream}
+	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+	chunk := []byte(`data: {"choices":[{"delta":{"content":"hi"}}]}` + "\n\n" + "data: [DONE]\n\n")
+	sess.OnResponseBodyChunk(t.Context(), chunk, true)
+
+	require.False(t, sess.FirstTokenTimestamp.IsZero())
+	require.False(t, sess.ResponseCompleteTimestamp.IsZero())
+	assert.False(t, sess.FirstTokenTimestamp.After(sess.ResponseCompleteTimestamp),
+		"FirstTokenTimestamp (%v) must not be after ResponseCompleteTimestamp (%v)",
+		sess.FirstTokenTimestamp, sess.ResponseCompleteTimestamp)
+}

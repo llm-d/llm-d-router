@@ -418,7 +418,8 @@ func scanJSONString(data []byte, i int) (int, bool, bool) {
 		}
 		if c >= utf8.RuneSelf {
 			plainASCII = false
-			i++
+			for i++; i < len(data) && data[i] >= utf8.RuneSelf; i++ {
+			}
 			continue
 		}
 		if c < 0x20 {

@@ -1172,9 +1172,9 @@ func usageFromFields(fields map[string]any) *request.Usage {
 }
 
 var (
-	usageKey       = []byte(`"` + reqcommon.FieldUsage + `"`)
-	usageKeyAnchor = reqcommon.LiteralAnchor(usageKey)
-	jsonNull       = []byte("null")
+	usageKey        = []byte(`"` + reqcommon.FieldUsage + `"`)
+	usageKeyMatcher = reqcommon.NewLiteralMatcher(usageKey)
+	jsonNull        = []byte("null")
 )
 
 // hasUsageObject reports whether payload contains a JSON "usage" property whose
@@ -1183,7 +1183,7 @@ var (
 func hasUsageObject(payload []byte) bool {
 	rest := payload
 	for {
-		idx := reqcommon.IndexLiteral(rest, usageKey, usageKeyAnchor)
+		idx := usageKeyMatcher.Index(rest)
 		if idx < 0 {
 			return false
 		}

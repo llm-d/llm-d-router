@@ -122,13 +122,31 @@ func TestIndexLiteralShortAndInvalidInputs(t *testing.T) {
 func TestIndexLiteralZeroAllocs(t *testing.T) {
 	literal := []byte(`"error"`)
 	anchor := LiteralAnchor(literal)
+	matcher := NewLiteralMatcher(literal)
 	chunk := bytes.Repeat([]byte(`{"choices":[{"delta":{"content":"token stream text"}}]}`), 3)
 	allocs := testing.AllocsPerRun(100, func() {
 		if IndexLiteral(chunk, literal, anchor) != -1 {
 			t.Fatal("unexpected match")
 		}
+		if matcher.Index(chunk) != -1 {
+			t.Fatal("unexpected matcher match")
+		}
 	})
 	if allocs != 0 {
-		t.Fatalf("IndexLiteral allocated %.1f times per call, want 0", allocs)
+		t.Fatalf("IndexLiteral/LiteralMatcher.Index allocated %.1f times per call, want 0", allocs)
+	}
+}
+
+func TestLiteralMatcherMatchesBytesIndex(t *testing.T) {
+	for _, lit := range []string{"ab", "abc", `"error"`, `"usage"`, "abcdefgh", "abcdefghi"} {
+		literal := []byte(lit)
+		matcher := NewLiteralMatcher(literal)
+		for _, data := range []string{"", "x", lit, "prefix-" + lit + "-suffix", lit[:len(lit)-1] + "~" + lit} {
+			got := matcher.Index([]byte(data))
+			want := bytes.Index([]byte(data), literal)
+			if got != want {
+				t.Fatalf("NewLiteralMatcher(%q).Index(%q) = %d, want %d", lit, data, got, want)
+			}
+		}
 	}
 }

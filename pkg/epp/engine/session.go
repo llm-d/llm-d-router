@@ -1441,10 +1441,9 @@ func (s *Session) OnResponseBodyCompleteAt(ctx context.Context, completedAt time
 }
 
 // monotonicEpoch anchors the monotonic clock readings of the response chunk
-// path. Per-chunk timings need elapsed time only, and reading them from this
-// epoch skips the wall-clock read time.Now performs; wall-clock timestamps are
-// taken where a milestone records one (first token, end of stream).
-var monotonicEpoch = time.Now()
+// path. Subtracting one nanosecond guarantees time.Since(monotonicEpoch) > 0
+// so 0 stays a safe "unset" sentinel for lastChunkReceived even on coarse clocks.
+var monotonicEpoch = time.Now().Add(-time.Nanosecond)
 
 // handleStreamingChunkAt processes one chunk of a streaming response and
 // returns the bytes to forward. at is the chunk's arrival time when the caller
@@ -1505,7 +1504,11 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 
 	s.ResponseSize += len(responseBytes)
 	if s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
-		s.FirstTokenTimestamp = time.Now()
+		if endOfStream && !s.ResponseCompleteTimestamp.IsZero() {
+			s.FirstTokenTimestamp = s.ResponseCompleteTimestamp
+		} else {
+			s.FirstTokenTimestamp = time.Now()
+		}
 	}
 
 	if s.ModelServerStreaming && len(responseBytes) > 0 {

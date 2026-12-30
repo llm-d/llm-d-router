@@ -50,6 +50,73 @@ func LiteralAnchor(literal []byte) int {
 	return best
 }
 
+// LiteralMatcher holds precomputed SWAR masks for a short literal so repeated
+// Index calls skip rebuilding the pattern, mask, and anchor broadcast.
+type LiteralMatcher struct {
+	literal    []byte
+	pattern    uint64
+	mask       uint64
+	anchorMask uint64
+	anchor     int
+	fast       bool
+}
+
+// NewLiteralMatcher precomputes a SWAR matcher for literal. Literals outside
+// the 3-8 byte fast path fall back to bytes.Index.
+func NewLiteralMatcher(literal []byte) LiteralMatcher {
+	m := LiteralMatcher{literal: literal}
+	n := len(literal)
+	if n < 3 || n > 8 {
+		return m
+	}
+	anchor := LiteralAnchor(literal)
+	var pattern uint64
+	for j := range n {
+		pattern |= uint64(literal[j]) << (8 * j)
+	}
+	mask := ^uint64(0)
+	if n < 8 {
+		mask = uint64(1)<<(8*n) - 1
+	}
+	m.pattern = pattern
+	m.mask = mask
+	m.anchorMask = uint64(literal[anchor]) * literalLowBitMask
+	m.anchor = anchor
+	m.fast = true
+	return m
+}
+
+// Index returns the byte index of the first occurrence of the matcher's literal
+// in data, or -1. It is equivalent to bytes.Index.
+func (m LiteralMatcher) Index(data []byte) int {
+	n := len(m.literal)
+	if !m.fast || len(data) < n {
+		return bytes.Index(data, m.literal)
+	}
+	last := len(data) - n
+	i := 0
+	for ; i+8 <= len(data); i += 8 {
+		matches := literalAnchorMatches(binary.LittleEndian.Uint64(data[i:]), m.anchorMask)
+		for matches != 0 {
+			k := bits.TrailingZeros64(matches) >> 3
+			matches &= matches - 1
+			if s := literalMatchAt(data, m.literal, i+k-m.anchor, last, m.pattern, m.mask); s >= 0 {
+				return s
+			}
+		}
+	}
+	// The word loop only verified anchors in the words it read. A match still
+	// possible at the end has its anchor in the unread tail, so its start can
+	// lie up to anchor bytes before i.
+	tail := max(i-m.anchor, 0)
+	if tail <= last {
+		if j := bytes.Index(data[tail:], m.literal); j >= 0 {
+			return tail + j
+		}
+	}
+	return -1
+}
+
 // IndexLiteral returns the byte index of the first occurrence of literal in
 // data, or -1. It is equivalent to bytes.Index, but scans eight bytes at a
 // time for literal[anchor] and verifies each candidate, which is faster for
@@ -68,29 +135,15 @@ func IndexLiteral(data, literal []byte, anchor int) int {
 	if n < 8 {
 		mask = uint64(1)<<(8*n) - 1
 	}
-	anchorMask := uint64(literal[anchor]) * literalLowBitMask
-	last := len(data) - n
-	i := 0
-	for ; i+8 <= len(data); i += 8 {
-		matches := literalAnchorMatches(binary.LittleEndian.Uint64(data[i:]), anchorMask)
-		for matches != 0 {
-			k := bits.TrailingZeros64(matches) >> 3
-			matches &= matches - 1
-			if s := literalMatchAt(data, literal, i+k-anchor, last, pattern, mask); s >= 0 {
-				return s
-			}
-		}
+	m := LiteralMatcher{
+		literal:    literal,
+		pattern:    pattern,
+		mask:       mask,
+		anchorMask: uint64(literal[anchor]) * literalLowBitMask,
+		anchor:     anchor,
+		fast:       true,
 	}
-	// The word loop only verified anchors in the words it read. A match still
-	// possible at the end has its anchor in the unread tail, so its start can
-	// lie up to anchor bytes before i.
-	tail := max(i-anchor, 0)
-	if tail <= last {
-		if j := bytes.Index(data[tail:], literal); j >= 0 {
-			return tail + j
-		}
-	}
-	return -1
+	return m.Index(data)
 }
 
 // literalAnchorMatches returns a high bit in every lane of w that holds the
