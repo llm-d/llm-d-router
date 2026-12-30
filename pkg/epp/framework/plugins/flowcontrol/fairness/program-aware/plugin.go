@@ -155,6 +155,33 @@ type ProgramAwarePlugin struct {
 	programMetrics sync.Map // key: program ID (string), value: *ProgramMetrics
 }
 
+// pickQueues is the state of a priority band: the queues that the Pick in progress
+// has visited. Pick runs on every dispatch cycle, so it reuses the map, and visit
+// is bound once, because a callback passed through PriorityBandAccessor escapes to
+// the heap with all it captures.
+type pickQueues struct {
+	mu    sync.Mutex
+	infos map[string]QueueInfo
+	visit func(queue flowcontrol.FlowQueueAccessor) bool
+}
+
+func (p *ProgramAwarePlugin) newPickQueues() *pickQueues {
+	q := &pickQueues{infos: make(map[string]QueueInfo)}
+	q.visit = func(queue flowcontrol.FlowQueueAccessor) bool {
+		if queue == nil {
+			return true
+		}
+		id := queue.FlowKey().ID
+		q.infos[id] = QueueInfo{
+			Queue:   queue,
+			Metrics: p.getOrCreateMetrics(id),
+			Len:     queue.Len(),
+		}
+		return true
+	}
+	return q
+}
+
 func (p *ProgramAwarePlugin) TypedName() plugin.TypedName {
 	return plugin.TypedName{Type: ProgramAwarePluginType, Name: p.name}
 }
@@ -243,7 +270,7 @@ func programIDFor(req *fwksched.InferenceRequest) string {
 	return req.FairnessID
 }
 
-func (p *ProgramAwarePlugin) NewState(_ context.Context) any { return nil }
+func (p *ProgramAwarePlugin) NewState(_ context.Context) any { return p.newPickQueues() }
 
 func (p *ProgramAwarePlugin) Pick(_ context.Context, band flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
 	if band == nil {
@@ -253,21 +280,15 @@ func (p *ProgramAwarePlugin) Pick(_ context.Context, band flowcontrol.PriorityBa
 	// IterateQueues visits only active (non-empty) queues. That is sufficient: attained-service
 	// decay is time-anchored inside the strategy, so an idle program's service ages out without its
 	// queue being visited.
-	infos := make(map[string]QueueInfo)
-	band.IterateQueues(func(queue flowcontrol.FlowQueueAccessor) bool {
-		if queue == nil {
-			return true
-		}
-		id := queue.FlowKey().ID
-		infos[id] = QueueInfo{
-			Queue:   queue,
-			Metrics: p.getOrCreateMetrics(id),
-			Len:     queue.Len(),
-		}
-		return true
-	})
-
-	best := p.getStrategy().Pick(band.Priority(), infos)
+	queues, ok := band.PolicyState().(*pickQueues)
+	if !ok {
+		queues = p.newPickQueues()
+	}
+	queues.mu.Lock()
+	defer queues.mu.Unlock()
+	defer clear(queues.infos) // The band outlives the pass and must not keep the queues it saw reachable.
+	band.IterateQueues(queues.visit)
+	best := p.getStrategy().Pick(band.Priority(), queues.infos)
 
 	// Stash the selected item's enqueue time on the request so PreRequest
 	// can compute the queue wait time. Attribute lifetime tracks the

@@ -32,6 +32,7 @@ import (
 // concurrent use.
 type Strategy interface {
 	Name() string
+	// Pick may write to queues, which belongs to this call.
 	Pick(bandPriority int, queues map[string]QueueInfo) flowcontrol.FlowQueueAccessor
 	OnPreRequest(metrics *ProgramMetrics, request *fwksched.InferenceRequest)
 	OnCompleted(metrics *ProgramMetrics, request *fwksched.InferenceRequest, response *fwkrh.Response)
@@ -46,6 +47,9 @@ type QueueInfo struct {
 	Queue   flowcontrol.FlowQueueAccessor
 	Metrics *ProgramMetrics
 	Len     int
+
+	// Set by the first pass of LASStrategy.Pick for its second one.
+	service, headWaitMs float64
 }
 
 func newStrategy(cfg Config, labels prometheus.Labels) (Strategy, error) {

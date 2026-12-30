@@ -218,6 +218,44 @@ func TestPick_IdleProgramServiceDecaysWithoutVisits(t *testing.T) {
 		"heavy's service must have decayed to ~1 while idle, below light's 10")
 }
 
+// Pick runs on every dispatch cycle, so what it allocates must not grow with the
+// number of queues.
+func TestPick_AllocationsDoNotGrowWithQueues(t *testing.T) {
+	allocations := func(strategy string, numQueues int) float64 {
+		p, err := ProgramAwarePluginFactory("test", decoder(fmt.Sprintf(`{"strategy":%q}`, strategy)), nil)
+		require.NoError(t, err)
+		policy := p.(flowcontrol.FairnessPolicy)
+		queues := make([]flowcontrol.FlowQueueAccessor, numQueues)
+		for i := range queues {
+			id := fmt.Sprintf("program-%d", i)
+			queues[i] = &fwkfcmocks.MockFlowQueueAccessor{
+				LenV:     1,
+				FlowKeyV: flowcontrol.FlowKey{ID: id},
+				PeekV: &fwkfcmocks.MockQueueItemAccessor{
+					EnqueueTimeV:     time.Now(),
+					OriginalRequestV: &fwkfcmocks.MockFlowControlRequest{InferenceRequestV: &fwksched.InferenceRequest{FairnessID: id}},
+				},
+			}
+		}
+		band := &fwkfcmocks.MockPriorityBandAccessor{
+			PolicyStateV: policy.NewState(t.Context()),
+			IterateQueuesFunc: func(callback func(flowcontrol.FlowQueueAccessor) bool) {
+				for _, q := range queues {
+					callback(q)
+				}
+			},
+		}
+		return testing.AllocsPerRun(1000, func() {
+			if picked, err := policy.Pick(t.Context(), band); err != nil || picked == nil {
+				t.Fatal("no queue was picked", err)
+			}
+		})
+	}
+	for _, strategy := range []string{"las", "turn-priority"} {
+		assert.Equal(t, allocations(strategy, 1), allocations(strategy, 64), strategy)
+	}
+}
+
 func TestPreRequest_RecordsDispatchAndWait(t *testing.T) {
 	enqueue := time.Now().Add(-50 * time.Millisecond)
 	req := &fwksched.InferenceRequest{FairnessID: "alpha"}
