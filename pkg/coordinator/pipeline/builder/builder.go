@@ -72,7 +72,7 @@ func validatePipeline(p config.PipelineConfig) error {
 			hasRender = true
 		case steps.PrefillStepName, steps.DecodeStepName:
 			hasPrefill = hasPrefill || s.Type == steps.PrefillStepName
-			if name, _ := mergePipelineDefaults(s.Params, p)[steps.ParamKVConnector].(string); name == kv.None && kvNoneStep == "" {
+			if name, _ := mergePipelineDefaults(s.Type, s.Params, p)[steps.ParamKVConnector].(string); name == kv.None && kvNoneStep == "" {
 				kvNoneStep = s.Type
 			}
 		}
@@ -115,21 +115,27 @@ func usesWorkerFormatParam(stepType string) bool {
 	return stepType == steps.EncodeStepName || stepType == steps.PrefillStepName
 }
 
-func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map[string]any {
+// mergePipelineDefaults returns a copy of params with the pipeline's connectors
+// added where stepType reads them and does not override them.
+func mergePipelineDefaults(stepType string, params map[string]any, cfg config.PipelineConfig) map[string]any {
 	out := make(map[string]any, len(params))
 	for k, v := range params {
 		out[k] = v
 	}
-	if _, ok := out[steps.ParamKVConnector]; !ok && cfg.KVConnector != "" {
-		out[steps.ParamKVConnector] = cfg.KVConnector
+	if stepType == steps.PrefillStepName || stepType == steps.DecodeStepName {
+		if _, ok := out[steps.ParamKVConnector]; !ok && cfg.KVConnector != "" {
+			out[steps.ParamKVConnector] = cfg.KVConnector
+		}
+		// The params belong to the pipeline's connector; a step that overrides
+		// kv_connector builds its own connector without them.
+		if len(cfg.KVConnectorParams) > 0 && out[steps.ParamKVConnector] == any(cfg.KVConnector) {
+			out[steps.ParamKVConnectorParams] = cfg.KVConnectorParams
+		}
 	}
-	// The params belong to the pipeline's connector; a step that overrides
-	// kv_connector builds its own connector without them.
-	if len(cfg.KVConnectorParams) > 0 && out[steps.ParamKVConnector] == any(cfg.KVConnector) {
-		out[steps.ParamKVConnectorParams] = cfg.KVConnectorParams
-	}
-	if _, ok := out[steps.ParamECConnector]; !ok && cfg.ECConnector != "" {
-		out[steps.ParamECConnector] = cfg.ECConnector
+	if stepType == steps.EncodeStepName || stepType == steps.PrefillStepName || stepType == steps.DecodeStepName {
+		if _, ok := out[steps.ParamECConnector]; !ok && cfg.ECConnector != "" {
+			out[steps.ParamECConnector] = cfg.ECConnector
+		}
 	}
 	return out
 }
@@ -149,7 +155,7 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	var brokerParams map[string]any
 	loopback := cfg.Server.Loopback.Engine == config.LoopbackEngineSGLang
 	for i, stepCfg := range cfg.Pipeline.Steps {
-		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
+		params := mergePipelineDefaults(stepCfg.Type, stepCfg.Params, cfg.Pipeline)
 		if loopback {
 			switch stepCfg.Type {
 			case steps.PrefillStepName, steps.DecodeStepName:

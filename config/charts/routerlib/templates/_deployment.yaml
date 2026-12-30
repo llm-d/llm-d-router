@@ -452,6 +452,10 @@ metadata:
   labels:
     {{- include "llm-d-router.labels" . | nindent 4 }}
     {{- include "llm-d-router.modeLabels" . | nindent 4 }}
+  {{- with .Values.router.epp.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   replicas: {{ $stsReplicas | int }}
   {{- $eppMinReadySeconds := .Values.router.epp.minReadySeconds }}
@@ -491,6 +495,10 @@ metadata:
   labels:
     {{- include "llm-d-router.labels" . | nindent 4 }}
     {{- include "llm-d-router.modeLabels" . | nindent 4 }}
+  {{- with .Values.router.epp.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   {{- $autoscaling := .Values.router.epp.autoscaling | default dict }}
   {{- if not $autoscaling.enabled }}

@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
@@ -74,6 +76,23 @@ const (
 	// Defaults to false.
 	ParamForwardPromptTokenIDs = "forward_prompt_token_ids"
 )
+
+// rejectUnknownParams returns an error if params sets a key that is not in known,
+// the keys that step reads. Otherwise a misspelled key, such as allowed_domain,
+// would leave its setting on the default without notice.
+func rejectUnknownParams(step string, params map[string]any, known ...string) error {
+	var unknown []string
+	for key := range params {
+		if !slices.Contains(known, key) {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	slices.Sort(unknown)
+	return fmt.Errorf("%s: unknown params: %s", step, strings.Join(unknown, ", "))
+}
 
 func buildKVConnector(params map[string]any) (kv.Connector, error) {
 	name, err := paramString(params, ParamKVConnector)

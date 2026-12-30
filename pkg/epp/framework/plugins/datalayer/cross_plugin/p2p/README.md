@@ -106,7 +106,9 @@ Parameters:
   sequenced windows; see [State Model](#state-model). An evicted band counts as
   no peer demand, which can end the holdback of lower-priority requests early.
 - `tls`: Optional TLS and mTLS settings for peer connections. When omitted,
-  connections use plaintext TCP.
+  connections use plaintext TCP. The EPP rejects `tls` with
+  [`dns-peer-discovery`](../../../../../../../docs/peer-discovery.md#in-tree-plugin-dns-peer-discovery),
+  which does not report the namespace and name of a peer Pod.
   - `certPath`: Absolute path to the PEM leaf certificate chain. Required when
     `tls` is set. Hot-reloaded with `certwatcher` after the listener opens.
   - `keyPath`: Absolute path to the PEM private key matching `certPath`.
@@ -372,6 +374,11 @@ on `syncInterval`, queued work and network delay. On `v2` links, bulk updates
 also wait for the publisher's shared byte budget.
 
 This synchronization does not implement an atomic cluster-wide admission quota.
+For a request limit that holds regardless of the delay, set `dynamicBudget` on
+[`concurrency-detector`](../../../flowcontrol/saturationdetector/concurrency/README.md#dynamic-budget).
+It divides the limit by the replica count that this plugin reports: this replica
+plus each peer in the peer set. The plugin reports no count until peer discovery
+has delivered its first peer set, which can be empty.
 
 `GetOrSet` returns `ErrCoordinationUnsupported`, because there is no store that
 every replica writes through and so no linearizable request-level value. EPP

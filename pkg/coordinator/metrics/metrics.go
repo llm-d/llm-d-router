@@ -41,13 +41,15 @@ const ModelUnknown = "unknown"
 // responses from an upstream worker in those bands. UpstreamTransport is
 // a round-trip failure before headers arrive (connection refused, timeout,
 // TCP reset); no response was received. Internal is the fallthrough for
-// coordinator-owned code paths, never for reachability issues.
+// coordinator-owned code paths, never for reachability issues. Overloaded is a
+// request that the coordinator rejects at its own limit.
 const (
 	ErrorCodeBadRequest        = "bad_request"
 	ErrorCodeUpstream4xx       = "upstream_4xx"
 	ErrorCodeUpstream5xx       = "upstream_5xx"
 	ErrorCodeUpstreamTransport = "upstream_transport"
 	ErrorCodeInternal          = "internal"
+	ErrorCodeOverloaded        = "overloaded"
 	// ErrorCodePromptTokenMismatch is recorded on step_errors_total by the
 	// decode and conditional-decode steps when prompt_token_parity is "error"
 	// and the worker reported a prompt token count different from the expected
@@ -231,6 +233,7 @@ func allCollectors() []resettableCollector {
 		promptTokenMismatchTotal,
 		bodyFieldsSanitizedTotal,
 		callbackUnmatchedTotal,
+		renderInflight,
 		mirrorRequestsTotal,
 		mirrorResultsStoredTotal,
 		mirrorShadowDuration,

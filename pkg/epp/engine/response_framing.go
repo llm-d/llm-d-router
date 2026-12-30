@@ -326,37 +326,39 @@ func finishPartialGRPCFrame(
 // mergeUsage folds a parsed usage block into the usage accumulated for the request.
 // A zero is read as unreported and leaves the accumulated value alone.
 func mergeUsage(dst *fwkrequest.Usage, src fwkrequest.Usage) {
-	if src.PromptTokens != 0 {
-		dst.PromptTokens = src.PromptTokens
-	}
-	if src.CompletionTokens != 0 {
-		dst.CompletionTokens = src.CompletionTokens
-	}
-	// A later placeholder zero only fills in a cache count that is still unknown.
-	if src.PromptTokenDetails != nil &&
-		(src.PromptTokenDetails.CachedTokens != 0 || dst.PromptTokenDetails == nil) {
+	merged := usageTokens(*dst)
+	usage.MergeTokens(&merged, usageTokens(src))
+	dst.PromptTokens = merged.PromptTokens
+	dst.CompletionTokens = merged.CompletionTokens
+	dst.TotalTokens = merged.TotalTokens
+	// MergeTokens takes src's cache count unless it is a zero and dst already
+	// has one, so a merged count equal to src's can use src's details.
+	if src.PromptTokenDetails != nil && merged.CachedTokens == src.PromptTokenDetails.CachedTokens {
 		dst.PromptTokenDetails = src.PromptTokenDetails
 	}
-	if src.PromptTokens != 0 && src.CompletionTokens != 0 && src.TotalTokens != 0 {
-		dst.TotalTokens = src.TotalTokens
-		return
+}
+
+// usageTokens returns the counts of u.
+func usageTokens(u fwkrequest.Usage) usage.Tokens {
+	t := usage.Tokens{
+		PromptTokens:     u.PromptTokens,
+		CompletionTokens: u.CompletionTokens,
+		TotalTokens:      u.TotalTokens,
 	}
-	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
+	if u.PromptTokenDetails != nil {
+		t.CachedTokens = u.PromptTokenDetails.CachedTokens
+		t.HasCachedTokens = true
+	}
+	return t
 }
 
 // mergeDisjointInput folds the input buckets of one chunk into acc and derives the
 // prompt and total from them.
 func mergeDisjointInput(dst *fwkrequest.Usage, acc *fwkrh.DisjointInputTokens, src fwkrh.DisjointInputTokens) {
-	if src.Uncached > 0 {
-		acc.Uncached = src.Uncached
-	}
-	if src.CacheRead > 0 {
-		acc.CacheRead = src.CacheRead
-	}
-	if src.CacheCreation > 0 {
-		acc.CacheCreation = src.CacheCreation
-	}
-	if prompt := acc.Uncached + acc.CacheRead + acc.CacheCreation; prompt > 0 {
+	merged := usage.MessagesInput(*acc)
+	merged.Merge(usage.MessagesInput(src))
+	*acc = fwkrh.DisjointInputTokens(merged)
+	if prompt := merged.PromptTokens(); prompt > 0 {
 		dst.PromptTokens = prompt
 	}
 	dst.TotalTokens = dst.PromptTokens + dst.CompletionTokens
