@@ -72,6 +72,11 @@ type RenderStep struct {
 }
 
 func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
+	if err := rejectUnknownParams(RenderStepName, params, "address", "timeout", "max_idle_conns_per_host",
+		"idle_conn_timeout", "max_total_tokens", "max_total_placeholder_tokens", "mm_payload"); err != nil {
+		return nil, err
+	}
+
 	timeout := 30 * time.Second
 	if v, ok, err := paramDuration(params, "timeout"); err != nil {
 		return nil, err

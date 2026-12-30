@@ -228,7 +228,7 @@ func TestValidatePipeline(t *testing.T) {
 }
 
 func TestMergePipelineDefaultsDoesNotInjectResponseHeadersIntoSteps(t *testing.T) {
-	params := mergePipelineDefaults(nil, config.PipelineConfig{
+	params := mergePipelineDefaults(steps.DecodeStepName, nil, config.PipelineConfig{
 		ForwardResponseHeaders: []string{"x-llm-d-disagg-revision"},
 	})
 	if _, found := params["forward_response_headers"]; found {
@@ -437,6 +437,72 @@ func TestBuildRejectsStepLevelForceStream(t *testing.T) {
 				t.Fatalf("Build() expected an error for %q setting force_stream", stepType)
 			}
 		})
+	}
+}
+
+// TestBuildRejectsUnknownStepParam covers a misspelled allowed_domains. Ignored,
+// it would let the step download from every domain.
+func TestBuildRejectsUnknownStepParam(t *testing.T) {
+	cfg := loadYAML(t, "pipeline:\n"+
+		"  steps:\n"+
+		"    - type: replace-media-urls\n"+
+		"      params:\n"+
+		"        allowed_domain: [example.com]\n")
+	_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+	if want := "replace-media-urls: unknown params: allowed_domain"; err == nil || err.Error() != want {
+		t.Fatalf("Build() error = %v, want %q", err, want)
+	}
+}
+
+// TestBuildRejectsPipelineSettingOnStepThatDoesNotReadIt covers keys that other
+// steps accept as an override of the pipeline settings.
+func TestBuildRejectsPipelineSettingOnStepThatDoesNotReadIt(t *testing.T) {
+	for _, tt := range []struct{ name, step, key string }{
+		{"render_format", steps.RenderStepName, "worker_format"},
+		{"render_kv_connector", steps.RenderStepName, "kv_connector"},
+		{"replace_media_urls_format", steps.ReplaceMediaURLsStepName, "worker_format"},
+		{"omni_stage_format", steps.OmniStageStepName, "worker_format"},
+		{"encode_kv_connector", steps.EncodeStepName, "kv_connector"},
+		{"conditional_decode_kv_connector", steps.ConditionalDecodeStepName, "kv_connector"},
+		{"conditional_decode_ec_connector", steps.ConditionalDecodeStepName, "ec_connector"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{Pipeline: config.PipelineConfig{
+				Steps: []config.StepConfig{{Type: tt.step, Params: map[string]any{tt.key: "tokens"}}},
+			}}
+			_, err := Build(cfg, gateway.New(config.GatewayConfig{}))
+			if want := tt.step + ": unknown params: " + tt.key; err == nil || err.Error() != want {
+				t.Fatalf("Build() error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// TestBuildAcceptsPipelineSettingsWithEveryStep covers the steps that do not read
+// the pipeline settings: Build leaves them out of their params.
+func TestBuildAcceptsPipelineSettingsWithEveryStep(t *testing.T) {
+	cfg := loadYAML(t, "pipeline:\n"+
+		"  kv_connector: kv-sglang\n"+
+		"  kv_connector_params:\n"+
+		"    bootstrap_port: 9000\n"+
+		"  ec_connector: ec-nixl\n"+
+		"  worker_format: tokens\n"+
+		"  steps:\n"+
+		"    - type: async-broker\n"+
+		"      params:\n"+
+		"        redis_url: redis://"+miniredis.RunT(t).Addr()+"\n"+
+		"    - type: replace-media-urls\n"+
+		"    - type: render\n"+
+		"    - type: conditional-decode\n"+
+		"    - type: encode\n"+
+		"    - type: prefill\n"+
+		"    - type: decode\n"+
+		"    - type: omni-stage\n"+
+		"      params:\n"+
+		"        stage_id: 0\n"+
+		"        profile: thinker\n")
+	if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
+		t.Fatalf("Build() unexpected error: %v", err)
 	}
 }
 

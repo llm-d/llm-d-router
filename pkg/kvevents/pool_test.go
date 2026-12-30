@@ -2830,6 +2830,63 @@ func TestPool_DuplicateCPUOffloadRemovalSurvivesFirstRemove(t *testing.T) {
 	}
 }
 
+// TestPool_OffloadedBlockIsRemovedByItsEngineKey offloads a block after its engine and another one have removed
+// it from their GPUs. Every engine hashes the block differently, and the index keeps few unused engine keys.
+func TestPool_OffloadedBlockIsRemovedByItsEngineKey(t *testing.T) {
+	const canonicalBlockSize = 64
+	for _, tc := range []struct {
+		name                       string
+		engineBlockSize, indexSize int
+	}{
+		{name: "equal_blocks", engineBlockSize: 64, indexSize: 3},
+		{name: "smaller_engine_blocks", engineBlockSize: 16, indexSize: 12},
+		{name: "larger_engine_blocks", engineBlockSize: 128, indexSize: 4},
+	} {
+		for _, withTokens := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_with_tokens_%t", tc.name, withTokens), func(t *testing.T) {
+				idx, err := kvblock.NewInMemoryIndex(&kvblock.InMemoryIndexConfig{Size: tc.indexSize, PodCacheSize: 5})
+				require.NoError(t, err)
+				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: canonicalBlockSize, HashSeed: "test"})
+				require.NoError(t, err)
+				pool, err := NewPool(DefaultConfig(), idx, tp, nil)
+				require.NoError(t, err)
+				send := func(pod string, event GenericEvent) {
+					pool.processEventBatch(t.Context(), &EventBatch{Events: []GenericEvent{event}}, pod, "test-model")
+				}
+				tokens := makeTokens(max(canonicalBlockSize, tc.engineBlockSize))
+				hashes := func(seed uint64) []uint64 { return makeEngineKeys(len(tokens)/tc.engineBlockSize, 100*seed) }
+				store := func(pod, tier string, seed uint64, tokens []uint32) {
+					send(pod, &BlockStoredEvent{BlockHashes: hashes(seed), Tokens: tokens, BlockSize: tc.engineBlockSize, DeviceTier: tier})
+				}
+
+				store("pod-a", "GPU", 1, tokens)
+				store("pod-b", "GPU", 2, tokens)
+				store("pod-c", "GPU", 3, tokens)
+				send("pod-a", &BlockRemovedEvent{BlockHashes: hashes(1), DeviceTier: "GPU"})
+				send("pod-b", &BlockRemovedEvent{BlockHashes: hashes(2), DeviceTier: "GPU"})
+				if withTokens {
+					store("pod-a", "CPU", 1, tokens)
+				} else {
+					store("pod-a", "CPU", 1, nil)
+				}
+				other := make([]uint32, len(tokens))
+				store("pod-d", "GPU", 4, other)
+				store("pod-e", "GPU", 5, other)
+
+				keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "test-model", nil)
+				require.NoError(t, err)
+				for _, key := range keys {
+					require.Equal(t, map[string]bool{"cpu": true, "gpu": true}, entryTiers(t, idx, key))
+				}
+				send("pod-a", &BlockRemovedEvent{BlockHashes: hashes(1), DeviceTier: "CPU"})
+				for _, key := range keys {
+					require.Equal(t, map[string]bool{"gpu": true}, entryTiers(t, idx, key))
+				}
+			})
+		}
+	}
+}
+
 // TestBlockStoredEvent_TierStoreKeepsMappedRequestKeys stores an image block on
 // the GPU tier, then the CPU tier stores the same blocks with tokens but without
 // extra keys, as vLLM's offloading connector publishes them. The CPU store must
