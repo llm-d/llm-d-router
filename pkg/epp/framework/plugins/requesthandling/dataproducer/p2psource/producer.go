@@ -842,7 +842,7 @@ func (p *Producer) sourceCachedTokens(ep scheduling.Endpoint) (tokens, blockSize
 		blocks, _ := info.CachedBlocksForTier(kvcache.CPUTier)
 		return blocks * info.BlockSizeTokens(), info.BlockSizeTokens(), true
 	}
-	return info.CachedBlockCount() * info.BlockSizeTokens(), info.BlockSizeTokens(), false
+	return info.CachedTokens(), info.BlockSizeTokens(), false
 }
 
 // cachedTokenCount returns the endpoint's confirmed cached prompt tokens
@@ -852,7 +852,12 @@ func (p *Producer) cachedTokenCount(ep scheduling.Endpoint) int {
 	if info == nil {
 		return 0
 	}
-	return info.ConfirmedCachedBlockCount() * info.BlockSizeTokens()
+	confirmed := info.ConfirmedCachedBlockCount() * info.BlockSizeTokens()
+	if info.HasCachedTokens() && !info.HasTierData() {
+		// The estimate includes partial blocks and can also include speculative hits.
+		return min(confirmed, info.CachedTokens())
+	}
+	return confirmed
 }
 
 // matchInfo returns the endpoint's PrefixCacheMatchInfo without cloning when
