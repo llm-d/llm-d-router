@@ -428,6 +428,30 @@ func TestSession_SSEResponseObserver_SkipsResponseParser(t *testing.T) {
 	require.Equal(t, 1, dir.finalEvents)
 }
 
+// The keepalives a stream opens with are not its first byte when the caller
+// scans the response.
+func TestSession_SSEResponseObserver_SkipsOpeningComments(t *testing.T) {
+	ctx := usage.WithSSEResponseObserver(t.Context(), usage.NewSSEResponseObserver())
+	dir := &recordingSessionDirector{}
+	sess := NewSession(ctx, SessionDeps{
+		Director:       dir,
+		ParserRegistry: newTestSSEParserRegistry(t, openai.NewOpenAIParser()),
+	})
+	defer sess.Close(ctx)
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{Method: http.MethodPost, Path: "/v1/chat/completions", HasBody: true, TrustedCaller: true})
+	require.NoError(t, err)
+	action := sess.OnResponseHeaders(ctx, ResponseHeadersInput{StatusCode: http.StatusOK, Headers: map[string]string{":status": "200", "content-type": "text/event-stream"}})
+	require.True(t, action.FinishOnClose)
+
+	sess.OnResponseBodyChunk(ctx, []byte(": keepalive\n\n"), false)
+	require.Empty(t, dir.bodyCalls)
+	require.True(t, sess.FirstTokenTimestamp.IsZero())
+
+	sess.OnResponseBodyChunk(ctx, []byte("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"), false)
+	require.Equal(t, []bool{false}, dir.bodyCalls)
+	require.False(t, sess.FirstTokenTimestamp.IsZero())
+}
+
 func TestSession_SSEResponseObserver_CachedTokensChunkAllocs(t *testing.T) {
 	obs := usage.NewSSEResponseObserver()
 	ctx := usage.WithSSEResponseObserver(t.Context(), obs)
