@@ -202,14 +202,15 @@ Use one publisher per socket with contiguous sequence numbers. The source
 requires the default `topicFilter` of `kv@` so it receives every numbered batch.
 Model filtering happens after sequence checking. A gap, backwards sequence,
 detected disconnect, malformed frame or undecodable payload clears that
-pool's entries. Private engine entries and other pools survive.
+pool's entries. Private engine entries and other pools survive. A silent
+connection can leave stale entries until the next frame or a detected
+disconnect, even with snapshots enabled.
 
 When the last reader detaches from a node, the router retires the subscription
 and drops its index for that pool, even during a rolling update.
 Without `snapshotSocketPort`, each subscriber learns live stores only.
-Repeated sequences also clear the pool. A missing last event can go
-undetected until another message or a disconnect. A store whose parent is
-unavailable increments `llm_d_epp_kv_cache_events_stores_skipped_total` with
+Repeated sequences also clear the pool. A store whose parent is unavailable
+increments `llm_d_epp_kv_cache_events_stores_skipped_total` with
 `reason="unresolved_parent"`.
 
 For a publisher that implements the vLLM snapshot protocol, set

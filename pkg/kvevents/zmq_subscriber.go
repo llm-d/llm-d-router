@@ -210,8 +210,8 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
 			z.runSubscriber(ctx)
 			if z.resetOnLoss && z.hasLastLiveSeq && ctx.Err() == nil {
 				// A replacement publisher can resume at the expected sequence.
-				z.resetForSource("")
-				z.hasLastLiveSeq, z.hasLastSeq = false, false
+				z.invalidate("")
+				z.hasLastLiveSeq = false
 			}
 			// wait before retrying, unless the context has been canceled.
 			select {
@@ -334,8 +334,8 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		if !ok || (z.resetOnLoss && z.snapshotEndpoint != "" && batchPublisherID(payload) == nil) {
 			metrics.EventsDropped.WithLabelValues(z.podIdentifier, "malformed_frame").Inc()
 			if z.resetOnLoss {
-				z.resetForSource("")
-				z.hasLastLiveSeq, z.hasLastSeq = false, false
+				z.invalidate("")
+				z.hasLastLiveSeq = false
 			}
 			debugLogger.Error(nil, "Malformed event frame",
 				"frameCount", len(msg.Frames), "endpoint", z.endpoint)
@@ -376,8 +376,9 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		}
 
 		if z.resetOnLoss && z.decodeFailure.Swap(false) {
-			// The worker cleared this source after the cursor advanced.
-			z.hasLastSeq = false
+			// The worker cleared the source at the corrupt batch. Clear again
+			// after any stores already queued behind that batch.
+			z.invalidate(topic)
 		}
 		restarted := z.hasLastLiveSeq && seq < z.lastLiveSeq
 		if id := batchPublisherID(payload); id != nil && !bytes.Equal(id, z.publisherID) {
@@ -390,9 +391,8 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			logger.Info("Detected publisher restart, rebuilding index",
 				"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 				"endpoint", z.endpoint)
-			z.resetForSource(topic)
+			z.invalidate(topic)
 			z.lastSeq = 0
-			z.hasLastSeq = false
 			z.lastLiveSeq, z.hasLastLiveSeq = seq, false
 			z.lastReplayFailure = time.Time{}
 			snapshotAttempted = true
@@ -431,8 +431,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - countedThrough - 1))
 			}
 			if z.resetOnLoss {
-				z.resetForSource(topic)
-				z.hasLastSeq = false
+				z.invalidate(topic)
 			} else if z.snapshotsFailed() {
 				// No snapshot can fill the gap, so the pod follows live events alone.
 				z.hasLastSeq = false
@@ -623,8 +622,14 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 	z.pool.AddTask(msg)
 }
 
-// resetForSource resets every consumer of the endpoint after a restart. A pending
-// resync is dropped: the reset consumers rebuild with the others.
+// invalidate discards the cursor and the inventory it describes together.
+func (z *zmqSubscriber) invalidate(topic string) {
+	z.resetForSource(topic)
+	z.hasLastSeq = false
+}
+
+// resetForSource resets every consumer of the endpoint. A pending resync is
+// dropped: the reset consumers rebuild with the others.
 func (z *zmqSubscriber) resetForSource(topic string) {
 	z.resync.Store(false)
 	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
