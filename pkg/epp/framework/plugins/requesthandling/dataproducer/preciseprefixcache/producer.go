@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -881,20 +882,23 @@ func trimPodMatch(m kvcache.PodMatch, keep int) kvcache.PodMatch {
 	}
 }
 
-// dropTrailingEngineBlock cuts each endpoint's match by the engine block that
-// vLLM up to 0.34 drops on a prefix hit with EAGLE or MTP. An endpoint left
-// with no keys leaves the matches.
+// dropTrailingEngineBlock cuts each pod's match by the engine block that vLLM
+// up to 0.34 drops on a prefix hit with EAGLE or MTP. Endpoints can share a
+// podID, so a match is cut once, by the first endpoint that reports a block
+// size. A pod left with no keys leaves the matches.
 func dropTrailingEngineBlock(matches map[string]kvcache.PodMatch, endpoints []endpointWithPodID, blockSize int) {
+	done := make(sets.Set[string], len(matches))
 	for _, ep := range endpoints {
 		m, ok := matches[ep.podID]
-		if !ok {
+		if !ok || done.Has(ep.podID) {
 			continue
 		}
-		engineBlockSize := 0
-		if metrics := ep.endpoint.GetMetrics(); metrics != nil {
-			engineBlockSize = metrics.CacheBlockSize
+		metrics := ep.endpoint.GetMetrics()
+		if metrics == nil || metrics.CacheBlockSize <= 0 {
+			continue
 		}
-		keep := keysAfterTrailingBlockDrop(m.MatchedBlocks, blockSize, engineBlockSize)
+		done.Insert(ep.podID)
+		keep := keysAfterTrailingBlockDrop(m.MatchedBlocks, blockSize, metrics.CacheBlockSize)
 		if keep == 0 {
 			delete(matches, ep.podID)
 			continue
