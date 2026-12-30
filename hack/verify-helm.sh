@@ -3239,6 +3239,32 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     exit 1
   fi
 
+  # The README puts the screener in sharedPlugins, which the chart appends after pluginsConfig.
+  reload_shared_args=(
+    --set router.modelServers.matchLabels.app=test-app --set router.epp.watchConfigFile=true
+    --set router.epp.sharedPlugins.screener.type=disaggregatedset-rollout-screener
+    --set-json 'router.epp.sharedPlugins.screener.parameters={"revisionGating": {"mode": "max-role", "requiredRoles": ["decode"], "trafficSplit": {"percent": {"canary": 10}}}}'
+  )
+  reload_shared_split_arg='router.epp.sharedPlugins.screener.parameters.revisionGating.trafficSplit.percent.canary=50'
+  reload_shared="${TEMP_DIR}/${chart}-reload-shared.yaml"
+  reload_shared_split="${TEMP_DIR}/${chart}-reload-shared-split.yaml"
+  reload_shared_gating="${TEMP_DIR}/${chart}-reload-shared-gating.yaml"
+  "${HELM}" template reload "${reload_chart}" "${reload_shared_args[@]}" > "${reload_shared}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_shared_args[@]}" --set "${reload_shared_split_arg}" > "${reload_shared_split}" || exit 1
+  "${HELM}" template reload "${reload_chart}" "${reload_shared_args[@]}" \
+    --set router.epp.sharedPlugins.screener.parameters.revisionGating.mode=sum > "${reload_shared_gating}" || exit 1
+  if [ "$(reload_pod_template "${reload_shared}")" != "$(reload_pod_template "${reload_shared_split}")" ] ||
+     [ "$(reload_startup_revision "${reload_shared}")" != "$(reload_startup_revision "${reload_shared_split}")" ] ||
+     ! "${YQ}" -e "${reload_config_expr}"' | .plugins[] | select(.name == "screener") | .parameters.revisionGating.trafficSplit.percent.canary == 50' "${reload_shared_split}" >/dev/null; then
+    echo "${chart}: a trafficSplit edit of a shared screener must update the mounted config without changing the EPP pod template"
+    exit 1
+  fi
+  if [ "$(reload_pod_template "${reload_shared}")" = "$(reload_pod_template "${reload_shared_gating}")" ] ||
+     [ "$(reload_startup_revision "${reload_shared}")" = "$(reload_startup_revision "${reload_shared_gating}")" ]; then
+    echo "${chart}: other edits of a shared screener must roll EPP"
+    exit 1
+  fi
+
   for override in config-file=/config/other.yaml config-text=inline; do
     expect_reject "${chart}" 'remove the config-file and config-text flag overrides' \
       "${reload_args[@]}" --set "router.epp.flags.${override}"
