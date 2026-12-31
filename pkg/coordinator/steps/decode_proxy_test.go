@@ -440,14 +440,18 @@ func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
 // 502, as a transport failure does, without being recorded as one. An empty 503
 // stays a 503.
 func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
-	for upstream, want := range map[int]int{
-		http.StatusInternalServerError: http.StatusBadGateway,
-		http.StatusServiceUnavailable:  http.StatusServiceUnavailable,
+	for _, tc := range []struct {
+		name     string
+		upstream int
+		want     int
+	}{
+		{name: "internal_server_error", upstream: http.StatusInternalServerError, want: http.StatusBadGateway},
+		{name: "service_unavailable", upstream: http.StatusServiceUnavailable, want: http.StatusServiceUnavailable},
 	} {
-		t.Run(http.StatusText(upstream), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
 				return &http.Response{
-					StatusCode:    upstream,
+					StatusCode:    tc.upstream,
 					Header:        http.Header{},
 					Body:          http.NoBody,
 					ContentLength: 0,
@@ -458,10 +462,10 @@ func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
 
 			proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
 
-			require.Equal(t, want, rec.Code)
+			require.Equal(t, tc.want, rec.Code)
 			require.Empty(t, rec.Body.String())
 			require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
-			require.Equal(t, upstream, outcome.Status)
+			require.Equal(t, tc.upstream, outcome.Status)
 			require.NoError(t, outcome.TransportErr)
 		})
 	}

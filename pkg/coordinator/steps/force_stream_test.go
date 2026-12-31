@@ -1366,14 +1366,15 @@ func TestForceStream_UpstreamError_ForwardsVerbatim(t *testing.T) {
 
 func TestForceStream_EmptyUpstream5xxAnswersAPIError(t *testing.T) {
 	for _, tc := range []struct {
+		name     string
 		message  string
 		upstream int
 		want     int
 	}{
-		{upstream: http.StatusInternalServerError, want: http.StatusBadGateway, message: "internal error"},
-		{upstream: http.StatusServiceUnavailable, want: http.StatusServiceUnavailable, message: "decode service unavailable"},
+		{name: "internal_server_error", upstream: http.StatusInternalServerError, want: http.StatusBadGateway, message: "internal error"},
+		{name: "service_unavailable", upstream: http.StatusServiceUnavailable, want: http.StatusServiceUnavailable, message: "decode service unavailable"},
 	} {
-		t.Run(http.StatusText(tc.upstream), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(tc.upstream)
 			}))
