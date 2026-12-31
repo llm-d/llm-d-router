@@ -402,15 +402,12 @@ func TestEstimateBackend_ConversationsRawItems(t *testing.T) {
 	raw := json.RawMessage(`[ {"id": "msg_1", "content": [{"text": "hi", "type": "input_text"}], "role": "user", "type": "message"}, {"type": "reasoning"} ]`)
 	var items []fwkrequest.ConversationItem
 	require.NoError(t, json.Unmarshal(raw, &items))
-	for name, payload := range map[string]fwkrequest.PayloadMap{
-		"raw":     {"items": raw},
-		"decoded": {"items": []any{}},
+	for name, body := range map[string]*fwkrequest.InferenceRequestBody{
+		"raw":     {Conversations: &fwkrequest.ConversationsRequest{}, Payload: fwkrequest.PayloadMap{"items": raw}},
+		"decoded": {Conversations: &fwkrequest.ConversationsRequest{Items: items}, Payload: fwkrequest.PayloadMap{"items": []any{}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := producedTokenIDs(t, &fwkrequest.InferenceRequestBody{
-				Conversations: &fwkrequest.ConversationsRequest{Items: items},
-				Payload:       payload,
-			})
+			got := producedTokenIDs(t, body)
 			require.Equal(t, referencePack([]byte(`[{"type":"message","role":"user","content":[{"text":"hi","type":"input_text"}]},{"type":"reasoning"}]`)), got)
 		})
 	}

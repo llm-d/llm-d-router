@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -1277,6 +1278,8 @@ func (p *tokenPacker) writeCompactJSONArray(items []json.RawMessage) bool {
 	return true
 }
 
+var errNonObject = errors.New("non-object JSON element")
+
 // writeCompactJSONObjects writes the objects of a JSON array like
 // writeCompactJSON, each with the given fields only and in that order. It leaves
 // out a field that is null or an empty string, and writes nothing for an empty
@@ -1285,8 +1288,8 @@ func (p *tokenPacker) writeCompactJSONArray(items []json.RawMessage) bool {
 func (p *tokenPacker) writeCompactJSONObjects(raw []byte, fields ...string) bool {
 	outLen, n, tail := len(p.out), p.n, p.tail
 	values := make([]json.RawMessage, len(fields))
-	count, onlyObjects := 0, true
-	isArray, _ := reqcommon.VisitJSONArrayElements(raw, func(object json.RawMessage) error {
+	count := 0
+	isArray, err := reqcommon.VisitJSONArrayElements(raw, func(object json.RawMessage) error {
 		clear(values)
 		isObject, _ := reqcommon.VisitJSONObjectBytes(object, func(key []byte, value json.RawMessage) error {
 			if i := slices.Index(fields, string(key)); i >= 0 {
@@ -1294,7 +1297,9 @@ func (p *tokenPacker) writeCompactJSONObjects(raw []byte, fields ...string) bool
 			}
 			return nil
 		})
-		onlyObjects = onlyObjects && isObject
+		if !isObject {
+			return errNonObject
+		}
 
 		if count == 0 {
 			p.WriteString("[{")
@@ -1316,7 +1321,7 @@ func (p *tokenPacker) writeCompactJSONObjects(raw []byte, fields ...string) bool
 		p.WriteString("}")
 		return nil
 	})
-	if !isArray || !onlyObjects {
+	if !isArray || err != nil {
 		p.restore(outLen, n, tail)
 		return false
 	}

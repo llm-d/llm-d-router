@@ -461,8 +461,8 @@ func InputReferencesFile(v any) (hasFile, readable bool) {
 
 // rawInputReferencesFile validates a raw Responses input in place when it is a
 // string, null, or an array with no non-null file_id key. Arrays that may hold
-// one decode with UseNumber so numbers outside float64 range remain readable,
-// matching what the model server parses.
+// one are decoded, with UseNumber if a number is outside float64 range: such an
+// input remains readable, matching what the model server parses.
 func rawInputReferencesFile(raw json.RawMessage) (hasFile, readable bool) {
 	raw = trimJSONSpace(raw)
 	if len(raw) == 0 {
@@ -479,11 +479,18 @@ func rawInputReferencesFile(raw json.RawMessage) (hasFile, readable bool) {
 			ok, _ := VisitJSONArrayElements(raw, func(json.RawMessage) error { return nil })
 			return false, ok
 		}
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
 		var decoded []any
-		if dec.Decode(&decoded) != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
-			return false, false
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) {
+				return false, false
+			}
+			decoded = nil
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if dec.Decode(&decoded) != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+				return false, false
+			}
 		}
 		return ReferencesFile(decoded), true
 	default:

@@ -223,6 +223,7 @@ func TestStatefulResponsesRawInput(t *testing.T) {
 		{name: "text", input: `[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]`, want: true},
 		{name: "null_file_id", input: `[{"role":"user","content":[{"type":"input_image","file_id":null}]}]`, want: true},
 		{name: "file_id", input: `[{"role":"user","content":[{"type":"input_file","file_id":"file-1"}]}]`},
+		{name: "unreadable", input: `42`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := json.RawMessage(tc.input)
@@ -234,6 +235,43 @@ func TestStatefulResponsesRawInput(t *testing.T) {
 			assert.Equal(t, tc.want, body.Mutated)
 		})
 	}
+}
+
+// Without an input in the payload, the typed one is checked.
+func TestStatefulResponsesInputNotInPayload(t *testing.T) {
+	p, _ := New("fwd", Config{})
+	for name, tc := range map[string]struct {
+		input string
+		want  bool
+	}{
+		"text":    {`[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]`, true},
+		"file_id": {`[{"role":"user","content":[{"type":"input_file","file_id":"file-1"}]}]`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := &fwkrequest.InferenceRequestBody{
+				Responses: (&fwkrequest.ResponsesRequest{}).WithRawInput(json.RawMessage(tc.input)),
+				Payload:   fwkrequest.PayloadMap{}, TokenizedRequest: tokenized(1, 2),
+			}
+			run(t, p, body)
+			assert.Equal(t, tc.want, body.Mutated)
+		})
+	}
+}
+
+// An input that names no file is never decoded, so more items cost no more allocations.
+func TestStatefulResponsesRawInputAllocations(t *testing.T) {
+	p, _ := New("fwd", Config{})
+	const item = `{"role":"user","content":[{"type":"input_text","text":"hi"}]}`
+	allocs := func(items int) float64 {
+		raw := json.RawMessage("[" + strings.Repeat(item+",", items-1) + item + "]")
+		return testing.AllocsPerRun(20, func() {
+			run(t, p, &fwkrequest.InferenceRequestBody{
+				Responses: (&fwkrequest.ResponsesRequest{}).WithRawInput(raw),
+				Payload:   fwkrequest.PayloadMap{"input": raw}, TokenizedRequest: tokenized(1, 2),
+			})
+		})
+	}
+	require.Equal(t, allocs(1), allocs(200))
 }
 
 // BenchmarkForwardResponses forwards the IDs of a new /v1/responses request
