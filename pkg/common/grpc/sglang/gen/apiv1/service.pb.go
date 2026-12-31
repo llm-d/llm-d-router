@@ -520,7 +520,7 @@ type GetModelInfoResponse struct {
 	TokenizerPath   string `protobuf:"bytes,3,opt,name=tokenizer_path,json=tokenizerPath,proto3" json:"tokenizer_path,omitempty"`
 	IsGeneration    bool   `protobuf:"varint,4,opt,name=is_generation,json=isGeneration,proto3" json:"is_generation,omitempty"`
 	// The launch-time `--preferred-sampling-params` object, or null when unset.
-	// JSON carries the object itself (the HTTP `/get_model_info` shape); the
+	// JSON carries the object itself (the HTTP `/model_info` shape); the
 	// protobuf field holds it as JSON text.
 	PreferredSamplingParams *string `protobuf:"bytes,5,opt,name=preferred_sampling_params,json=preferredSamplingParams,proto3,oneof" json:"preferred_sampling_params,omitempty"`
 	WeightVersion           *string `protobuf:"bytes,6,opt,name=weight_version,json=weightVersion,proto3,oneof" json:"weight_version,omitempty"`

@@ -32,6 +32,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanggrpc"
@@ -231,6 +232,100 @@ func TestDirectRenderKeepsModel(t *testing.T) {
 			require.NoError(t, err)
 			assertNativeFieldsUnchanged(t, raw, forwarded, "model")
 			require.Contains(t, string(forwarded), `"model":"resolved"`)
+		})
+	}
+}
+
+func TestOpenAIExtraKeySeparatesPrefixHashes(t *testing.T) {
+	t.Parallel()
+
+	hashFor := func(t *testing.T, parser fwkrh.Parser, path string, raw []byte) (string, []prefixhash.BlockHash) {
+		t.Helper()
+		res, err := parser.ParseRequest(context.Background(), raw, map[string]string{":path": path})
+		require.NoError(t, err)
+		res.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest([][]uint32{{1, 2, 3, 4, 5, 6, 7, 8}})
+		req := &scheduling.InferenceRequest{
+			TargetModel: "fixture",
+			Body:        res.Body,
+		}
+		require.NoError(t, (&Plugin{}).Produce(context.Background(), req, nil))
+		hashes := prefixhash.GetBlockHashes(context.Background(), req, 4, 2)
+		require.Len(t, hashes, 1)
+		require.Len(t, hashes[0], 2)
+		return req.Body.TokenizedRequest.CacheSalt, hashes[0]
+	}
+
+	endpoints := []struct {
+		name     string
+		path     string
+		parser   fwkrh.Parser
+		makeBody func(extraKey, cacheSalt string) []byte
+	}{
+		{
+			name:   "chat_completions",
+			path:   "/v1/chat/completions",
+			parser: openai.NewOpenAIParser(),
+			makeBody: func(extraKey, cacheSalt string) []byte {
+				m := map[string]any{
+					"model":    "fixture",
+					"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+				}
+				if extraKey != "" {
+					m["extra_key"] = extraKey
+				}
+				if cacheSalt != "" {
+					m["cache_salt"] = cacheSalt
+				}
+				b, err := json.Marshal(m)
+				require.NoError(t, err)
+				return b
+			},
+		},
+		{
+			name:   "completions",
+			path:   "/v1/completions",
+			parser: openai.NewOpenAIParser(),
+			makeBody: func(extraKey, cacheSalt string) []byte {
+				m := map[string]any{
+					"model":  "fixture",
+					"prompt": "hello",
+				}
+				if extraKey != "" {
+					m["extra_key"] = extraKey
+				}
+				if cacheSalt != "" {
+					m["cache_salt"] = cacheSalt
+				}
+				b, err := json.Marshal(m)
+				require.NoError(t, err)
+				return b
+			},
+		},
+	}
+
+	genSalt, genHashes := hashFor(
+		t,
+		sglanghttp.NewSGLangHTTPParser(),
+		"/generate",
+		[]byte(`{"input_ids":[1,2,3,4,5,6,7,8],"extra_key":"tenant-a","cache_salt":"s"}`),
+	)
+
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			t.Parallel()
+			bareSalt, bareHashes := hashFor(t, ep.parser, ep.path, ep.makeBody("", "s"))
+			alphaSalt, alphaHashes := hashFor(t, ep.parser, ep.path, ep.makeBody("tenant-a", "s"))
+			alphaSalt2, alphaHashes2 := hashFor(t, ep.parser, ep.path, ep.makeBody("tenant-a", "s"))
+			betaSalt, betaHashes := hashFor(t, ep.parser, ep.path, ep.makeBody("tenant-b", "s"))
+
+			require.Equal(t, "s", bareSalt)
+			require.Equal(t, genSalt, alphaSalt)
+			require.Equal(t, genHashes, alphaHashes)
+			require.Equal(t, alphaSalt, alphaSalt2)
+			require.Equal(t, alphaHashes, alphaHashes2)
+			require.NotEqual(t, bareHashes, alphaHashes)
+			require.NotEqual(t, alphaSalt, betaSalt)
+			require.NotEqual(t, alphaHashes, betaHashes)
 		})
 	}
 }

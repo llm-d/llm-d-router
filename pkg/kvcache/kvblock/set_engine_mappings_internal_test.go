@@ -18,6 +18,7 @@ package kvblock
 
 import (
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -38,10 +39,24 @@ func distinctKeys(rng *rand.Rand, n int) []BlockHash {
 	return keys
 }
 
+// storedMapping returns what the index keeps for an engine key, in the form of
+// engineToRequestMapping.
+func storedMapping(idx *InMemoryIndex, engineKey BlockHash) ([]BlockHash, bool) {
+	ref := idx.engineMappings.resolve(engineKey)
+	if ref.mapping == nil {
+		return nil, false
+	}
+	if ref.interior {
+		return append(slices.Clone(ref.mapping.requestKeys), EmptyBlockHash), true
+	}
+	return ref.mapping.requestKeys, true
+}
+
 // TestSetEngineMappingsMatchesMapBuild requires setEngineMappings to store
 // exactly what engineToRequestMapping builds, over randomized geometries,
 // key-count ratios, and boundary placements. Engine keys are distinct per
-// call, matching the per-event invariant setEngineMappings documents.
+// call or repeated for each of their request keys, as setEngineMappings
+// documents.
 func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for iter := 0; iter < 500; iter++ {
@@ -49,6 +64,13 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 		r := 1 + rng.Intn(48)
 		engineKeys := distinctKeys(rng, e)
 		requestKeys := distinctKeys(rng, r)
+		if e < r && rng.Intn(2) == 0 {
+			repeated := make([]BlockHash, r)
+			for i := range repeated {
+				repeated[i] = engineKeys[i*e/r]
+			}
+			engineKeys = repeated
+		}
 
 		var geometry []EngineGeometry
 		if rng.Intn(2) == 0 {
@@ -63,12 +85,12 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 
 		idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
 		require.NoError(t, err)
-		idx.setEngineMappings(engineKeys, requestKeys, geometry...)
+		idx.setEngineMappings(nil, engineKeys, requestKeys, geometry...)
 
-		require.Equal(t, len(want), idx.engineToRequestKeys.Len(),
+		require.Equal(t, len(want), idx.engineMappings.len(),
 			"iter %d: e=%d r=%d", iter, e, r)
 		for ek, wantRks := range want {
-			gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+			gotRks, ok := storedMapping(idx, ek)
 			require.True(t, ok, "iter %d: engine key %s missing", iter, ek)
 			require.Equal(t, wantRks, gotRks, "iter %d: engine key %s", iter, ek)
 		}
@@ -87,9 +109,9 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 			want := engineToRequestMapping(engineKeys, requestKeys, sizes)
 			idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4096, PodCacheSize: 4})
 			require.NoError(t, err)
-			idx.setEngineMappings(engineKeys, requestKeys, sizes)
+			idx.setEngineMappings(nil, engineKeys, requestKeys, sizes)
 			for ek, wantRks := range want {
-				gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+				gotRks, ok := storedMapping(idx, ek)
 				require.True(t, ok)
 				require.Equal(t, wantRks, gotRks, "invalid geometry %v e=%d r=%d",
 					sizes, count[0], count[1])
@@ -108,13 +130,13 @@ func TestSetEngineMappingsIndependentOfCallerBuffer(t *testing.T) {
 
 	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
 	require.NoError(t, err)
-	idx.setEngineMappings(engineKeys, requestKeys)
+	idx.setEngineMappings(nil, engineKeys, requestKeys)
 	for i := range requestKeys {
 		requestKeys[i] = BlockHash(1000 + i)
 	}
 
 	for ek, wantRks := range want {
-		gotRks, ok := idx.engineToRequestKeys.Peek(ek)
+		gotRks, ok := storedMapping(idx, ek)
 		require.True(t, ok, "engine key %s missing", ek)
 		require.Equal(t, wantRks, gotRks, "caller buffer rewrite reached a stored mapping")
 	}
@@ -129,13 +151,13 @@ func TestSetEngineMappingsRunsDoNotShareCapacity(t *testing.T) {
 
 	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 64, PodCacheSize: 4})
 	require.NoError(t, err)
-	idx.setEngineMappings(engineKeys, requestKeys)
+	idx.setEngineMappings(nil, engineKeys, requestKeys)
 
-	first, ok := idx.engineToRequestKeys.Peek(engineKeys[0])
+	first, ok := storedMapping(idx, engineKeys[0])
 	require.True(t, ok, "engine key %s missing", engineKeys[0])
 	_ = append(first, 999)
 
-	second, ok := idx.engineToRequestKeys.Peek(engineKeys[1])
+	second, ok := storedMapping(idx, engineKeys[1])
 	require.True(t, ok, "engine key %s missing", engineKeys[1])
 	require.Equal(t, []BlockHash{5, 6, 7, 8}, second,
 		"append on the first run reached the second engine key's run")

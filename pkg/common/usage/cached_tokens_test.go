@@ -1280,3 +1280,167 @@ func TestOptionsApply_MatchesResponseWriter(t *testing.T) {
 		})
 	}
 }
+
+func TestResponseWriter_SSEObserver_PassthroughAndTailFlush(t *testing.T) {
+	obs := NewSSEResponseObserver()
+	recorder := httptest.NewRecorder()
+	w, finalize := NewResponseWriter(recorder, Options{SSEObserver: obs}, true)
+
+	// Non-usage chunk (passthrough fast path)
+	writeChunk(t, w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+	// Mid-stream error frame
+	writeChunk(t, w, "data: {\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n")
+	// Unterminated trailing usage line buffered until flush/finalize.
+	writeChunk(t, w, `data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":40}}}`)
+
+	// Simulate eppResponseBody.Close() flushing observer before finalize().
+	obs.Flush()
+	if err := finalize(); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := obs.Snapshot()
+	if snap.StreamedEvents != 3 {
+		t.Fatalf("StreamedEvents = %d, want 3 (must not double-count tail on finalize)", snap.StreamedEvents)
+	}
+	if snap.StreamErrorStatus != 503 {
+		t.Fatalf("StreamErrorStatus = %d, want 503", snap.StreamErrorStatus)
+	}
+	if !snap.HasUsage || snap.Usage.PromptTokens != 100 || snap.Usage.CompletionTokens != 20 || snap.Usage.TotalTokens != 120 || !snap.Usage.HasCachedTokens || snap.Usage.CachedTokens != 40 {
+		t.Fatalf("unexpected usage snapshot: %+v", snap)
+	}
+}
+
+func TestResponseWriter_SSEObserver_DroppedUsageFrame(t *testing.T) {
+	obs := NewSSEResponseObserver()
+	recorder := httptest.NewRecorder()
+	w, finalize := NewResponseWriter(recorder, Options{DropUsageOnlyFrame: true, SSEObserver: obs}, true)
+
+	writeChunk(t, w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+	writeChunk(t, w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}\n\n")
+	writeChunk(t, w, "data: [DONE]\n\n")
+	if err := finalize(); err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(recorder.Body.String(), "usage") {
+		t.Fatalf("usage-only frame must be dropped, got %s", recorder.Body.String())
+	}
+	snap := obs.Snapshot()
+	if snap.StreamedEvents != 2 {
+		t.Fatalf("StreamedEvents = %d, want 2 (the dropped frame still counts)", snap.StreamedEvents)
+	}
+	if !snap.HasUsage || snap.Usage.PromptTokens != 9 || snap.Usage.CompletionTokens != 3 || snap.Usage.TotalTokens != 12 {
+		t.Fatalf("observer must record the dropped frame's usage, got %+v", snap)
+	}
+}
+
+func TestResponseWriter_SSEObserver_LineSplitAcrossWrites(t *testing.T) {
+	cached := 1
+	for name, opts := range map[string]Options{
+		"passthrough": {},
+		"rewrite":     {CachedTokens: &cached},
+	} {
+		t.Run(name, func(t *testing.T) {
+			obs := NewSSEResponseObserver()
+			opts.SSEObserver = obs
+			w, finalize := NewResponseWriter(httptest.NewRecorder(), opts, true)
+
+			line := "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":4,\"total_tokens\":54,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n"
+			half := strings.Index(line, "usage") + 2
+			writeChunk(t, w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"+line[:half])
+			writeChunk(t, w, line[half:])
+			writeChunk(t, w, "data: [DONE]\n\n")
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+
+			snap := obs.Snapshot()
+			if snap.StreamedEvents != 2 {
+				t.Fatalf("StreamedEvents = %d, want 2", snap.StreamedEvents)
+			}
+			if !snap.HasUsage || snap.Usage.PromptTokens != 50 || snap.Usage.CompletionTokens != 4 || !snap.Usage.HasCachedTokens || snap.Usage.CachedTokens != 10 {
+				t.Fatalf("unexpected usage snapshot: %+v", snap)
+			}
+		})
+	}
+}
+
+func TestResponseWriter_SSEObserver_SeesPreRewriteUsage(t *testing.T) {
+	obs := NewSSEResponseObserver()
+	recorder := httptest.NewRecorder()
+	cached := 88
+	w, finalize := NewResponseWriter(recorder, Options{
+		CachedTokens: &cached,
+		SSEObserver:  obs,
+	}, true)
+
+	writeChunk(t, w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+	writeChunk(t, w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"total_tokens\":105,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n")
+	writeChunk(t, w, "data: [DONE]\n\n")
+	if err := finalize(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Client gets the rewritten cached_tokens (88).
+	if !strings.Contains(recorder.Body.String(), `"cached_tokens":88`) {
+		t.Fatalf("expected rewritten cached_tokens=88 in body, got %s", recorder.Body.String())
+	}
+	// Observer sees the worker-reported pre-rewrite cached_tokens (12).
+	snap := obs.Snapshot()
+	if snap.StreamedEvents != 2 {
+		t.Fatalf("StreamedEvents = %d, want 2 ([DONE] excluded)", snap.StreamedEvents)
+	}
+	if !snap.HasUsage || !snap.Usage.HasCachedTokens || snap.Usage.CachedTokens != 12 {
+		t.Fatalf("observer must record pre-rewrite cached_tokens=12, got %+v", snap)
+	}
+}
+
+func TestResponseWriter_SSEObserver_ResponsesAndMessages(t *testing.T) {
+	t.Run("responses", func(t *testing.T) {
+		obs := NewSSEResponseObserver()
+		recorder := httptest.NewRecorder()
+		w, finalize := NewResponseWriter(recorder, Options{SSEObserver: obs}, true)
+
+		writeChunk(t, w, "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":5}}}\n\n")
+		writeChunk(t, w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":40,\"output_tokens\":10,\"total_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":15}}}}\n\n")
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+		snap := obs.Snapshot()
+		if !snap.HasUsage || snap.Usage.PromptTokens != 40 || snap.Usage.CompletionTokens != 10 || snap.Usage.TotalTokens != 50 || !snap.Usage.HasCachedTokens || snap.Usage.CachedTokens != 15 {
+			t.Fatalf("unexpected responses snapshot: %+v", snap)
+		}
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		obs := NewSSEResponseObserver()
+		recorder := httptest.NewRecorder()
+		w, finalize := NewResponseWriter(recorder, Options{SSEObserver: obs}, true)
+
+		writeChunk(t, w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}\n\n")
+		writeChunk(t, w, "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":12}}\n\n")
+		if err := finalize(); err != nil {
+			t.Fatal(err)
+		}
+		snap := obs.Snapshot()
+		if !snap.HasUsage || snap.Usage.PromptTokens != 45 || snap.Usage.CompletionTokens != 12 || snap.Usage.TotalTokens != 57 || !snap.Usage.HasCachedTokens || snap.Usage.CachedTokens != 30 {
+			t.Fatalf("unexpected messages snapshot: %+v", snap)
+		}
+	})
+}
+
+func TestResponseWriter_SSEObserver_ZeroAllocOnNonUsageChunks(t *testing.T) {
+	obs := NewSSEResponseObserver()
+	chunk := []byte("data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"token\"}}]}\n\n")
+	w, _ := NewResponseWriter(&discardResponseWriter{header: make(http.Header)}, Options{SSEObserver: obs}, true)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		if _, err := w.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs per non-usage SSE chunk with SSEObserver, got %v", allocs)
+	}
+}

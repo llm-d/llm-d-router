@@ -3,11 +3,9 @@ router:
     create: true
   epp:
     pluginsConfigFile: epp-config.yaml
-    lifecycle: {}
     flags:
       v: 4
       allow-experimental-plugins: true
-      drain-timeout: "0"
     extraContainerPorts:
       - name: zmq
         containerPort: 5557

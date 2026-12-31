@@ -18,4 +18,4 @@ spec:
       name: ${POOL_NAME}
       port: 8000
     timeouts:
-      request: 30s
+      request: 300s
