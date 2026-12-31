@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -256,7 +255,7 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
 	}
-	if isEventStream(headers) {
+	if contentType, _ := request.HeaderValue(headers, reqcommon.HeaderContentType); reqcommon.IsEventStream(contentType) {
 		return parseStreamResponse(body), nil
 	}
 
@@ -265,19 +264,6 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 		return nil, err
 	}
 	return &fwkrh.ParsedResponse{Usage: usage}, nil
-}
-
-func isEventStream(headers map[string]string) bool {
-	for k, v := range headers {
-		if !strings.EqualFold(k, reqcommon.HeaderContentType) {
-			continue
-		}
-		mediaType, _, _ := strings.Cut(v, ";")
-		if strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream) {
-			return true
-		}
-	}
-	return false
 }
 
 func extractUsage(responseBytes []byte) (*request.Usage, error) {

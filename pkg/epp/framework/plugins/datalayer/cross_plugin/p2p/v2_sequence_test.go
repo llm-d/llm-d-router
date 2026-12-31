@@ -496,6 +496,18 @@ func TestV2SequenceDuplicateAndMarkerHandling(t *testing.T) {
 		Start:      5,
 	}}, 1, tRetry)
 	assert.Empty(t, cmp.Diff([]*v2pb.RepairRange{{EndpointId: testEndpointID, Epoch: 1, From: 2}}, repairs, protocmp.Transform()))
+
+	// A repair that starts below the cursor adds only the prompts above it.
+	_, repairs = s.applySequenceBatchV2(testPrefixStateKey, "peer-1", "pod-1", []*v2pb.SequencePage{{
+		EndpointId: testEndpointID,
+		Epoch:      1,
+		Base:       0,
+		Start:      0,
+		Elements:   [][]byte{encodePrompt(1), encodePrompt(2), encodePrompt(3), encodePrompt(4), encodePrompt(5)},
+	}}, 1, tRetry)
+	assert.Empty(t, repairs)
+	set, _, _, _ := storedPrefix(s, testEndpointID, "peer-1")
+	assert.Equal(t, [][]uint64{{1}, {2}, {3}, {4}, {5}}, set.Prompts)
 }
 
 func TestV2SequenceBatchRebuildsOncePerDirtyEndpoint(t *testing.T) {
@@ -884,6 +896,7 @@ func TestV2SequenceNewerEpochGapTransitionsOnHeader(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, uint64(8), seq.epoch)
 	assert.Empty(t, set.Prompts)
+	assert.Zero(t, s.seqTotalBytes, "the replaced window is not charged")
 	snap, _, hasSnap := s.PeerSnapshot(h.spec(), testEndpointID)
 	require.True(t, hasSnap)
 	assert.Empty(t, snap.(*attrprefix.PrefixHashSet).Prompts)

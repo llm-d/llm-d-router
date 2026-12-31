@@ -262,10 +262,10 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 					decodeExtraArgs:   decodeArgsServerError,
 				})
 
-				ginkgo.By("Verifying HTTP " + reqcommon.PathVLLMGenerate + " returns 502 after the last decode failure")
+				ginkgo.By("Verifying HTTP " + reqcommon.PathVLLMGenerate + " returns 503 after the last decode failure")
 				httpStatus, raw, httpReqID := postToGateway(reqcommon.PathVLLMGenerate, generateBody(modelName, nil))
-				gomega.Expect(httpStatus).To(gomega.Equal(http.StatusBadGateway),
-					"coordinator returned %d after the last decode failure, want 502: body=%s", httpStatus, string(raw))
+				gomega.Expect(httpStatus).To(gomega.Equal(http.StatusServiceUnavailable),
+					"coordinator returned %d after the last decode failure, want 503: body=%s", httpStatus, string(raw))
 
 				target := strings.TrimPrefix(gatewayBaseURL(), "http://")
 				conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -313,10 +313,10 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 
 				logs := fetchCoordinatorLogs(nsName)
 				reqField := func(reqID string) string { return `"` + reqcommon.RequestIDHeaderKey + `":"` + reqID + `"` }
-				ginkgo.By("Verifying the HTTP 502 is the decode leg's upstream status")
+				ginkgo.By("Verifying the HTTP 503 is the decode leg's upstream status")
 				gomega.Expect(logHasLine(logs, reqField(httpReqID), `"body":"pipeline execution failed"`,
-					`failed: decode: upstream returned HTTP 502`)).To(gomega.BeTrue(),
-					"coordinator logs have no decode upstream 502 for %s", httpReqID)
+					`failed: decode: upstream returned HTTP 503`)).To(gomega.BeTrue(),
+					"coordinator logs have no decode upstream 503 for %s", httpReqID)
 
 				for _, reqID := range reqIDs {
 					ginkgo.By("Verifying " + reqID + " re-ran from prefill once and completed prefill twice, so its error is the second decode failure")

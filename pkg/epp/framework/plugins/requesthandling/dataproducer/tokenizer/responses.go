@@ -244,7 +244,7 @@ func responsesPayload(r *fwkrequest.ResponsesRequest) (fwkrequest.PayloadMap, er
 
 func responsesToConversation(r *fwkrequest.ResponsesRequest) ([]tokenizerTypes.Conversation, error) {
 	var conversation []tokenizerTypes.Conversation
-	if sys, ok := r.Instructions.(string); ok && sys != "" {
+	if sys, ok := r.Instructions().(string); ok && sys != "" {
 		conversation = append(conversation, tokenizerTypes.Conversation{
 			Role:    "system",
 			Content: &tokenizerTypes.Content{Raw: sys},

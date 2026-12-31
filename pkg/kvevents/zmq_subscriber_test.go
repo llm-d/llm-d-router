@@ -380,6 +380,67 @@ func TestZMQSubscriber_SnapshotRebuildsServingEndpoint(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond)
 }
 
+func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
+	shared := []kvevents.SubscriberOption{kvevents.WithResetOnLoss()}
+	topic := []byte("kv@10.0.0.1:8000@TestModel")
+	malformed := []zmq4.Msg{zmq4.NewMsgFrom(topic, []byte{2}, []byte{1})}
+	undecodable := []zmq4.Msg{zmq4.NewMsgFrom(topic, seqFrame(2), []byte{0xc1})}
+	for _, tt := range []struct {
+		name        string
+		options     []kvevents.SubscriberOption
+		before      []zmq4.Msg
+		seq         uint64
+		wantOldHits int
+		wantGaps    float64
+		wantRepeats float64
+	}{
+		{name: "engine", seq: 7, wantOldHits: 1},
+		{name: "engine_repeat", seq: 1, wantOldHits: 1},
+		{name: "engine_malformed", before: malformed, seq: 3, wantOldHits: 1},
+		{name: "engine_undecodable", before: undecodable, seq: 3, wantOldHits: 1},
+		{name: "shared_pool", options: shared, seq: 7, wantGaps: 1},
+		{name: "shared_repeat", options: shared, seq: 1, wantRepeats: 1},
+		{name: "shared_restart", options: shared, seq: 0},
+		{name: "shared_malformed", options: shared, before: malformed, seq: 3},
+		{name: "shared_undecodable", options: shared, before: undecodable, seq: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			index, _, pool := newTestPool(t, ctx)
+			pub := zmq4.NewPub(ctx)
+			endpoint := listenEphemeral(t, pub)
+			manager := kvevents.NewSubscriberManager(pool, tt.options...)
+			defer shutdownSubscriberManager(ctx, manager)
+			defer pub.Close()
+			require.NoError(t, manager.EnsureSubscriber(ctx, t.Name(), "10.0.0.1:8000", endpoint, "", "kv@", true))
+			require.Eventually(t, func() bool {
+				return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
+			}, 5*time.Second, 10*time.Millisecond)
+
+			h := subscriberHarness{ctx: ctx, index: index, pub: pub, topic: topic}
+			h.send(t, 1, buildDistinctBlockStoredPayload(t, 100))
+			require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 10*time.Millisecond)
+			key, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
+			require.NoError(t, err)
+			gaps := readCounterVec(t, metrics.EventsSequenceGaps, t.Name())
+			repeats := readCounterVec(t, metrics.EventsSequenceRepeats, t.Name())
+			missed := readCounterVec(t, metrics.EventsMissed, t.Name())
+
+			for _, msg := range tt.before {
+				require.NoError(t, pub.Send(msg))
+			}
+			h.send(t, tt.seq, buildDistinctBlockStoredPayload(t, 200))
+			require.Eventually(t, func() bool { return h.indexed(200) }, 5*time.Second, 10*time.Millisecond)
+			hits, err := index.Lookup(ctx, []kvblock.BlockHash{key}, nil)
+			require.NoError(t, err)
+			require.Len(t, hits[key], tt.wantOldHits)
+			require.Equal(t, gaps+tt.wantGaps, readCounterVec(t, metrics.EventsSequenceGaps, t.Name()))
+			require.Equal(t, repeats+tt.wantRepeats, readCounterVec(t, metrics.EventsSequenceRepeats, t.Name()))
+			require.Equal(t, missed+5*tt.wantGaps, readCounterVec(t, metrics.EventsMissed, t.Name()))
+		})
+	}
+}
+
 func TestZMQSubscriber_SequenceResetWithoutSnapshotClearsPod(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)

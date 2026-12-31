@@ -113,6 +113,7 @@ type boundedPool struct {
 
 func newBoundedPool(
 	t *testing.T, adapter kvevents.EngineAdapter, maxQueueDepth int, timers kvevents.ReplayTimersForTest,
+	options ...kvevents.SubscriberOption,
 ) *boundedPool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -123,7 +124,7 @@ func newBoundedPool(
 	pool, err := kvevents.NewConsumerPool(cfg, adapter, consumer)
 	require.NoError(t, err)
 	pool.Start(ctx)
-	manager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
+	manager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers, options...)
 	t.Cleanup(func() {
 		shutdownSubscriberManager(ctx, manager)
 		cancel()
@@ -395,6 +396,38 @@ func TestQueueBound_WithoutSnapshotDropsOnlyTheRefusedEvents(t *testing.T) {
 	pod.requireHeld(t, 100, 101, 102, 103, 105)
 	assert.Equal(t, 1, pod.dropped("queue_full"))
 	assert.Equal(t, resets, p.consumer.resetCount(pod.endpoint))
+}
+
+func TestQueueBound_SharedPoolClearsOnRefusedEviction(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{}, kvevents.WithResetOnLoss())
+	pod := p.addPod(t, "10.0.0.1", "", buildDistinctBlockStoredPayload)
+	other := p.addPod(t, "10.0.0.2", "", buildDistinctBlockStoredPayload)
+	other.storeApplied(t, 0)
+	pod.storeApplied(t, 0)
+	resets := p.consumer.resetCount(pod.endpoint)
+
+	release := pod.fillQueue(t, 1, 2)
+	pod.send(t, 4, buildBlockRemovedPayload(t, 100))
+	pod.send(t, 5, buildBlockRemovedPayload(t, 101))
+	pod.requireRefused(t, 2)
+	release()
+	requireQueueDepth(t, 0)
+	assert.Empty(t, p.consumer.held(pod.endpoint))
+	assert.Equal(t, resets+1, p.consumer.resetCount(pod.endpoint))
+	other.requireHeld(t, 100)
+
+	pod.store(t, 6)
+	pod.requireHeld(t, 106)
+
+	// A successful store must re-arm the reset for the next overflow.
+	release = pod.fillQueue(t, 7, 2)
+	pod.send(t, 10, buildBlockRemovedPayload(t, 106))
+	pod.requireRefused(t, 3)
+	release()
+	requireQueueDepth(t, 0)
+	assert.Empty(t, p.consumer.held(pod.endpoint))
+	assert.Equal(t, resets+2, p.consumer.resetCount(pod.endpoint))
+	other.requireHeld(t, 100)
 }
 
 func TestQueueBound_RemovalClearsThePodWhenTheQueueIsFull(t *testing.T) {
