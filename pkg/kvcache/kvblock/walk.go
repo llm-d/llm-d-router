@@ -34,8 +34,6 @@ type EntryRef struct {
 	PodEntry
 	PodOrdinal  uint32
 	TierOrdinal uint32
-	// mapping is the engine mapping the entry is stored under, or nil.
-	mapping *engineMapping
 }
 
 // KeyWalker is an optional Index capability: visit requestKeys in input
@@ -93,23 +91,23 @@ const (
 func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
-	var buf [walkBatchMax]peeked
+	var buf [walkBatchMax]nodeRef
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
 		end := min(start+batch, len(requestKeys))
-		for i, p := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
+		for i, ref := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
 			pos := start + i
 			if pos&cancellationCheckMask == 0 && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if p.pc == nil {
+			if ref.node == nil {
 				if !visit(pos, false, nil) {
 					return ctx.Err()
 				}
 				continue
 			}
-			p.node.markVisited()
-			if !visit(pos, true, p.pc.load()) {
+			ref.markVisited()
+			if !visit(pos, true, ref.entries()) {
 				return ctx.Err()
 			}
 		}

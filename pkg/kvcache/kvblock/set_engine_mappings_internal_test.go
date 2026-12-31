@@ -42,14 +42,11 @@ func distinctKeys(rng *rand.Rand, n int) []BlockHash {
 // storedMapping returns what the index keeps for an engine key, in the form of
 // engineToRequestMapping.
 func storedMapping(idx *InMemoryIndex, engineKey BlockHash) ([]BlockHash, bool) {
-	ref := idx.engineMappings.resolve(engineKey)
-	if ref.mapping == nil {
-		return nil, false
+	requestKeys := idx.engineMappings.requestKeys([]BlockHash{engineKey})[0]
+	if _, interior, _ := idx.engineMappings.lastRequestKey(engineKey); interior {
+		requestKeys = append(slices.Clone(requestKeys), EmptyBlockHash)
 	}
-	if ref.interior {
-		return append(slices.Clone(ref.mapping.requestKeys), EmptyBlockHash), true
-	}
-	return ref.mapping.requestKeys, true
+	return requestKeys, requestKeys != nil
 }
 
 // TestSetEngineMappingsMatchesMapBuild requires setEngineMappings to store
@@ -121,8 +118,7 @@ func TestSetEngineMappingsMatchesMapBuild(t *testing.T) {
 }
 
 // TestSetEngineMappingsIndependentOfCallerBuffer requires the stored mappings
-// to survive the caller rewriting the requestKeys it passed: the walk clones
-// once per call rather than retaining subslices of the caller's array.
+// to survive the caller rewriting the requestKeys it passed.
 func TestSetEngineMappingsIndependentOfCallerBuffer(t *testing.T) {
 	engineKeys := []BlockHash{101, 102, 103}
 	requestKeys := []BlockHash{1, 2, 3}

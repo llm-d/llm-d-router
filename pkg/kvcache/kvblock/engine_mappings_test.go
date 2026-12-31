@@ -339,3 +339,74 @@ func TestInMemoryIndexConcurrentRemovalsLeaveNoEntry(t *testing.T) {
 	assert.Zero(t, index.Stats().ResidentKeys)
 	assert.LessOrEqual(t, index.Stats().EngineMappings, blocks)
 }
+
+// An Add without engine keys refreshes an entry and leaves it under the engine key it
+// was stored under, also when the key's other entries are under another one.
+func TestInMemoryIndexRefreshKeepsTheEngineKey(t *testing.T) {
+	index, podA, podB := newSmallIndex(t, 2, 4), onTier("pod-a", "gpu"), onTier("pod-b", "gpu")
+	add(t, index, []BlockHash{101}, []BlockHash{201}, podA)
+	add(t, index, []BlockHash{102}, []BlockHash{201}, podB)
+	add(t, index, nil, []BlockHash{201}, podA)
+	require.Equal(t, []PodEntry{podB[0], podA[0]}, holders(t, index, 201))
+
+	// The table is full, so it forgets an engine key as soon as no entry is under it.
+	add(t, index, []BlockHash{103}, []BlockHash{202}, podA)
+	evict(t, index, 101, podA)
+	assert.Equal(t, podB, holders(t, index, 201))
+}
+
+// The request keys that GetRequestKeys returns stay as they are after the index forgets
+// the engine key and stores others.
+func TestInMemoryIndexRequestKeysOutliveTheEngineKey(t *testing.T) {
+	index, pod := newSmallIndex(t, 1, 2), onTier("pod-a", "gpu")
+	add(t, index, []BlockHash{101}, []BlockHash{201}, pod)
+	kept, err := index.GetRequestKeys(t.Context(), []BlockHash{101})
+	require.NoError(t, err)
+	for i := range BlockHash(4) {
+		add(t, index, []BlockHash{102 + i}, []BlockHash{202 + i}, pod)
+	}
+	assert.Equal(t, [][]BlockHash{{201}}, kept)
+}
+
+// A full table forgets the engine keys that no entry is stored under in the order in
+// which they lost their last entry.
+func TestInMemoryIndexForgetsIdleEngineKeysInOrder(t *testing.T) {
+	pod := onTier("pod-a", "gpu")
+	for _, tc := range []struct {
+		name string
+		drop func(t *testing.T, index *InMemoryIndex)
+		// want is the order of the engine keys.
+		want []BlockHash
+	}{
+		{name: "removals", want: []BlockHash{103, 102, 104}, drop: func(t *testing.T, index *InMemoryIndex) {
+			t.Helper()
+			require.NoError(t, index.Evict(t.Context(), RequestKey, []BlockHash{203, 202, 204}, pod))
+		}},
+		// A clear goes from the oldest key to the newest one. Key 204 was added last
+		// and can take the storage of key 201.
+		{name: "clear", want: []BlockHash{102, 103, 104}, drop: func(t *testing.T, index *InMemoryIndex) {
+			t.Helper()
+			require.NoError(t, index.Clear(t.Context(), "pod-a"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			index := newSmallIndex(t, 4, 4)
+			for key := BlockHash(1); key <= 3; key++ {
+				add(t, index, []BlockHash{100 + key}, []BlockHash{200 + key}, pod)
+			}
+			evict(t, index, 101, pod)
+			add(t, index, []BlockHash{104}, []BlockHash{204}, pod)
+			tc.drop(t, index)
+
+			// One key is new in each round, and the table holds four.
+			known := append([]BlockHash{101}, tc.want...)
+			for round := range known {
+				add(t, index, []BlockHash{BlockHash(110 + round)}, []BlockHash{BlockHash(210 + round)}, pod)
+				for i, engineKey := range known {
+					_, err := index.GetRequestKey(t.Context(), engineKey)
+					assert.Equal(t, i > round, err == nil, "engine key %d in round %d", engineKey, round)
+				}
+			}
+		})
+	}
+}

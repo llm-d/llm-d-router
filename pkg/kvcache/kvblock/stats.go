@@ -35,22 +35,22 @@ type MemoryIndexStats struct {
 	TruncatedEntries int64
 }
 
-// Per-structure residency estimates for the in-memory backend: one lruStore
-// map entry plus a PodCache and its slice header per key, one EntryRef per
-// allocated entry slot, and one mapping with its key slices in the
-// engine-key map. The estimates size the resident-bytes gauge, which informs
-// capacity sizing; measured heap density, not this gauge, is the memory gate.
-// BenchmarkInMemoryResidencyAttribution measured the store's SIEVE node as 32
-// bytes less per key than simplelru's entry and list element, and a slice header
-// allocated apart from the PodCache as 8 bytes more. It measures 193 bytes for a
-// key with one entry, and 149 more for its engine key.
+// Per-structure residency estimates for the in-memory backend: a map entry and
+// a list node per key, a map entry and a mapping per engine key, and an
+// entrySet with its map entry per distinct set of entries, plus one EntryRef per
+// entry of that set. Between 700 thousand and 1.4 million keys the heap holds 69
+// to 80 bytes per key, 59 to 70 per engine key and 97 to 110 per set, depending on
+// how full the maps are. BenchmarkInMemoryResidencyAttribution measures the first
+// two. The estimates size the resident-bytes gauge, which informs capacity sizing;
+// measured heap density, not this gauge, is the memory gate.
 const (
-	inMemoryBytesPerKey    = 129
-	inMemoryBytesPerEngine = 149
+	inMemoryBytesPerKey    = 72
+	inMemoryBytesPerEngine = 64
+	inMemoryBytesPerSet    = 100
 )
 
-// inMemoryBytesPerSlot is the per-slot cost of a PodCache entry: EntryRef
-// itself, sized from the type so the estimate cannot drift from it.
+// inMemoryBytesPerSlot is the cost of an entry of a set: EntryRef itself, sized
+// from the type so the estimate cannot drift from it.
 var inMemoryBytesPerSlot = int64(unsafe.Sizeof(EntryRef{})) //#nosec G103 -- sizing a resident struct, no pointer arithmetic
 
 // The eviction-cause children are resolved once: WithLabelValues runs a label
@@ -72,11 +72,12 @@ func (m *InMemoryIndex) Stats() MemoryIndexStats {
 	}
 }
 
-// residentBytes estimates the resident bytes from the key, entry-slot, and
-// engine-mapping counts.
+// residentBytes estimates the resident bytes from the key, entry-set, entry-slot
+// and engine-mapping counts.
 func (m *InMemoryIndex) residentBytes() int64 {
 	bytes := int64(m.data.Len()) * inMemoryBytesPerKey
-	bytes += m.entrySlots.Load() * inMemoryBytesPerSlot
+	bytes += m.sets.count.Load() * inMemoryBytesPerSet
+	bytes += m.sets.slots.Load() * inMemoryBytesPerSlot
 	bytes += int64(m.engineMappings.len()) * inMemoryBytesPerEngine
 	return bytes
 }

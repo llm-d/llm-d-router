@@ -23,20 +23,20 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestInMemoryIndexEvictKeepsEntryAddedConcurrently drives, for each public
-// eviction entrypoint, the interleaving where Add has fetched a key's PodCache
-// and the eviction empties that cache before Add writes to it. The test holds
-// m.mu as Add does, so the eviction must not remove the key until the write lands.
+// TestInMemoryIndexEvictKeepsEntryAddedConcurrently races, for each public
+// eviction entrypoint, the removal of a key's only entry against an Add that
+// stores another entry on the key. The added entry must stay, although the
+// removal empties the key when it runs first.
 func TestInMemoryIndexEvictKeepsEntryAddedConcurrently(t *testing.T) {
 	const (
 		engineKey  BlockHash = 101
 		requestKey BlockHash = 1
+		trials               = 2000
 	)
 	podA := PodEntry{PodIdentifier: "10.0.0.1:8000", DeviceTier: "gpu"}
 	podB := PodEntry{PodIdentifier: "10.0.0.2:8000", DeviceTier: "gpu"}
@@ -68,41 +68,24 @@ func TestInMemoryIndexEvictKeepsEntryAddedConcurrently(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			idx, err := NewInMemoryIndex(nil)
-			require.NoError(t, err)
-			require.NoError(t, idx.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{podA}))
+			for range trials {
+				idx, err := NewInMemoryIndex(nil)
+				require.NoError(t, err)
+				require.NoError(t, idx.Add(ctx, []BlockHash{engineKey}, []BlockHash{requestKey}, []PodEntry{podA}))
 
-			recordsB, err := idx.internRecords([]PodEntry{podB})
-			require.NoError(t, err)
+				start, evicted := make(chan struct{}), make(chan error, 1)
+				go func() {
+					<-start
+					evicted <- tt.evict(ctx, idx)
+				}()
+				close(start)
+				require.NoError(t, idx.Add(ctx, nil, []BlockHash{requestKey}, []PodEntry{podB}))
+				require.NoError(t, <-evicted)
 
-			// Add's critical section: the key's PodCache has been fetched.
-			idx.mu.Lock()
-			podCache, found := idx.data.Get(requestKey)
-			require.True(t, found)
-
-			evicted := make(chan error, 1)
-			go func() { evicted <- tt.evict(ctx, idx) }()
-
-			require.Eventually(t, func() bool { return podCache.size() == 0 }, time.Second, time.Millisecond)
-			// Give an eviction that does not wait for m.mu the chance to remove the key.
-			var evictErr error
-			done := false
-			select {
-			case evictErr = <-evicted:
-				done = true
-			case <-time.After(50 * time.Millisecond):
+				got, err := idx.Lookup(ctx, []BlockHash{requestKey}, nil)
+				require.NoError(t, err)
+				require.Equal(t, []PodEntry{podB}, got[requestKey])
 			}
-
-			podCache.addAll(recordsB, idx.podCacheSize, nil, idx.engineMappings)
-			idx.mu.Unlock()
-			if !done {
-				evictErr = <-evicted
-			}
-			require.NoError(t, evictErr)
-
-			got, err := idx.Lookup(ctx, []BlockHash{requestKey}, nil)
-			require.NoError(t, err)
-			assert.Equal(t, []PodEntry{podB}, got[requestKey])
 		})
 	}
 }
@@ -246,6 +229,7 @@ func TestInMemoryIndexConcurrentWritersMatchSequentialModel(t *testing.T) {
 				}
 				close(start)
 				wg.Wait()
+				requireConsistent(t, idx)
 
 				for k := range keys {
 					// Lookup stops at the first missing key, so each key is looked up on its own.
@@ -285,4 +269,176 @@ func TestInMemoryIndexAddKeepsItsOwnChain(t *testing.T) {
 	found, err := idx.Lookup(ctx, []BlockHash{5, 6}, nil)
 	require.NoError(t, err)
 	assert.Len(t, found, 2)
+}
+
+// One Add can evict a key that it has inserted, with the only use of a set of entries.
+func TestInMemoryIndexAddEvictsItsOwnKey(t *testing.T) {
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1, PodCacheSize: 4})
+	require.NoError(t, err)
+	entries := []PodEntry{{PodIdentifier: "pod-a", DeviceTier: "gpu"}}
+	require.NoError(t, idx.Add(t.Context(), []BlockHash{11, 12, 13}, []BlockHash{1, 2, 3}, entries))
+	requireConsistent(t, idx)
+	assert.Equal(t, []BlockHash{1}, keysOf(idx.data), "the first key of a chain is added last")
+	assert.Equal(t, 1, idx.engineMappings.len())
+}
+
+// Clear reads the index in batches of slots.
+func TestInMemoryIndexClearReachesEveryBatch(t *testing.T) {
+	const keys = 2*holdingBatch + 1
+	idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: keys, PodCacheSize: 4})
+	require.NoError(t, err)
+	podA, podB := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu"}, PodEntry{PodIdentifier: "pod-b", DeviceTier: "gpu"}
+	requestKeys := make([]BlockHash, keys)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, idx.Add(t.Context(), nil, requestKeys, []PodEntry{podA, podB}))
+	require.NoError(t, idx.Clear(t.Context(), "pod-a"))
+	requireConsistent(t, idx)
+
+	found, err := idx.Lookup(t.Context(), requestKeys, nil)
+	require.NoError(t, err)
+	require.Len(t, found, keys)
+	for key, entries := range found {
+		require.Equal(t, []PodEntry{podB}, entries, "key %d", key)
+	}
+}
+
+// requireConsistent checks the links and counts between the index's structures: a wrong
+// one shows in an answer only once a slot is reused or a set or mapping is dropped.
+func requireConsistent(t *testing.T, idx *InMemoryIndex) {
+	t.Helper()
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	// The key list, and what its nodes hold.
+	keysOfSet := map[*entrySet]int{}
+	entriesOf := map[uint32]int{}
+	nodes, mixed := 0, 0
+	for slot, prev := idx.data.tail, uint32(0); slot != 0; slot, prev = idx.data.nodes.at(slot).prev, slot {
+		n := idx.data.nodes.at(slot)
+		nodes++
+		require.Equal(t, slot, idx.data.slots[n.key])
+		require.Equal(t, prev, n.next)
+		require.True(t, prev == 0 || idx.data.nodes.at(prev).seq() < n.seq())
+		set := n.set.Load()
+		require.NotEmpty(t, set.list())
+		keysOfSet[set]++
+		if n.mapping != mixedMappings {
+			entriesOf[n.mapping] += len(set.entries)
+			continue
+		}
+		mixed++
+		require.Len(t, idx.mixed[slot], len(set.entries))
+		for _, mapping := range idx.mixed[slot] {
+			entriesOf[mapping]++
+		}
+	}
+	require.Len(t, idx.data.slots, nodes)
+	require.Len(t, idx.mixed, mixed)
+	require.Equal(t, int(idx.data.nodes.used), nodes+len(idx.data.nodes.free))
+
+	// The sets.
+	slots := 0
+	for set, keys := range keysOfSet {
+		require.Equal(t, keys, set.keys)
+		require.Same(t, set, idx.sets.of(set.entries), "a set is found by its entries")
+		slots += len(set.entries)
+	}
+	require.EqualValues(t, len(keysOfSet), idx.sets.count.Load())
+	require.EqualValues(t, slots, idx.sets.slots.Load())
+
+	// The mappings.
+	table := idx.engineMappings
+	engineKeys := map[uint32]int{}
+	for engineKey, ref := range table.byEngineKey {
+		m := table.mappings.at(ref >> 1)
+		engineKeys[ref>>1]++
+		if m.hasKeys() {
+			require.Contains(t, table.keys.at(m.keys).engine, engineKey)
+		} else {
+			require.Equal(t, engineKey, m.engineKey)
+		}
+	}
+	idle, multiple := 0, 0
+	for slot := table.oldest; slot != 0; slot = table.mappings.at(slot).next {
+		idle++
+		require.EqualValues(t, mappingIdle, table.mappings.at(slot).entries)
+		require.NotZero(t, engineKeys[slot])
+	}
+	live := 0
+	for slot := uint32(1); slot <= table.mappings.used; slot++ {
+		m := table.mappings.at(slot)
+		if m.entries == mappingFree {
+			require.Contains(t, table.mappings.free, slot)
+			continue
+		}
+		live++
+		if m.hasKeys() {
+			multiple++
+			require.Len(t, table.keys.at(m.keys).engine, engineKeys[slot])
+		}
+		if m.entries == mappingIdle {
+			idle--
+			require.Zero(t, entriesOf[slot])
+		} else {
+			require.Positive(t, m.entries, "a mapping without entries is idle or free")
+			require.EqualValues(t, entriesOf[slot], m.entries)
+		}
+	}
+	require.Zero(t, idle)
+	require.Empty(t, table.unsettled)
+	require.Equal(t, int(table.mappings.used), live+len(table.mappings.free))
+	require.Equal(t, int(table.keys.used), multiple+len(table.keys.free))
+}
+
+// TestInMemoryIndexStaysConsistent checks the index's structures through random reads
+// and writes that evict for capacity, drop entries over the per-key cap, and map engine
+// keys to request keys one to one, many to one, and one to many.
+func TestInMemoryIndexStaysConsistent(t *testing.T) {
+	const keys, ops = 40, 200
+	for seed := range uint64(60) {
+		rng := rand.New(rand.NewPCG(seed, 0)) //#nosec G404 -- test data
+		idx, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 1 + rng.IntN(keys), PodCacheSize: 1 + rng.IntN(5)})
+		require.NoError(t, err)
+		span := func(from, n int) []BlockHash {
+			out := make([]BlockHash, n)
+			for i := range out {
+				out[i] = BlockHash(from + i)
+			}
+			return out
+		}
+		for op := range ops {
+			pod := rng.IntN(4)
+			entries := []PodEntry{{PodIdentifier: fmt.Sprintf("10.0.0.%d:8000", pod), DeviceTier: []string{"gpu", "cpu"}[rng.IntN(2)]}}
+			if rng.IntN(5) == 0 {
+				entries = append(entries, PodEntry{PodIdentifier: entries[0].PodIdentifier, Speculative: true})
+			}
+			// Half the pods hash the blocks to engine keys of their own.
+			engine := 1000 * (1 + pod/2)
+			start, n := rng.IntN(keys/2), 1+rng.IntN(keys/2)
+			switch rng.IntN(11) {
+			case 10:
+				_, err := idx.Lookup(t.Context(), span(start, n), nil)
+				require.NoError(t, err)
+			case 0:
+				require.NoError(t, idx.Add(t.Context(), nil, span(start, n), entries))
+			case 1, 2, 3:
+				require.NoError(t, idx.Add(t.Context(), span(engine+start, n), span(start, n), entries))
+			case 4:
+				require.NoError(t, idx.Add(t.Context(), span(engine+100+2*start, 2*n), span(start, n), entries))
+			case 5:
+				require.NoError(t, idx.Add(t.Context(), span(engine+200+start, (n+1)/2), span(start, n), entries))
+			case 6:
+				require.NoError(t, idx.Evict(t.Context(), RequestKey, span(start, n), entries))
+			case 7, 8:
+				require.NoError(t, idx.Evict(t.Context(), EngineKey, span(engine+100*rng.IntN(3)+start, n), entries))
+			default:
+				require.NoError(t, idx.Clear(t.Context(), entries[0].PodIdentifier, []string{"gpu"}[:rng.IntN(2)]...))
+			}
+			if op%16 == 0 {
+				requireConsistent(t, idx)
+			}
+		}
+	}
 }

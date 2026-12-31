@@ -220,7 +220,7 @@ func TestInMemoryIndexDefaultPodCacheSize(t *testing.T) {
 
 // TestInMemoryIndexPodCacheOverflow checks which entry a request key at
 // PodCacheSize gives up for a new one. initial fills the key, least recent
-// first.
+// first, and again stores some of its entries once more.
 func TestInMemoryIndexPodCacheOverflow(t *testing.T) {
 	confirmed := func(pod string) PodEntry { return PodEntry{PodIdentifier: pod, DeviceTier: "gpu"} }
 	speculative := func(pod string) PodEntry { return PodEntry{PodIdentifier: pod, Speculative: true} }
@@ -228,6 +228,7 @@ func TestInMemoryIndexPodCacheOverflow(t *testing.T) {
 	tests := []struct {
 		name    string
 		initial []PodEntry
+		again   []PodEntry
 		add     PodEntry
 		want    []PodEntry
 	}{
@@ -255,6 +256,13 @@ func TestInMemoryIndexPodCacheOverflow(t *testing.T) {
 			add:     confirmed("pod4"),
 			want:    []PodEntry{confirmed("pod2"), confirmed("pod3"), confirmed("pod4")},
 		},
+		{
+			name:    "add_keeps_an_entry_stored_again",
+			initial: []PodEntry{confirmed("pod1"), confirmed("pod2"), confirmed("pod3")},
+			again:   []PodEntry{confirmed("pod1")},
+			add:     confirmed("pod4"),
+			want:    []PodEntry{confirmed("pod3"), confirmed("pod1"), confirmed("pod4")},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,6 +271,9 @@ func TestInMemoryIndexPodCacheOverflow(t *testing.T) {
 			require.NoError(t, err)
 			keys := []BlockHash{1}
 			require.NoError(t, index.Add(ctx, nil, keys, tc.initial))
+			for _, entry := range tc.again {
+				require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{entry}))
+			}
 			require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{tc.add}))
 
 			found, err := index.Lookup(ctx, keys, nil)
