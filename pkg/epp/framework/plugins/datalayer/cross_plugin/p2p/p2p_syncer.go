@@ -2130,9 +2130,11 @@ drain:
 	return nil
 }
 
+// close ends the link without waiting for its connection, because it runs in the
+// maintenance loop. gRPC can take 5s to close one whose peer is unreachable.
 func (l *peerLink) close() {
 	l.cancel()
-	_ = l.conn.Close()
+	go func() { _ = l.conn.Close() }()
 }
 
 // Close asks connected v2 senders to withdraw this replica before shutdown.

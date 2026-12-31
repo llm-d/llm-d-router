@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -49,6 +50,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -2214,6 +2216,65 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 		}
 		t.Fatalf("goroutines after 20 link closes: %d, baseline %d\n%s", total, baselineTotal, added.String())
 	}
+}
+
+// stuckConn accepts no data once stuck is closed, as the connection to an
+// unreachable peer does when its send buffer is full.
+type stuckConn struct {
+	net.Conn
+	stuck, closed chan struct{}
+	closeOnce     sync.Once
+}
+
+func (c *stuckConn) Write(b []byte) (int, error) {
+	select {
+	case <-c.stuck:
+		<-c.closed
+		return 0, net.ErrClosed
+	default:
+		return c.Conn.Write(b)
+	}
+}
+
+func (c *stuckConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// The maintenance loop also expires state and dials new peers. It must not wait
+// while gRPC tries to send a last message to a peer that it removes.
+func TestRemovingUnreachablePeerDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listener := bufconn.Listen(1 << 10)
+		server := grpc.NewServer()
+		go func() { _ = server.Serve(listener) }()
+		stuck := make(chan struct{})
+		conn, err := grpc.NewClient("passthrough:///b",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				c, err := listener.DialContext(ctx)
+				return &stuckConn{Conn: c, stuck: stuck, closed: make(chan struct{})}, err
+			}))
+		require.NoError(t, err)
+		conn.Connect()
+		synctest.Wait()
+		require.Equal(t, connectivity.Ready, conn.GetState())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		s := newP2PSyncer(ctx, "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+		s.links[types.NamespacedName{Name: "b"}] = &peerLink{conn: conn, cancel: func() {}}
+		s.SetPeerSource(&staticPeers{})
+		close(stuck)
+		start := time.Now()
+		s.reconcileLinks(start)
+		assert.Zero(t, time.Since(start))
+		assert.Empty(t, s.links)
+
+		cancel()
+		server.Stop()
+		time.Sleep(time.Minute) // gRPC gives up on the connection
+		assert.Equal(t, connectivity.Shutdown, conn.GetState())
+	})
 }
 
 // goroutineStacks returns the number of live goroutines by stack, and their
