@@ -140,6 +140,9 @@ func (s *Session) dropRequestedUsageFrame(chunk []byte, endOfStream bool) []byte
 	if !s.StreamUsageRequested || !reqcommon.IsEventStream(s.Response.Headers[reqcommon.HeaderContentType]) {
 		return chunk
 	}
+	if s.usageFrames == nil {
+		s.usageFrames = &usageFrameFilter{}
+	}
 	return s.usageFrames.filter(chunk, endOfStream)
 }
 

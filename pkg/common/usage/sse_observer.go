@@ -17,7 +17,9 @@ limitations under the License.
 package usage
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +33,8 @@ type SSEResponseSnapshot struct {
 	HasUsage          bool
 	StreamedEvents    int
 	StreamErrorStatus int
+	FinishReason      string
+	HasToolCalls      bool
 }
 
 // SSEResponseObserver shares SSE response-stream observations between an
@@ -44,6 +48,8 @@ type SSEResponseObserver struct {
 	messagesInput     MessagesInput
 	streamedEvents    int
 	streamErrorStatus int
+	finishReason      string
+	hasToolCalls      bool
 	flush             func()
 
 	hasError atomic.Bool
@@ -153,9 +159,9 @@ func (o *SSEResponseObserver) RecordStreamError(status int) {
 	o.mu.Unlock()
 }
 
-// ObserveNonUsageChunk counts non-[DONE] SSE data events and checks for a
-// mid-stream error frame in a chunk of newline-terminated SSE lines that carry
-// no usage block.
+// ObserveNonUsageChunk counts non-[DONE] SSE data events, checks for a
+// mid-stream error frame, and extracts finish-reason and tool-call signals in
+// a chunk of newline-terminated SSE lines that carry no usage block.
 func (o *SSEResponseObserver) ObserveNonUsageChunk(chunk []byte) {
 	if o == nil || len(chunk) == 0 {
 		return
@@ -165,7 +171,24 @@ func (o *SSEResponseObserver) ObserveNonUsageChunk(chunk []byte) {
 	if !o.hasError.Load() {
 		errStatus = reqcommon.SSEChunkErrorStatus(chunk)
 	}
-	if events == 0 && errStatus == 0 {
+	var finishReason string
+	var hasToolCalls bool
+	if hasResponseSignalMarker(chunk) {
+		for line := range bytes.SplitSeq(chunk, []byte("\n")) {
+			payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+			if !ok || reqcommon.SSEIsDone(payload) || !hasResponseSignalMarker(payload) {
+				continue
+			}
+			fr, tc := extractSSESignals(payload)
+			if fr != "" {
+				finishReason = fr
+			}
+			if tc {
+				hasToolCalls = true
+			}
+		}
+	}
+	if events == 0 && errStatus == 0 && finishReason == "" && !hasToolCalls {
 		return
 	}
 	o.mu.Lock()
@@ -173,6 +196,60 @@ func (o *SSEResponseObserver) ObserveNonUsageChunk(chunk []byte) {
 	if o.streamErrorStatus == 0 && errStatus != 0 {
 		o.streamErrorStatus = errStatus
 		o.hasError.Store(true)
+	}
+	if finishReason != "" {
+		o.finishReason = finishReason
+	}
+	if hasToolCalls {
+		o.hasToolCalls = true
+	}
+	o.mu.Unlock()
+}
+
+// ObserveDataPayloadSignals extracts finish-reason and tool-call signals from
+// a single non-[DONE] SSE data payload. Payloads with no signal markers return
+// without allocating.
+func (o *SSEResponseObserver) ObserveDataPayloadSignals(payload []byte) {
+	if o == nil || len(payload) == 0 || !hasResponseSignalMarker(payload) {
+		return
+	}
+	finishReason, hasToolCalls := extractSSESignals(payload)
+	if finishReason == "" && !hasToolCalls {
+		return
+	}
+	o.mu.Lock()
+	if finishReason != "" {
+		o.finishReason = finishReason
+	}
+	if hasToolCalls {
+		o.hasToolCalls = true
+	}
+	o.mu.Unlock()
+}
+
+// ObserveRawSSEFrameSignals extracts finish-reason and tool-call signals from
+// a single SSE data frame whose top-level JSON keys were already decoded.
+func (o *SSEResponseObserver) ObserveRawSSEFrameSignals(frame map[string]json.RawMessage, eventType string) {
+	if o == nil || len(frame) == 0 {
+		return
+	}
+	finishReason, hasToolCalls := extractRawSSESignals(
+		eventType,
+		frame[reqcommon.FieldChoices],
+		frame[fieldItem],
+		frame[reqcommon.FieldResponse],
+		frame[reqcommon.FieldDelta],
+		frame[reqcommon.FieldContentBlock],
+	)
+	if finishReason == "" && !hasToolCalls {
+		return
+	}
+	o.mu.Lock()
+	if finishReason != "" {
+		o.finishReason = finishReason
+	}
+	if hasToolCalls {
+		o.hasToolCalls = true
 	}
 	o.mu.Unlock()
 }
@@ -220,6 +297,8 @@ func (o *SSEResponseObserver) Snapshot() SSEResponseSnapshot {
 		HasUsage:          o.hasUsage,
 		StreamedEvents:    o.streamedEvents,
 		StreamErrorStatus: o.streamErrorStatus,
+		FinishReason:      o.finishReason,
+		HasToolCalls:      o.hasToolCalls,
 	}
 }
 

@@ -341,18 +341,24 @@ func (r *cachedTokensUsageRewriter) decodeAndObserveSSEData(data []byte, observe
 		}
 	}
 	if !bytes.Contains(data, usageKey) {
+		if observe {
+			obs.ObserveDataPayloadSignals(data)
+		}
 		return nil, nil, ""
 	}
 	if err := json.Unmarshal(data, &response); err != nil || response == nil {
 		return nil, nil, ""
 	}
 	block, wrapper = decodeUsage(response)
-	if observe && block != nil {
+	if observe {
 		var eventType string
 		if rawType, ok := response[reqcommon.FieldType]; ok {
 			_ = json.Unmarshal(rawType, &eventType)
 		}
-		obs.RecordUsageBlock(block, wrapper, eventType)
+		if block != nil {
+			obs.RecordUsageBlock(block, wrapper, eventType)
+		}
+		obs.ObserveRawSSEFrameSignals(response, eventType)
 	}
 	return response, block, wrapper
 }

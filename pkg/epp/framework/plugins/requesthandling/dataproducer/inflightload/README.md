@@ -32,6 +32,8 @@ The producer hooks three lifecycle phases:
 - **PreRequest**: Increments counters when a request is dispatched to an endpoint.
 - **ResponseBody**: Decrements counters when a response completes or the request is aborted.
 
+`LookupRequest` returns the endpoints one in-flight request is counted on, with the tokens still charged and whether the endpoint is decoding the request. Dispatching a request again moves its load to the new endpoints.
+
 Endpoint departure events (pod removed from the pool) are handled via the `EndpointExtractor` interface to clean up stale counters.
 
 ## Parameters

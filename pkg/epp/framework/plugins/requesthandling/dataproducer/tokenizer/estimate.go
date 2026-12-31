@@ -41,7 +41,6 @@ import (
 const (
 	blockTypeImageURL = "image_url"
 	blockTypeThinking = "thinking"
-	blockTypeToolUse  = "tool_use"
 )
 
 const (
@@ -782,7 +781,7 @@ func messagesTextBytes(msgs []fwkrequest.AnthropicMessage) int {
 				n += len(block.Text)
 			case blockTypeThinking:
 				n += len(block.Thinking)
-			case blockTypeToolUse:
+			case reqcommon.BlockTypeToolUse:
 				n += len(block.ID) + len(block.Name) + len(block.Input)
 			}
 		}
@@ -811,7 +810,7 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 				}
 			case blockTypeThinking:
 				p.WriteString(block.Thinking)
-			case blockTypeToolUse:
+			case reqcommon.BlockTypeToolUse:
 				p.WriteString(block.ID)
 				p.WriteString(block.Name)
 				p.WriteBytes(block.Input)
@@ -910,7 +909,7 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 			p.WriteString(role)
 		}
 		return b.appendResponsesContent(p, features, m["content"])
-	case responsesItemTypeFunctionCall:
+	case reqcommon.ResponsesItemTypeFunctionCall:
 		if name, ok := m["name"].(string); ok {
 			p.WriteString(name)
 		}

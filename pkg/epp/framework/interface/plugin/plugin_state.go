@@ -122,6 +122,23 @@ func (s *PluginState) Read(requestID string, key StateKey) (StateData, error) {
 	return nil, ErrNotFound
 }
 
+// Peek retrieves data with the given "key" in the context of "requestID"
+// without updating last-access time, so out-of-band readers do not extend a
+// request's staleness window. If the key is not present, ErrNotFound is returned.
+func (s *PluginState) Peek(requestID string, key StateKey) (StateData, error) {
+	stateMap, ok := s.storage.Load(requestID)
+	if !ok {
+		return nil, ErrNotFound
+	}
+
+	stateData := stateMap.(*sync.Map)
+	if value, ok := stateData.Load(key); ok {
+		return value.(StateData), nil
+	}
+
+	return nil, ErrNotFound
+}
+
 // Write stores the given "val" in PluginState with the given "key" in the context of the given "requestID".
 // Note: overwriting an existing key does NOT trigger OnEvicted on the displaced value.
 func (s *PluginState) Write(requestID string, key StateKey, val StateData) {
