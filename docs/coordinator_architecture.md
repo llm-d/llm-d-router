@@ -1363,10 +1363,18 @@ The pipeline runs a step again when no response byte reached the client and one 
 conditions is true:
 
 - A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
+- In `cmd/router`, a vLLM HTTP `prefill` or `decode` call fails before any response header,
+  such as on a refused connection. A header timeout does not count, since a second attempt
+  can wait as long again.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
 - With `kv-nixl`, a vLLM HTTP `prefill` leg returns `200` with a choice whose
   `finish_reason` is `abort` and no `kv_transfer_params.remote_block_ids`.
+
+`cmd/router` sends each call to the worker pod itself, so a failed HTTP call is a failure of
+the pod, and the re-run follows the `vllm.Inference` rows below. Behind a gateway, the
+coordinator cannot tell a failure of the pod from one of the gateway, so it does not run the
+step again.
 
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
@@ -1405,6 +1413,12 @@ the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
+
+The EPP can send a re-run to the worker that just failed. In `cmd/router`,
+[`retry-avoidance-filter`](../pkg/epp/framework/plugins/scheduling/filter/retryavoidance/README.md)
+in the scheduling profile prevents that. Give it the header `x-request-id` as a source: all
+legs of a request carry the same value. A call that fails before the response headers counts
+as `503`, which is in the filter's default `failureCodes`.
 
 ### The built-in steps
 
