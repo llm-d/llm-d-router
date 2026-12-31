@@ -22,9 +22,9 @@ In `cmd/router`, Coordinator can share rendered prompts with EPP through the req
 
 # Outcome
 
-Position B. The [token producer](../../../pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/tokenizer.go#L582-L593) reuses prompts from context only for `BackendVLLM`. The `estimate` and `passthrough` backends retain their remote-gateway behavior.[^pr-5622-r4993046241]
+Position B. The [token producer](../../../pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer/tokenizer.go#L582-L598) reuses prompts from context only for `BackendVLLM`. The `estimate` and `passthrough` backends retain their remote-gateway behavior.[^pr-5622-r4993046241]
 
-[Coordinator shares prompts by stage](../../../pkg/coordinator/steps/pretokenized.go#L79-L118):
+[Coordinator shares prompts by stage](../../../pkg/coordinator/steps/pretokenized.go#L79-L137):
 
 - Only encode requires matching expanded `token_ids` and `features` in the wire body (`worker_format: tokens` with tensors). It skips `content_parts` and `passthrough`.[^pr-5622-r4992733299]
 - Prefill shares the full rendered prompt unless the wire body uses `content_parts`.[^pr-5622-r4992733299]
