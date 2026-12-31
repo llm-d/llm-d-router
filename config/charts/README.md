@@ -1453,7 +1453,7 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.enabled` | Deploy the coordinator and switch the Envoy proxy to the two listeners above. | `false` |
 | `router.coordinator.replicas` | Coordinator replicas. | `2` |
 | `router.coordinator.image.registry` / `repository` / `tag` / `digest` / `pullPolicy` | Coordinator image. A digest replaces the tag, as for `router.epp.image`. | `ghcr.io/llm-d` / `llm-d-router-coordinator` / `main` / `""` / `Always` |
-| `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8081` |
+| `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8080` |
 | `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
 | `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The standalone proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart; `false` in the gateway chart, which rejects `true` |
 | `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |

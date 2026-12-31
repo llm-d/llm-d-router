@@ -541,7 +541,7 @@ coordinator:
     pullPolicy: Always
 
   # Inference listener port. The chart sets server.listen_addr from it.
-  port: 8081
+  port: 8080
   # Prometheus /metrics port. The chart sets server.metrics_port from it. 0 serves no metrics.
   metricsPort: 9090
   # Serve the inference listener over TLS (the coordinator's default). The chart sets
