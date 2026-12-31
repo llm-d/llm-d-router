@@ -325,7 +325,11 @@ func captureTopology(t *testing.T, topo topologyKind, requests []captureRequest)
 	t.Cleanup(podTransport.CloseIdleConnections)
 	var client *gateway.Client
 	if topo == topologyLinked {
-		client = gateway.NewWithRoundTripper(proxy.NewRoundTripper(eng, proxy.Config{PodTransport: podTransport}), "http://in-process")
+		// The EPP reuses what a trusted caller has rendered and parsed, as in
+		// cmd/router.
+		const trustToken = "in-process"
+		rt := proxy.NewRoundTripper(eng, proxy.Config{PodTransport: podTransport, TrustToken: trustToken})
+		client = gateway.NewWithRoundTripper(rt, "http://in-process", gateway.WithInProcessTrustToken(trustToken))
 	} else {
 		gw := startExtProcGateway(t, eng, podTransport)
 		client = gateway.New(config.GatewayConfig{Address: gw.httpServer.URL, Timeout: benchRequestTimeout})
