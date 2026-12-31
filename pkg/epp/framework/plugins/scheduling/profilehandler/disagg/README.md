@@ -310,7 +310,7 @@ A chat request carries the images of all earlier turns. When the prefix cache of
 3. If a media item ends after the cached prefix, return true, otherwise false.
 4. When the encode stage runs, the profile handler sends the number of cached items in the `x-llm-d-encoder-cached-items` header, so that the sidecar can encode only the others. In E/P/D it counts them on the prefill endpoint, which reads the embeddings.
 
-The decider returns true when it cannot tell: without a prefix match, for an item without a length, and for a request with several prompts. It also returns true for a request that makes vLLM compute the whole prompt, such as one with `prompt_logprobs`.
+The decider returns true when it cannot tell: without a prefix match, for an item without a length, and for a request with several prompts. It also returns true for a request that makes vLLM compute the whole prompt, such as one with `prompt_logprobs`, and for vLLM gRPC requests, because a decode worker started with `--language-model-only --enable-mm-embeds` needs the prepared prompt that the encode stage returns.
 
 #### Inputs consumed
 

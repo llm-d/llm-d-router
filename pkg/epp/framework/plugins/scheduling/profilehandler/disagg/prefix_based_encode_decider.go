@@ -24,6 +24,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -102,9 +103,9 @@ func (d *PrefixBasedEncodeDecider) disaggregate(ctx context.Context, request *sc
 }
 
 // cachedMediaItems implements cachedMediaCounter. No item counts as cached without a prefix match,
-// for a request with more than one prompt, and for a request that makes the model server compute
-// the whole prompt. With more than one modality it is all items or none, because the parts of a
-// message can then have another order than the prompt.
+// for a request with more than one prompt, for a request that makes the model server compute the
+// whole prompt, and for a vLLM gRPC request. With more than one modality it is all items or none,
+// because the parts of a message can then have another order than the prompt.
 func (d *PrefixBasedEncodeDecider) cachedMediaItems(request *scheduling.InferenceRequest, endpoint scheduling.Endpoint) (cached, total int) {
 	if !hasMultimodalContent(request) || len(request.Body.TokenizedRequest.Prompts) != 1 {
 		return 0, 0
@@ -112,7 +113,7 @@ func (d *PrefixBasedEncodeDecider) cachedMediaItems(request *scheduling.Inferenc
 	items := request.Body.TokenizedRequest.Prompts[0].MultiModalFeatures
 	value, _ := attrprefix.PeekAttribute(endpoint, d.prefixMatchInfoDK)
 	matchInfo, ok := value.(*attrprefix.PrefixCacheMatchInfo)
-	if !ok || matchInfo == nil || decodeSkipsExternalKV(request) {
+	if !ok || matchInfo == nil || decodeSkipsExternalKV(request) || isVLLMGRPCRequest(request) {
 		return 0, len(items)
 	}
 	cachedTokens := matchInfo.CachedTokens()
@@ -124,4 +125,13 @@ func (d *PrefixBasedEncodeDecider) cachedMediaItems(request *scheduling.Inferenc
 		return 0, len(items)
 	}
 	return cached, len(items)
+}
+
+// isVLLMGRPCRequest reports whether the request calls vLLM's gRPC inference service. Its worker can
+// need the prepared prompt that only the encode stage returns (--language-model-only
+// --enable-mm-embeds).
+func isVLLMGRPCRequest(request *scheduling.InferenceRequest) bool {
+	path := inferencePath(request)
+	return fwkrequest.MatchPathSuffix(path, vllmpb.Inference_Generate_FullMethodName) ||
+		fwkrequest.MatchPathSuffix(path, vllmpb.Inference_GenerateStream_FullMethodName)
 }

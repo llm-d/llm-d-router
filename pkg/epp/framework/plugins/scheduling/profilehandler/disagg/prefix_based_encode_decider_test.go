@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -58,107 +59,83 @@ func TestPrefixBasedEncodeDecider_Factory(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestPrefixBasedEncodeDecider(t *testing.T) {
-	first := fwkrequest.MultiModalFeature{Hash: "a", Offset: 16, Length: 100}
-	second := fwkrequest.MultiModalFeature{Hash: "b", Offset: 200, Length: 100}
+// A second question about the same image goes to the endpoint that has it cached, and no
+// encode endpoint is picked for it. When only the first items are cached, the header names them.
+func TestHandler_PrefixBasedEncodeDecider(t *testing.T) {
+	first := fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage, Offset: 16, Length: 100}
+	second := fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage, Offset: 200, Length: 100}
+	audio := fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityAudio, Offset: 200, Length: 100}
+	withoutLength := fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage}
 	twoPrompts := mediaRequest(first)
 	twoPrompts.Body.TokenizedRequest.Prompts = append(twoPrompts.Body.TokenizedRequest.Prompts, fwkrequest.PromptTokens{})
 	promptLogprobs := mediaRequest(first)
-	promptLogprobs.Body.ParsedPath = reqcommon.PathChatCompletions
+	promptLogprobs.Headers = map[string]string{":path": reqcommon.PathChatCompletions}
 	promptLogprobs.Body.Payload = fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: float64(1)}
+	grpc := mediaRequest(first)
+	grpc.Headers = map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}
 
 	tests := []struct {
 		name         string
 		req          *scheduling.InferenceRequest
 		cachedBlocks int
-		want         bool
+		wantEncode   bool
+		wantHeader   string
 	}{
-		{"text_only", mediaRequest(), 0, false},
-		{"nothing_cached", mediaRequest(first), 0, true},
-		{"item_partly_cached", mediaRequest(first), 7, true},
-		{"item_cached", mediaRequest(first), 8, false},
-		{"last_item_not_cached", mediaRequest(first, second), 8, true},
-		{"all_items_cached", mediaRequest(first, second), 19, false},
-		{"item_without_length", mediaRequest(fwkrequest.MultiModalFeature{Hash: "a", Offset: 16}), 19, true},
-		{"two_prompts", twoPrompts, 19, true},
-		{"prompt_logprobs", promptLogprobs, 19, true},
+		{"text_only", mediaRequest(), 0, false, ""},
+		{"nothing_cached", mediaRequest(first), 0, true, ""},
+		{"item_partly_cached", mediaRequest(first), 7, true, ""},
+		{"item_cached", mediaRequest(first), 8, false, ""},
+		{"first_of_two_items_cached", mediaRequest(first, second), 8, true, "1/2"},
+		{"both_items_cached", mediaRequest(first, second), 19, false, ""},
+		{"first_item_without_length", mediaRequest(withoutLength, first), 19, true, ""},
+		{"first_of_two_modalities_cached", mediaRequest(first, audio), 8, true, ""},
+		{"both_modalities_cached", mediaRequest(first, audio), 19, false, ""},
+		{"two_prompts", twoPrompts, 19, true, ""},
+		{"prompt_logprobs", promptLogprobs, 19, true, ""},
+		{"vllm_grpc", grpc, 19, true, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			d := newPrefixBasedEncodeDecider(t, `{}`)
-			endpoint := makeProfileRunResult("reader").TargetEndpoints[0]
-			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.cachedBlocks, 20, 16))
-			assert.Equal(t, tt.want, d.disaggregate(t.Context(), tt.req, endpoint))
+			decode := makeProfileRunResult("decode")
+			decode.TargetEndpoints[0].Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.cachedBlocks, 20, 16))
+			encoded, header := runEncodeStage(t, StageOrderDecodeFirst, tt.req, decode)
+			assert.Equal(t, tt.wantEncode, encoded)
+			assert.Equal(t, tt.wantHeader, header)
 		})
 	}
 
-	t.Run("no_prefix_match", func(t *testing.T) {
-		d := newPrefixBasedEncodeDecider(t, `{}`)
-		assert.True(t, d.disaggregate(t.Context(), mediaRequest(first), makeProfileRunResult("reader").TargetEndpoints[0]))
-		assert.True(t, d.disaggregate(t.Context(), mediaRequest(first), nil))
-	})
+	for name, stageOrder := range map[string]StageOrder{"no_prefix_match": StageOrderDecodeFirst, "no_prefix_match_prefill_first": StageOrderPrefillFirst} {
+		t.Run(name, func(t *testing.T) {
+			encoded, header := runEncodeStage(t, stageOrder, mediaRequest(first), makeProfileRunResult("decode"))
+			assert.True(t, encoded)
+			assert.Empty(t, header)
+		})
+	}
 }
 
-// A second question about the same image goes to the endpoint that has it cached, and no
-// encode endpoint is picked for it.
-func TestHandler_PrefixBasedEncodeDecider(t *testing.T) {
-	h := NewDisaggProfileHandler(defaultDecodeProfile, "", defaultEncodeProfile, nil, newPrefixBasedEncodeDecider(t, `{}`))
+// runEncodeStage runs a request through a handler with a decode and an encode profile. It reports
+// whether the encode profile ran, and the header that names the cached items for the sidecar.
+func runEncodeStage(t *testing.T, stageOrder StageOrder, req *scheduling.InferenceRequest, decode *scheduling.ProfileRunResult) (encoded bool, header string) {
+	t.Helper()
+	h := NewDisaggProfileHandler(defaultDecodeProfile, "", defaultEncodeProfile, nil, newPrefixBasedEncodeDecider(t, `{}`)).WithStageOrder(stageOrder)
 	assert.Contains(t, h.Consumes().Required, attrprefix.PrefixCacheMatchInfoDataKey)
 	profiles := map[string]scheduling.SchedulerProfile{
 		defaultDecodeProfile: &mockProfile{},
 		defaultEncodeProfile: &mockProfile{},
 	}
-	image := fwkrequest.MultiModalFeature{Hash: "a", Offset: 0, Length: 100}
-	for _, tt := range []struct {
-		name         string
-		cachedBlocks int
-		want         []string
-	}{
-		{"first_question", 0, []string{defaultEncodeProfile}},
-		{"second_question", 8, []string{}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			decodeResult := makeProfileRunResult("decode")
-			decodeResult.TargetEndpoints[0].Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.cachedBlocks, 10, 16))
-			next := h.Pick(t.Context(), mediaRequest(image), profiles, map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: decodeResult})
-			assert.Equal(t, tt.want, profileNames(next))
-		})
+	results := map[string]*scheduling.ProfileRunResult{}
+	for next := h.Pick(t.Context(), req, profiles, results); len(next) > 0; next = h.Pick(t.Context(), req, profiles, results) {
+		if name := profileNames(next)[0]; name == defaultDecodeProfile {
+			results[name] = decode
+		} else {
+			results[name] = makeProfileRunResult(name)
+		}
 	}
-}
-
-func TestPrefixBasedEncodeDecider_CachedMediaItems(t *testing.T) {
-	first := fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage, Offset: 16, Length: 100}
-	second := fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage, Offset: 200, Length: 100}
-	audio := fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityAudio, Offset: 200, Length: 100}
-	twoPrompts := mediaRequest(first)
-	twoPrompts.Body.TokenizedRequest.Prompts = append(twoPrompts.Body.TokenizedRequest.Prompts, fwkrequest.PromptTokens{})
-
-	tests := []struct {
-		name         string
-		req          *scheduling.InferenceRequest
-		cachedBlocks int
-		wantCached   int
-		wantTotal    int
-	}{
-		{"nothing_cached", mediaRequest(first, second), 0, 0, 2},
-		{"first_item_cached", mediaRequest(first, second), 8, 1, 2},
-		{"all_items_cached", mediaRequest(first, second), 19, 2, 2},
-		{"first_item_without_length", mediaRequest(fwkrequest.MultiModalFeature{Modality: reqcommon.ModalityImage}, first), 19, 0, 2},
-		{"first_of_two_modalities_cached", mediaRequest(first, audio), 8, 0, 2},
-		{"both_modalities_cached", mediaRequest(first, audio), 19, 2, 2},
-		{"two_prompts", twoPrompts, 19, 0, 0},
-		{"text_only", mediaRequest(), 19, 0, 0},
+	if req.Headers == nil {
+		req.Headers = map[string]string{}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			d := newPrefixBasedEncodeDecider(t, `{}`)
-			endpoint := makeProfileRunResult("reader").TargetEndpoints[0]
-			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tt.cachedBlocks, 20, 16))
-			cached, total := d.cachedMediaItems(tt.req, endpoint)
-			assert.Equal(t, tt.wantCached, cached)
-			assert.Equal(t, tt.wantTotal, total)
-		})
-	}
+	require.NoError(t, h.PreRequest(t.Context(), req, &scheduling.SchedulingResult{PrimaryProfileName: defaultDecodeProfile, ProfileResults: results}))
+	return results[defaultEncodeProfile] != nil, req.Headers[routing.EncoderCachedItemsHeader]
 }
 
 // The endpoint that reads the encoder output decides which items the sidecar leaves out.
