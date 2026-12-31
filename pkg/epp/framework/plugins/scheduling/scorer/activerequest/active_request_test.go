@@ -19,7 +19,6 @@ package activerequest
 import (
 	"testing"
 
-	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -150,14 +149,17 @@ func (e *countingEndpoint) GetMetadata() *datalayer.EndpointMetadata {
 func TestActiveRequestScorer_TraceLogging(t *testing.T) {
 	ep := &countingEndpoint{Endpoint: newTestEndpointWithLoad("pod-a", 3)}
 	endpoints := []scheduling.Endpoint{ep}
-	ctx := log.IntoContext(t.Context(), logr.Discard())
+	var lines []string
+	record := func(line string) { lines = append(lines, line) }
+	debugLogger := funcr.NewJSON(record, funcr.Options{Verbosity: logutil.DEBUG})
+	ctx := log.IntoContext(t.Context(), debugLogger)
 	scorer := NewActiveRequest(ctx, nil)
 	scorer.Score(ctx, nil, endpoints)
 	assert.Zero(t, ep.metadataReads)
+	require.Empty(t, lines)
 
-	var lines []string
-	logger := funcr.NewJSON(func(line string) { lines = append(lines, line) }, funcr.Options{Verbosity: logutil.TRACE})
-	scorer.Score(log.IntoContext(t.Context(), logger), nil, endpoints)
+	traceLogger := funcr.NewJSON(record, funcr.Options{Verbosity: logutil.TRACE})
+	scorer.Score(log.IntoContext(t.Context(), traceLogger), nil, endpoints)
 	require.Len(t, lines, 2)
 	assert.Contains(t, lines[0], `"endpointCounts":{"default/pod-a":3}`)
 	assert.Contains(t, lines[1], `"scores":{"default/pod-a":0}`)
