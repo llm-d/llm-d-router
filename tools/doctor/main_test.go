@@ -155,6 +155,14 @@ func TestRunCompare(t *testing.T) {
 	}, strings.Split(out.String(), "\n")[1:])
 }
 
+// A request that was not tokenized has no prompt blocks, so nothing shows that both captures saw the same one.
+func TestRunCompareNeedsPromptBlocks(t *testing.T) {
+	path := writeCapture(t, record(0, "p1", both), record(1, "p1", both, 1))
+	var out bytes.Buffer
+	require.ErrorContains(t, run([]string{"compare", path, path}, &out), "differ in 1 places")
+	require.Contains(t, out.String(), "no prompt blocks to compare, counts 0 | 0")
+}
+
 func TestRunCompareRejectsCapturesItCannotCompare(t *testing.T) {
 	good := writeCapture(t, record(0, "e1", both, 1))
 	newer := record(0, "e1", both, 1)

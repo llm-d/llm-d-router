@@ -97,6 +97,11 @@ func compareCaptures(a, b []capture.Record) (rows []comparison, differences []st
 				differences = append(differences, fmt.Sprintf("%s %d (%s | %s): %s %v | %v",
 					name, i+1, x.RequestID, y.RequestID, field, left, right))
 			}
+			// Without hashes, as for a request that was not tokenized, nothing shows that the prompts are the same.
+			if len(x.BlockHashes) == 0 && len(y.BlockHashes) == 0 {
+				check(false, &row.prompt, "no prompt blocks to compare, counts", 0, 0)
+				continue
+			}
 			if x.HashScheme != y.HashScheme || x.BlockSize != y.BlockSize || !slices.Equal(x.BlockHashes, y.BlockHashes) {
 				check(false, &row.prompt, "prompt blocks differ, counts", len(x.BlockHashes), len(y.BlockHashes))
 				continue
