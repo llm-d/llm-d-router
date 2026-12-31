@@ -191,7 +191,8 @@ Use one publisher per socket with contiguous sequence numbers. Keep the
 default `kv@` topic filter so every numbered batch reaches the subscriber.
 Model filtering happens after sequence checking. A gap, repeat, backwards
 sequence, detected disconnect, malformed frame or undecodable payload
-clears that pool's entries. Private engine entries and other pools survive.
+clears that pool's entries. A full queue dropping a nonempty batch also
+clears the pool. Private engine entries and other pools survive.
 A missing last event can go undetected until another message or a disconnect.
 
 The source learns live stores after subscription. Recovery does not restore

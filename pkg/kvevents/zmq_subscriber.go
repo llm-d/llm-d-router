@@ -270,6 +270,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		z.rebuild(ctx, "", rebuildConnected)
 	}
 
+	var clearedOnRefusal bool
 	frames := make(chan zmq4.Msg)
 	// frameWaiting is set while a received frame waits to be taken from frames.
 	// It stays unset when the cursor is not polled.
@@ -362,7 +363,14 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			}
 			z.lastLiveSeq = seq
 			z.hasLastLiveSeq = true
-			z.addTask(ctx, topic, seq, payload)
+			if z.addTask(ctx, topic, seq, payload) {
+				clearedOnRefusal = false
+			} else if z.resetOnLoss && !clearedOnRefusal && !emptyBatch(payload) {
+				// The last event can be an eviction. One reset covers all
+				// refusals until another batch enters the queue.
+				z.resetForSource(topic)
+				clearedOnRefusal = true
+			}
 			continue
 		}
 
