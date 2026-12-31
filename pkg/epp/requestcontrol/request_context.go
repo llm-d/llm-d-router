@@ -109,8 +109,9 @@ type RequestContext struct {
 	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
 
-	// FirstTokenTimestamp is when the first response body bytes were received, past the SSE
-	// comment lines an event stream opens with; zero if none were. The handler sets it.
+	// FirstTokenTimestamp is when the first response body bytes were received, past the chunks a
+	// stream opens with before any content: SSE comment lines, or the prefill progress frames of
+	// vLLM's gRPC stream. Zero if none were. The handler sets it.
 	FirstTokenTimestamp time.Time
 	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
 	// sets it.
