@@ -947,6 +947,7 @@ func scanForcedResponse(r io.Reader, reassembler *sseReassembler, sizes forceStr
 		}
 		if obs != nil {
 			observeForcedFrameUsage(obs, frame)
+			obs.ObserveDataPayloadSignals(payload)
 		}
 		reassembler.add(frame)
 		if reassembler.lossyFrame {

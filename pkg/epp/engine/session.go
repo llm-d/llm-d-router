@@ -293,7 +293,7 @@ type Session struct {
 	salvagedCompletionTokens int
 	sseObserver              *usage.SSEResponseObserver
 
-	usageFrames            usageFrameFilter
+	usageFrames            *usageFrameFilter
 	modelRewriter          *modelNameRewriter
 	grpcFrameCarry         []byte
 	grpcFrameSkipRemaining uint64
@@ -1570,6 +1570,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		}
 		if parsedResp != nil {
 			s.StreamedEvents += parsedResp.StreamedEvents
+			s.recordResponseSignals(parsedResp.FinishReason, parsedResp.HasToolCalls)
 		}
 		if parsedResp != nil && parsedResp.Usage != nil {
 			mergeUsage(&s.Usage, *parsedResp.Usage)
