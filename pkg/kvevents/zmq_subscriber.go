@@ -440,13 +440,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				continue
 			}
 			if requested, _ := z.rebuild(ctx, topic, rebuildGap); !requested {
-				if !emptyBatch(payload) {
-					reason := dropReasonQueueFull
-					if z.coolingDown() {
-						reason = dropReasonReplayCooldown
-					}
-					metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
-				}
+				z.recordSnapshotDrop(payload)
 				debugLogger.Info("Dropping event until a snapshot can load",
 					"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 					"endpoint", z.endpoint)
@@ -463,7 +457,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			if !rebuilt {
 				if z.resetOnLoss {
 					// A missed eviction cannot be reconstructed from later stores.
-					metrics.EventsDropped.WithLabelValues(z.podIdentifier, "replay_cooldown").Inc()
+					z.recordSnapshotDrop(payload)
 					continue
 				}
 				// Without a base the pod is indexed from live events alone,
@@ -486,9 +480,12 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		logger.V(logging.TRACE).Info("Received message from zmq subscriber",
 			"topic", topic, "seq", seq, "payloadSize", len(payload))
-		// A refused event leaves lastSeq behind, so the next frame or cursor poll shows
-		// a gap. A refused empty batch loses nothing.
+		// A pool must clear even if no later frame exposes the gap.
+		// Engines keep their cursor until the next frame or cursor poll.
 		if !z.addTask(ctx, topic, seq, payload) && !emptyBatch(payload) {
+			if z.resetOnLoss {
+				z.invalidate(topic)
+			}
 			continue
 		}
 		z.lastSeq = seq
@@ -497,6 +494,18 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		// sequence 0 whose rebuild failed.
 		z.setLiveOnly(false)
 	}
+}
+
+// recordSnapshotDrop excludes heartbeats while the subscriber waits for a snapshot.
+func (z *zmqSubscriber) recordSnapshotDrop(payload []byte) {
+	if emptyBatch(payload) {
+		return
+	}
+	reason := dropReasonQueueFull
+	if z.coolingDown() || z.snapshotsFailed() {
+		reason = dropReasonReplayCooldown
+	}
+	metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
 }
 
 // rebuildReason is why a subscriber loads a snapshot.

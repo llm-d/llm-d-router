@@ -430,6 +430,30 @@ func TestQueueBound_SharedPoolClearsOnRefusedEviction(t *testing.T) {
 	other.requireHeld(t, 100)
 }
 
+func TestQueueBound_SharedPoolRebuildsAfterRefusedEviction(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{}, kvevents.WithResetOnLoss())
+	server, endpoint := startSnapshotServer(t, p.ctx)
+	pod := p.addPod(t, "10.0.0.1", endpoint, func(t *testing.T, hash uint64) []byte {
+		return identified(t, buildDistinctBlockStoredPayload(t, hash), 0)
+	})
+	pod.storeApplied(t, 0)
+	release := pod.fillQueue(t, 1, 2)
+	pod.send(t, 4, identified(t, buildBlockRemovedPayload(t, 100), 0))
+	pod.requireRefused(t, 1)
+	release()
+	requireQueueDepth(t, 0)
+	assert.Empty(t, p.consumer.held(pod.endpoint))
+	assert.Zero(t, server.requests.Load())
+
+	// A heartbeat must recover the inventory even without another store.
+	server.set(5, buildDistinctBlockStoredPayload(t, 200))
+	pod.sendEmpty(t, 5)
+	pod.requireHeld(t, 200)
+	assert.Equal(t, int32(1), server.requests.Load())
+	pod.store(t, 6)
+	pod.requireHeld(t, 106, 200)
+}
+
 func TestQueueBound_RemovalClearsThePodWhenTheQueueIsFull(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
 	pod := p.addPod(t, "10.0.0.1", "", buildDistinctBlockStoredPayload)

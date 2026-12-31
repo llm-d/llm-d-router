@@ -202,7 +202,8 @@ Use one publisher per socket with contiguous sequence numbers. The source
 requires the default `topicFilter` of `kv@` so it receives every numbered batch.
 Model filtering happens after sequence checking. A gap, backwards sequence,
 detected disconnect, malformed frame or undecodable payload clears that
-pool's entries. Private engine entries and other pools survive. A silent
+pool's entries. A full queue dropping a nonempty batch also clears the
+pool. Private engine entries and other pools survive. A silent
 connection can leave stale entries until the next frame or a detected
 disconnect, even with snapshots enabled.
 
