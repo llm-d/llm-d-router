@@ -1,0 +1,44 @@
+[
+  {
+    "id": "KV-1",
+    "source": "@nilig https://github.com/llm-d/llm-d-router/issues/2889",
+    "scope": "Confirmed full-attention stores in group zero, one retrieval size per tier.",
+    "invariant": "Credit only complete retrievable engine blocks. Independently retrievable smaller blocks retain their credit.",
+    "signal": "Compare the engine hash size and shared tokens with BlocksByTier, ConfirmedBlocks and WeightedScore. These are test observations. Current freshness telemetry cannot diagnose partial credit.",
+    "file": "pkg/kvevents/retrieval_invariant_test.go",
+    "test": "TestRetrievableUnit",
+    "cases": [
+      "atomic/0",
+      "atomic/16",
+      "atomic/32",
+      "atomic/48",
+      "atomic/64",
+      "independent/0",
+      "independent/16",
+      "independent/32",
+      "independent/48",
+      "independent/64",
+      "gpu/0",
+      "gpu/16",
+      "gpu/32",
+      "gpu/48",
+      "gpu/64",
+      "two-large/0",
+      "two-large/16",
+      "two-large/32",
+      "two-large/48",
+      "two-large/64",
+      "two-large/80",
+      "two-large/96",
+      "two-large/112",
+      "two-large/128",
+      "atomic/remove"
+    ],
+    "consumers": {
+      "pkg/kvcache": {
+        "via": "BlockStored block_hashes, block_size and token_ids through the prefix index",
+        "effect": "A partial engine block counted as saved work biases the choice of worker."
+      }
+    }
+  }
+]

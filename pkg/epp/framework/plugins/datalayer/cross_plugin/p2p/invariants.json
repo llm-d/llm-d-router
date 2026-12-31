@@ -1,0 +1,12 @@
+[
+  {
+    "id": "SYNC-1",
+    "source": "@ahg-g https://github.com/llm-d/llm-d-router/issues/5822",
+    "scope": "Peer reconnect after a dropped delete. A stale copy can persist until expiry.",
+    "invariant": "Reconnection must not refresh a deleted value from an obsolete queued snapshot.",
+    "signal": "Observe the value and expiry at the receiving peer before and after reconnect.",
+    "file": "pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/p2p_syncer_test.go",
+    "test": "TestSyncLinkDoesNotReplayValuesQueuedBeforeADroppedDelete",
+    "cases": []
+  }
+]

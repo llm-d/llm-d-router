@@ -1,0 +1,12 @@
+[
+  {
+    "id": "RPC-1",
+    "source": "@ahg-g https://github.com/llm-d/llm-d-router/issues/5717",
+    "scope": "gRPC passthrough when the worker returns only trailers.",
+    "invariant": "Forward the worker status and message to the client.",
+    "signal": "Compare worker and client gRPC codes for a synthetic trailers-only response.",
+    "file": "pkg/coordinator/server/passthrough_grpc_test.go",
+    "test": "TestPassthrough_GRPCTrailersOnlyResponse",
+    "cases": []
+  }
+]

@@ -1,0 +1,22 @@
+[
+  {
+    "id": "HEALTH-1",
+    "source": "@liu-cong https://github.com/llm-d/llm-d-router/issues/5061",
+    "scope": "Disaggregated request before handoff.",
+    "invariant": "Do not start the decode stall timer during remote prefill.",
+    "signal": "Check whether decode becomes ineligible during remote prefill.",
+    "file": "pkg/epp/framework/plugins/scheduling/filter/endpointhealth/stall_test.go",
+    "test": "TestDisaggregatedRequestsAreNotTrackedAtPreRequest",
+    "cases": []
+  },
+  {
+    "id": "HEALTH-2",
+    "source": "@liu-cong https://github.com/llm-d/llm-d-router/issues/5061",
+    "scope": "Disaggregated stream after handoff with stall detection enabled.",
+    "invariant": "Eject a decode endpoint whose stream stalls after handoff.",
+    "signal": "Compare the final progress event with the configured stall threshold and decode eligibility.",
+    "file": "pkg/epp/framework/plugins/scheduling/filter/endpointhealth/stall_test.go",
+    "test": "TestDisaggregatedStreamingHandoffStallEjectsDecode",
+    "cases": []
+  }
+]

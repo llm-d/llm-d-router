@@ -36,6 +36,15 @@ go.work.sum
 # Agentic context files. Keep these out of version control to avoid unintentional changes to the context.
 CLAUDE.md
 AGENTS.md
+!/pkg/coordinator/server/AGENTS.md
+!/pkg/coordinator/steps/AGENTS.md
+!/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/AGENTS.md
+!/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/AGENTS.md
+!/pkg/epp/framework/plugins/scheduling/filter/endpointhealth/AGENTS.md
+!/pkg/epp/framework/plugins/scheduling/profilehandler/disagg/AGENTS.md
+!/pkg/kvcache/AGENTS.md
+!/pkg/kvevents/AGENTS.md
+!/pkg/sidecar/proxy/AGENTS.md
 .gemini
 .claude
 .github/copilot-instructions.md
