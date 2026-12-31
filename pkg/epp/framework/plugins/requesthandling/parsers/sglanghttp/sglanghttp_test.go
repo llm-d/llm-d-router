@@ -179,6 +179,31 @@ func TestSGLangHTTPParser_ParseRequest_RejectsDecimalInputIDs(t *testing.T) {
 	}
 }
 
+func TestSGLangHTTPParser_ParseRequest_InputIDForms(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	for name, tt := range map[string]struct {
+		body string
+		want []uint32
+	}{
+		"whitespace":                {body: ` { "input_ids" : [ 1 , 2 ] } `, want: []uint32{1, 2}},
+		"escaped_key":               {body: `{"input_\u0069ds":[1]}`, want: []uint32{1}},
+		"after_text":                {body: `{"text":"a","input_ids":[1]}`, want: []uint32{1}},
+		"repeated_key":              {body: `{"input_ids":[1],"input_ids":[2]}`, want: []uint32{2}},
+		"repeated_key_ends_a_batch": {body: `{"input_ids":[1],"input_ids":[[2],[3]]}`},
+		"repeated_key_ends_as_null": {body: `{"input_ids":[1],"input_ids":null,"text":"a"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := parser.ParseRequest(t.Context(), []byte(tt.body), map[string]string{":path": "/generate"})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got.Body.Generate.TokenIDs); diff != "" {
+				t.Errorf("TokenIDs mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 var benchmarkSGLangParseResult *fwkrh.ParseResult
 
 func makeSGLangTokenArrayBody(tokenCount int) []byte {

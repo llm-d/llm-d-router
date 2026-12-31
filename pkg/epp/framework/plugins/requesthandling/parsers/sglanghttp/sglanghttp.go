@@ -136,7 +136,7 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 	// Keep the full body as a map so model or priority can be injected; when
 	// nothing is mutated, WirePayload forwards RawBody unchanged. Large token,
 	// text, and media fields stay as raw JSON slices of rawBody.
-	bodyMap, err := parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	bodyMap, tokenIDs, err := decodeGenerateEnvelope(rawBody)
 	if err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
@@ -175,14 +175,15 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
-	var tokenIDs []uint32
 	var text string
-	if hasInputIDs {
+	switch {
+	case tokenIDs != nil:
+	case hasInputIDs:
 		tokenIDs, err = parseInputIDs(inputIDsRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
-	} else {
+	default:
 		text, err = parseText(textRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
@@ -212,6 +213,25 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		body.Model = model
 	}
 	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
+}
+
+// decodeGenerateEnvelope reads the envelope of the body and, in the same scan,
+// input_ids. tokenIDs is nil if input_ids is not a flat array of token IDs.
+func decodeGenerateEnvelope(rawBody []byte) (bodyMap map[string]any, tokenIDs []uint32, err error) {
+	bodyMap, ok := parserutil.UnmarshalStrictEnvelopeFunc(rawBody, func(key []byte, i int) (int, bool) {
+		if string(key) == reqcommon.FieldInputIDs {
+			if ids, end, ok := request.ScanCanonicalTokenIDs(rawBody, i); ok {
+				tokenIDs = ids
+				return end, true
+			}
+		}
+		return i, true
+	}, generateEnvelopeRawFields...)
+	if !ok {
+		tokenIDs = nil
+		bodyMap, err = parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	}
+	return bodyMap, tokenIDs, err
 }
 
 // batchedGenerateResult keeps a batch in the payload map so the director

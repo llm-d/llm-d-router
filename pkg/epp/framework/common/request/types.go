@@ -1266,18 +1266,11 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 	return nil
 }
 
-// GenerateRequestFromEnvelope builds a GenerateRequest from the top-level fields
-// of a body, in which objects and arrays are json.RawMessage values. It returns
-// false if a field needs UnmarshalJSON to read it or to report its error.
-func GenerateRequestFromEnvelope(envelope map[string]any) (*GenerateRequest, bool) {
-	raw, ok := envelope["token_ids"].(json.RawMessage)
-	if !ok {
-		return nil, false
-	}
-	tokenIDs, ok, _ := parseCanonicalTokenIDs(raw, true)
-	if !ok {
-		return nil, false
-	}
+// GenerateRequestFromEnvelope builds a GenerateRequest from token IDs that
+// ScanTokenIDList has read and from the other top-level fields of the body, in
+// which objects and arrays are json.RawMessage values. It returns false if a
+// field needs UnmarshalJSON to read it or to report its error.
+func GenerateRequestFromEnvelope(tokenIDs []uint32, envelope map[string]any) (*GenerateRequest, bool) {
 	r := &GenerateRequest{TokenIDs: tokenIDs}
 	switch salt := envelope["cache_salt"].(type) {
 	case nil:
