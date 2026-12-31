@@ -173,6 +173,8 @@ test_cases_llm_d_router_gateway["coordinator"]="${coordinator_gateway_flags} --s
 test_cases_llm_d_router_gateway["coordinator-gke"]="${coordinator_gateway_flags} --set provider.name=gke"
 test_cases_llm_d_router_gateway["coordinator-per-role"]="${coordinator_gateway_flags} --set router.epp.networkPolicy.enabled=true --set router.coordinator.eppTopology=perRole --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_gateway["coordinator-per-role-security-context-null"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set router.epp.securityContext.allowPrivilegeEscalation=null"
+test_cases_llm_d_router_gateway["coordinator-per-role-security-context-null-map"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set router.epp.securityContext=null"
+test_cases_llm_d_router_gateway["coordinator-per-role-network-policy-null-map"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set router.epp.networkPolicy=null"
 test_cases_llm_d_router_gateway["coordinator-per-role-p2p-policy-null"]="${coordinator_gateway_flags} --set router.epp.haMode=all-active --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p --set router.epp.networkPolicy.enabled=null --set router.coordinator.eppTopology=perRole --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_gateway["coordinator-per-role-gke"]="${coordinator_gateway_flags} --set router.coordinator.eppTopology=perRole --set provider.name=gke --set router.coordinator.roles.encode.enabled=true"
 coordinator_frontend_flags="--kube-version 1.29.0 --set router.coordinator.frontend.enabled=true --set router.coordinator.frontend.image.registry=ghcr.io/llm-d --set router.coordinator.frontend.image.repository=frontend --set router.coordinator.frontend.image.tag=dev"
@@ -275,6 +277,13 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
   if [ "${key}" == "coordinator-per-role-security-context-null" ]; then
     verify_security_context_null_key "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-prefill-epp epp allowPrivilegeEscalation "true ALL keys:capabilities,readOnlyRootFilesystem,runAsNonRoot"
     verify_security_context_null_key "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-decode-epp epp allowPrivilegeEscalation "true ALL keys:capabilities,readOnlyRootFilesystem,runAsNonRoot"
+  fi
+  if [ "${key}" == "coordinator-per-role-security-context-null-map" ]; then
+    verify_security_context_absent "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-prefill-epp epp
+    verify_security_context_absent "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-decode-epp epp
+  fi
+  if [ "${key}" == "coordinator-per-role-network-policy-null-map" ]; then
+    verify_network_policy_absent "${output_dir}/llm-d-router-gateway/templates/epp.yaml"
   fi
   if [ "${key}" == "coordinator-per-role-p2p-policy-null" ]; then
     verify_network_policy "${output_dir}/llm-d-router-gateway/templates/epp.yaml" release-name-prefill-epp 9002,9003,9090 9005 llm-d-router-gateway=release-name-prefill-epp

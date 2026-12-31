@@ -1417,9 +1417,15 @@ and the one role, and fullnameOverride cleared.
 {{- $_ = set $router "epp" (mergeOverwrite $router.epp (deepCopy ($role.epp | default dict))) -}}
 {{- $epp := $router.epp -}}
 {{- $hasSecurityContext := hasKey $epp "securityContext" -}}
-{{- $securityContext := deepCopy (index $epp "securityContext") -}}
+{{- $securityContext := index $epp "securityContext" -}}
+{{- if not (kindIs "invalid" $securityContext) -}}
+  {{- $securityContext = deepCopy $securityContext -}}
+{{- end -}}
 {{- $hasNetworkPolicy := hasKey $epp "networkPolicy" -}}
-{{- $networkPolicy := deepCopy (index $epp "networkPolicy") -}}
+{{- $networkPolicy := index $epp "networkPolicy" -}}
+{{- if not (kindIs "invalid" $networkPolicy) -}}
+  {{- $networkPolicy = deepCopy $networkPolicy -}}
+{{- end -}}
 {{- $modelServers := $router.modelServers | default dict -}}
 {{- $_ = set $modelServers "matchLabels" (mergeOverwrite ($modelServers.matchLabels | default dict) (deepCopy ($role.matchLabels | default dict))) -}}
 {{- $_ = set $router "modelServers" $modelServers -}}
