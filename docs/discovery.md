@@ -530,8 +530,8 @@ ahead. A subscriber of a single engine clears the pod's blocks when the engine
 restarts and, with a snapshot endpoint, also after a gap before it loads the
 snapshot. The recording holds the snapshot's batches but not the clearing, so
 the replayed index also keeps the blocks from before the break. A subscriber on
-the global `zmqEndpoint` reads many engines and clears nothing, so there the
-replay matches it.
+the global `zmqEndpoint` reads many engines and clears nothing, so the command
+looks for no breaks in its messages.
 
 **Constraints:**
 

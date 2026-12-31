@@ -193,8 +193,10 @@ func (a *countingAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string
 
 // trackSequence skips sequence 0, which the batches of a snapshot and an
 // engine's first event share. The next sequence shows whether there was a break.
+// It also skips messages without a source, because the subscriber on the global
+// socket never clears a pod.
 func (a *countingAdapter) trackSequence(msg *kvevents.RawMessage) {
-	if msg.Sequence == 0 {
+	if msg.Sequence == 0 || msg.SourceEndpoint == "" {
 		return
 	}
 	key := publisher{topic: msg.Topic, sourceEndpoint: msg.SourceEndpoint}
