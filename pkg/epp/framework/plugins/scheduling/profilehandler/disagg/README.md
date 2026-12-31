@@ -14,6 +14,7 @@ Plugins for disaggregated inference scheduling: a profile handler that selects t
   - [KVCompatPDDecider](#kvcompatpddecider)
 - [Filter Plugins](#filter-plugins)
   - [KVCompatFilter](#kvcompatfilter)
+  - [ECCompatFilter](#eccompatfilter)
 
 ---
 
@@ -391,6 +392,92 @@ Reads the decode endpoint that `disagg-profile-handler` publishes before it runs
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | `decider` | `string` | Yes | | Name of the `kv-compat-pd-decider` whose rule the filter applies. |
+
+### ECCompatFilter
+
+**Type:** `ec-compat-filter` (Alpha)
+
+Keeps the candidates that can exchange encoder cache with the endpoints picked earlier in the cycle, so a request does not pair an encode endpoint with an endpoint that cannot read its encoder cache, for example during a rollout of the encode pool.
+
+#### What it does
+
+Each endpoint carries a [`Compat`](../../../datalayer/attribute/compat/README.md) attribute, which holds its encoder-cache compatibility key and the keys it accepts. [`compat-extractor`](../../../datalayer/extractor/compat/README.md) sets the attribute from pod labels. An endpoint can read the encoder cache of an encode endpoint when their keys are equal, or when the reading endpoint accepts the key of the encode endpoint.
+
+The filter reads the endpoints that `disagg-profile-handler` publishes for the profile it runs in:
+
+| Profile | Published endpoints | Candidates kept |
+|---------|---------------------|-----------------|
+| Profile of the stage that reads the encoder cache, when it runs after encode | The encode picks | Candidates that can read the encoder cache of every encode pick. |
+| Encode, when the reading endpoint is already picked | The reading endpoint | Encode candidates whose encoder cache the reading endpoint can read. |
+| Encode in `decode-first` order | The decode pick | Encode candidates whose encoder cache the decode pick can read. |
+
+The prefill pick reads the encoder cache when a prefill stage runs, and the decode pick reads it otherwise. The handler selects the reader for each request: a request without a P/D route skips the prefill stage, so in E/P/D the decode pick reads the encoder cache for that request. Add the filter to each profile that can hold the reader or the encoder:
+
+| Stage order | Deployment | Profile for the filter |
+|-------------|------------|------------------------|
+| `decode-first` | E/P/D | `encode` and `prefill` |
+| `decode-first` | E/PD | `encode` |
+| `prefill-first` | E/P/D | `encode` and `decode` |
+| `prefill-first` | E/PD | `decode` |
+
+When no endpoints were published, the filter keeps every candidate. When no endpoint in the pool carries a key, it also keeps every candidate, so a deployment without the labels is not affected. Once an endpoint in the pool carries a key, an endpoint without a key is incompatible with every other endpoint, as in `kv-compat-filter`. The filter never keeps an incompatible candidate, so an empty result means no candidate can exchange encoder cache with the published endpoints.
+
+#### Inputs consumed
+
+- The endpoints published by `disagg-profile-handler` for the encoder-cache transfer (optional).
+- The `Compat` attribute (`compat-extractor`) of the candidates and of the published endpoints. The attribute is a required data dependency: the configuration must have a `compat-extractor` that writes it.
+- Whether an endpoint in the pool carries a key, from the same `compat-extractor` instance.
+
+#### Configuration
+
+##### Parameters
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `compatAttributeKey` | `string` | No | `ec-compat` | `attributeKey` of the `Compat` attribute that holds the encoder-cache compatibility. |
+| `compatProducerName` | `string` | No | `compat-extractor` | Name of the `compat-extractor` instance that writes the attribute. |
+
+##### Example
+
+E/P/D in `decode-first` order:
+
+```yaml
+plugins:
+  - type: compat-extractor
+    parameters:
+      keys:
+        - attributeKey: ec-compat
+          keyLabel: llm-d.ai/ec-compat-key
+          acceptLabelPrefix: accept.ec-compat.llm-d.ai/
+  - type: ec-compat-filter
+  - type: always-disagg-pd-decider
+  - type: always-disagg-multimodal-decider
+  - type: disagg-profile-handler
+    parameters:
+      deciders:
+        prefill: always-disagg-pd-decider
+        encode: always-disagg-multimodal-decider
+schedulingProfiles:
+  - name: encode
+    plugins:
+      - pluginRef: encode-filter
+      - pluginRef: ec-compat-filter
+      - pluginRef: max-score-picker
+  - name: prefill
+    plugins:
+      - pluginRef: prefill-filter
+      - pluginRef: ec-compat-filter
+      - pluginRef: max-score-picker
+```
+
+#### Limitations
+
+- The plugin is Alpha, so the EPP must run with `--allow-experimental-plugins`.
+- The filter has an effect only with `disagg-profile-handler`. With [`header-profile-handler`](../headerprofile/README.md), each stage is a separate scheduling call, no endpoints are published, and the filter keeps every candidate. A deployment with a `DisaggregatedSet` gets the pairing rule from [`disaggregatedset-rollout-screener`](../../../requesthandling/screener/disaggregatedsetrollout/README.md).
+- In `decode-first` order, the encode candidates are compared with the decode pick also when a prefill stage runs for the request. The filter can remove an encode endpoint whose encoder cache the prefill endpoints can read. When it removes every encode candidate, the request runs without an encode stage. In E/P/D, give the decode endpoints a key that the encode endpoints match.
+- The filter has no fallback for a stage that must run. When it removes every candidate of that stage, the request fails. Without the filter, the same request is sent to an incompatible pair. The request fails in two cases:
+  - `decode-first` E/P/D, when the decode pick can read the encode pick and no prefill candidate can. The encode pick is compared with the decode pick only, and the prefill stage must run after it. This occurs when the decode endpoints accept a key that the prefill endpoints do not accept. It also occurs during a rollout of the key label, when the encode and decode endpoints carry the key before the prefill endpoints. To prevent it, make sure that a prefill endpoint can read each encode key that the decode endpoints can read, and add the key label to the prefill endpoints first.
+  - `prefill-first`, for a request without a prefill pick: each request in E/PD, and a request without a P/D route in E/P/D. The encode profile runs before the decode profile, so no reader is picked and the encode candidates are not compared. The request fails when no decode candidate can read the encode pick. To prevent it, make sure that a decode endpoint can read each encode key in the pool.
+- During a rollout of the key label, a request can run without an encode stage.
 
 ---
 

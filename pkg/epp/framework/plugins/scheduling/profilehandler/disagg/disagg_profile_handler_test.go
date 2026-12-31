@@ -2290,3 +2290,133 @@ func TestHandler_Pick_EnvelopeParsedPath(t *testing.T) {
 		})
 	}
 }
+
+func TestHandler_Pick_PublishesECPeer(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	decodeRes := makeProfileRunResult("decode-pod")
+	prefillRes := makeProfileRunResult("prefill-pod")
+	encodeRes := makeProfileRunResult("encode-pod1", "encode-pod2")
+	encodeDecode := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile: &mockProfile{},
+		defaultEncodeProfile: &mockProfile{},
+	}
+	encodePrefillDecode := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+		defaultEncodeProfile:  &mockProfile{},
+	}
+
+	tests := []struct {
+		name           string
+		stageOrder     StageOrder
+		pdDecider      deciderPlugin
+		profiles       map[string]scheduling.SchedulerProfile
+		profileResults map[string]*scheduling.ProfileRunResult
+		wantProfile    string
+		wantPeer       ECPeer
+	}{
+		{
+			name:           "decode_first_decode_pick_reads_when_no_prefill_stage_can_run",
+			stageOrder:     StageOrderDecodeFirst,
+			profiles:       encodeDecode,
+			profileResults: map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: decodeRes},
+			wantProfile:    defaultEncodeProfile,
+			wantPeer:       ECPeer{Endpoints: decodeRes.TargetEndpoints},
+		},
+		{
+			name:           "decode_first_decode_pick_reads_while_prefill_is_undecided",
+			stageOrder:     StageOrderDecodeFirst,
+			pdDecider:      &mockPDDecider{allow: true},
+			profiles:       encodePrefillDecode,
+			profileResults: map[string]*scheduling.ProfileRunResult{defaultDecodeProfile: decodeRes},
+			wantProfile:    defaultEncodeProfile,
+			wantPeer:       ECPeer{Endpoints: decodeRes.TargetEndpoints},
+		},
+		{
+			name:       "decode_first_prefill_pick_reads_the_encode_picks",
+			stageOrder: StageOrderDecodeFirst,
+			pdDecider:  &mockPDDecider{allow: true},
+			profiles:   encodePrefillDecode,
+			profileResults: map[string]*scheduling.ProfileRunResult{
+				defaultDecodeProfile: decodeRes,
+				defaultEncodeProfile: encodeRes,
+			},
+			wantProfile: DefaultPrefillProfile,
+			wantPeer:    ECPeer{Endpoints: encodeRes.TargetEndpoints, Encoder: true},
+		},
+		{
+			name:       "decode_first_prefill_without_an_encode_pick",
+			stageOrder: StageOrderDecodeFirst,
+			pdDecider:  &mockPDDecider{allow: true},
+			profiles:   encodePrefillDecode,
+			profileResults: map[string]*scheduling.ProfileRunResult{
+				defaultDecodeProfile: decodeRes,
+				defaultEncodeProfile: nil,
+			},
+			wantProfile: DefaultPrefillProfile,
+		},
+		{
+			name:           "prefill_first_prefill_pick_reads",
+			stageOrder:     StageOrderPrefillFirst,
+			profiles:       encodePrefillDecode,
+			profileResults: map[string]*scheduling.ProfileRunResult{DefaultPrefillProfile: prefillRes},
+			wantProfile:    defaultEncodeProfile,
+			wantPeer:       ECPeer{Endpoints: prefillRes.TargetEndpoints},
+		},
+		{
+			name:           "prefill_first_reader_is_unknown_without_a_prefill_pick",
+			stageOrder:     StageOrderPrefillFirst,
+			profiles:       encodePrefillDecode,
+			profileResults: map[string]*scheduling.ProfileRunResult{DefaultPrefillProfile: nil},
+			wantProfile:    defaultEncodeProfile,
+		},
+		{
+			name:       "prefill_first_decode_pick_reads_the_encode_picks",
+			stageOrder: StageOrderPrefillFirst,
+			profiles:   encodePrefillDecode,
+			profileResults: map[string]*scheduling.ProfileRunResult{
+				DefaultPrefillProfile: nil,
+				defaultEncodeProfile:  encodeRes,
+			},
+			wantProfile: defaultDecodeProfile,
+			wantPeer:    ECPeer{Endpoints: encodeRes.TargetEndpoints, Encoder: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := chatRequest(true, false, false)
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, defaultEncodeProfile,
+				tt.pdDecider, NewAlwaysDisaggEncodeDecider()).WithStageOrder(tt.stageOrder)
+
+			got := h.Pick(ctx, req, tt.profiles, tt.profileResults)
+			assert.ElementsMatch(t, []string{tt.wantProfile}, profileNames(got))
+
+			peer, ok := scheduling.ReadRequestAttribute[ECPeer](req, ECPeerAttributeKey)
+			assert.True(t, ok)
+			assert.Equal(t, tt.wantPeer, peer)
+		})
+	}
+}
+
+func TestHandler_Pick_PrefillFirst_ECPeerNotCarriedIntoDecodeProfile(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	req := chatRequest(true, false, false)
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+		defaultEncodeProfile:  &mockProfile{},
+	}
+	profileResults := map[string]*scheduling.ProfileRunResult{DefaultPrefillProfile: makeProfileRunResult("prefill-pod")}
+	h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, defaultEncodeProfile,
+		nil, NewAlwaysDisaggEncodeDecider()).WithStageOrder(StageOrderPrefillFirst)
+
+	got := h.Pick(ctx, req, profiles, profileResults)
+	require.ElementsMatch(t, []string{defaultEncodeProfile}, profileNames(got))
+	profileResults[defaultEncodeProfile] = makeProfileRunResult("encode-pod")
+
+	got = h.Pick(ctx, req, profiles, profileResults)
+	require.ElementsMatch(t, []string{defaultDecodeProfile}, profileNames(got))
+	peer, ok := scheduling.ReadRequestAttribute[ECPeer](req, ECPeerAttributeKey)
+	assert.True(t, ok)
+	assert.Empty(t, peer.Endpoints, "the prefill pick reads the encoder cache, so the decode profile has no peer")
+}

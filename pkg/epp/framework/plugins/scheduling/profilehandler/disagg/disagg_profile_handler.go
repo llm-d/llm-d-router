@@ -85,6 +85,23 @@ func ParseStageOrder(s string) (StageOrder, error) {
 // The value is an Endpoint.
 var PeerEndpointAttributeKey = plugin.NewDataKey("peer-endpoint", DisaggProfileHandlerType)
 
+// ECPeerAttributeKey is the request-attribute key under which this handler
+// publishes the endpoints on the other side of the encoder-cache transfer of
+// the profile about to run, for plugins in that profile to compare candidates
+// against (e.g. ec-compat-filter). The value is an ECPeer.
+var ECPeerAttributeKey = plugin.NewDataKey("ec-peer", DisaggProfileHandlerType)
+
+// ECPeer names the endpoints that exchange encoder cache with the candidates
+// of the profile about to run.
+type ECPeer struct {
+	// Endpoints are the encode picks when Encoder is true, and otherwise the
+	// endpoint that reads the encoder cache.
+	Endpoints []scheduling.Endpoint
+	// Encoder is true when the candidates read the encoder cache of Endpoints,
+	// and false when Endpoints read the encoder cache of the candidates.
+	Encoder bool
+}
+
 // prefillDeclinedAttributeKey marks, for decode-first mode, that the PD
 // decider itself chose not to run the prefill profile, or not to use the
 // endpoint it picked (or no PD decider is configured). ProcessResults reads
@@ -295,6 +312,7 @@ func (h *Handler) Produces() map[plugin.DataKey]any {
 		// Endpoint is an interface; its zero value is the type witness the
 		// data graph compares against a consumer's declaration.
 		PeerEndpointAttributeKey:    scheduling.Endpoint(nil),
+		ECPeerAttributeKey:          ECPeer{},
 		prefillDeclinedAttributeKey: false,
 	}
 	for _, decider := range []deciderPlugin{h.pdDecider, h.encodeDecider} {
@@ -385,10 +403,18 @@ func (h *Handler) Pick(ctx context.Context, request *scheduling.InferenceRequest
 	}
 	span.SetAttributes(mmobs.SpanAttributes(request)...)
 
+	pick := h.pickDecodeFirst
 	if h.stageOrder == StageOrderPrefillFirst {
-		return h.pickPrefillFirst(ctx, span, request, profiles, profileResults)
+		pick = h.pickPrefillFirst
 	}
-	return h.pickDecodeFirst(ctx, span, request, profiles, profileResults)
+	next := pick(ctx, span, request, profiles, profileResults)
+	// Without an encode profile no cycle transfers encoder cache.
+	if _, hasEncodeProfile := profiles[h.encodeProfile]; hasEncodeProfile {
+		for name := range next {
+			h.publishECPeer(name, request, profileResults)
+		}
+	}
+	return next
 }
 
 func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request *scheduling.InferenceRequest,
@@ -515,6 +541,44 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 
 	span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_decode"))
 	return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
+}
+
+// publishECPeer publishes the endpoints that the candidates of the next profile
+// exchange encoder cache with. The prefill pick reads the encoder cache when a
+// prefill stage runs, and the decode pick reads it otherwise. In decode-first
+// order the prefill stage is decided after encode, so the encode candidates are
+// compared with the decode pick, and the prefill candidates with the encode
+// picks. The published value is empty when the next profile takes no part in
+// the transfer, or when the other side is not picked yet. Pick calls it for
+// each profile it returns, so the value published for one profile does not
+// reach the next.
+func (h *Handler) publishECPeer(next string, request *scheduling.InferenceRequest, profileResults map[string]*scheduling.ProfileRunResult) {
+	var peer ECPeer
+	prefillEps := pickedEndpoints(profileResults[h.prefillProfile])
+	switch {
+	case next == h.encodeProfile:
+		reader := prefillEps
+		if len(reader) == 0 {
+			reader = pickedEndpoints(profileResults[h.decodeProfile])
+		}
+		if len(reader) > 0 {
+			peer = ECPeer{Endpoints: reader[:1]}
+		}
+	case next == h.prefillProfile, next == h.decodeProfile && len(prefillEps) == 0:
+		if encodeEps := pickedEndpoints(profileResults[h.encodeProfile]); len(encodeEps) > 0 {
+			peer = ECPeer{Endpoints: encodeEps, Encoder: true}
+		}
+	}
+	request.PutAttribute(ECPeerAttributeKey, peer)
+}
+
+// pickedEndpoints returns the endpoints a profile picked, or nil when the
+// profile did not run or picked none.
+func pickedEndpoints(res *scheduling.ProfileRunResult) []scheduling.Endpoint {
+	if res == nil {
+		return nil
+	}
+	return res.TargetEndpoints
 }
 
 // hasPDRoute reports whether the request targets a route served with

@@ -45,6 +45,7 @@ import (
 // predicted-latency-producer. Parameters reference another plugin by its type.
 var bodylessTestParameters = map[string]string{
 	"attributes-producer":               `{"attributeKeys": ["model"]}`,
+	"compat-extractor":                  `{"keys": [{"attributeKey": "ec-compat", "keyLabel": "llm-d.ai/ec-compat-key"}]}`,
 	"context-length-aware":              `{"enableFiltering": true, "includeMaxOutputTokens": true}`,
 	"cross-band-fairness-policy":        `{"activationThreshold": 0.5}`,
 	"disagg-profile-handler":            `{"deciders": {"prefill": "prefix-based-pd-decider", "encode": "always-disagg-multimodal-decider"}}`,
