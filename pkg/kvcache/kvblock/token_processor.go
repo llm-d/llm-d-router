@@ -37,11 +37,12 @@ const defaultBlockSize = 16
 // Accepted TokenProcessorConfig.HashAlgorithm values.
 const (
 	// HashAlgorithmCBORFNV hashes each block with FNV-64a over the canonical
-	// CBOR encoding of [parent, tokens, extra]. This is the default.
+	// CBOR encoding of [parent, tokens, extra].
 	HashAlgorithmCBORFNV = "cbor-fnv"
 	// HashAlgorithmXXH64 hashes each block with a single XXH64 digest over
 	// the parent hash (8 bytes little-endian), the raw token-ID bytes, and
 	// each extra-feature string prefixed with its 8-byte little-endian length.
+	// This is the default.
 	HashAlgorithmXXH64 = "xxh64"
 )
 
@@ -59,8 +60,8 @@ type TokenProcessorConfig struct {
 	// The system's deployer is responsible for aligning the vLLM deployments
 	// with the same seed value.
 	HashSeed string `json:"hashSeed"`
-	// HashAlgorithm selects the block hashing chain: HashAlgorithmCBORFNV
-	// (the default when empty) or HashAlgorithmXXH64. Block keys are
+	// HashAlgorithm selects the block hashing chain: HashAlgorithmXXH64
+	// (the default when empty) or HashAlgorithmCBORFNV. Block keys are
 	// internal to the index and need not match vLLM's hashes, but they must
 	// be consistent across the index's whole lifetime: like HashSeed, the
 	// algorithm must not change while a persisted or shared index (e.g. the
@@ -79,6 +80,7 @@ func DefaultTokenProcessorConfig() *TokenProcessorConfig {
 	return &TokenProcessorConfig{
 		BlockSizeTokens: defaultBlockSize,
 		HashSeed:        "",
+		HashAlgorithm:   HashAlgorithmXXH64,
 	}
 }
 
@@ -145,7 +147,9 @@ func NewChunkedTokenDatabase(config *TokenProcessorConfig) (TokenProcessor, erro
 	}
 
 	switch cfg.HashAlgorithm {
-	case "", HashAlgorithmCBORFNV, HashAlgorithmXXH64:
+	case "":
+		cfg.HashAlgorithm = HashAlgorithmXXH64
+	case HashAlgorithmCBORFNV, HashAlgorithmXXH64:
 	default:
 		return nil, fmt.Errorf("unsupported hashAlgorithm %q: accepted values are %q and %q",
 			cfg.HashAlgorithm, HashAlgorithmCBORFNV, HashAlgorithmXXH64)

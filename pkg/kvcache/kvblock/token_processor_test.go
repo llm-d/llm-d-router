@@ -953,7 +953,7 @@ func TestNewChunkedTokenDatabase_HashAlgorithmValidation(t *testing.T) {
 		algorithm string
 		wantErr   bool
 	}{
-		{name: "empty defaults to cbor-fnv", algorithm: ""},
+		{name: "empty accepted", algorithm: ""},
 		{name: "cbor-fnv accepted", algorithm: kvblock.HashAlgorithmCBORFNV},
 		{name: "xxh64 accepted", algorithm: kvblock.HashAlgorithmXXH64},
 		{name: "xxhash rejected", algorithm: "xxhash", wantErr: true},
@@ -976,6 +976,22 @@ func TestNewChunkedTokenDatabase_HashAlgorithmValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewChunkedTokenDatabase_DefaultHashAlgorithm(t *testing.T) {
+	tokens := make([]uint32, 64)
+	keys := func(config *kvblock.TokenProcessorConfig) []kvblock.BlockHash {
+		processor, err := kvblock.NewChunkedTokenDatabase(config)
+		require.NoError(t, err)
+		keys, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "model", nil)
+		require.NoError(t, err)
+		return keys
+	}
+
+	want := keys(&kvblock.TokenProcessorConfig{HashAlgorithm: kvblock.HashAlgorithmXXH64})
+	assert.Equal(t, want, keys(nil))
+	assert.Equal(t, want, keys(&kvblock.TokenProcessorConfig{BlockSizeTokens: 16}))
+	assert.NotEqual(t, want, keys(&kvblock.TokenProcessorConfig{HashAlgorithm: kvblock.HashAlgorithmCBORFNV}))
 }
 
 func newXXH64Processor(t *testing.T, seed string) kvblock.TokenProcessor {
