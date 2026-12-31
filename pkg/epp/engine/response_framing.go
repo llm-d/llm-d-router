@@ -459,12 +459,17 @@ func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
 	}
 }
 
-// maxBufferedResponseBytes caps the bytes a session holds of a response that is
-// not streamed.
-const maxBufferedResponseBytes = DefaultMaxRequestBodySize
+// maxBufferedResponseBytes returns the most bytes the session holds of a
+// response that is not streamed.
+func (s *Session) maxBufferedResponseBytes() int {
+	if limit := s.deps.MaxBufferedResponseBytes; limit > 0 {
+		return limit
+	}
+	return DefaultMaxRequestBodySize
+}
 
 // forwardOversizedResponse returns the bytes of a response that exceeds
-// maxBufferedResponseBytes: the buffered ones first, then each chunk as it
+// MaxBufferedResponseBytes: the buffered ones first, then each chunk as it
 // arrives. The adapter has passed the response status on by then, so the
 // session cannot answer with an error. The model name is still rewritten. The
 // parser sees no body, and the usage of a JSON body is salvaged.
@@ -473,7 +478,7 @@ func (s *Session) forwardOversizedResponse(ctx context.Context, chunk []byte, en
 	first := s.ResponseSize == 0
 	if first {
 		metrics.RecordOversizedResponse()
-		log.FromContext(ctx).V(logutil.DEFAULT).Info("forwarding an oversized response without parsing it", "limit", maxBufferedResponseBytes)
+		log.FromContext(ctx).V(logutil.DEFAULT).Info("forwarding an oversized response without parsing it", "limit", s.maxBufferedResponseBytes())
 		if ct := s.Response.Headers[reqcommon.HeaderContentType]; ct == "" || isModelNameRewritableContentType(ct) {
 			s.sseSalvage = newUsageSalvager(s.Parser)
 		}

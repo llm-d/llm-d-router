@@ -183,7 +183,7 @@ func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
 
 	eng := NewWithDependencies(Dependencies{
 		Config: Config{
-			MaxRequestBodySize:         2048,
+			MaxRequestBodySize:         1024,
 			RequestBodyMemoryLimit:     4096,
 			EmitEndpointScores:         true,
 			EnableToolCallingTelemetry: true,
@@ -197,7 +197,7 @@ func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
 	baggageKeys[0] = "mutated"
 	checkers[0] = &stubReadinessChecker{name: fwkplugin.TypedName{Type: "stub", Name: "bad"}, err: errors.New("boom")}
 
-	assert.Equal(t, 2048, eng.MaxRequestBodySize())
+	assert.Equal(t, 1024, eng.MaxRequestBodySize())
 	assert.Equal(t, int64(4096), eng.RequestBodyMemoryLimit())
 	require.NotNil(t, eng.RequestBodyBudget())
 	assert.Equal(t, []string{"tenant.id", "workload.id"}, eng.sessionDeps.TraceBaggageKeys)
@@ -210,8 +210,9 @@ func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
 	defer sess.Close(ctx)
 	assert.Equal(t, ctx, sess.Context())
 	// The session shares the engine's dependencies; a copy would cost every
-	// request 128 bytes.
+	// request an allocation.
 	assert.Same(t, &eng.sessionDeps, sess.deps)
+	assert.Equal(t, 2048, sess.maxBufferedResponseBytes(), "half of the memory limit")
 	assert.True(t, sess.EmitEndpointScores)
 	assert.True(t, sess.deps.ToolCallingTelemetryEnabled)
 	assert.True(t, sess.deps.ForwardInputControlHeaders)

@@ -1802,11 +1802,14 @@ func TestSessionOnResponseBodyChunk_ModesAndTrailers(t *testing.T) {
 	})
 }
 
-// A response that is not streamed is buffered up to maxBufferedResponseBytes.
+// A response that is not streamed is buffered up to MaxBufferedResponseBytes.
 // Past that the session returns it without waiting for its end.
 func TestSessionOnResponseBodyChunk_OversizedBuffer(t *testing.T) {
 	t.Parallel()
-	const usage = `],"usage":{"prompt_tokens":11,"total_tokens":111,"completion_tokens":100}}`
+	const (
+		limit = 1 << 20
+		usage = `],"usage":{"prompt_tokens":11,"total_tokens":111,"completion_tokens":100}}`
+	)
 	tests := []struct {
 		name        string
 		contentType string
@@ -1843,7 +1846,7 @@ func TestSessionOnResponseBodyChunk_OversizedBuffer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			director := &recordingSessionDirector{}
-			sess := NewSession(ctx, SessionDeps{Director: director, ParserRegistry: newTestParserRegistry()})
+			sess := NewSession(ctx, SessionDeps{Director: director, ParserRegistry: newTestParserRegistry(), MaxBufferedResponseBytes: limit})
 			sess.IncomingModelName, sess.TargetModelName = "client-model", tc.target
 			action := sess.OnResponseHeaders(ctx, ResponseHeadersInput{
 				StatusCode: http.StatusOK,
@@ -1851,8 +1854,8 @@ func TestSessionOnResponseBodyChunk_OversizedBuffer(t *testing.T) {
 			})
 			require.Equal(t, BodyModeBuffer, action.BodyMode)
 
-			buffered := append([]byte(tc.head), bytes.Repeat([]byte("1"), maxBufferedResponseBytes-len(tc.head))...)
-			for chunk := range slices.Chunk(buffered, 1<<20) {
+			buffered := append([]byte(tc.head), bytes.Repeat([]byte("1"), limit-len(tc.head))...)
+			for chunk := range slices.Chunk(buffered, 32<<10) {
 				out, _ := sess.OnResponseBodyChunk(ctx, chunk, false)
 				require.Empty(t, out)
 			}
@@ -1868,7 +1871,7 @@ func TestSessionOnResponseBodyChunk_OversizedBuffer(t *testing.T) {
 			assert.Equal(t, usage, string(out))
 			assert.True(t, sess.ResponseComplete())
 			assert.Equal(t, []bool{true}, director.bodyCalls)
-			assert.Equal(t, maxBufferedResponseBytes+2+len(usage), sess.ResponseSize)
+			assert.Equal(t, limit+2+len(usage), sess.ResponseSize)
 			assert.False(t, sess.FirstTokenTimestamp.IsZero())
 			assert.Equal(t, tc.wantUsage, sess.Usage)
 
@@ -2021,7 +2024,7 @@ func TestSession_OversizedResponseToolCallingIncomplete(t *testing.T) {
 	})
 
 	// The linked proxy forwards a body it does not rewrite while the session buffers it.
-	for _, body := range [][]byte{[]byte(`{"choices":[`), bytes.Repeat([]byte(" "), maxBufferedResponseBytes), []byte(`]}`)} {
+	for _, body := range [][]byte{[]byte(`{"choices":[`), bytes.Repeat([]byte(" "), DefaultMaxRequestBodySize), []byte(`]}`)} {
 		sess.OnResponseBodyChunk(sess.CallContext(), body, false)
 		sess.ObserveForwardedResponse(body, false)
 	}

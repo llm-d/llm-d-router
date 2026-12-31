@@ -146,7 +146,7 @@ var (
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "response_oversized_total",
-			Help:      metricsutil.HelpMsgWithStability("Responses that were not streamed, exceeded the 32 MiB buffer limit, and were forwarded without being parsed.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Responses that were not streamed, exceeded the buffer limit of one response, and were forwarded without being parsed.", compbasemetrics.ALPHA),
 		},
 	)
 
