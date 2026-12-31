@@ -64,6 +64,18 @@ type InFlightLoad struct {
 	// output cap and each request frees its tokens when it ends. Zero unless the
 	// producer sets kvGrowthMaxOutputTokens.
 	KVGrowthTokens int64
+
+	// PeerLoadHeld is true when the cross-replica syncer could not refresh the
+	// peer load within its state TTL and still includes the last one it read.
+	PeerLoadHeld bool
+
+	// HeldRequests is the part of Requests that comes from held peer load. Any
+	// of these requests can have finished.
+	HeldRequests int64
+
+	// HeldKVGrowthTokens is the part of KVGrowthTokens that comes from held peer
+	// load.
+	HeldKVGrowthTokens int64
 }
 
 // Clone returns an independent copy of the InFlightLoad. The value-copy

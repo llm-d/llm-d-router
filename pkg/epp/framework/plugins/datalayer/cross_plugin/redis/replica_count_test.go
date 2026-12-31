@@ -106,7 +106,7 @@ func TestActiveReplicasExcludesDrainingPeer(t *testing.T) {
 	peer.StartDrain()
 	require.NoError(t, peer.set(ctx, testStateKey, testEndpointID, 5, sumInts, testStateTTL))
 	require.NoError(t, syncer.set(ctx, testStateKey, testEndpointID, 1, sumInts, testStateTTL))
-	total := syncer.get(ctx, testStateKey, testEndpointID, 1, sumInts)
+	total := getSum(t, syncer, testStateKey, testEndpointID, 1)
 	require.Equal(t, 6, total, "a draining peer's in-flight load still counts")
 	count, _ = syncer.ActiveReplicas()
 	require.Equal(t, 1, count, "a draining peer no longer divides the budget")

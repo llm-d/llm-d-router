@@ -782,6 +782,52 @@ func TestDetector_Saturation_ScrapeLagCredit(t *testing.T) {
 	partial := []fwkdl.Endpoint{withInFlightLoad(pod(1, 2), 4)}
 	require.InDelta(t, 2.0/3.0, detector.Saturation(ctx, partial), 1e-4,
 		"only unobserved in-flight credited, running not double-counted")
+
+	withHeld := func(e fwkdl.Endpoint, requests, held int64) []fwkdl.Endpoint {
+		e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey,
+			&attrconcurrency.InFlightLoad{Requests: requests, PeerLoadHeld: true, HeldRequests: held})
+		return []fwkdl.Endpoint{e}
+	}
+	require.InDelta(t, 0.1, detector.Saturation(ctx, withHeld(pod(0, 0), 9, 9)), 1e-4,
+		"held requests an idle endpoint does not report have finished")
+	require.InDelta(t, 2.0/3.0, detector.Saturation(ctx, withHeld(pod(0, 0), 11, 9)), 1e-4,
+		"this replica's own requests keep their credit")
+	require.InDelta(t, 4.0/3.0, detector.Saturation(ctx, withHeld(pod(4, 5), 9, 9)), 1e-4,
+		"held requests the endpoint still reports count through the scrape")
+}
+
+func TestDetector_Saturation_HeldPeerLoadCreditsDispatchesSinceScrape(t *testing.T) {
+	t.Parallel()
+
+	detector := NewDetector("test-detector", Config{
+		QueueDepthThreshold: 4, KVCacheUtilThreshold: 1, MetricsStalenessThreshold: time.Minute,
+	}, logr.Discard())
+	scrapedAt := time.Now()
+	// The endpoint runs 8 requests, most of them dispatched by peers after the peer load was held.
+	saturation := func(scrapedAt time.Time, own int64, held bool) float64 {
+		e := makePodMetric("pod", 0, 0, scrapedAt)
+		e.GetMetrics().RunningRequestsSize = 8
+		e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey,
+			&attrconcurrency.InFlightLoad{Requests: own, PeerLoadHeld: held})
+		return detector.Saturation(t.Context(), []fwkdl.Endpoint{e})
+	}
+
+	require.Zero(t, saturation(scrapedAt, 2, true))
+	require.InDelta(t, 0.75, saturation(scrapedAt, 5, true), 1e-9, "3 dispatches since the scrape")
+	require.InDelta(t, 0.25, saturation(scrapedAt, 3, true), 1e-9, "2 requests finished")
+	require.Zero(t, saturation(scrapedAt, 1, true), "fewer in flight than at the scrape")
+
+	require.Zero(t, saturation(scrapedAt.Add(time.Millisecond), 5, true), "a new scrape reflects them")
+	require.InDelta(t, 0.25, saturation(scrapedAt, 6, true), 1e-9, "a late reader of the old scrape keeps the newer baseline")
+
+	require.Zero(t, saturation(scrapedAt, 6, false), "current peer load uses the scraped count alone")
+	require.Zero(t, saturation(scrapedAt, 7, true), "baselines do not outlive the outage")
+
+	unreported := makePodMetric("unreported", 0, 0, scrapedAt)
+	unreported.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey,
+		&attrconcurrency.InFlightLoad{Requests: 3, PeerLoadHeld: true})
+	require.InDelta(t, 0.75, detector.Saturation(t.Context(), []fwkdl.Endpoint{unreported}), 1e-9,
+		"own requests the endpoint does not report count, whenever they were dispatched")
 }
 
 func TestDetector_Saturation_KVGrowth(t *testing.T) {
@@ -828,6 +874,27 @@ func TestDetector_Saturation_KVGrowth(t *testing.T) {
 			name:      "projection_above_capacity",
 			blockSize: 16, numBlocks: 100,
 			load: attrconcurrency.InFlightLoad{Requests: 2, KVGrowthTokens: 900},
+			want: 1.0625,
+		},
+		{
+			// The endpoint reports 2 requests, both this replica's own: 0.5 + (900-600)/1600.
+			name:      "held_requests_finished",
+			blockSize: 16, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 6, HeldRequests: 4, KVGrowthTokens: 900, HeldKVGrowthTokens: 600},
+			want: 0.6875,
+		},
+		{
+			// One of the 2 reported requests is this replica's own, so 1 of 4 held ones can remain:
+			// 0.5 + (900-600*3/4)/1600.
+			name:      "held_requests_partly_finished",
+			blockSize: 16, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 5, HeldRequests: 4, KVGrowthTokens: 900, HeldKVGrowthTokens: 600},
+			want: 0.78125,
+		},
+		{
+			name:      "held_requests_still_reported",
+			blockSize: 16, numBlocks: 100,
+			load: attrconcurrency.InFlightLoad{Requests: 2, HeldRequests: 2, KVGrowthTokens: 900, HeldKVGrowthTokens: 900},
 			want: 1.0625,
 		},
 		{

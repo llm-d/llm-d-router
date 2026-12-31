@@ -138,6 +138,11 @@ so scheduling keeps counting the last known peer state until a publication
 succeeds. A peer that stops while Redis is unreachable keeps counting until
 then. Before its first successful publication an EPP uses local state only.
 
+Once the held peer state is older than its TTL, `Get` marks it through
+`CrossReplicaSpec.MarkHeld`. `utilization-detector` does not read marked in-flight
+requests as queued, so a pool whose endpoints report no load keeps dispatching
+during the outage.
+
 `GetOrSet` does not use a local fallback. It returns Redis errors because its
 callers require cross-replica atomicity.
 

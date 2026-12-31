@@ -195,7 +195,7 @@ func sumCustomValues(values []any) any {
 
 func getSum(t testing.TB, syncer *RedisSyncer, key fwkdl.StateKey, endpointID string, local any) int {
 	t.Helper()
-	value := syncer.get(context.Background(), key, endpointID, local, sumInts)
+	value := syncer.get(fwkdl.CrossReplicaSpec{StateKey: key, Aggregate: sumInts}, endpointID, local)
 	return value.(int)
 }
 
@@ -289,8 +289,7 @@ func TestSetSupportsUnregisteredConcreteValue(t *testing.T) {
 		context.Background(), testStateKey, testEndpointID, &customValue{Count: 4}, sumCustomValues, testStateTTL,
 	))
 	value := syncer.get(
-		context.Background(), testStateKey, testEndpointID,
-		&customValue{Count: 4}, sumCustomValues,
+		fwkdl.CrossReplicaSpec{StateKey: testStateKey, Aggregate: sumCustomValues}, testEndpointID, &customValue{Count: 4},
 	)
 
 	require.Equal(t, &customValue{Count: 11}, value)
@@ -464,10 +463,10 @@ func TestGetReturnsLiveLocalBeforeSet(t *testing.T) {
 	syncer, counter := newTestSyncer(t, server, testReplicaID)
 
 	aggregateCalls := 0
-	value := syncer.get(context.Background(), testStateKey, testEndpointID, 4, func(values []any) any {
+	value := syncer.get(fwkdl.CrossReplicaSpec{StateKey: testStateKey, Aggregate: func(values []any) any {
 		aggregateCalls++
 		return sumInts(values)
-	})
+	}}, testEndpointID, 4)
 
 	require.Equal(t, 4, value)
 	require.Zero(t, aggregateCalls)
@@ -989,4 +988,46 @@ func TestSetAfterOutageDropsDepartedPeers(t *testing.T) {
 	cached, ok := syncer.cache.Load(syncer.hashKey(testStateKey, testEndpointID))
 	require.True(t, ok)
 	require.Zero(t, cached.(*aggregateCacheEntry).peers)
+}
+
+// agePeerAggregate makes the cached peer aggregate look last refreshed age ago.
+func agePeerAggregate(t *testing.T, syncer *RedisSyncer, key fwkdl.StateKey, age time.Duration) {
+	t.Helper()
+	hashKey := syncer.hashKey(key, testEndpointID)
+	cached, ok := syncer.cache.Load(hashKey)
+	require.True(t, ok)
+	aged := *cached.(*aggregateCacheEntry)
+	aged.refreshedAt = time.Now().Add(-age)
+	syncer.cache.Store(hashKey, &aged)
+}
+
+func TestGetMarksPeerAggregateHeldPastTTL(t *testing.T) {
+	server := miniredis.RunT(t)
+	syncer, _ := newTestSyncer(t, server, testReplicaID)
+	seedReplica(t, server, testStateKey, "epp-b", cloneableInt(7))
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey:  testStateKey,
+		Read:      func(string) fwkdl.Cloneable { return cloneableInt(4) },
+		Aggregate: sumCloneableInts,
+		MarkHeld:  func(peer any) any { return peer.(cloneableInt) + 100 },
+		StateTTL:  2 * testStateTTL,
+	}
+	get := func() any {
+		value, _, err := syncer.Get(t.Context(), spec, testEndpointID)
+		require.NoError(t, err)
+		return value
+	}
+	require.NoError(t, syncer.Set(t.Context(), spec, testEndpointID))
+
+	agePeerAggregate(t, syncer, testStateKey, testStateTTL+time.Second)
+	require.Equal(t, cloneableInt(11), get(), "the spec's longer TTL has not passed")
+
+	agePeerAggregate(t, syncer, testStateKey, 2*testStateTTL+time.Second)
+	require.Equal(t, cloneableInt(111), get())
+	peer, _, ok := syncer.PeerSnapshot(spec, testEndpointID)
+	require.True(t, ok)
+	require.Equal(t, cloneableInt(7), peer)
+
+	require.NoError(t, syncer.Set(t.Context(), spec, testEndpointID))
+	require.Equal(t, cloneableInt(11), get(), "a refresh that finds the peers unchanged makes them current")
 }
