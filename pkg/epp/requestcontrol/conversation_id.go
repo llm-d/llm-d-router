@@ -43,14 +43,5 @@ func DefaultConversationIDSources() []sessionaffinity.SessionIDSource {
 // ResolveConversationID returns the session for gen_ai.conversation.id, or ""
 // when none of the sources has a value. The router never invents an ID.
 func ResolveConversationID(ctx context.Context, request *fwksched.InferenceRequest) string {
-	return ResolveConversationIDWithSources(ctx, request, DefaultConversationIDSources())
-}
-
-// ResolveConversationIDWithSources resolves a conversation ID with an explicit
-// source list. An empty sources slice uses DefaultConversationIDSources.
-func ResolveConversationIDWithSources(ctx context.Context, request *fwksched.InferenceRequest, sources []sessionaffinity.SessionIDSource) string {
-	if len(sources) == 0 {
-		sources = DefaultConversationIDSources()
-	}
-	return sessionaffinity.ResolveSessionID(ctx, request, sources)
+	return sessionaffinity.ResolveSessionID(ctx, request, DefaultConversationIDSources())
 }
