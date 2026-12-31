@@ -1633,10 +1633,13 @@ func TestOnlyPrefillProgress(t *testing.T) {
 		require.NoError(t, err)
 		return framed
 	}
-	message := &vllmpb.GenerateResponse{}
-	message.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, respPrefillProgress, protowire.BytesType), []byte{8, 1}))
+	message := &vllmpb.GenerateResponse{PrefillProgress: &vllmpb.PrefillProgress{RemainingPrefillTokens: 4096}}
 	progress := frame(message)
 	output := frame(&vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{NumTokens: 1}})
+	// The second field has a tag and no value.
+	malformed, err := grpcframe.FinishFrame(slices.Concat(make([]byte, grpcframe.HeaderLen), mustMarshal(t, message),
+		protowire.AppendTag(nil, respPrefillProgress, protowire.BytesType)))
+	require.NoError(t, err)
 
 	tests := []struct {
 		name string
@@ -1647,6 +1650,8 @@ func TestOnlyPrefillProgress(t *testing.T) {
 		{name: "progress_then_output", body: slices.Concat(progress, output)},
 		{name: "prompt_info", body: frame(&vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 3}})},
 		{name: "cut_frame", body: progress[:len(progress)-1]},
+		{name: "progress_then_cut_output", body: slices.Concat(progress, output[:3])},
+		{name: "progress_then_malformed_field", body: malformed},
 		{name: "empty_message", body: frame(&vllmpb.GenerateResponse{})},
 	}
 	for _, tc := range tests {

@@ -40,7 +40,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	uberzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -799,21 +798,18 @@ func TestSessionHandleResponseBody_PrefillProgress(t *testing.T) {
 		require.NoError(t, err)
 		return framed
 	}
-	message := &vllmpb.GenerateResponse{}
-	message.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 3, protowire.BytesType),
-		protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 4096)))
-	progress := frame(message)
+	progress := frame(&vllmpb.GenerateResponse{PrefillProgress: &vllmpb.PrefillProgress{RemainingPrefillTokens: 4096}})
 	output := frame(&vllmpb.GenerateResponse{
 		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 8192},
 		Outputs:    &vllmpb.SequenceOutput{Text: "hi", NumTokens: 1},
 	})
-	newSession := func(t *testing.T) (*Session, *recordingSessionDirector) {
+	newSession := func(t *testing.T, path string) (*Session, *recordingSessionDirector) {
 		director := &recordingSessionDirector{}
 		sess := NewSession(t.Context(), SessionDeps{
 			Director:       director,
 			ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
 		})
-		sess.Request.Headers = map[string]string{":path": vllmpb.Inference_GenerateStream_FullMethodName}
+		sess.Request.Headers = map[string]string{":path": path}
 		sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
 		sess.ModelServerStreaming = true
 		sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{Headers: map[string]string{
@@ -825,7 +821,7 @@ func TestSessionHandleResponseBody_PrefillProgress(t *testing.T) {
 
 	t.Run("before_the_output", func(t *testing.T) {
 		t.Parallel()
-		sess, director := newSession(t)
+		sess, director := newSession(t, vllmpb.Inference_GenerateStream_FullMethodName)
 		for range 2 {
 			out, _ := sess.OnResponseBodyChunk(t.Context(), progress, false)
 			assert.Equal(t, progress, out, "the client still gets the frame")
@@ -843,11 +839,18 @@ func TestSessionHandleResponseBody_PrefillProgress(t *testing.T) {
 
 	t.Run("at_the_end_of_the_stream", func(t *testing.T) {
 		t.Parallel()
-		sess, director := newSession(t)
+		sess, director := newSession(t, vllmpb.Inference_GenerateStream_FullMethodName)
 		sess.OnResponseBodyChunk(t.Context(), progress, false)
 		sess.OnResponseBodyChunk(t.Context(), progress, true)
 		assert.Equal(t, []bool{true}, director.bodyCalls)
 		assert.True(t, sess.FirstTokenTimestamp.IsZero())
+	})
+
+	t.Run("on_another_api", func(t *testing.T) {
+		t.Parallel()
+		sess, _ := newSession(t, sglangapiv1.SglangService_Generate_FullMethodName)
+		sess.OnResponseBodyChunk(t.Context(), progress, false)
+		assert.False(t, sess.FirstTokenTimestamp.IsZero())
 	})
 }
 

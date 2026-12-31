@@ -85,8 +85,9 @@ type Response struct {
 	// would the same failure without streaming.
 	Headers map[string]string
 	// StartOfStream when true indicates that this invocation contains the first chunk of the response.
-	// The SSE comment lines an event stream opens with, such as P/D sidecar keepalives, are not a
-	// chunk of the response.
+	// The chunks a stream opens with before any content are not a chunk of the response: the SSE
+	// comment lines of an event stream, such as P/D sidecar keepalives, and the prefill progress
+	// frames of vLLM's gRPC stream.
 	StartOfStream bool
 	BatchPrefill  BatchPrefillProgress
 	// EndOfStream when true indicates that this invocation contains the last chunk of the response
@@ -113,8 +114,9 @@ type Response struct {
 	Completion *Completion
 	// ReceivedTimestamp is when the EPP received the request. Set only at end of stream.
 	ReceivedTimestamp time.Time
-	// FirstTokenTimestamp is when the first response body bytes were received, past the SSE
-	// comment lines an event stream opens with; zero if none were. Set only at end of stream.
+	// FirstTokenTimestamp is when the first response body bytes were received, past the chunks a
+	// stream opens with before any content (see StartOfStream); zero if none were. Set only at end
+	// of stream.
 	FirstTokenTimestamp time.Time
 	// CompleteTimestamp is when the response completed; zero for a stream that ended without
 	// completing. Set only at end of stream.

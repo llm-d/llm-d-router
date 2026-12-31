@@ -1474,10 +1474,10 @@ func (s *Session) handleResponseBody(ctx context.Context, responseBytes []byte, 
 	s.handleResponseBodyAt(ctx, responseBytes, endOfStream, time.Now())
 }
 
-// isPrefillProgress reports whether a chunk received before the first output holds only vLLM's
-// prefill progress frames.
+// isPrefillProgress reports whether chunk holds only prefill progress frames, which vLLM sends
+// before the first output. A frame split across two chunks counts as content.
 func (s *Session) isPrefillProgress(contentType string, chunk []byte) bool {
-	return s.FirstTokenTimestamp.IsZero() && len(chunk) > 0 &&
+	return s.FirstTokenTimestamp.IsZero() &&
 		s.apiSurface == reqcommon.APITypeVLLMGenerate.Surface() &&
 		grpcframe.IsContentType(contentType) && vllmwire.OnlyPrefillProgress(chunk)
 }
@@ -1495,9 +1495,8 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 
 	s.ResponseSize += len(responseBytes)
 	contentType := s.Response.Headers[reqcommon.HeaderContentType]
-	// beforeContent reports a chunk that a stream opens with while prefill runs: only SSE comment lines, such as
-	// the keepalives of the P/D sidecar, or only vLLM's prefill progress frames. Such a chunk carries no response
-	// content, so it is not the first response byte.
+	// beforeContent reports a chunk that a stream opens with while prefill runs, such as the keepalives of the P/D
+	// sidecar. It carries no response content, so it is not the first response byte.
 	beforeContent := reqcommon.IsEventStream(contentType) && s.sseOpening.OnlyComments(responseBytes) ||
 		s.isPrefillProgress(contentType, responseBytes)
 	if !beforeContent && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
