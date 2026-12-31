@@ -61,11 +61,12 @@ Tuning knobs, all under the `flowControl:` config section:
 
 * Per-band `maxRequests` / `maxBytes` — the shedding knobs. Lower them to reject excess load at the
   queue boundary instead of buffering it (for example, to approximate the legacy immediate-shed
-  behavior for sheddable traffic). An unset `maxRequests` (per band, or `flowControl.maxRequests`
-  globally) follows the pool's live intake request capacity reported by the saturation detector.
-  The processor samples capacity at startup and on each dispatch tick (1ms with queued work,
-  100ms when idle). Without a reported capacity the static defaults apply (5000 per band, unlimited global).
-  An explicitly configured value is authoritative.
+  behavior for sheddable traffic). An unset per-band `maxRequests` follows the pool's live intake
+  request capacity reported by the saturation detector. The processor samples capacity at startup
+  and on each dispatch tick (1ms with queued work, 100ms when idle). Without a reported capacity
+  the band default of 5000 applies. An explicitly configured value is authoritative. The global
+  `flowControl.maxRequests` applies only when configured, so a backlog in one band does not use up
+  the queue room of another.
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the
   exact boundary; aggregate band and global limits still apply. Dispatch and cleanup release queue
@@ -262,11 +263,13 @@ the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster
 replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
 last values.
 
-Two plugins read the published peer band demand to coordinate dispatch across replicas:
+Three plugins read the published peer band demand to coordinate dispatch across replicas:
 [`peer-demand-holdback-policy`](../framework/plugins/flowcontrol/usagelimits/peerdemand/README.md)
 gates lower priority bands while any peer replica has higher-priority demand queued or recently
-dispatched, and [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
-counts peer dispatching requests as reservations against pool concurrency capacity. Queues,
+dispatched, [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
+counts peer dispatching requests as reservations against pool concurrency capacity, and
+[`utilization-detector`](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
+counts them as reservations in its queue estimate. Queues,
 per-replica queue capacity limits, and intra-band fairness accounting remain per replica as
 described above. Publish outcomes and staleness are reported under the state key by the
 [cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).

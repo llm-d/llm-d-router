@@ -27,6 +27,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // ResponseInfo holds the fields scanned from a GenerateResponse message.
@@ -132,6 +133,23 @@ func (p *PreparedPrompt) LastTokenNeedsMedia() bool {
 	return false
 }
 
+// CoveredByECDescriptors reports whether ec_transfer_params carries a
+// descriptor for every prepared media item under features.identifier, the key
+// the EC consumer reads. The consumer cannot encode an uncovered item from
+// prepared media, which omits the encoder input.
+func (p *PreparedPrompt) CoveredByECDescriptors(params map[string]any) bool {
+	items, err := p.MediaItems()
+	if err != nil {
+		return false
+	}
+	for _, item := range items {
+		if _, ok := reqcommon.ECDescriptor(params, string(item.Identifier)); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // KVTransferParams decodes finish_info.kv_transfer_params_json when present,
 // falling back to finish_info.kv_transfer_params. It returns nil when the
 // frame carries neither.
@@ -164,6 +182,23 @@ func (info *ResponseInfo) ECTransferParams() (map[string]any, error) {
 		return nil, nil //nolint:nilnil // a nil map reports absence without an allocation
 	}
 	return protoscan.DecodeStruct(info.ecTransferRaw)
+}
+
+// OnlyPrefillProgress reports whether body is a sequence of complete frames that carry nothing but
+// GenerateResponse.prefill_progress. A vLLM server that runs with --enable-prefill-progress streams
+// them before the first output.
+func OnlyPrefillProgress(body []byte) bool {
+	fields := 0
+	only := true
+	err := grpcframe.ForEachPayload(body, func(payload []byte) {
+		err := protoscan.ForEachField(payload, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
+			fields++
+			only = only && num == respPrefillProgress
+			return nil
+		})
+		only = only && err == nil
+	})
+	return err == nil && only && fields > 0
 }
 
 // ScanGenerateResponse reads the routing-relevant fields from a

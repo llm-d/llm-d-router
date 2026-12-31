@@ -142,16 +142,26 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 	return ok && kv[reqcommon.FieldPromptTokenIDs] != nil
 }
 
+// willScanSSEStream reports whether parityResponseWriter will wrap a streaming
+// response in an SSE-scanning usage.ResponseWriter.
+func willScanSSEStream(reqCtx *pipeline.RequestContext, check *parityCheck) bool {
+	return reqCtx.Stream && (reqCtx.PrefillCachedTokens != nil || reqCtx.PrefillCreatedCacheTokens != nil || check != nil)
+}
+
 // parityResponseWriter returns the writer a leg's response is streamed
 // through, and the function that flushes whatever it buffered. Without a
 // prefill count and without a parity check the client gets the worker's bytes
 // untouched; with only a check the writer is a passthrough that reads usage on
 // the side.
-func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
+func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool, sseObs *usage.SSEResponseObserver) (http.ResponseWriter, func() error) {
 	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
 		return reqCtx.ResponseWriter, func() error { return nil }
 	}
-	return usage.NewResponseWriter(reqCtx.ResponseWriter, usageOptions(reqCtx, check, injected), reqCtx.Stream)
+	opts := usageOptions(reqCtx, check, injected)
+	if reqCtx.Stream {
+		opts.SSEObserver = sseObs
+	}
+	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
 }
 
 // usageOptions is what a leg's reply does with its usage blocks: report them to

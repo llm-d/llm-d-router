@@ -393,6 +393,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	c.body = nil
 
 	c.sess.MarkRequestSent()
+	sentAt := time.Now()
 	resp, err := c.rt.cfg.PodTransport.RoundTrip(out)
 	if up != nil {
 		up.roundTripDone()
@@ -436,6 +437,9 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 
 	gs, hasGS := grpcframe.Status(resp.Header)
 	headers, duplicates := lowerHeaders(resp.Header)
+	// For the plugins, as behind Envoy. The client does not get it, because the
+	// mutations leave out a header that arrives with the response.
+	headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = strconv.FormatInt(time.Since(sentAt).Milliseconds(), 10)
 	action := c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
 		StatusCode:     resp.StatusCode,
 		Headers:        headers,
@@ -625,14 +629,31 @@ func (c *call) setCorrelationHeaders(h http.Header) {
 	}
 }
 
-// end closes the session, then frees the buffered body and the call context.
-// Session cleanup hooks run while the body is still reserved. The session sees
-// the caller context, so a timeout or drain cancel of c.ctx does not read as a
-// client disconnect.
+// end ends a call whose response finished or failed. The session sees the
+// caller context, so a header timeout of c.ctx does not read as a client
+// disconnect.
 func (c *call) end() {
+	c.endWith(false)
+}
+
+// abandon ends a call whose caller stopped reading before the response ended. The session sees a cancelled
+// context, as in cmd/epp when the client of the gateway goes away.
+func (c *call) abandon() {
+	c.endWith(true)
+}
+
+// endWith closes the session, then frees the buffered body and the call context.
+// Session cleanup hooks run while the body is still reserved.
+func (c *call) endWith(abandoned bool) {
 	c.endOnce.Do(func() {
 		c.stopTimer()
-		c.sess.Close(c.req.Context())
+		ctx := c.req.Context()
+		if abandoned {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			cancel()
+		}
+		c.sess.Close(ctx)
 		c.releaseBody()
 		c.cancel(nil)
 	})
@@ -735,9 +756,10 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 }
 
 // lowerHeaders converts h into lowercase keys with the last value of a
-// repeated header, and the set of repeated keys.
+// repeated header, and the set of repeated keys. The map has room for
+// HeaderEnvoyUpstreamServiceTime, which the caller adds.
 func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
-	out := make(map[string]string, len(h))
+	out := make(map[string]string, len(h)+1)
 	var duplicates sets.Set[string]
 	for k, vals := range h {
 		if len(vals) == 0 {

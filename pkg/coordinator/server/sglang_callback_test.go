@@ -91,6 +91,8 @@ func TestSGLangCallbackRoutes(t *testing.T) {
 		response                 string
 	}{
 		{"generate", http.MethodPost, "/generate", `{"input_ids":[1,2],"bootstrap_host":"example.invalid"}`, http.StatusCreated, ""},
+		{"generate_unmatched", http.MethodPost, "/generate", `{"input_ids":[1,2]}`, http.StatusForbidden, ""},
+		{"vllm_generate", http.MethodPost, "/inference/v1/generate", `{"token_ids":[1,2]}`, http.StatusNotFound, ""},
 		{"server_info", http.MethodGet, "/server_info", "", http.StatusOK, `{"incremental_streaming_output":false}`},
 		{"model_info", http.MethodGet, "/model_info", "", http.StatusOK, `{"served_model_name":"worker-model"}`},
 		{"health", http.MethodGet, "/health", "", http.StatusOK, ""},
@@ -107,13 +109,18 @@ func TestSGLangCallbackRoutes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			srv.callbackServer.Handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.name == "generate" {
+				req.Header.Set(reqcommon.RequestIDHeaderKey, openCorrelationID(t, srv))
+			}
+			srv.callbackServer.Handler.ServeHTTP(rec, req)
 			require.Equal(t, tc.status, rec.Code)
 			if tc.response != "" {
 				require.JSONEq(t, tc.response, rec.Body.String())
 			}
 		})
 	}
+	require.Equal(t, 1.0, promtestutil.ToFloat64(mustCounter(t, reg, callbackUnmatchedTotal, map[string]string{"reason": "missing_id"})))
 	require.Zero(t, histogramCount(t, reg, "llm_d_coordinator_request_duration_seconds", nil))
 	require.Zero(t, histogramCount(t, reg, "llm_d_coordinator_orchestration_overhead_seconds", nil))
 	require.NotNil(t, generated)
@@ -208,6 +215,7 @@ func TestSGLangCallbackAbortsWorkerStreams(t *testing.T) {
 	req, err := http.NewRequestWithContext(generateCtx, http.MethodPost, callback.URL+"/generate",
 		strings.NewReader(`{"rid":"job-1","input_ids":[1,2],"stream":true}`))
 	require.NoError(t, err)
+	req.Header.Set(reqcommon.RequestIDHeaderKey, openCorrelationID(t, srv))
 	type generateResult struct {
 		status int
 		err    error
@@ -450,6 +458,7 @@ func TestSGLangCallbackStaysOpenDuringPublicShutdown(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		req.Header.Set(reqcommon.RequestIDHeaderKey, r.Header.Get(reqcommon.RequestIDHeaderKey))
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Errorf("calling back during drain: %v", err)
@@ -561,6 +570,7 @@ func TestSGLangCallbackInvalidRID(t *testing.T) {
 			srv.pipeline = pipeline.New([]pipeline.Step{step})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, strings.NewReader(tc.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, openCorrelationID(t, srv))
 			srv.sglangCallbackHandler(nil).ServeHTTP(rec, req)
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.False(t, called)
@@ -580,12 +590,14 @@ func TestSGLangCallbackSharedRIDAndAbortAll(t *testing.T) {
 	srv := newTestServer(nil)
 	srv.pipeline = pipeline.New([]pipeline.Step{step})
 	handler := srv.sglangCallbackHandler(nil)
+	correlationID := openCorrelationID(t, srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	var responses []*httptest.ResponseRecorder
 	start := func(body string) context.Context {
 		t.Helper()
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, reqcommon.PathSGLangGenerate, strings.NewReader(body))
+		req.Header.Set(reqcommon.RequestIDHeaderKey, correlationID)
 		rec := httptest.NewRecorder()
 		responses = append(responses, rec)
 		wg.Go(func() { handler.ServeHTTP(rec, req) })
@@ -913,7 +925,9 @@ func TestSGLangGeneratePublicMetrics(t *testing.T) {
 				handler = srv.httpServer.Handler
 			}
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, strings.NewReader(tc.body)))
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, strings.NewReader(tc.body))
+			req.Header.Set(reqcommon.RequestIDHeaderKey, openCorrelationID(t, srv))
+			handler.ServeHTTP(rec, req)
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.Equal(t, 3, count)
 			require.Zero(t, unknown)

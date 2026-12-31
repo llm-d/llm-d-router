@@ -489,8 +489,9 @@ func (r *CompletionsRequest) String() string {
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
 // API spec.
 type ChatCompletionsRequest struct {
+	// messages backs Messages. json.Marshal omits it.
+	messages Lazy[[]Message]
 	/* parameters from the official OpenAI chat-completions API */
-	Messages []Message `json:"messages,omitempty"`
 	// Tools holds each tool definition as the raw JSON the client sent. The
 	// EPP only checks tools for presence or forwards them, so their nested
 	// JSON Schema is not decoded. A non-array tools value is rejected.
@@ -514,22 +515,60 @@ type ChatCompletionsRequest struct {
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
 
+// Messages returns the request's messages, or nil if they are not set. It is
+// safe for concurrent use. All calls share one slice, so callers must not
+// modify it.
+func (r *ChatCompletionsRequest) Messages() []Message {
+	return r.messages.Get()
+}
+
+// WithMessages sets the value that Messages returns.
+func (r *ChatCompletionsRequest) WithMessages(messages []Message) *ChatCompletionsRequest {
+	r.messages = NewLazy(messages)
+	return r
+}
+
+// WithLazyMessages makes the first call to Messages run load, once, and return
+// its result.
+func (r *ChatCompletionsRequest) WithLazyMessages(load func() []Message) *ChatCompletionsRequest {
+	r.messages = NewLazyFunc(load)
+	return r
+}
+
+// UnmarshalJSON decodes every field, including messages, with the key matching
+// of UnmarshalExactCase.
+func (r *ChatCompletionsRequest) UnmarshalJSON(data []byte) error {
+	type fields ChatCompletionsRequest
+	var decoded struct {
+		fields
+		Messages []Message `json:"messages"`
+	}
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	*r = ChatCompletionsRequest(decoded.fields)
+	r.WithMessages(decoded.Messages)
+	return nil
+}
+
 func (r *ChatCompletionsRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
 
 	messagesLen := 0
-	for _, msg := range r.Messages {
+	for _, msg := range r.Messages() {
 		messagesLen += len(msg.Content.PlainText())
 	}
 	return fmt.Sprintf("{MessagesLength: %d}", messagesLen)
 }
 
-// ResponsesRequest represents the OpenAI /v1/responses request body structure
+// ResponsesRequest represents the OpenAI /v1/responses request body structure.
+// The OpenAI parser fills it from the request envelope, so a new field needs a
+// case in parseResponsesEnvelope.
 type ResponsesRequest struct {
-	// Input can be either a string or an array of conversation items
-	Input any `json:"input,omitempty"`
+	// input backs Input. json.Marshal omits it.
+	input Lazy[any]
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
 	// Tools holds the function calling tools as the raw JSON the client sent,
@@ -545,6 +584,46 @@ type ResponsesRequest struct {
 	// earlier turns, which Input then omits.
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
 	Conversation       any    `json:"conversation,omitempty"`
+}
+
+// Input returns the request's input: a string, an array of conversation items,
+// or nil if it is not set. It is safe for concurrent use. All calls share one
+// value, so callers must not modify it.
+func (r *ResponsesRequest) Input() any {
+	return r.input.Get()
+}
+
+// WithInput sets the value that Input returns.
+func (r *ResponsesRequest) WithInput(input any) *ResponsesRequest {
+	r.input = NewLazy(input)
+	return r
+}
+
+// WithRawInput makes the first call to Input decode raw. raw must be valid JSON
+// with every number in the float64 range, and must not change afterwards.
+func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
+	r.input = NewLazyFunc(func() any {
+		var input any
+		_ = json.Unmarshal(raw, &input)
+		return input
+	})
+	return r
+}
+
+// UnmarshalJSON decodes every field, including input, with the key matching of
+// UnmarshalExactCase.
+func (r *ResponsesRequest) UnmarshalJSON(data []byte) error {
+	type fields ResponsesRequest
+	var decoded struct {
+		fields
+		Input any `json:"input"`
+	}
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	*r = ResponsesRequest(decoded.fields)
+	r.WithInput(decoded.Input)
+	return nil
 }
 
 // HasTools reports whether the request's tools field is a JSON array with at
@@ -568,7 +647,7 @@ func (r *ResponsesRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input, r.Instructions)
+	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input(), r.Instructions)
 }
 
 // TextToSpeechRequest represents the fields parsed from an OpenAI /v1/audio/speech request.
@@ -747,7 +826,7 @@ func (e *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 		embeddingsRequest
 		Input json.RawMessage `json:"input"`
 	}
-	if err := json.Unmarshal(data, &req); err != nil {
+	if err := UnmarshalExactCase(data, &req); err != nil {
 		return err
 	}
 	*e = EmbeddingsRequest(req.embeddingsRequest)
@@ -780,7 +859,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 	}
 	if len(first) > 0 && first[0] == '[' {
 		var batch [][]Message
-		if err := json.Unmarshal(data, &batch); err != nil {
+		if err := UnmarshalExactCase(data, &batch); err != nil {
 			return err
 		}
 		for i, conversation := range batch {
@@ -792,7 +871,7 @@ func (m *EmbeddingsMessages) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	var conversation []Message
-	if err := json.Unmarshal(data, &conversation); err != nil {
+	if err := UnmarshalExactCase(data, &conversation); err != nil {
 		return err
 	}
 	*m = nil
@@ -883,7 +962,7 @@ func (i *ImagesGenerationsRequest) UnmarshalJSON(data []byte) error {
 		Resolution json.RawMessage `json:"resolution"`
 		Layers     json.RawMessage `json:"layers"`
 	}{imageRequest: (*imageRequest)(i)}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := UnmarshalExactCase(data, &aux); err != nil {
 		return err
 	}
 	i.Resolution = optionalInt64(aux.Resolution)
@@ -1115,7 +1194,7 @@ func (r *GenerateRequest) String() string {
 
 func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 	var raw generateRequestFastWire
-	err := json.Unmarshal(data, &raw)
+	err := UnmarshalExactCase(data, &raw)
 	if err == nil && raw.TokenIDs.Seen {
 		r.CacheSalt = raw.CacheSalt
 		r.TokenIDs = raw.TokenIDs.Values
@@ -1140,7 +1219,7 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		CacheSalt string        `json:"cache_salt,omitempty"`
 		Features  *wireFeatures `json:"features,omitempty"`
 	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := UnmarshalExactCase(data, &raw); err != nil {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt
@@ -1197,8 +1276,12 @@ type Message struct {
 	Role string `json:"role,omitempty"`
 	// Content defines text of this message
 	Content Content `json:"content"`
-	// ToolCalls contains assistant tool calls for chat template rendering.
-	ToolCalls []any `json:"tool_calls,omitempty"`
+	// ToolCalls holds each assistant tool call as the raw JSON the client sent.
+	// Callers check presence or read only the function name and arguments, so
+	// the full objects are not decoded into maps. A non-array tool_calls value
+	// is rejected. Code that needs tool calls as values should go through one
+	// shared method that decodes them once and caches the result.
+	ToolCalls []json.RawMessage `json:"tool_calls,omitempty"`
 	// ReasoningContent and Reasoning record whether optional replayed reasoning
 	// fields are present and non-empty without copying their payloads.
 	ReasoningContent NonEmptyJSON `json:"reasoning_content,omitempty"`
@@ -1372,17 +1455,102 @@ type PromptTokenDetails struct {
 // MessagesRequest is a structured representation of the fields we parse out of the /v1/messages
 // request body. For detailed body fields, please refer to https://docs.anthropic.com/en/api/messages.
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
-// API spec.
+// API spec. A new field needs a case in UnmarshalJSON and in parseMessagesEnvelope of the Anthropic
+// parser.
 type MessagesRequest struct {
-	// Messages is the array of conversation messages with alternating user/assistant roles.
-	Messages []AnthropicMessage `json:"messages,omitempty"`
-	// System is the system prompt. In the Anthropic API this is a top-level field,
-	// not a message with role "system".
-	System AnthropicContent `json:"system,omitempty"`
-	// Tools field for tool use capabilities.
-	Tools []AnthropicTool `json:"tools,omitempty"`
+	// messages, system, and tools back the methods of the same name. json.Marshal
+	// omits them.
+	messages Lazy[[]AnthropicMessage]
+	system   Lazy[AnthropicContent]
+	tools    Lazy[[]AnthropicTool]
 	// CacheSalt isolates prefix caches for security.
 	CacheSalt string `json:"cache_salt,omitempty"`
+}
+
+// Messages returns the conversation messages with alternating user/assistant
+// roles, or nil if they are not set. It is safe for concurrent use. All calls
+// share one slice, so callers must not modify it.
+func (r *MessagesRequest) Messages() []AnthropicMessage {
+	return r.messages.Get()
+}
+
+// WithMessages sets the value that Messages returns.
+func (r *MessagesRequest) WithMessages(messages []AnthropicMessage) *MessagesRequest {
+	r.messages = NewLazy(messages)
+	return r
+}
+
+// WithRawMessages makes the first call to Messages decode raw, which must decode
+// without an error and must not change afterwards.
+func (r *MessagesRequest) WithRawMessages(raw json.RawMessage) *MessagesRequest {
+	r.messages = lazyExactCase[[]AnthropicMessage](raw)
+	return r
+}
+
+// System returns the system prompt, which the Anthropic API holds in a top-level
+// field instead of a message with role "system". It is safe for concurrent use.
+// All calls share the content blocks, so callers must not modify them.
+func (r *MessagesRequest) System() AnthropicContent {
+	return r.system.Get()
+}
+
+// WithSystem sets the value that System returns.
+func (r *MessagesRequest) WithSystem(system AnthropicContent) *MessagesRequest {
+	r.system = NewLazy(system)
+	return r
+}
+
+// WithRawSystem is WithRawMessages for System.
+func (r *MessagesRequest) WithRawSystem(raw json.RawMessage) *MessagesRequest {
+	r.system = lazyExactCase[AnthropicContent](raw)
+	return r
+}
+
+// Tools returns the tool definitions, or nil if they are not set. It is safe for
+// concurrent use. All calls share one slice, so callers must not modify it.
+func (r *MessagesRequest) Tools() []AnthropicTool {
+	return r.tools.Get()
+}
+
+// WithTools sets the value that Tools returns.
+func (r *MessagesRequest) WithTools(tools []AnthropicTool) *MessagesRequest {
+	r.tools = NewLazy(tools)
+	return r
+}
+
+// WithRawTools is WithRawMessages for Tools.
+func (r *MessagesRequest) WithRawTools(raw json.RawMessage) *MessagesRequest {
+	r.tools = lazyExactCase[[]AnthropicTool](raw)
+	return r
+}
+
+// lazyExactCase returns a Lazy whose first Get decodes raw with
+// UnmarshalExactCase.
+func lazyExactCase[T any](raw json.RawMessage) Lazy[T] {
+	return NewLazyFunc(func() T {
+		var value T
+		_ = UnmarshalExactCase(raw, &value)
+		return value
+	})
+}
+
+// UnmarshalJSON decodes every field, including messages, system, and tools, with
+// the key matching of UnmarshalExactCase.
+func (r *MessagesRequest) UnmarshalJSON(data []byte) error {
+	// Decode errors name the Go type, and the parser returns them to the client.
+	type MessagesRequest struct {
+		Messages  []AnthropicMessage `json:"messages"`
+		System    AnthropicContent   `json:"system"`
+		Tools     []AnthropicTool    `json:"tools"`
+		CacheSalt string             `json:"cache_salt"`
+	}
+	var decoded MessagesRequest
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	r.WithMessages(decoded.Messages).WithSystem(decoded.System).WithTools(decoded.Tools)
+	r.CacheSalt = decoded.CacheSalt
+	return nil
 }
 
 // AnthropicTool is a tool definition in the Anthropic schema. InputSchema keeps
@@ -1400,7 +1568,7 @@ func (r *MessagesRequest) String() string {
 		return nilStr
 	}
 	messagesLen := 0
-	for _, msg := range r.Messages {
+	for _, msg := range r.Messages() {
 		messagesLen += msg.Content.textLen()
 	}
 	return fmt.Sprintf("{MessagesLength: %d}", messagesLen)

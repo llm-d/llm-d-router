@@ -149,21 +149,9 @@ var (
 )
 
 // SetLiveRequestCapacity implements contracts.DynamicCapacityReceiver: it publishes the pool's
-// live intake request capacity for the capacity limits left unset in the configuration.
+// live intake request capacity for the priority band request limits left unset in the configuration.
 func (fr *FlowRegistry) SetLiveRequestCapacity(capacity uint64) {
 	fr.liveRequestCapacity.Store(capacity)
-}
-
-// resolveCapacityRequests resolves the global request-count capacity limit: the configured value
-// when set, else the published live intake capacity, else the configured value (zero, unlimited).
-func (fr *FlowRegistry) resolveCapacityRequests(configured uint64) uint64 {
-	if configured > 0 {
-		return configured
-	}
-	if live := fr.liveRequestCapacity.Load(); live > 0 {
-		return live
-	}
-	return configured
 }
 
 // RegistryOption allows configuring the `FlowRegistry` during initialization.
@@ -464,7 +452,7 @@ func (fr *FlowRegistry) globalCapacityDimension() contracts.CapacityDimension {
 	return contracts.CapacityDimension{
 		Len:              clamp.Uint64(fr.totals.len.Load()),
 		ByteSize:         clamp.Uint64(fr.totals.byteSize.Load()),
-		CapacityRequests: fr.resolveCapacityRequests(fr.config.MaxRequests),
+		CapacityRequests: fr.config.MaxRequests,
 		CapacityBytes:    fr.config.MaxBytes,
 	}
 }

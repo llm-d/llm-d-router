@@ -169,7 +169,7 @@ func prepareLegacyMessagesToolFields(body *fwkrequest.InferenceRequestBody, payl
 	if telemetryEnabled {
 		expected = fwkrequest.PayloadMap{}
 	}
-	if fields.Tools != nil && (telemetryEnabled || len(body.Messages.Tools) == 0) {
+	if fields.Tools != nil && (telemetryEnabled || len(body.Messages.Tools()) == 0) {
 		var tools []fwkrequest.AnthropicTool
 		if json.Unmarshal(fields.Tools, &tools) != nil {
 			return nil
@@ -181,7 +181,7 @@ func prepareLegacyMessagesToolFields(body *fwkrequest.InferenceRequestBody, payl
 		if telemetryEnabled {
 			expected[string(toolcalling.FieldTools)] = converted
 		}
-		if len(tools) == 0 && len(body.Messages.Tools) == 0 {
+		if len(tools) == 0 && len(body.Messages.Tools()) == 0 {
 			payload[string(toolcalling.FieldTools)] = converted
 		}
 	}
@@ -253,16 +253,16 @@ func legacyMessagesPayload(msg *fwkrequest.MessagesRequest) fwkrequest.PayloadMa
 }
 
 func messagesToRenderChatRequest(msg *fwkrequest.MessagesRequest) *tokenizerTypes.RenderChatRequest {
-	conversation := make([]tokenizerTypes.Conversation, 0, 1+len(msg.Messages))
+	conversation := make([]tokenizerTypes.Conversation, 0, 1+len(msg.Messages()))
 
-	if sys := anthropicSystemText(msg.System); sys != "" {
+	if sys := anthropicSystemText(msg.System()); sys != "" {
 		conversation = append(conversation, tokenizerTypes.Conversation{
 			Role:    "system",
 			Content: &tokenizerTypes.Content{Raw: sys},
 		})
 	}
 
-	for _, m := range msg.Messages {
+	for _, m := range msg.Messages() {
 		if m.Role == "system" {
 			if text := anthropicSystemText(m.Content); text != "" {
 				conversation = append(conversation, tokenizerTypes.Conversation{
@@ -277,7 +277,7 @@ func messagesToRenderChatRequest(msg *fwkrequest.MessagesRequest) *tokenizerType
 
 	return &tokenizerTypes.RenderChatRequest{
 		Conversation: conversation,
-		Tools:        convertAnthropicTools(msg.Tools),
+		Tools:        convertAnthropicTools(msg.Tools()),
 	}
 }
 

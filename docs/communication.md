@@ -271,7 +271,7 @@ Three per-modality maps, each keyed by modality name (`"image"`, `"video"`, `"au
 | Field                       | Element type                       | Length     | Meaning                                                                                               |
 |-----------------------------|------------------------------------|------------|-------------------------------------------------------------------------------------------------------|
 | `features.mm_hashes`        | `string` (hex digest)              | one per image | Stable content hash of each image. Used as the routing key for EC handoff and decode-side affinity. |
-| `features.mm_placeholders`  | `{offset: int, length: int}`       | one per image | Position of each image's placeholder span inside the full `token_ids` array.                       |
+| `features.mm_placeholders`  | `{offset: int, length: int, is_embed?: bool[] \| null}` | one per image | Position of each image's placeholder span inside the full `token_ids` array. `is_embed`, when non-null, has `length` entries marking the span positions that take an embedding (a Qwen3-VL video interleaves timestamp text tokens). |
 | `features.kwargs_data`      | `string` (base64 of msgpack blob)  | one per image | Serialized `MultiModalKwargsItem` containing `pixel_values` and `image_grid_thw`. Encoder consumes this directly so it can skip the image preprocessor. Dominates response size (~1 MB per HD image). |
 
 Wire-size example (the test payload above, single 200×300 JPG against Qwen3-VL-2B):
@@ -424,7 +424,7 @@ The client request body (tokens-in format):
 #### Output (mutates RequestContext)
 
 - `reqCtx.TokenIDs` = the `token_ids` array from the body
-- `reqCtx.MultimodalEntries` = one entry per item named in `features.mm_hashes`, populated from `features` (`Modality`, `Hash`, `Placeholder`, `KwargsData`). `mm_hashes` decides which modalities the request describes: one that only `mm_placeholders` or `kwargs_data` names is a client error, not a skipped key. There is no request walker on this path, so entries are grouped by modality in sorted order (`audio`, `image`, `video`) and by index within each -- which still satisfies the per-modality pairing
+- `reqCtx.MultimodalEntries` = one entry per item named in `features.mm_hashes`, populated from `features` (`Modality`, `Hash`, `Placeholder`, `KwargsData`). `mm_hashes` decides which modalities the request describes. A modality absent from `mm_hashes`, or null there, is a client error (400) when `mm_placeholders` or `kwargs_data` gives it a non-null value, even an empty array. A modality whose `mm_hashes` entry is an empty array is a 400 when either field holds an item or a non-array value for it. A modality whose `mm_hashes`, `mm_placeholders` and `kwargs_data` arrays are all empty produces no entries. The same rules apply when `worker_protocol` is `grpc`, for the modalities both protocols support. There is no request walker on this path, so entries are grouped by modality in sorted order (`audio`, `image`, `video`) and by index within each -- which still satisfies the per-modality pairing
 - `reqCtx.Body` is left as-is; downstream stages read it directly
 
 ---
@@ -616,7 +616,7 @@ Two request formats are supported (see [Request Format Configuration](#request-f
 **Common notes:**
 - `token_ids[0]` is always BOS (first token from render output)
 - The placeholder span is copied from `reqCtx.TokenIDs` as render produced it (model-specific, opaque)
-- `mm_placeholders` offset is always 1 in encode requests (right after BOS, since each request has only one media entry)
+- In HTTP generate-format `features` encode requests, `token_ids` holds the first prompt token followed by the entry's placeholder span, so the `mm_placeholders` offset is 1; `length` and any `is_embed` mask are copied from the entry
 
 ---
 
@@ -667,6 +667,8 @@ When the render step omits the tensors (see [2.A](#response-with-mm_payload-none
 ```
 
 The part type is `image_url`, `audio_url` or `video_url` by modality. `url` is the media URL from the client part; an inline `input_audio` part becomes a `data:` URL. `uuid` is the entry's render hash, so the encode response keys `ec_transfer_params` by the same hash prefill looks up. The client's `cache_salt`, when set, is forwarded as well: vLLM scopes an item's hash to it (vllm-project/vllm#70850), and the prefill request carries it too.
+
+The EPP reads `token_ids`, which is far shorter here than the prompt the worker runs. The request therefore carries `x-llm-d-mm-placeholder-spans: 1:4096:image:abc123hash`, one `collapsed_offset:expanded_length:modality:hash` entry per collapsed span, with offsets into its own `token_ids`. An EPP that trusts the coordinator (see [Caller fields](coordinator_architecture.md#caller-fields)) rebuilds the expanded prompt and its multimodal features from the header; any other EPP drops it and routes on the collapsed prompt. The header never reaches the worker. The coordinator leaves it out when it would exceed 32 KiB together with its copy in the signed routing proof (about 190 items), or when a hash does not fit into a header, which a client-supplied `uuid` can cause.
 
 #### Response
 
@@ -860,7 +862,7 @@ Two request formats are supported (see [Request Format Configuration](#request-f
 - For HTTP JSON and vLLM gRPC, the coordinator limits each encode and prefill response to 8 MiB. Decode keeps the client's options for prompt text, token IDs, and log probabilities. Its responses are exempt from this limit.
 - `ec_transfer_params` is a flat map keyed by mm_hash (same format as the encode response), merging all per-image entries from the encode stage
 - `kv_transfer_params.do_remote_decode = true, do_remote_prefill = false` tells the prefill worker to store KV cache for remote decode
-- In the generate format, `mm_placeholders` use the original offsets from the render response (positions in the full token sequence)
+- In the generate format, `mm_placeholders` use the original offsets from the render response (positions in the full token sequence) and carry the entry's `is_embed` mask, from render or the client's `features`, when one is set
 - Every coordinator phase request carries the same coordinator-owned `x-llm-d-revision-decision-id`. Revision-aware EPP plugins can use it to coordinate one revision across parallel encode requests. A client-provided value is always replaced.
 - Response headers listed in the pipeline's `forward_response_headers` allowlist are selected from each response-producing phase and sent with later requests. The allowlist defaults to `x-llm-d-disagg-revision`; declaring it replaces that default. Fan-out phases select the most frequent value of each header. Client-supplied values for listed headers are discarded. This can carry EPP-stamped revision and topology metadata across encode, prefill, and decode.
 
@@ -901,7 +903,7 @@ x-llm-d-epp-profile: prefill
 
 #### Request when render omitted the tensors
 
-When the render step omits the tensors and prefill does not send `features` (see [2.A](#response-with-mm_payload-none)), the request carries one `content_parts` item per entry, in entry order, and no `features`. Each placeholder span in `token_ids` is collapsed to its first token; the worker re-expands the prompt to the token sequence render produced. The collapse relies on each span being a uniform run of one placeholder token, the shape the Qwen-VL family produces and the form validated here; a model whose parser interleaves other tokens inside a span (vLLM's `is_embed` mask, which the render response does not carry; see vllm-project/vllm#54548) fails the request rather than sending a prompt the worker would expand differently. The `features` form keeps the expanded ids and is unaffected. `ec_transfer_params` from the encode stage is sent as in the `features` form:
+When the render step omits the tensors and prefill does not send `features` (see [2.A](#response-with-mm_payload-none)), the request carries one `content_parts` item per entry, in entry order, and no `features`. Each placeholder span in `token_ids` is collapsed to its first token; the worker re-expands the prompt to the token sequence render produced. The collapse relies on each span being a uniform run of one placeholder token, the shape of Qwen-VL image spans and the form validated here; a span that is not one repeated token (such as a Qwen3-VL video span, which interleaves timestamp text tokens and can carry an `is_embed` mask) fails the request rather than sending a prompt the worker would expand differently. This path sends no `is_embed` mask. The `features` form keeps the expanded ids and forwards render's `is_embed` mask, so it handles such spans. `ec_transfer_params` from the encode stage is sent as in the `features` form. The request carries the `x-llm-d-mm-placeholder-spans` header of [Stage 4](#stage-4-encode-fan-out-one-per-media-entry) with one entry per item, here `1:4096:image:abc123hash,2:2048:image:def456hash`:
 
 ```json
 {

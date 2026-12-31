@@ -124,7 +124,7 @@ func readModelLimit(ctx context.Context, client *http.Client, url, model string)
 	if err != nil {
 		return 0, err
 	}
-	if auth := vllmWarmupAuthHeader(); auth != "" {
+	if auth := reqcommon.VLLMAPIKeyAuthorization(); auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
 	resp, err := client.Do(req)

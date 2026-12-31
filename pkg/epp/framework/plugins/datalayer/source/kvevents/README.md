@@ -54,8 +54,8 @@ own.
 
 `ProcessEvents` receives the serving endpoint, model, wire sequence, and decoded
 batch. Wire `AllBlocksCleared` events remain in the batch. `Reset` invalidates
-observations after an engine restart, a rebuild from a snapshot, a sequence gap
-with a snapshot configured, subscriber attachment, or endpoint removal. A socket
+observations after an engine restart, a rebuild from a snapshot, subscriber
+attachment, or endpoint removal. A socket
 reconnect keeps consumer state, and the first frame after it recovers missed
 events from a snapshot. Without `snapshotSocketPort`, a dropped frame or an
 undecodable message keeps consumer state and the missed events stay missed.

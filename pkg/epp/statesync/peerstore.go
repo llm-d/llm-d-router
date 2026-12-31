@@ -35,6 +35,7 @@ type MemoryPeerStore struct {
 	// peers is ordered by ID, with one entry per ID.
 	peers []fwkdl.PeerMetadata
 	self  types.NamespacedName
+	ready <-chan struct{}
 }
 
 var (
@@ -59,6 +60,20 @@ func (s *MemoryPeerStore) SelfID() types.NamespacedName {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.self
+}
+
+// SetReady sets the channel that Ready returns.
+func (s *MemoryPeerStore) SetReady(ready <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ready = ready
+}
+
+// Ready returns the channel set by SetReady, or nil.
+func (s *MemoryPeerStore) Ready() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ready
 }
 
 // PeerUpsert adds or replaces the peer identified by meta.ID.
