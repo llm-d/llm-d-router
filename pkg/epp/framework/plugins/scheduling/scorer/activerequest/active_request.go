@@ -58,14 +58,13 @@ type Parameters struct {
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 }
 
-// endpointScores implements logr.Marshaler to lazily convert endpoint keys
-// to strings only when the log line is actually written.
-type endpointScores map[scheduling.Endpoint]float64
+// endpointValues formats endpoint names only when the logger writes the entry.
+type endpointValues[T any] map[scheduling.Endpoint]T
 
-func (s endpointScores) MarshalLog() interface{} {
-	result := make(map[string]float64, len(s))
-	for ep, score := range s {
-		result[ep.GetMetadata().ID.String()] = score
+func (values endpointValues[T]) MarshalLog() any {
+	result := make(map[string]T, len(values))
+	for ep, value := range values {
+		result[ep.GetMetadata().ID.String()] = value
 	}
 	return result
 }
@@ -169,23 +168,21 @@ func (s *ActiveRequest) Consumes() plugin.DataDependencies {
 // being served by each endpoint. The score is normalized to a range of 0-1.
 func (s *ActiveRequest) Score(ctx context.Context, _ *scheduling.InferenceRequest,
 	endpoints []scheduling.Endpoint) map[scheduling.Endpoint]float64 {
-	requestCounts := make(map[scheduling.Endpoint]int64, len(endpoints))
-	logCounts := make(map[string]int64, len(endpoints))
+	requestCounts := make(endpointValues[int64], len(endpoints))
 	maxCount := int64(0)
 
 	for _, endpoint := range endpoints {
-		endpointName := endpoint.GetMetadata().ID.String()
 		count := s.requestCount(ctx, endpoint)
 		requestCounts[endpoint] = count
-		logCounts[endpointName] = count
 		if count > maxCount {
 			maxCount = count
 		}
 	}
 
-	log.FromContext(ctx).V(logutil.TRACE).Info("Active request counts", "endpointCounts", logCounts, "maxCount", maxCount)
+	traceLogger := log.FromContext(ctx).V(logutil.TRACE)
+	traceLogger.Info("Active request counts", "endpointCounts", requestCounts, "maxCount", maxCount)
 
-	scoredEndpointsMap := make(map[scheduling.Endpoint]float64, len(endpoints))
+	scoredEndpointsMap := make(endpointValues[float64], len(endpoints))
 	for _, endpoint := range endpoints {
 		count := requestCounts[endpoint]
 		// Check if pod is idle (count <= idleThreshold)
@@ -198,7 +195,7 @@ func (s *ActiveRequest) Score(ctx context.Context, _ *scheduling.InferenceReques
 		scoredEndpointsMap[endpoint] = float64(maxCount-count) / float64(maxCount) * s.maxBusyScore
 	}
 
-	log.FromContext(ctx).V(logutil.TRACE).Info("Scored endpoints", "scores", endpointScores(scoredEndpointsMap))
+	traceLogger.Info("Scored endpoints", "scores", scoredEndpointsMap)
 	return scoredEndpointsMap
 }
 
