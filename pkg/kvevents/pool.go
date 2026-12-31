@@ -1333,31 +1333,120 @@ func (p *Pool) mappedRequestKeys(
 // windowStore is a sliding-window store that processEventBatch holds for
 // addWindowStores.
 type windowStore struct {
-	kind    KVCacheSpecKind
-	hashes  []uint64
-	entries []kvblock.PodEntry
-	scope   blockScope
+	kind     KVCacheSpecKind
+	hashes   []uint64
+	entries  []kvblock.PodEntry
+	scope    blockScope
+	resolved bool
+	readErr  error
+}
+
+type windowStoreQueue struct {
+	stores  []windowStore
+	pending map[uint64]int
+}
+
+func (q *windowStoreQueue) add(s windowStore) {
+	if q.pending == nil {
+		q.pending = make(map[uint64]int, len(s.hashes))
+	}
+	for _, hash := range s.hashes {
+		q.pending[hash]++
+	}
+	q.stores = append(q.stores, s)
+}
+
+func (q *windowStoreQueue) release(hash uint64) {
+	q.pending[hash]--
+	if q.pending[hash] == 0 {
+		delete(q.pending, hash)
+	}
+}
+
+func (q *windowStoreQueue) clear(tier string) {
+	if tier == "" {
+		*q = windowStoreQueue{}
+		return
+	}
+	q.stores = slices.DeleteFunc(q.stores, func(s windowStore) bool {
+		if s.scope.deviceTier != tier {
+			return false
+		}
+		for _, hash := range s.hashes {
+			q.release(hash)
+		}
+		return true
+	})
+}
+
+func (q *windowStoreQueue) removals(hashes []uint64) map[uint64]int {
+	var removed map[uint64]int
+	for _, hash := range hashes {
+		if q.pending[hash] == 0 {
+			continue
+		}
+		if removed == nil {
+			removed = make(map[uint64]int)
+		}
+		removed[hash]++
+	}
+	return removed
+}
+
+func (s *windowStore) lookup(ctx context.Context, index kvblock.Index, key kvblock.BlockHash) (kvblock.BlockHash, bool) {
+	rk, err := index.GetRequestKey(ctx, key)
+	if err != nil && !errors.Is(err, kvblock.ErrNoRequestKey) {
+		s.readErr = err
+	}
+	return rk, err == nil
 }
 
 // addWindowStores adds sliding-window and Mamba stores to the window index. A
 // sliding-window store holds only the blocks inside the window, and a Mamba
 // store only the block that ends where the state was saved, so the hashes need
-// not cover the token span. Each hash goes to the request key the prefix
-// index maps it to, which the full-attention store of the same block sets.
-// vLLM publishes that store later in the batch, so processEventBatch holds
-// these stores until the batch ends or a removal from such a group comes.
-// Hashes the prefix index does not map are left out.
-func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIdentifier string, modelSeed uint64) {
-	for _, s := range stores {
-		var hashes []uint64
+// not cover the token span. Removals and tier clears resolve affected hashes
+// before eviction. A matching removal can reuse a tracked duplicate's window
+// mapping. Other hashes wait for a full-attention store until batch end.
+func (p *Pool) addWindowStores(ctx context.Context, q *windowStoreQueue, modelSeed uint64, before GenericEvent) {
+	if len(q.stores) == 0 {
+		return
+	}
+	ev, removing := before.(*BlockRemovedEvent)
+	var removed map[uint64]int
+	if removing {
+		removed = q.removals(ev.BlockHashes)
+		if removed == nil {
+			return
+		}
+	}
+	pending := q.stores[:0]
+	for _, s := range q.stores {
+		if before != nil && !slices.ContainsFunc(s.hashes, func(h uint64) bool { return !removing || removed[h] > 0 }) {
+			pending = append(pending, s)
+			continue
+		}
+		sameScope := removing && s.scope.groupIdx == groupIdxOrNoGroup(ev.GroupIdx) &&
+			s.scope.deviceTier == normalizeDeviceTier(ev.DeviceTier)
+		var hashes, deferred []uint64
 		var engineKeys, requestKeys []kvblock.BlockHash
-		var readErr error
 		for _, hash := range s.hashes {
+			if removing && removed[hash] == 0 {
+				deferred = append(deferred, hash)
+				continue
+			}
 			engineKey := namespacedEngineKey(modelSeed, hash)
-			rk, err := p.index.GetRequestKey(ctx, engineKey)
-			if err != nil {
-				if !errors.Is(err, kvblock.ErrNoRequestKey) {
-					readErr = err
+			rk, found := s.lookup(ctx, p.index, engineKey)
+			if !found && sameScope && p.dedup.holds(s.scope, []uint64{hash}) {
+				rk, found = s.lookup(ctx, p.windowIndex, engineKey)
+			}
+			if !found && before != nil && !sameScope {
+				deferred = append(deferred, hash)
+				continue
+			}
+			q.release(hash)
+			if !found {
+				if sameScope {
+					removed[hash]--
 				}
 				continue
 			}
@@ -1365,18 +1454,26 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 			engineKeys = append(engineKeys, engineKey)
 			requestKeys = append(requestKeys, rk)
 		}
+		if len(deferred) > 0 {
+			s.hashes = deferred
+			s.resolved = s.resolved || len(requestKeys) > 0
+			pending = append(pending, s)
+		}
 		if len(requestKeys) == 0 {
-			metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(s.kind), skipReason(readErr, "unresolved_window_blocks")).Inc()
+			if !s.resolved && len(deferred) == 0 && (before == nil || s.readErr != nil) {
+				metrics.KVEventStoresSkipped.WithLabelValues(
+					cacheKindLabel(s.kind), skipReason(s.readErr, "unresolved_window_blocks")).Inc()
+			}
 			continue
 		}
 		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
 			log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add sliding-window store to the window index",
-				"podIdentifier", podIdentifier)
+				"podIdentifier", s.scope.podIdentifier)
 			continue
 		}
 		p.dedup.trackStore(s.scope, hashes)
 	}
+	q.stores = pending
 }
 
 // engineTypeOrDefault resolves the configured engine type the way NewAdapter
@@ -1609,7 +1706,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 		"eventCount", len(batch.Events))
 	modelSeed := xxhash.Sum64String(modelName)
 
-	var windowStores []windowStore
+	var windowStores windowStoreQueue
 	// Process each event in the batch
 	for _, genericEvent := range batch.Events {
 		switch ev := genericEvent.(type) {
@@ -1690,7 +1787,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// mark only that one.
 					reason = "engine_block_larger_than_canonical"
 				default:
-					windowStores = append(windowStores, windowStore{kind: specKind, hashes: ev.BlockHashes, entries: podEntries, scope: storeScope})
+					windowStores.add(windowStore{kind: specKind, hashes: ev.BlockHashes, entries: podEntries, scope: storeScope})
 					continue
 				}
 			}
@@ -1900,10 +1997,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				meta, found := p.groupCatalog.Get(podIdentifier, groupIdx)
 				if p.windowIndex != nil && found && isWindowIndexedSpecKind(KVCacheSpecKind(meta.Kind)) {
 					// By kind, not by a known window size: Evict of blocks the
-					// window index never stored is a no-op. The batch's earlier
-					// window stores go in first.
-					p.addWindowStores(ctx, windowStores, podIdentifier, modelSeed)
-					windowStores = nil
+					// window index never stored is a no-op.
 					index = p.windowIndex
 				} else if !found || !isPrefixIndexableSpecKind(KVCacheSpecKind(meta.Kind)) {
 					reason := "unsupported_cache_kind"
@@ -1927,6 +2021,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				podEntries[0].HasGroup = true
 				podEntries[0].GroupIdx = kvblock.GroupID(*ev.GroupIdx)
 			}
+
+			p.addWindowStores(ctx, &windowStores, modelSeed, ev)
 
 			// Reference-count duplicate removes: vLLM chunk-mode offloading can
 			// re-announce a shared constituent hash across overlapping chunks, so
@@ -1992,18 +2088,17 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// across all tiers. vLLM and SGLang both emit it with no tier annotation.
 			if ev.DeviceTier != "" {
 				tier := normalizeDeviceTier(ev.DeviceTier)
+				windowStores.clear(tier)
+				p.addWindowStores(ctx, &windowStores, modelSeed, ev)
 				p.clearTier(ctx, podIdentifier, tier, modelSeed)
-				windowStores = slices.DeleteFunc(windowStores, func(s windowStore) bool {
-					return s.scope.deviceTier == tier
-				})
 				continue
 			}
 			p.clearPod(ctx, podIdentifier, false)
-			windowStores = nil
+			windowStores.clear("")
 
 		default:
 			debugLogger.Info("Unknown event", "podIdentifier", podIdentifier, "event", genericEvent)
 		}
 	}
-	p.addWindowStores(ctx, windowStores, podIdentifier, modelSeed)
+	p.addWindowStores(ctx, &windowStores, modelSeed, nil)
 }
