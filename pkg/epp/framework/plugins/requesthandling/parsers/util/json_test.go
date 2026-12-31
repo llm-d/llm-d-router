@@ -199,6 +199,25 @@ func TestUnmarshalEnvelopeStringAllocations(t *testing.T) {
 	}
 }
 
+func TestUnmarshalStrictEnvelopeKeyAllocations(t *testing.T) {
+	// The values are booleans and the maps have the same size, so only the keys
+	// can make a difference.
+	allocations := func(keys ...string) float64 {
+		data := []byte(`{"` + strings.Join(keys, `":true,"`) + `":true}`)
+		return testing.AllocsPerRun(100, func() {
+			if result, ok := UnmarshalStrictEnvelope(data); !ok || len(result) != len(keys) {
+				t.Fatalf("UnmarshalStrictEnvelope(%s) = (%v, %v)", data, result, ok)
+			}
+		})
+	}
+	known := allocations("model", "messages", "tools", "stream", "seed", "stop", "user", "n")
+	chat := allocations("cache_salt", "chat_template_kwargs", "continue_final_message", "add_generation_prompt",
+		"chat_template", "return_assistant_tokens_mask", "modalities", "documents")
+	if chat != known {
+		t.Errorf("chat request fields allocate %.0f times, other known fields %.0f times", chat, known)
+	}
+}
+
 func BenchmarkUnmarshalEnvelope(b *testing.B) {
 	for _, tc := range []struct {
 		name string

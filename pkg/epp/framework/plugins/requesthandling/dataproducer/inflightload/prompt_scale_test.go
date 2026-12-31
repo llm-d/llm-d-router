@@ -280,7 +280,7 @@ func BenchmarkInFlightLoadProducer_EstimateRequestTokensScaled(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if got := p.estimateRequestTokens(schedEp, req, 1024, false); got != 576 {
+		if got := p.estimateRequestTokens(schedEp, req, 1024, false, false); got != 576 {
 			b.Fatalf("unexpected token count: %d", got)
 		}
 	}

@@ -28,7 +28,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -490,10 +489,8 @@ func (r *CompletionsRequest) String() string {
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
 // API spec.
 type ChatCompletionsRequest struct {
-	// messages and loadMessages back Messages, which calls loadMessages if it is
-	// set. json.Marshal omits both.
-	messages     []Message
-	loadMessages func() []Message
+	// messages backs Messages. json.Marshal omits it.
+	messages Lazy[[]Message]
 	/* parameters from the official OpenAI chat-completions API */
 	// Tools holds each tool definition as the raw JSON the client sent. The
 	// EPP only checks tools for presence or forwards them, so their nested
@@ -522,22 +519,19 @@ type ChatCompletionsRequest struct {
 // safe for concurrent use. All calls share one slice, so callers must not
 // modify it.
 func (r *ChatCompletionsRequest) Messages() []Message {
-	if r.loadMessages != nil {
-		return r.loadMessages()
-	}
-	return r.messages
+	return r.messages.Get()
 }
 
 // WithMessages sets the value that Messages returns.
 func (r *ChatCompletionsRequest) WithMessages(messages []Message) *ChatCompletionsRequest {
-	r.messages, r.loadMessages = messages, nil
+	r.messages = NewLazy(messages)
 	return r
 }
 
 // WithLazyMessages makes the first call to Messages run load, once, and return
 // its result.
 func (r *ChatCompletionsRequest) WithLazyMessages(load func() []Message) *ChatCompletionsRequest {
-	r.messages, r.loadMessages = nil, sync.OnceValue(load)
+	r.messages = NewLazyFunc(load)
 	return r
 }
 
@@ -573,10 +567,8 @@ func (r *ChatCompletionsRequest) String() string {
 // The OpenAI parser fills it from the request envelope, so a new field needs a
 // case in parseResponsesEnvelope.
 type ResponsesRequest struct {
-	// input and loadInput back Input, which calls loadInput if it is set.
-	// json.Marshal omits both.
-	input     any
-	loadInput func() any
+	// input backs Input. json.Marshal omits it.
+	input Lazy[any]
 	// Instructions provides optional system-level guidance
 	Instructions any `json:"instructions,omitempty"`
 	// Tools holds the function calling tools as the raw JSON the client sent,
@@ -598,22 +590,19 @@ type ResponsesRequest struct {
 // or nil if it is not set. It is safe for concurrent use. All calls share one
 // value, so callers must not modify it.
 func (r *ResponsesRequest) Input() any {
-	if r.loadInput != nil {
-		return r.loadInput()
-	}
-	return r.input
+	return r.input.Get()
 }
 
 // WithInput sets the value that Input returns.
 func (r *ResponsesRequest) WithInput(input any) *ResponsesRequest {
-	r.input, r.loadInput = input, nil
+	r.input = NewLazy(input)
 	return r
 }
 
 // WithRawInput makes the first call to Input decode raw. raw must be valid JSON
 // with every number in the float64 range, and must not change afterwards.
 func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
-	r.input, r.loadInput = nil, sync.OnceValue(func() any {
+	r.input = NewLazyFunc(func() any {
 		var input any
 		_ = json.Unmarshal(raw, &input)
 		return input
@@ -1243,6 +1232,40 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 	return nil
 }
 
+// GenerateRequestFromEnvelope builds a GenerateRequest from the top-level fields
+// of a body, in which objects and arrays are json.RawMessage values. It returns
+// false if a field needs UnmarshalJSON to read it or to report its error.
+func GenerateRequestFromEnvelope(envelope map[string]any) (*GenerateRequest, bool) {
+	raw, ok := envelope["token_ids"].(json.RawMessage)
+	if !ok {
+		return nil, false
+	}
+	tokenIDs, ok, _ := parseCanonicalTokenIDs(raw, true)
+	if !ok {
+		return nil, false
+	}
+	r := &GenerateRequest{TokenIDs: tokenIDs}
+	switch salt := envelope["cache_salt"].(type) {
+	case nil:
+	case string:
+		r.CacheSalt = salt
+	default:
+		return nil, false
+	}
+	switch raw := envelope["features"].(type) {
+	case nil:
+	case json.RawMessage:
+		var features wireFeatures
+		if err := UnmarshalExactCase(raw, &features); err != nil {
+			return nil, false
+		}
+		r.setGenerateRequestFeatures(&features)
+	default:
+		return nil, false
+	}
+	return r, true
+}
+
 func (r *GenerateRequest) setGenerateRequestFeatures(features *wireFeatures) {
 	if features == nil {
 		return
@@ -1466,17 +1489,102 @@ type PromptTokenDetails struct {
 // MessagesRequest is a structured representation of the fields we parse out of the /v1/messages
 // request body. For detailed body fields, please refer to https://docs.anthropic.com/en/api/messages.
 // This struct includes fields usable for plugins and scheduling decisions - and not the entire
-// API spec.
+// API spec. A new field needs a case in UnmarshalJSON and in parseMessagesEnvelope of the Anthropic
+// parser.
 type MessagesRequest struct {
-	// Messages is the array of conversation messages with alternating user/assistant roles.
-	Messages []AnthropicMessage `json:"messages,omitempty"`
-	// System is the system prompt. In the Anthropic API this is a top-level field,
-	// not a message with role "system".
-	System AnthropicContent `json:"system,omitempty"`
-	// Tools field for tool use capabilities.
-	Tools []AnthropicTool `json:"tools,omitempty"`
+	// messages, system, and tools back the methods of the same name. json.Marshal
+	// omits them.
+	messages Lazy[[]AnthropicMessage]
+	system   Lazy[AnthropicContent]
+	tools    Lazy[[]AnthropicTool]
 	// CacheSalt isolates prefix caches for security.
 	CacheSalt string `json:"cache_salt,omitempty"`
+}
+
+// Messages returns the conversation messages with alternating user/assistant
+// roles, or nil if they are not set. It is safe for concurrent use. All calls
+// share one slice, so callers must not modify it.
+func (r *MessagesRequest) Messages() []AnthropicMessage {
+	return r.messages.Get()
+}
+
+// WithMessages sets the value that Messages returns.
+func (r *MessagesRequest) WithMessages(messages []AnthropicMessage) *MessagesRequest {
+	r.messages = NewLazy(messages)
+	return r
+}
+
+// WithRawMessages makes the first call to Messages decode raw, which must decode
+// without an error and must not change afterwards.
+func (r *MessagesRequest) WithRawMessages(raw json.RawMessage) *MessagesRequest {
+	r.messages = lazyExactCase[[]AnthropicMessage](raw)
+	return r
+}
+
+// System returns the system prompt, which the Anthropic API holds in a top-level
+// field instead of a message with role "system". It is safe for concurrent use.
+// All calls share the content blocks, so callers must not modify them.
+func (r *MessagesRequest) System() AnthropicContent {
+	return r.system.Get()
+}
+
+// WithSystem sets the value that System returns.
+func (r *MessagesRequest) WithSystem(system AnthropicContent) *MessagesRequest {
+	r.system = NewLazy(system)
+	return r
+}
+
+// WithRawSystem is WithRawMessages for System.
+func (r *MessagesRequest) WithRawSystem(raw json.RawMessage) *MessagesRequest {
+	r.system = lazyExactCase[AnthropicContent](raw)
+	return r
+}
+
+// Tools returns the tool definitions, or nil if they are not set. It is safe for
+// concurrent use. All calls share one slice, so callers must not modify it.
+func (r *MessagesRequest) Tools() []AnthropicTool {
+	return r.tools.Get()
+}
+
+// WithTools sets the value that Tools returns.
+func (r *MessagesRequest) WithTools(tools []AnthropicTool) *MessagesRequest {
+	r.tools = NewLazy(tools)
+	return r
+}
+
+// WithRawTools is WithRawMessages for Tools.
+func (r *MessagesRequest) WithRawTools(raw json.RawMessage) *MessagesRequest {
+	r.tools = lazyExactCase[[]AnthropicTool](raw)
+	return r
+}
+
+// lazyExactCase returns a Lazy whose first Get decodes raw with
+// UnmarshalExactCase.
+func lazyExactCase[T any](raw json.RawMessage) Lazy[T] {
+	return NewLazyFunc(func() T {
+		var value T
+		_ = UnmarshalExactCase(raw, &value)
+		return value
+	})
+}
+
+// UnmarshalJSON decodes every field, including messages, system, and tools, with
+// the key matching of UnmarshalExactCase.
+func (r *MessagesRequest) UnmarshalJSON(data []byte) error {
+	// Decode errors name the Go type, and the parser returns them to the client.
+	type MessagesRequest struct {
+		Messages  []AnthropicMessage `json:"messages"`
+		System    AnthropicContent   `json:"system"`
+		Tools     []AnthropicTool    `json:"tools"`
+		CacheSalt string             `json:"cache_salt"`
+	}
+	var decoded MessagesRequest
+	if err := UnmarshalExactCase(data, &decoded); err != nil {
+		return err
+	}
+	r.WithMessages(decoded.Messages).WithSystem(decoded.System).WithTools(decoded.Tools)
+	r.CacheSalt = decoded.CacheSalt
+	return nil
 }
 
 // AnthropicTool is a tool definition in the Anthropic schema. InputSchema keeps
@@ -1494,7 +1602,7 @@ func (r *MessagesRequest) String() string {
 		return nilStr
 	}
 	messagesLen := 0
-	for _, msg := range r.Messages {
+	for _, msg := range r.Messages() {
 		messagesLen += msg.Content.textLen()
 	}
 	return fmt.Sprintf("{MessagesLength: %d}", messagesLen)

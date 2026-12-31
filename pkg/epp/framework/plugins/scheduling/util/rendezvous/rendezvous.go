@@ -21,9 +21,7 @@ package rendezvous
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
-	"math"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -61,27 +59,6 @@ func Key(ctx context.Context, request *fwksched.InferenceRequest, sources []sess
 		return 0, SourceNone
 	}
 	return digest.Sum64(), SourcePrefix
-}
-
-// Pick selects a target in proportion to shares using weighted rendezvous
-// hashing (-ln(u) / share, lowest wins). Changing one target's share or
-// removing it only moves keys to or from that target; keys on the remaining
-// targets stay put regardless of target names or count. Targets with a
-// non-positive share are skipped; it returns "" when none is left.
-func Pick(shares map[string]float64, key uint64) string {
-	best := ""
-	bestScore := math.Inf(1)
-	for target, share := range shares {
-		if share <= 0 {
-			continue
-		}
-		score := Score(key, target, share)
-		if best == "" || score < bestScore || (score == bestScore && target < best) {
-			best = target
-			bestScore = score
-		}
-	}
-	return best
 }
 
 // Overflow returns chosen when it has room. Otherwise it returns pick over the
@@ -155,17 +132,4 @@ func MergeGuardConsumes(deps plugin.DataDependencies, guard fwksched.Filter) plu
 		deps.Optional[key] = witness
 	}
 	return deps
-}
-
-// Score is the weighted rendezvous score of key on target; lower wins.
-func Score(key uint64, target string, share float64) float64 {
-	var digest xxhash.Digest
-	digest.Reset()
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], key)
-	_, _ = digest.Write(buf[:])
-	_, _ = digest.WriteString(target)
-	// Map the top 53 hash bits onto (0, 1] so math.Log is finite and <= 0.
-	u := float64((digest.Sum64()>>11)+1) / (1 << 53)
-	return -math.Log(u) / share
 }

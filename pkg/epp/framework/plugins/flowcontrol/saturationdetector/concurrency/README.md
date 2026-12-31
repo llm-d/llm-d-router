@@ -23,7 +23,7 @@ Hybrid mode is the exception: rather than one aggregate fraction, it evaluates e
 
 Each evaluation records the aggregate capacity in the `flow_control_detector_capacity` gauge, labeled by the detector name, the pipeline stage and the unit, so consumers of `flow_control_pool_saturation` can read the denominator instead of mirroring the configuration. Only the unit(s) the mode evaluates are exported: `requests` in requests mode, `tokens` in tokens mode, both in hybrid mode. In hybrid mode the gauge is the denominator of the two aggregate terms only: when the per-endpoint average is the largest term, in-flight load over the gauge does not reproduce the saturation (with capacities 10, full, and 30, idle, saturation is 0.5 and in-flight over capacity is 0.25). The gauge is defined only when flow control is enabled; without it the detector is evaluated once per sheddable request against that request's candidate endpoints and the series holds the capacity of whichever subset was evaluated last.
 
-The detector also implements `EndpointCapacityReporter`. The flow-control processor records the pool's live intake capacity as the `flow_control_pool_capacity_requests` and `flow_control_pool_capacity_tokens` gauges, labeled by the inference pool and `capacity_source` (`override`, `engine`, `config`, `default`). Each series sums the resolved capacity of the endpoints whose limit came from that source. The `engine` bucket is always zero for tokens because the token limit never resolves from the engine. A nonzero `config` or `default` series means some endpoints resolved without engine data. The reported request capacity also feeds the queue capacity limits left unset in the flow-control configuration.
+The detector also implements `EndpointCapacityReporter`. The flow-control processor records the pool's live intake capacity as the `flow_control_pool_capacity_requests` and `flow_control_pool_capacity_tokens` gauges, labeled by the inference pool and `capacity_source` (`override`, `engine`, `config`, `default`). Each series sums the resolved capacity of the endpoints whose limit came from that source. The `engine` bucket is always zero for tokens because the token limit never resolves from the engine. A nonzero `config` or `default` series means some endpoints resolved without engine data. The reported request capacity also feeds the priority band `maxRequests` limits left unset in the flow-control configuration.
 
 ### Role in Scheduling (The Traffic Shaper)
 The detector implements the `Filter` interface to protect individual endpoints. It removes endpoints from candidate lists if their local inflight count exceeds the safety limit:
@@ -107,17 +107,17 @@ and compares it against its own in-flight requests, read through `LocalInFlightL
 
 A replica stops at its share even while another replica is idle, so traffic spread unevenly across replicas queues while the pool has spare capacity. `budgetOversubscription` above `1.0` trades part of the bound for that headroom.
 
-`LiveReplicas` comes from the `dataLayer.crossReplica.syncerPluginRef` syncer when it implements `ReplicaCounter`, as `redis-syncer` does: this replica plus each peer that published within `stateTTL`.
+`LiveReplicas` comes from the `dataLayer.crossReplica.syncerPluginRef` syncer when it implements `ReplicaCounter`. `redis-syncer` counts this replica plus each peer that published within `stateTTL`. `p2p-syncer` counts this replica plus each peer in the discovered peer set.
 
 - Before the syncer reports a count, the capacity is divided by `expectedReplicas`. When `expectedReplicas` is `0`, the detector keeps the full limit and the aggregate in-flight load (the same comparison as `dynamicBudget: false`) until a count is known, and logs once.
 - When the syncer stops reporting a count, the last reported count is kept.
 - A producer that does not implement `LocalInFlightLoadReader` leaves the detector on the attribute, and the detector logs this once.
-- Syncers that do not implement `ReplicaCounter`, such as `p2p-syncer`, never report a count: set `expectedReplicas`, or the detector stays on the full limit and aggregate load.
+- Syncers that do not implement `ReplicaCounter` never report a count: set `expectedReplicas`, or the detector stays on the full limit and aggregate load.
 
 > [!WARNING]
-> Standby replicas in an active-passive deployment also publish, so they count toward `LiveReplicas`. With one active and one standby, the active replica would only use half the capacity. Prefer active-active for `dynamicBudget`, or set `expectedReplicas` to the number of replicas that take traffic.
+> Standby replicas in an active-passive deployment count toward `LiveReplicas`. With `redis-syncer` they publish like the active one. With `p2p-syncer` every standby that peer discovery finds counts, including a Ready one in priority-routing mode. With one active and one standby, the active replica would only use half the capacity. `expectedReplicas` does not change that, because it applies only until the syncer reports a count. Use `dynamicBudget` in active-active deployments.
 >
-> A replica that crashes without draining drops out of the count after `stateTTL`. During a graceful shutdown the syncer publishes a draining marker so peers stop dividing by it while its in-flight load still reaches the aggregate.
+> With `redis-syncer`, a replica that crashes without draining drops out of the count after `stateTTL`. During a graceful shutdown the syncer publishes a draining marker so peers stop dividing by it while its in-flight load still reaches the aggregate. With `p2p-syncer`, a replica drops out when it leaves the peer set, so one on a failed node counts until Kubernetes marks its pod NotReady.
 
 ```yaml
 - type: concurrency-detector
