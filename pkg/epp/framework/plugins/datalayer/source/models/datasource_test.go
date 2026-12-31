@@ -66,6 +66,17 @@ func TestModelDataSourceFactory_TLS(t *testing.T) {
 	}
 }
 
+func TestModelDataSourceFactory_Port(t *testing.T) {
+	for _, params := range []string{`{"port":1}`, `{"port":65535}`, `{"port":null}`, `{}`} {
+		_, err := ModelDataSourceFactory("m", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		assert.NoError(t, err, params)
+	}
+	for _, params := range []string{`{"port":0}`, `{"port":-1}`, `{"port":65536}`, `{"port":"7080"}`, `{"prt":7080}`} {
+		_, err := ModelDataSourceFactory("m", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
+		assert.Error(t, err, params)
+	}
+}
+
 func TestDatasource(t *testing.T) {
 	srcPlugin, err := ModelDataSourceFactory("models-data-source",
 		fwkplugin.StrictDecoder(json.RawMessage(`{"scheme":"https","path":"/models","insecureSkipVerify":true}`)), nil)

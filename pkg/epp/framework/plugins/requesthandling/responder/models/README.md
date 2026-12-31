@@ -67,8 +67,9 @@ No parameters. Listing it will auto-create a
 [`models-data-extractor`](../../../datalayer/extractor/models/README.md) to collect the
 per-endpoint lists it reads. The auto-created source scrapes over HTTP.
 
-If the model servers serve `/v1/models` over HTTPS, declare `models-data-source` explicitly.
-It overrides the auto-created one. Set the TLS parameters it needs, listed in its README:
+If the model servers serve `/v1/models` over HTTPS or on a port other than the inference port,
+declare `models-data-source` explicitly and list it under `dataLayer.sources`. It then replaces
+the auto-created one. Set the `port` or TLS parameters it needs, listed in its README:
 
 ```yaml
 plugins:
@@ -78,6 +79,9 @@ plugins:
     scheme: "https"
     insecureSkipVerify: false
     caCertPath: "/etc/model-server-ca/ca.crt"
+dataLayer:
+  sources:
+  - pluginRef: models-data-source
 ```
 
 ## Model data refresh
