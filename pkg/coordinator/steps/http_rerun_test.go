@@ -295,7 +295,7 @@ func TestHTTPRerun_RefusedPrefill(t *testing.T) {
 // the server.
 func TestHTTPRerun_WithoutRerunLeft(t *testing.T) {
 	want := httptest.NewRecorder()
-	writeGatewayError(logr.Discard(), want, reqcommon.APITypeChatCompletions, "req-rerun")
+	writeGatewayError(logr.Discard(), want, 0, reqcommon.APITypeChatCompletions, "req-rerun")
 	for _, phase := range []string{gateway.PhasePrefill, gateway.PhaseDecode} {
 		for _, maxReruns := range []int{0, 2} {
 			t.Run(fmt.Sprintf("%s_after_%d_reruns", phase, maxReruns), func(t *testing.T) {
