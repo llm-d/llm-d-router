@@ -113,20 +113,20 @@ func TestHeaderProfileHandlerFactory(t *testing.T) {
 		wantErr                   bool
 	}{
 		{
-			name:               "no parameters, uses default header and default profile",
+			name:               "no_parameters_uses_default_header_and_default_profile",
 			rawParameters:      "",
 			wantHeaderName:     reqcommon.EPPProfileHeaderKey,
 			wantDefaultProfile: defaultProfileName,
 		},
 		{
-			name:               "prefill profile name is trimmed",
+			name:               "prefill_profile_name_is_trimmed",
 			rawParameters:      `{"prefillProfileName": " ph200 "}`,
 			wantHeaderName:     reqcommon.EPPProfileHeaderKey,
 			wantDefaultProfile: defaultProfileName,
 			wantPrefillProfile: "ph200",
 		},
 		{
-			name:                      "prefill endpoint report defaults the profile name",
+			name:                      "prefill_endpoint_report_defaults_the_profile_name",
 			rawParameters:             `{"reportPrefillEndpoint": true}`,
 			wantHeaderName:            reqcommon.EPPProfileHeaderKey,
 			wantDefaultProfile:        defaultProfileName,
@@ -134,7 +134,7 @@ func TestHeaderProfileHandlerFactory(t *testing.T) {
 			wantReportPrefillEndpoint: true,
 		},
 		{
-			name:                      "prefill endpoint report of a named profile",
+			name:                      "prefill_endpoint_report_of_a_named_profile",
 			rawParameters:             `{"reportPrefillEndpoint": true, "prefillProfileName": "ph200"}`,
 			wantHeaderName:            reqcommon.EPPProfileHeaderKey,
 			wantDefaultProfile:        defaultProfileName,
@@ -142,42 +142,42 @@ func TestHeaderProfileHandlerFactory(t *testing.T) {
 			wantReportPrefillEndpoint: true,
 		},
 		{
-			name:          "the parameter that reportPrefillEndpoint replaced is an error",
+			name:          "the_parameter_that_report_prefill_endpoint_replaced_is_an_error",
 			rawParameters: `{"prefillProfile": "prefill"}`,
 			wantErr:       true,
 		},
 		{
-			name:               "custom header name",
+			name:               "custom_header_name",
 			rawParameters:      `{"headerName": "x-profile"}`,
 			wantHeaderName:     "x-profile",
 			wantDefaultProfile: defaultProfileName,
 		},
 		{
-			name:               "custom header name with mixed case and padding is normalized",
+			name:               "custom_header_name_with_mixed_case_and_padding_is_normalized",
 			rawParameters:      `{"headerName": "  X-Custom-Profile  "}`,
 			wantHeaderName:     "x-custom-profile",
 			wantDefaultProfile: defaultProfileName,
 		},
 		{
-			name:               "whitespace-only header name falls back to the default",
+			name:               "whitespace_only_header_name_falls_back_to_the_default",
 			rawParameters:      `{"headerName": "   "}`,
 			wantHeaderName:     reqcommon.EPPProfileHeaderKey,
 			wantDefaultProfile: defaultProfileName,
 		},
 		{
-			name:               "custom default profile",
+			name:               "custom_default_profile",
 			rawParameters:      `{"defaultProfile": "prefill"}`,
 			wantHeaderName:     reqcommon.EPPProfileHeaderKey,
 			wantDefaultProfile: "prefill",
 		},
 		{
-			name:               "whitespace-only default profile falls back to the default",
+			name:               "whitespace_only_default_profile_falls_back_to_the_default",
 			rawParameters:      `{"defaultProfile": "   "}`,
 			wantHeaderName:     reqcommon.EPPProfileHeaderKey,
 			wantDefaultProfile: defaultProfileName,
 		},
 		{
-			name:          "malformed json returns an error",
+			name:          "malformed_json_returns_an_error",
 			rawParameters: `{invalid}`,
 			wantErr:       true,
 		},
@@ -592,10 +592,10 @@ func TestHeaderProfileProcessResultsPrefillProfileName(t *testing.T) {
 		reportPrefillEndpoint bool
 		want                  string
 	}{
-		{name: "prefill profile name", prefillProfileName: "prefill-h200", want: "prefill-h200"},
-		{name: "prefill endpoint report", reportPrefillEndpoint: true, want: "prefill"},
+		{name: "prefill_profile_name", prefillProfileName: "prefill-h200", want: "prefill-h200"},
+		{name: "prefill_endpoint_report", reportPrefillEndpoint: true, want: "prefill"},
 		{name: "both", prefillProfileName: "prefill-h200", reportPrefillEndpoint: true, want: "prefill-h200"},
-		{name: "neither leaves it to the scheduler"},
+		{name: "neither_leaves_it_to_the_scheduler"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -635,7 +635,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 		wantHeaders map[string]string
 	}{
 		{
-			name:        "prefill profile reports the served endpoint",
+			name:        "prefill_profile_reports_the_served_endpoint",
 			handler:     reporting(""),
 			result:      result("prefill"),
 			reqMetadata: served("10.0.0.7:8000"),
@@ -643,7 +643,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 			wantHeaders: map[string]string{routing.PrefillEndpointHeader: "10.0.0.7:8000"},
 		},
 		{
-			name:        "served endpoint wins over the picked endpoint",
+			name:        "served_endpoint_wins_over_the_picked_endpoint",
 			handler:     reporting(""),
 			result:      result("prefill"),
 			reqMetadata: served("10.0.0.8:8000"),
@@ -651,14 +651,14 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 			wantHeaders: map[string]string{routing.PrefillEndpointHeader: "10.0.0.8:8000"},
 		},
 		{
-			name:        "picked endpoint when the proxy reports none",
+			name:        "picked_endpoint_when_the_proxy_reports_none",
 			handler:     reporting(""),
 			result:      result("prefill"),
 			target:      endpoint("fd00::7", "8000"),
 			wantHeaders: map[string]string{routing.PrefillEndpointHeader: "[fd00::7]:8000"},
 		},
 		{
-			name:        "picked endpoint when the metadata has no served key",
+			name:        "picked_endpoint_when_the_metadata_has_no_served_key",
 			handler:     reporting(""),
 			result:      result("prefill"),
 			reqMetadata: map[string]any{metadata.DestinationEndpointNamespace: map[string]any{metadata.DestinationEndpointKey: "10.0.0.7:8000,10.0.0.8:8000"}},
@@ -666,13 +666,13 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 			wantHeaders: map[string]string{routing.PrefillEndpointHeader: "10.0.0.7:8000"},
 		},
 		{
-			name:        "nothing to report without served or picked endpoint",
+			name:        "nothing_to_report_without_served_or_picked_endpoint",
 			handler:     reporting(""),
 			result:      result("prefill"),
 			wantHeaders: map[string]string{},
 		},
 		{
-			name:        "other profile reports nothing",
+			name:        "other_profile_reports_nothing",
 			handler:     reporting(""),
 			result:      result("decode"),
 			reqMetadata: served("10.0.0.9:8000"),
@@ -680,21 +680,21 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 			wantHeaders: map[string]string{},
 		},
 		{
-			name:        "configured prefill profile name",
+			name:        "configured_prefill_profile_name",
 			handler:     reporting("pf"),
 			result:      result("pf"),
 			target:      endpoint("10.0.0.7", "8000"),
 			wantHeaders: map[string]string{routing.PrefillEndpointHeader: "10.0.0.7:8000"},
 		},
 		{
-			name:        "default prefill name is not reported when another is configured",
+			name:        "default_prefill_name_is_not_reported_when_another_is_configured",
 			handler:     reporting("pf"),
 			result:      result("prefill"),
 			target:      endpoint("10.0.0.7", "8000"),
 			wantHeaders: map[string]string{},
 		},
 		{
-			name:        "disabled by default",
+			name:        "disabled_by_default",
 			handler:     NewHeaderProfileHandler("", ""),
 			result:      result("prefill"),
 			reqMetadata: served("10.0.0.7:8000"),
@@ -702,7 +702,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 			wantHeaders: map[string]string{},
 		},
 		{
-			name:        "no scheduling result reports nothing",
+			name:        "no_scheduling_result_reports_nothing",
 			handler:     reporting(""),
 			target:      endpoint("10.0.0.7", "8000"),
 			wantHeaders: map[string]string{},
@@ -719,7 +719,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 		})
 	}
 
-	t.Run("prefill profile name alone reports no header", func(t *testing.T) {
+	t.Run("prefill_profile_name_alone_reports_no_header", func(t *testing.T) {
 		h := NewHeaderProfileHandler("", "").WithPrefillProfileName("prefill-h200")
 		request := &fwksched.InferenceRequest{SchedulingResult: result("prefill-h200")}
 		response := &fwkrh.Response{Headers: map[string]string{}, ReqMetadata: served("10.0.0.7:8000")}
@@ -729,7 +729,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 		}
 	})
 
-	t.Run("nil request, response, and headers map are no-ops", func(t *testing.T) {
+	t.Run("nil_request_response_and_headers_map_are_no_ops", func(t *testing.T) {
 		h := NewHeaderProfileHandler("", "").WithReportPrefillEndpoint(true)
 		request := &fwksched.InferenceRequest{SchedulingResult: result("prefill")}
 		h.ResponseHeader(context.Background(), nil, &fwkrh.Response{Headers: map[string]string{}}, endpoint("10.0.0.7", "8000"))
@@ -737,7 +737,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 		h.ResponseHeader(context.Background(), request, &fwkrh.Response{}, endpoint("10.0.0.7", "8000"))
 	})
 
-	t.Run("prefill DP rank reporting", func(t *testing.T) {
+	t.Run("prefill_dp_rank_reporting", func(t *testing.T) {
 		plugin, err := HeaderProfileHandlerFactory(
 			"hp",
 			json.NewDecoder(strings.NewReader(`{"reportPrefillEndpoint":true,"reportPrefillRank":true}`)),
@@ -760,7 +760,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 			wantHeaders map[string]string
 		}{
 			{
-				name:        "RankByHeader endpoint reports rank 0 by default",
+				name:        "rank_by_header_endpoint_reports_rank_0_by_default",
 				handler:     defaultHandler,
 				reqMetadata: served("10.0.0.7:8000"),
 				target:      &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "8000", RankIndex: 0, RankByHeader: true},
@@ -770,7 +770,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 				},
 			},
 			{
-				name:        "reportPrefillRank reports rank 0 on multi-port endpoint",
+				name:        "report_prefill_rank_reports_rank_0_on_multi_port_endpoint",
 				handler:     reportingHandler,
 				reqMetadata: served("10.0.0.7:30010"),
 				target:      &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "30010", RankIndex: 0, RankByHeader: false},
@@ -780,7 +780,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 				},
 			},
 			{
-				name:        "reportPrefillRank reports rank 1 on multi-port endpoint",
+				name:        "report_prefill_rank_reports_rank_1_on_multi_port_endpoint",
 				handler:     reportingHandler,
 				reqMetadata: served("10.0.0.7:30011"),
 				target:      &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "30011", RankIndex: 1, RankByHeader: false},
@@ -790,7 +790,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 				},
 			},
 			{
-				name:        "default omits rank on multi-port endpoint",
+				name:        "default_omits_rank_on_multi_port_endpoint",
 				handler:     defaultHandler,
 				reqMetadata: served("10.0.0.7:30011"),
 				target:      &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "30011", RankIndex: 1, RankByHeader: false},
@@ -799,7 +799,7 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 				},
 			},
 			{
-				name:        "fallback to different served endpoint omits picked endpoint rank",
+				name:        "fallback_to_different_served_endpoint_omits_picked_endpoint_rank",
 				handler:     reportingHandler,
 				reqMetadata: served("10.0.0.8:30010"),
 				target:      &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "30011", RankIndex: 1, RankByHeader: false},
