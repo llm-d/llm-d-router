@@ -20,10 +20,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -836,6 +838,14 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			wantStreamedEvents: 2,
 		},
 		{
+			name:    "streaming_text_that_names_a_finish_reason",
+			headers: map[string]string{"Content-Type": "text/event-stream"},
+			body: `data: {"text":"{\"finish_reason\":\"stop\"}","meta_info":{"prompt_tokens":10,"completion_tokens":6,"finish_reason": null}}` + "\n\n" +
+				`data: {"text":"finish_reason","meta_info":{"prompt_tokens":10,"completion_tokens":7,"finish_reason": {"type":"stop"}}}` + "\n\n",
+			want:               &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 7, TotalTokens: 17},
+			wantStreamedEvents: 2,
+		},
+		{
 			name: "empty body",
 			body: "",
 			want: nil,
@@ -913,6 +923,62 @@ func TestSGLangHTTPParser_ParseResponse_SampleCompletionTokens(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want, got.SampleCompletionTokens); diff != "" {
 				t.Errorf("SampleCompletionTokens mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// makeSGLangStream returns the events of a streamed /generate request. As SGLang does by default,
+// each one repeats the output so far.
+func makeSGLangStream(tokens int) [][]byte {
+	events := make([][]byte, tokens)
+	var text, ids strings.Builder
+	for i := range events {
+		if i > 0 {
+			ids.WriteByte(',')
+		}
+		fmt.Fprintf(&text, " w%02d", i%100)
+		fmt.Fprint(&ids, 10_000+i)
+		finishReason := "null"
+		if i == tokens-1 {
+			finishReason = `{"type":"stop","matched":2}`
+		}
+		events[i] = fmt.Appendf(nil, `data: {"text":"%s","output_ids":[%s],"meta_info":{"id":"0b9f","finish_reason":%s,"prompt_tokens":512,"weight_version":"default","completion_tokens":%d,"cached_tokens":256,"e2e_latency":null}}`+"\n\n",
+			text.String(), ids.String(), finishReason, i+1)
+	}
+	return events
+}
+
+func TestSGLangHTTPParser_ParseResponse_DecodesNoEventBeforeTheLast(t *testing.T) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{"content-type": "text/event-stream"}
+	events := makeSGLangStream(64)
+
+	got, err := parser.ParseResponse(t.Context(), events[63], headers, true)
+	require.NoError(t, err)
+	require.Equal(t, 64, got.Usage.CompletionTokens)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		got, err = parser.ParseResponse(t.Context(), events[62], headers, false)
+	})
+	require.NoError(t, err)
+	require.Nil(t, got.Usage)
+	require.LessOrEqual(t, allocs, 2.0, "an event without a finish reason was decoded")
+}
+
+func BenchmarkSGLangHTTPParser_ParseResponseStream(b *testing.B) {
+	parser := NewSGLangHTTPParser()
+	headers := map[string]string{"content-type": "text/event-stream"}
+	for _, tokens := range []int{128, 1024} {
+		events := makeSGLangStream(tokens)
+		b.Run(fmt.Sprintf("%d_tokens", tokens), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, event := range events {
+					if _, err := parser.ParseResponse(b.Context(), event, headers, false); err != nil {
+						b.Fatal(err)
+					}
+				}
 			}
 		})
 	}

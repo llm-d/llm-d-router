@@ -675,6 +675,8 @@ type sgLangResponse struct {
 	MetaInfo metaInfo `json:"meta_info"`
 }
 
+var finishReasonName = []byte(`"finish_reason"`)
+
 type metaInfo struct {
 	FinishReason     json.RawMessage `json:"finish_reason"`
 	PromptTokens     *int            `json:"prompt_tokens"`
@@ -767,6 +769,9 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		parsed.StreamedEvents++
+		if !mayHoldFinishReason(data) {
+			continue
+		}
 		var event sgLangResponse
 		if err := json.Unmarshal(data, &event); err != nil {
 			continue
@@ -785,6 +790,24 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 		}
 	}
 	return parsed
+}
+
+// mayHoldFinishReason reports whether data holds the name finish_reason as a key
+// whose value is not null. Only such an event is decoded: by default SGLang
+// repeats the whole output so far in every event. Text cannot hold the name in
+// plain quotes, because JSON escapes them.
+func mayHoldFinishReason(data []byte) bool {
+	for {
+		_, rest, found := bytes.Cut(data, finishReasonName)
+		if !found {
+			return false
+		}
+		value, isKey := bytes.CutPrefix(bytes.TrimSpace(rest), []byte{':'})
+		if isKey && !bytes.HasPrefix(bytes.TrimSpace(value), []byte("null")) {
+			return true
+		}
+		data = rest
+	}
 }
 
 func parseMetaInfoUsage(data []byte) (*request.Usage, error) {
