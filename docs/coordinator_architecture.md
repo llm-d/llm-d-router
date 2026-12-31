@@ -681,8 +681,9 @@ decision is made by decider plugins (EPP-side configuration):
 | `always-disagg-pd-decider` | Prefill | Always disaggregate prefill from decode. |
 | `prefix-based-pd-decider` | Prefill | Disaggregate prefill when `(inputTokens - hitPrefixTokens) >= nonCachedTokens`. `nonCachedTokens = 0` disables it. |
 
-The decode-before-prefill ordering matters: the encode and prefill deciders inspect the
-chosen decode endpoint, so the decode pod is selected first.
+The order matters: the prefill deciders inspect the chosen decode endpoint, so the decode
+pod is selected first. The encode pod is selected last, when the pod that reads its
+output is known.
 
 ### Conditional decode handshake
 
@@ -923,9 +924,9 @@ worker**. No sidecar or coordination logic runs on the prefill or encode nodes. 
 
 1. A request reaches the Inference Gateway and the EPP runs its
    `disagg-profile-handler` plugin. In a **single scheduling cycle** it selects pods for
-   every phase the request needs, in a fixed order: decode (always), then encode (if
-   multimodal content is detected), then prefill (if the P/D decider judges it
-   beneficial).
+   every phase the request needs, in a fixed order: decode (always), then prefill (if
+   the P/D decider judges it beneficial), then encode (if multimodal content is
+   detected).
 2. The EPP communicates the selected pods to the decode sidecar as **request headers**:
    `x-llm-d-prefiller-host-port` (the selected prefill worker) and `x-llm-d-encoder-hosts-ports` (one
    or more encode workers). The gateway then forwards the request to the decode pod.
