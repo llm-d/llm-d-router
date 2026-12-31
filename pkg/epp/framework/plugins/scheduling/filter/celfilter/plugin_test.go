@@ -75,9 +75,9 @@ func endpointNames(endpoints []fwksched.Endpoint) []string {
 }
 
 func TestFactory(t *testing.T) {
-	raw := `{"when":"request.priority > 0","expression":"endpoint.kvCacheUsage <= 0.7",
+	raw := `{"when":"request.priority > 0","select":"endpoint.kvCacheUsage <= 0.7",
 		"onError":"fail","fallbackOnEmpty":true,"maxEvalCost":500,
-		"attributes":[{"name":"team","key":"request-team","type":"string"}]}`
+		"using":[{"name":"team","key":"request-team","type":"string"}]}`
 	got, err := Factory("cel", fwkplugin.StrictDecoder(json.RawMessage(raw)), nil)
 	require.NoError(t, err)
 	p := got.(*Plugin)
@@ -94,23 +94,24 @@ func TestFactory_InvalidConfig(t *testing.T) {
 		raw     string
 		wantErr string
 	}{
-		"invalid syntax":                   {raw: `{"expression":"endpoint.kvCacheUsage <"}`, wantErr: "Syntax error"},
-		"unknown variable":                 {raw: `{"expression":"endpoint.metricsAgeSecond <= 0.7"}`, wantErr: `unknown variable "endpoint.metricsAgeSecond"`},
-		"wrong typed comparison":           {raw: `{"expression":"endpoint.kvCacheUsage <= 'x'"}`, wantErr: "no matching overload"},
-		"non boolean result":               {raw: `{"expression":"request.targetModel"}`, wantErr: "must evaluate to a bool"},
-		"missing expression":               {raw: `{"when":"request.priority > 0"}`, wantErr: "requires a non-empty expression"},
-		"unknown onError":                  {raw: `{"expression":"true","onError":"keep"}`, wantErr: `onError must be "pass" or "fail"`},
-		"negative maxEvalCost":             {raw: `{"expression":"true","maxEvalCost":-1}`, wantErr: "cannot unmarshal number -1"},
-		"cost above the ceiling":           {raw: `{"expression":"endpoint.kvCacheUsage <= 0.7","maxEvalCost":1}`, wantErr: "exceeds maxEvalCost"},
-		"duplicate attribute":              {raw: `{"expression":"true","attributes":[{"name":"team","key":"a","type":"string"},{"name":"team","key":"b","type":"string"}]}`, wantErr: `name "team" is declared twice`},
-		"unsupported attribute type":       {raw: `{"expression":"true","attributes":[{"name":"team","key":"a","type":"uint"}]}`, wantErr: "type must be one of"},
-		"attribute without key":            {raw: `{"expression":"true","attributes":[{"name":"team","key":"","type":"string"}]}`, wantErr: "key must not be empty"},
-		"attribute name not an identifier": {raw: `{"expression":"true","attributes":[{"name":"qos-class","key":"a","type":"string"}]}`, wantErr: "is not a valid identifier"},
-		"attribute name collides":          {raw: `{"expression":"true","attributes":[{"name":"targetModel","key":"a","type":"string"}]}`, wantErr: "collides with a core variable"},
-		"guard reads an endpoint":          {raw: `{"when":"endpoint.kvCacheUsage < 0.5","expression":"true"}`, wantErr: "may not read endpoint variables"},
-		"timestamp function":               {raw: `{"expression":"timestamp('2020-01-01T00:00:00Z') > timestamp('2019-01-01T00:00:00Z')"}`, wantErr: "undeclared reference to 'timestamp'"},
-		"has on a namespace":               {raw: `{"expression":"has(request.headers)"}`, wantErr: "has() tests the presence of a field"},
-		"capital letter in a header key":   {raw: `{"expression":"request.headers['X-Team'] == 'a'"}`, wantErr: "the request header keys are lowercased"},
+		"invalid syntax":                   {raw: `{"select":"endpoint.kvCacheUsage <"}`, wantErr: "Syntax error"},
+		"unknown variable":                 {raw: `{"select":"endpoint.metricsAgeSecond <= 0.7"}`, wantErr: `unknown variable "endpoint.metricsAgeSecond"`},
+		"wrong typed comparison":           {raw: `{"select":"endpoint.kvCacheUsage <= 'x'"}`, wantErr: "no matching overload"},
+		"non boolean result":               {raw: `{"select":"request.targetModel"}`, wantErr: "must evaluate to a bool"},
+		"missing expression":               {raw: `{"when":"request.priority > 0"}`, wantErr: "requires a non-empty select"},
+		"unknown onError":                  {raw: `{"select":"true","onError":"keep"}`, wantErr: `onError must be "pass" or "fail"`},
+		"negative maxEvalCost":             {raw: `{"select":"true","maxEvalCost":-1}`, wantErr: "cannot unmarshal number -1"},
+		"cost above the ceiling":           {raw: `{"select":"endpoint.kvCacheUsage <= 0.7","maxEvalCost":1}`, wantErr: "exceeds maxEvalCost"},
+		"duplicate attribute":              {raw: `{"select":"true","using":[{"name":"team","key":"a","type":"string"},{"name":"team","key":"b","type":"string"}]}`, wantErr: `name "team" is declared twice`},
+		"unsupported attribute type":       {raw: `{"select":"true","using":[{"name":"team","key":"a","type":"uint"}]}`, wantErr: "type must be one of"},
+		"attribute without key":            {raw: `{"select":"true","using":[{"name":"team","key":"","type":"string"}]}`, wantErr: "key must not be empty"},
+		"attribute name not an identifier": {raw: `{"select":"true","using":[{"name":"qos-class","key":"a","type":"string"}]}`, wantErr: "is not a valid identifier"},
+		"attribute name collides":          {raw: `{"select":"true","using":[{"name":"targetModel","key":"a","type":"string"}]}`, wantErr: "collides with a core variable"},
+		"guard reads an endpoint":          {raw: `{"when":"endpoint.kvCacheUsage < 0.5","select":"true"}`, wantErr: "may not read endpoint variables"},
+		"timestamp function":               {raw: `{"select":"timestamp('2020-01-01T00:00:00Z') > timestamp('2019-01-01T00:00:00Z')"}`, wantErr: "undeclared reference to 'timestamp'"},
+		"has on a namespace":               {raw: `{"select":"has(request.headers)"}`, wantErr: "has() tests the presence of a field"},
+		"the old expression field":         {raw: `{"expression":"true"}`, wantErr: `unknown field "expression"`},
+		"capital letter in a header key":   {raw: `{"select":"request.headers['X-Team'] == 'a'"}`, wantErr: "the request header keys are lowercased"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -122,8 +123,8 @@ func TestFactory_InvalidConfig(t *testing.T) {
 
 func TestConsumes(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		Expression: "request.team == 'batch'",
-		Attributes: []attributeSpec{
+		Select: "request.team == 'batch'",
+		Using: []attributeSpec{
 			{Name: "team", Key: "request-team", Type: typeString},
 			{Name: "tokens", Key: "request-tokens", Type: typeInt},
 			{Name: "ratio", Key: "request-ratio", Type: typeDouble},
@@ -150,8 +151,8 @@ func newTestPlugin(t *testing.T, params parameters) *Plugin {
 
 func TestFilter_GuardFalseKeepsEveryCandidate(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		When:       "request.priority > 100",
-		Expression: "endpoint.kvCacheUsage <= 0.7",
+		When:   "request.priority > 100",
+		Select: "endpoint.kvCacheUsage <= 0.7",
 	})
 	endpoints := []fwksched.Endpoint{
 		newTestEndpoint("a", nil, scrapedMetrics(0.9)),
@@ -163,8 +164,8 @@ func TestFilter_GuardFalseKeepsEveryCandidate(t *testing.T) {
 
 func TestFilter_GuardTrueEvaluatesThePredicate(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		When:       "request.priority > 0",
-		Expression: "endpoint.kvCacheUsage <= 0.7",
+		When:   "request.priority > 0",
+		Select: "endpoint.kvCacheUsage <= 0.7",
 	})
 	endpoints := []fwksched.Endpoint{
 		newTestEndpoint("a", nil, scrapedMetrics(0.5)),
@@ -175,7 +176,7 @@ func TestFilter_GuardTrueEvaluatesThePredicate(t *testing.T) {
 }
 
 func TestFilter_NoGuardEvaluatesThePredicate(t *testing.T) {
-	p := newTestPlugin(t, parameters{Expression: "endpoint.labels['track'] == 'canary'"})
+	p := newTestPlugin(t, parameters{Select: "endpoint.labels['track'] == 'canary'"})
 	endpoints := []fwksched.Endpoint{
 		newTestEndpoint("a", map[string]string{"track": "canary"}, scrapedMetrics(0.1)),
 		newTestEndpoint("b", map[string]string{"track": "stable"}, scrapedMetrics(0.1)),
@@ -187,7 +188,7 @@ func TestFilter_NoGuardEvaluatesThePredicate(t *testing.T) {
 
 func TestFilter_UnscrapedEndpointReportsTheDocumentedValues(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		Expression: "endpoint.kvCacheUsage == 0.0 && endpoint.metricsAgeSeconds == 9223372036854775807 && " +
+		Select: "endpoint.kvCacheUsage == 0.0 && endpoint.metricsAgeSeconds == 9223372036854775807 && " +
 			"endpoint.waitingQueueSize == 0 && endpoint.runningRequests == 0",
 	})
 	endpoints := []fwksched.Endpoint{newTestEndpoint("a", nil, &fwkdl.Metrics{})}
@@ -197,7 +198,7 @@ func TestFilter_UnscrapedEndpointReportsTheDocumentedValues(t *testing.T) {
 
 func TestFilter_ReadsTheRequestVariables(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		Expression: "request.headers['x-team'] == 'a' && request.targetModel == 'model-a' && " +
+		Select: "request.headers['x-team'] == 'a' && request.targetModel == 'model-a' && " +
 			"request.requestSizeBytes == 128 && request.fairnessID == 'tenant-a' && request.priority == 5 && " +
 			"request.maxOutputTokens == 64",
 	})
@@ -211,8 +212,8 @@ func TestFilter_ReadsTheRequestVariables(t *testing.T) {
 
 func TestFilter_ReadsAnAttribute(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		Expression: "request.team == 'team-a' && request.tokens == 42",
-		Attributes: []attributeSpec{
+		Select: "request.team == 'team-a' && request.tokens == 42",
+		Using: []attributeSpec{
 			{Name: "team", Key: "request-team", Type: typeString},
 			{Name: "tokens", Key: "request-tokens", Type: typeInt},
 		},
@@ -227,8 +228,8 @@ func TestFilter_ReadsAnAttribute(t *testing.T) {
 
 func TestFilter_AnUnwrittenAttributeReadsTheZeroValue(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		Expression: "request.team == ''",
-		Attributes: []attributeSpec{{Name: "team", Key: "request-team", Type: typeString}},
+		Select: "request.team == ''",
+		Using:  []attributeSpec{{Name: "team", Key: "request-team", Type: typeString}},
 	})
 	endpoints := []fwksched.Endpoint{newTestEndpoint("a", nil, scrapedMetrics(0.1))}
 	kept := p.Filter(t.Context(), newTestRequest(nil), endpoints)
@@ -247,8 +248,8 @@ func TestFilter_EvaluationError(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			resetMetrics()
 			p := newTestPlugin(t, parameters{
-				Expression: "int('abc') == 0",
-				OnError:    tc.onError,
+				Select:  "int('abc') == 0",
+				OnError: tc.onError,
 			})
 			endpoints := []fwksched.Endpoint{newTestEndpoint("a", nil, scrapedMetrics(0.1))}
 			kept := p.Filter(t.Context(), newTestRequest(nil), endpoints)
@@ -276,9 +277,9 @@ func TestFilter_GuardError(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			resetMetrics()
 			p := newTestPlugin(t, parameters{
-				When:       "int('abc') == 0",
-				Expression: "true",
-				OnError:    tc.onError,
+				When:    "int('abc') == 0",
+				Select:  "true",
+				OnError: tc.onError,
 			})
 			endpoints := []fwksched.Endpoint{
 				newTestEndpoint("a", nil, scrapedMetrics(0.1)),
@@ -300,7 +301,7 @@ func TestFilter_RuntimeCostLimit(t *testing.T) {
 		headers[fmt.Sprintf("x-header-%d", i)] = fmt.Sprintf("value-%d", i)
 	}
 	p := newTestPlugin(t, parameters{
-		Expression:  "request.headers.all(a, request.headers.all(b, a == b || request.headers[a] != request.headers[b]))",
+		Select:      "request.headers.all(a, request.headers.all(b, a == b || request.headers[a] != request.headers[b]))",
 		MaxEvalCost: 1000,
 		OnError:     onErrorFail,
 	})
@@ -321,7 +322,7 @@ func TestFilter_FallbackOnEmpty(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := newTestPlugin(t, parameters{
-				Expression:      "endpoint.kvCacheUsage <= 0.1",
+				Select:          "endpoint.kvCacheUsage <= 0.1",
 				FallbackOnEmpty: tc.fallback,
 			})
 			endpoints := []fwksched.Endpoint{
@@ -336,7 +337,7 @@ func TestFilter_FallbackOnEmpty(t *testing.T) {
 
 func TestMetricsAgeSeconds(t *testing.T) {
 	p := newTestPlugin(t, parameters{
-		Expression: "endpoint.metricsAgeSeconds < 30",
+		Select: "endpoint.metricsAgeSeconds < 30",
 	})
 	endpoints := []fwksched.Endpoint{
 		newTestEndpoint("scraped", nil, scrapedMetrics(0.1)),

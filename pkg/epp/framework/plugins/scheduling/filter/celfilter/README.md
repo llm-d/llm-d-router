@@ -49,10 +49,10 @@ An endpoint that was never scraped reports `0` for every metric and the maximum 
 
 ### Attributes
 
-A configuration declares the request-store attributes an expression may read. Each entry names the field the expression reads the attribute under, the request-store key it is read from, and its type:
+The `using` list declares the request-store attributes the expressions may read. Each entry names the field the expression reads the attribute under, the request-store key it is read from, and its type:
 
 ```yaml
-attributes:
+using:
 - { name: qosClass, key: request-qos-class, type: string }
 ```
 
@@ -85,16 +85,18 @@ The expression text is never a metric label or a log field.
 
 ## Configuration
 
-The filter is a plugin. Its `parameters` block holds the configuration, and a scheduling profile runs the filter with a `pluginRef`. Every parameter is optional except the `expression`.
+The filter is a plugin. Its `parameters` block holds the configuration, and a scheduling profile runs the filter with a `pluginRef`. Every parameter is optional except the `select`.
 
 | Parameter | Required | What it is for |
 |---|---|---|
-| `expression` | yes | The predicate that decides whether a candidate endpoint is kept. It is evaluated once per candidate endpoint and must evaluate to a bool: true keeps the endpoint, false drops it. |
-| `when` | no | The guard that decides whether the filter applies to the request at all. It is evaluated once per request, over the request state only: a guard that is false keeps every candidate unchanged, and a guard that is true lets the predicate run. Without it the filter applies to every request. |
-| `onError` | no | What an evaluation error does, at either scope: `pass` keeps the endpoint, `fail` drops it. It says nothing about a predicate that evaluates to false. Default `pass`. |
+| `when` | no | The guard that decides whether the filter applies to the request at all. It is evaluated once per request, over the request state only: a guard that is false keeps every candidate unchanged, and a guard that is true lets the selection run. Without it the filter applies to every request. |
+| `select` | yes | The selection that decides which candidate endpoints are kept. It is evaluated once per candidate endpoint and must evaluate to a bool: true keeps the endpoint, false drops it. |
+| `onError` | no | What an evaluation error does, at either scope: `pass` keeps the endpoint, `fail` drops it. It says nothing about a selection that evaluates to false. Default `pass`. |
 | `fallbackOnEmpty` | no | Whether the request stays routable when the filter dropped every candidate. With `true` the unfiltered candidates are returned; with `false` the request fails as unroutable. Default `false`. |
 | `maxEvalCost` | no | The cost ceiling of an expression. An expression whose estimated cost is above the ceiling fails the load, and an evaluation that exceeds it is cancelled. Default `10000`. |
-| `attributes` | no | The request-store attributes the expressions may read. Each entry has a `name` (the name the expression reads it under), a `key` (the request-store key it is read from) and a `type` (`string`, `int`, `double` or `bool`). |
+| `using` | no | The request-store attributes the expressions may read. Each entry has a `name` (the name the expression reads it under), a `key` (the request-store key it is read from) and a `type` (`string`, `int`, `double` or `bool`). |
+
+The parameters read as a sentence: *when* a request condition holds, *select* the endpoints that match, and *on error* or *on an empty result* behave as declared, *using* the listed attributes.
 
 **Configuration example:**
 ```yaml
@@ -109,15 +111,15 @@ plugins:
       # The guard: the filter applies only to the requests of a sub-agent. A
       # sub-agent's request carries a thread that differs from its session.
       when: request.threadId != request.agentId
-      # The predicate: an endpoint is kept when its metrics are younger than 30
+      # The selection: an endpoint is kept when its metrics are younger than 30
       # seconds and its KV cache is at most 70 percent full.
-      expression: endpoint.metricsAgeSeconds < 30 && endpoint.kvCacheUsage <= 0.7
+      select: endpoint.metricsAgeSeconds < 30 && endpoint.kvCacheUsage <= 0.7
       # An evaluation error drops the endpoint instead of keeping it.
       onError: fail
-      # The request stays routable when the predicate drops every candidate.
+      # The request stays routable when the selection drops every candidate.
       fallbackOnEmpty: true
       # The request attributes the guard reads.
-      attributes:
+      using:
         - { name: threadId, key: thread-id, type: string }
         - { name: agentId, key: agent-identity, type: string }
 schedulingProfiles:
@@ -132,11 +134,11 @@ The example sheds the requests of a sub-agent from the endpoints whose KV cache 
 The `qos-contract` plugin publishes the service class a request is served at under `request-qos-class`, so a configuration that conditions on the class maps that key instead:
 
 ```yaml
-      attributes:
+      using:
         - { name: qosClass, key: request-qos-class, type: string }
 ```
 
-A predicate that drops every endpoint needs `fallbackOnEmpty: true`, or the request the predicate rejects becomes unroutable. `onError` decides what an evaluation error does, and plays no part in a predicate that evaluates to false.
+A selection that drops every endpoint needs `fallbackOnEmpty: true`, or the request the selection rejects becomes unroutable. `onError` decides what an evaluation error does, and plays no part in a selection that evaluates to false.
 
 ## Cost ceiling
 

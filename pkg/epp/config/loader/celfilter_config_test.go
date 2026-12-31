@@ -36,7 +36,7 @@ plugins:
 - name: cel
   type: cel-filter
   parameters:
-    expression: endpoint.kvCacheUsage <= 0.7
+    select: endpoint.kvCacheUsage <= 0.7
     fallbackOnEmpty: true
 `
 
@@ -48,7 +48,7 @@ plugins:
 - name: cel
   type: cel-filter
   parameters:
-    expression: endpoint.metricsAgeSecond <= 0.7
+    select: endpoint.metricsAgeSecond <= 0.7
 `
 
 func TestCelFilterConfig(t *testing.T) {

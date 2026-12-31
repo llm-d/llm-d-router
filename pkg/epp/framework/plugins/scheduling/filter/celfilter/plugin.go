@@ -47,8 +47,8 @@ type Plugin struct {
 	onError string
 	// fallbackOnEmpty returns the unfiltered candidates when every endpoint was dropped.
 	fallbackOnEmpty bool
-	// attributes are the request-store attributes the expression may read.
-	attributes []attributeSpec
+	// using are the request-store attributes the expressions may read.
+	using []attributeSpec
 }
 
 // Factory defines the factory function for the cel-filter plugin. The expression and the guard
@@ -82,11 +82,11 @@ func NewPlugin(name string, params parameters) (*Plugin, error) {
 		return nil, fmt.Errorf("%s plugin %q: %w", PluginType, name, err)
 	}
 
-	guardEnv, err := newEnvironment(false, params.Attributes)
+	guardEnv, err := newEnvironment(false, params.Using)
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", PluginType, name, err)
 	}
-	predicateEnv, err := newEnvironment(true, params.Attributes)
+	predicateEnv, err := newEnvironment(true, params.Using)
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", PluginType, name, err)
 	}
@@ -95,7 +95,7 @@ func NewPlugin(name string, params parameters) (*Plugin, error) {
 		typedName:       fwkplugin.TypedName{Type: PluginType, Name: name},
 		onError:         params.OnError,
 		fallbackOnEmpty: params.FallbackOnEmpty,
-		attributes:      params.Attributes,
+		using:           params.Using,
 	}
 	if params.When != "" {
 		program, err := guardEnv.compile(params.When, "when", params.MaxEvalCost)
@@ -104,7 +104,7 @@ func NewPlugin(name string, params parameters) (*Plugin, error) {
 		}
 		p.guard = program
 	}
-	program, err := predicateEnv.compile(params.Expression, "expression", params.MaxEvalCost)
+	program, err := predicateEnv.compile(params.Select, "select", params.MaxEvalCost)
 	if err != nil {
 		return nil, fmt.Errorf("%s plugin %q: %w", PluginType, name, err)
 	}
@@ -121,11 +121,11 @@ func (p *Plugin) TypedName() fwkplugin.TypedName {
 // dependencies with the type witness its declared type produces, so the framework fails startup
 // when the producer declares a different type.
 func (p *Plugin) Consumes() fwkplugin.DataDependencies {
-	if len(p.attributes) == 0 {
+	if len(p.using) == 0 {
 		return fwkplugin.DataDependencies{}
 	}
-	required := make(map[fwkplugin.DataKey]any, len(p.attributes))
-	for _, a := range p.attributes {
+	required := make(map[fwkplugin.DataKey]any, len(p.using))
+	for _, a := range p.using {
 		required[fwkplugin.NewDataKey(a.Key, "")] = a.witness()
 	}
 	return fwkplugin.DataDependencies{Required: required}
@@ -141,7 +141,7 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	if len(endpoints) == 0 {
 		return endpoints
 	}
-	activation := newActivation(request, p.attributes)
+	activation := newActivation(request, p.using)
 
 	if p.guard != nil {
 		match, err := evaluate(p.guard, activation)

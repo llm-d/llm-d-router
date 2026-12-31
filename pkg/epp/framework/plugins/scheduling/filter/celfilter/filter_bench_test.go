@@ -68,11 +68,11 @@ func BenchmarkFilter(b *testing.B) {
 	}{
 		{
 			name:   "guard_false",
-			params: parameters{When: "request.priority > 100", Expression: "endpoint.kvCacheUsage <= 0.7"},
+			params: parameters{When: "request.priority > 100", Select: "endpoint.kvCacheUsage <= 0.7"},
 		},
 		{
 			name:   "guard_true",
-			params: parameters{When: "request.priority > 0", Expression: "endpoint.kvCacheUsage <= 0.7"},
+			params: parameters{When: "request.priority > 0", Select: "endpoint.kvCacheUsage <= 0.7"},
 		},
 	} {
 		b.Run(tc.name, func(b *testing.B) {

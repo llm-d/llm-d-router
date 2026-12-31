@@ -64,9 +64,9 @@ type parameters struct {
 	// When is the request-scope guard, evaluated once per request. An absent guard matches
 	// every request. A guard that evaluates to false keeps every candidate unchanged.
 	When string `json:"when"`
-	// Expression is the endpoint-scope predicate, evaluated once per candidate. It must
+	// Select is the endpoint-scope predicate, evaluated once per candidate. It must
 	// evaluate to a bool: true keeps the endpoint, false drops it.
-	Expression string `json:"expression"`
+	Select string `json:"select"`
 	// OnError is the action taken on an evaluation error, at either scope: "pass" keeps
 	// the endpoint, "fail" drops it. Default "pass".
 	OnError string `json:"onError"`
@@ -76,15 +76,15 @@ type parameters struct {
 	// MaxEvalCost is the compile-time cost ceiling of an expression. Default 10000. The cost
 	// of an expression is an unsigned count, so a negative ceiling is a schema error.
 	MaxEvalCost uint64 `json:"maxEvalCost"`
-	// Attributes are the request-store attributes the expression may read.
-	Attributes []attributeSpec `json:"attributes"`
+	// Using are the request-store attributes the expressions may read.
+	Using []attributeSpec `json:"using"`
 }
 
 // validate checks the parameters and applies the defaults. It returns the error a
 // configuration error is reported with.
 func (p *parameters) validate() error {
-	if p.Expression == "" {
-		return errors.New("cel filter requires a non-empty expression")
+	if p.Select == "" {
+		return errors.New("cel filter requires a non-empty select")
 	}
 	switch p.OnError {
 	case "":
@@ -102,24 +102,24 @@ func (p *parameters) validate() error {
 		coreNames[v.name] = struct{}{}
 	}
 	attributeNames := map[string]struct{}{}
-	for i, a := range p.Attributes {
+	for i, a := range p.Using {
 		if !identifier.MatchString(a.Name) {
-			return fmt.Errorf("cel filter attributes[%d]: name %q is not a valid identifier", i, a.Name)
+			return fmt.Errorf("cel filter using[%d]: name %q is not a valid identifier", i, a.Name)
 		}
 		if _, dup := coreNames[a.Name]; dup {
-			return fmt.Errorf("cel filter attributes[%d]: name %q collides with a core variable", i, a.Name)
+			return fmt.Errorf("cel filter using[%d]: name %q collides with a core variable", i, a.Name)
 		}
 		if _, dup := attributeNames[a.Name]; dup {
-			return fmt.Errorf("cel filter attributes[%d]: name %q is declared twice", i, a.Name)
+			return fmt.Errorf("cel filter using[%d]: name %q is declared twice", i, a.Name)
 		}
 		attributeNames[a.Name] = struct{}{}
 		if a.Key == "" {
-			return fmt.Errorf("cel filter attributes[%d]: key must not be empty", i)
+			return fmt.Errorf("cel filter using[%d]: key must not be empty", i)
 		}
 		switch a.Type {
 		case typeString, typeInt, typeDouble, typeBool:
 		default:
-			return fmt.Errorf("cel filter attributes[%d]: type must be one of %q, %q, %q, %q, got %q",
+			return fmt.Errorf("cel filter using[%d]: type must be one of %q, %q, %q, %q, got %q",
 				i, typeString, typeInt, typeDouble, typeBool, a.Type)
 		}
 	}
