@@ -57,4 +57,11 @@ Verify request delivery across all modes and topologies with the race detector:
 go test -race -v ./test/profiling/multimodalbench/
 ```
 
+Compare the `llm_d_epp_*` metrics of both topologies on random SSE streams, 200 for a streaming client and 200 with `force_stream`. The test is skipped unless `PARITY_STREAMS` is set, and `PARITY_FROM` repeats the stream of a failure:
+
+```sh
+PARITY_STREAMS=200 go test -run=TestMetricParity -v ./test/profiling/multimodalbench/
+PARITY_STREAMS=1 PARITY_FROM=17 go test -run=TestMetricParity -v ./test/profiling/multimodalbench/
+```
+
 `cpu-ms/op` is process CPU time from `getrusage` and is only reported on Unix.

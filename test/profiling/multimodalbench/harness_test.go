@@ -643,9 +643,29 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 		tb.Fatalf("unknown routing mode %q", mode)
 	}
 
+	baseURL := startCoordinator(tb, cfg, gwClient)
+
+	clientTransport := &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	tb.Cleanup(clientTransport.CloseIdleConnections)
+
+	return &benchHarness{
+		baseURL: baseURL,
+		client:  &http.Client{Transport: clientTransport, Timeout: benchRequestTimeout},
+		stats:   stats,
+	}
+}
+
+// startCoordinator serves a Coordinator that sends its calls through gwClient.
+func startCoordinator(tb testing.TB, cfg *config.Config, gwClient *gateway.Client) (baseURL string) {
+	tb.Helper()
+
 	p, err := builder.Build(cfg, gwClient)
 	if err != nil {
-		tb.Fatalf("build pipeline (%s): %v", mode, err)
+		tb.Fatalf("build pipeline: %v", err)
 	}
 
 	srv, err := server.New(cfg.Server, p, gwClient)
@@ -664,26 +684,14 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 		defer wg.Done()
 		_ = srv.Serve(srvCtx, lis)
 	}()
-
-	clientTransport := &http.Transport{
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     90 * time.Second,
-	}
 	tb.Cleanup(func() {
-		clientTransport.CloseIdleConnections()
 		cancel()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
 		_ = srv.Shutdown(shutCtx)
 		wg.Wait()
 	})
-
-	return &benchHarness{
-		baseURL: "http://" + lis.Addr().String(),
-		client:  &http.Client{Transport: clientTransport, Timeout: benchRequestTimeout},
-		stats:   stats,
-	}
+	return "http://" + lis.Addr().String()
 }
 
 // doStreamingRequest posts body to /v1/chat/completions and measures time to
