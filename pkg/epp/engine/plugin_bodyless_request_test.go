@@ -79,6 +79,7 @@ var bodylessTestParameters = map[string]string{
 	"retry-avoidance-filter":            `{"sources": [{"header": "x-retry-id"}]}`,
 	"selective-kv-policy":               `{"loadPolicy": "disable"}`,
 	"session-id-producer":               `{"headerName": "x-session-id"}`,
+	"session-prefix-cache-producer":     `{"cacheNamespace": "llama", "kvEventsSourceRef": "kv-events-source", "sessionCacheRequestProducerName": "session-manager"}`,
 	"utilization-filter":                `{"conditions": [{"metric": "waiting-queue", "maxValue": 10}]}`,
 }
 
