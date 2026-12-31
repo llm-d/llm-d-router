@@ -67,6 +67,18 @@ func TestTokensToBigramKVBlockKeys(t *testing.T) {
 	}
 }
 
+func TestChunkedTokenDatabaseSetBlockSize(t *testing.T) {
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 4})
+	require.NoError(t, err)
+
+	processor.SetBlockSize(2)
+	require.Equal(t, 2, processor.BlockSize())
+	keys, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash,
+		[]uint32{1, 2, 3, 4, 5, 6, 7, 8}, "model", nil)
+	require.NoError(t, err)
+	require.Len(t, keys, 4)
+}
+
 func TestCacheFormatCatalogZeroValue(t *testing.T) {
 	var absent *kvblock.CacheFormatCatalog
 	_, ok := absent.Get("pod")

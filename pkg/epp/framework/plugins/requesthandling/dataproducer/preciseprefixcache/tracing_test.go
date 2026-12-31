@@ -275,7 +275,7 @@ func TestPreRequest_MultiPromptMMTotalBlocksSums(t *testing.T) {
 
 	const name = "precise-mm-span-multi"
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
-	p.blockSizeTokens = testBlockSize
+	p.tokenProcessor = newTestTokenProcessor(testBlockSize)
 
 	endpoint := freshEndpoints()[0]
 	endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(2, 2, testBlockSize).
@@ -312,7 +312,7 @@ func TestPreRequest_EmitsChosenEndpointMMBlocks(t *testing.T) {
 
 	const name = "precise-mm-span"
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
-	p.blockSizeTokens = testBlockSize
+	p.tokenProcessor = newTestTokenProcessor(testBlockSize)
 
 	chosen, warmer := freshEndpoints()[0], freshEndpoints()[1]
 	chosen.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(3, 8, testBlockSize).
@@ -340,7 +340,7 @@ func TestPreRequest_NoMMAttributionOmitsMMBlockAttributes(t *testing.T) {
 
 	const name = "precise-mm-span-none"
 	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
-	p.blockSizeTokens = testBlockSize
+	p.tokenProcessor = newTestTokenProcessor(testBlockSize)
 
 	endpoint := freshEndpoints()[0]
 	endpoint.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(2, 8, testBlockSize).WithCachedBlockCount(2))
@@ -397,7 +397,7 @@ func TestProduce_ReportsIndexFreshnessOnMatchSpan(t *testing.T) {
 	eventSpan.End()
 
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = blockSize
+	p.tokenProcessor = newTestTokenProcessor(blockSize)
 	request := &scheduling.InferenceRequest{
 		RequestID: "freshness", TargetModel: model,
 		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{

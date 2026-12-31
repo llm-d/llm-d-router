@@ -60,8 +60,10 @@ type PluginConfig struct {
 	// rejected alongside it: the source owns the transport.
 	KVEventsSourceRef    string                        `json:"kvEventsSourceRef,omitempty" pluginRef:""`
 	TokenProcessorConfig *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
-	IndexerConfig        *kvcache.Config               `json:"indexerConfig"`
-	KVEventsConfig       *kvevents.Config              `json:"kvEventsConfig"`
+	// AutoTune infers the block size from the first endpoint reporting engine metrics.
+	AutoTune       bool             `json:"autoTune"`
+	IndexerConfig  *kvcache.Config  `json:"indexerConfig"`
+	KVEventsConfig *kvevents.Config `json:"kvEventsConfig"`
 	// SpeculativeIndexing hints the request's blocks as held by the selected
 	// endpoint(s) immediately after a routing decision, so the next
 	// same-prefix request matches them without waiting for engine
@@ -134,7 +136,8 @@ type Producer struct {
 	speculativeLifecycleRelease bool
 	seedDecode                  bool
 
-	blockSizeTokens int
+	autoTune       bool
+	tokenProcessor kvblock.TokenProcessor
 
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
@@ -154,6 +157,7 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	}
 
 	parameters := PluginConfig{
+		AutoTune:       true,
 		IndexerConfig:  indexerConfig,
 		KVEventsConfig: kvevents.DefaultConfig(),
 	}
@@ -334,7 +338,8 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		speculative:                 speculative,
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
-		blockSizeTokens:             tokenProcessor.BlockSize(),
+		autoTune:                    config.AutoTune,
+		tokenProcessor:              tokenProcessor,
 		subscriberCtx:               ctx,
 	}
 	if subscribersManager != nil {
@@ -388,8 +393,32 @@ func (p *Producer) DumpState() (json.RawMessage, error) {
 		MaxSubscribers:      maxDumpSubscribers,
 		SpeculativeIndexing: p.speculative != nil,
 		SpeculativeBlocks:   speculativeBlocks,
-		BlockSizeTokens:     p.blockSizeTokens,
+		BlockSizeTokens:     p.blockSize(),
 	})
+}
+
+func (p *Producer) blockSize() int {
+	if p.tokenProcessor == nil {
+		return 0
+	}
+	return p.tokenProcessor.BlockSize()
+}
+
+// Applies the first reported block size so request and KV-event hashing share one grid.
+func (p *Producer) tuneBlockSize(endpoints []scheduling.Endpoint) int {
+	if p.autoTune && p.tokenProcessor != nil {
+		for _, ep := range endpoints {
+			if ep == nil {
+				continue
+			}
+			blockSize := ep.GetMetrics().ReportedBlockSize()
+			if blockSize > 0 {
+				p.tokenProcessor.SetBlockSize(blockSize)
+				break
+			}
+		}
+	}
+	return p.blockSize()
 }
 
 // sortedCapped returns a sorted copy of in (never nil, so empty lists serialize
@@ -487,11 +516,12 @@ func (p *Producer) Produce(ctx context.Context,
 		return nil
 	}
 
+	blockSize := p.tuneBlockSize(endpoints)
 	maskMM := hasLabeledMMFeatures(request)
 	// Fast path: all candidate endpoints share one CacheFormat. Split into a
 	// format map only when a second distinct format is seen.
 	all := make([]endpointWithPodID, 0, len(endpoints))
-	firstFormat := kvblock.CacheFormat{BlockSize: p.blockSizeTokens}
+	firstFormat := kvblock.CacheFormat{BlockSize: blockSize}
 	var multiGroups map[kvblock.CacheFormat][]endpointWithPodID
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
@@ -609,7 +639,7 @@ func (p *Producer) finishProduce(request *scheduling.InferenceRequest, span trac
 		if mmTracked {
 			span.SetAttributes(
 				mmMatchedBlocksKey.Int(maxMMMatch),
-				mmTotalBlocksKey.Int(totalMMBlocks(request, p.blockSizeTokens)),
+				mmTotalBlocksKey.Int(totalMMBlocks(request, p.blockSize())),
 			)
 		}
 	}
@@ -630,11 +660,12 @@ func (p *Producer) accumulateResult(state *bestAvailableState, id datalayer.ID, 
 	state.maxGPUCachedTokens = max(state.maxGPUCachedTokens, gpu)
 	state.maxConfirmedTokens = max(state.maxConfirmedTokens, confirmedCachedTokens(info))
 	blockSize := info.BlockSizeTokens()
-	*totalBlocks = max(*totalBlocks, info.TotalBlocks()*blockSize/p.blockSizeTokens)
-	*maxMatch = max(*maxMatch, info.MatchBlocks()*blockSize/p.blockSizeTokens)
+	canonicalBlockSize := p.blockSize()
+	*totalBlocks = max(*totalBlocks, info.TotalBlocks()*blockSize/canonicalBlockSize)
+	*maxMatch = max(*maxMatch, info.MatchBlocks()*blockSize/canonicalBlockSize)
 	if mm := info.MM(); mm != nil {
 		*mmTracked = true
-		*maxMMMatch = max(*maxMMMatch, mm.MatchBlocks*blockSize/p.blockSizeTokens)
+		*maxMMMatch = max(*maxMMMatch, mm.MatchBlocks*blockSize/canonicalBlockSize)
 	}
 }
 
