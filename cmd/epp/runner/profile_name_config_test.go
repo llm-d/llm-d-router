@@ -113,14 +113,19 @@ schedulingProfiles:
 		{name: "topology_stamp_profile_name_undefined", pluginType: "topology-stamp-handler", param: "profileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 		{name: "header_profile_default_profile_defined", pluginType: "header-profile-handler", param: "defaultProfile", profile: "prefill"},
 		{name: "header_profile_default_profile_undefined", pluginType: "header-profile-handler", param: "defaultProfile", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
-		{name: "header_profile_prefill_profile_defined", pluginType: "header-profile-handler", param: "prefillProfile", profile: "prefill"},
-		{name: "header_profile_prefill_profile_undefined", pluginType: "header-profile-handler", param: "prefillProfile", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 		{name: "header_profile_prefill_profile_name_defined", pluginType: "header-profile-handler", param: "prefillProfileName", profile: "prefill"},
 		{name: "header_profile_prefill_profile_name_undefined", pluginType: "header-profile-handler", param: "prefillProfileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 		{name: "p2p_source_prefill_profile_name_defined", pluginType: "p2p-source-producer", param: "prefillProfileName", profile: "prefill"},
 		{name: "p2p_source_prefill_profile_name_undefined", pluginType: "p2p-source-producer", param: "prefillProfileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 		{name: "latency_reporter_prefill_profile_name_defined", pluginType: "latency-reporter", param: "prefillProfileName", profile: "prefill"},
 		{name: "latency_reporter_prefill_profile_name_undefined", pluginType: "latency-reporter", param: "prefillProfileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
+		{name: "disagg_profiles_decode_defined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{decode: prefill}"},
+		{name: "disagg_profiles_decode_undefined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{decode: prefil}", wantErr: "invalid profiles.decode of the 'disagg-profile-handler' profile handler - scheduling profile 'prefil' is not defined"},
+		{name: "disagg_profiles_prefill_defined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{prefill: prefill}"},
+		{name: "disagg_profiles_prefill_undefined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{prefill: prefil}", wantErr: "invalid profiles.prefill of the 'disagg-profile-handler' profile handler - scheduling profile 'prefil' is not defined"},
+		{name: "disagg_profiles_encode_defined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{encode: prefill}"},
+		{name: "disagg_profiles_encode_undefined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{encode: prefil}", wantErr: "invalid profiles.encode of the 'disagg-profile-handler' profile handler - scheduling profile 'prefil' is not defined"},
+		{name: "disagg_profiles_unset", pluginType: "disagg-profile-handler", param: "profiles", profile: "{}"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

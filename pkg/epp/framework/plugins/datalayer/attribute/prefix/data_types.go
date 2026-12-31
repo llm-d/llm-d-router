@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"math"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -52,9 +53,11 @@ type PrefixHashSet struct {
 	// serialized. Callers must not resize Prompts directly after AppendRetract.
 	drops []dropSlot
 	// digest caches ContentDigest for the Produce hot path. Not serialized.
-	digest       uint64
-	digestCached bool
+	digest       atomic.Uint64
+	digestCached atomic.Bool
 }
+
+var emptyPromptsDigest = hashPrompts(nil)
 
 // ContentDigest returns a content hash of Prompts. The value is cached on s
 // because Prompts are not mutated after the set is published.
@@ -62,12 +65,16 @@ func (s *PrefixHashSet) ContentDigest() uint64 {
 	if s == nil {
 		return 0
 	}
-	if s.digestCached {
-		return s.digest
+	if len(s.Prompts) == 0 {
+		return emptyPromptsDigest
 	}
-	s.digest = hashPrompts(s.Prompts)
-	s.digestCached = true
-	return s.digest
+	if s.digestCached.Load() {
+		return s.digest.Load()
+	}
+	d := hashPrompts(s.Prompts)
+	s.digest.Store(d)
+	s.digestCached.Store(true)
+	return d
 }
 
 // hashPrompts is length-prefixed so adjacent equal hashes from different
@@ -109,9 +116,9 @@ func (s *PrefixHashSet) Clone() fwkdl.Cloneable {
 		copy(cp, p)
 		out.Prompts[i] = cp
 	}
-	if s.digestCached {
-		out.digest = s.digest
-		out.digestCached = true
+	if s.digestCached.Load() {
+		out.digest.Store(s.digest.Load())
+		out.digestCached.Store(true)
 	}
 	return out
 }
@@ -258,6 +265,9 @@ func (p *PrefixCacheMatchInfo) WithCachedTokens(tokens int) *PrefixCacheMatchInf
 	p.hasCachedTokens = true
 	return p
 }
+
+// HasCachedTokens reports whether the producer supplied a token estimate, including zero.
+func (p *PrefixCacheMatchInfo) HasCachedTokens() bool { return p.hasCachedTokens }
 
 // CachedTokens returns the producer's estimate, or the unweighted block count
 // in tokens when the producer supplies only block counts.

@@ -278,6 +278,48 @@ already registered with the coordinator. An abort that arrives while the
 that request. To cancel the upload, the frontend must close the callback
 connection.
 
+### Loopback callback join
+
+With `engine: sglang`, the coordinator sends each request to the frontend with
+a unique correlation ID in `x-request-id`, and logs it as `correlationID` next
+to the client request ID. `sgl-router` forwards `x-request-id` unchanged on
+`POST /generate`, so the callback joins the client request with that ID. One
+client request can have several callbacks, for example when `sgl-router`
+retries on another worker. For a joined callback:
+
+- The client headers and request ID replace the callback headers on worker
+  calls. `rid` keeps the value the frontend set.
+- `x-data-parallel-rank` comes from the callback, not from the client. As on
+  other requests, it is dropped unless `server.body_fields_sanitization_policy`
+  is `trustCaller`.
+- The mode header of the [`async-broker` step](coordinator_async_broker.md) is
+  dropped, so the step does not apply to text requests that go through the
+  frontend. They are served synchronously, without its quota classification.
+- The callback span is a child of the client request span.
+- Worker calls are cancelled when the client request ends.
+
+The client response carries the client request ID in the `x-request-id` header.
+Response bodies are not rewritten.
+
+A `POST /generate` callback with a missing or unknown correlation ID is
+answered with HTTP 403 before any EPP or worker call, and increments
+`llm_d_coordinator_callback_unmatched_total`.
+
+### Loopback in-flight limit
+
+`server.loopback.max_inflight` bounds the text requests that the frontend
+renders at once. The default, `0`, sets no limit. A request takes a render slot
+before the coordinator forwards it, and `llm_d_coordinator_render_inflight`
+counts the slots in use. A request that finds no free slot is not queued: it is
+answered with HTTP 503 and `Retry-After: 1`. Requests that do not go through
+the frontend take no slot.
+
+- `engine: sglang`: the slot is released when the first callback joins the
+  request, or when the request ends.
+- `engine: vllm`: the slot is released when the request ends, because callbacks
+  are not joined. The limit covers generation time, so set it to the number of
+  concurrent text requests that one coordinator pod serves.
+
 ### Pod-local vLLM frontend
 
 With `server.loopback.engine: vllm`, `pipeline.worker_protocol: grpc`, and at
@@ -303,8 +345,9 @@ runs `vllm.Inference/Generate` and `GenerateStream` through the pipeline.
 Only the public request contributes to request metrics.
 
 The coordinator does not associate the callback with the original HTTP
-request. Callers cannot rely on the client request ID, fairness and priority
-headers, or trace context reaching the worker. See
+request, because `GrpcLlm` does not send `x-request-id`. Callers cannot rely on
+the client request ID, fairness and priority headers, or trace context reaching
+the worker. See
 [#4829](https://github.com/llm-d/llm-d-router/issues/4829).
 
 The gateway must route both methods to the workers over HTTP/2 gRPC.
@@ -379,7 +422,7 @@ lowercase. Steps use it as the base header set, then stamp the request ID and
 pipeline generates a coordinator-owned `x-llm-d-revision-decision-id` for every
 request. Client-provided values of the coordinator-owned headers are discarded: EPP
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
-`x-llm-d-peer-topology`, and `x-llm-d-pin-host-port`
+`x-llm-d-peer-topology`, `x-llm-d-mm-placeholder-spans`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
@@ -537,6 +580,11 @@ values, the request profile, and the SHA-256 digest of the wire body. An unsigne
 gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
 wire body when it attaches a routing proof. It continues to omit the
 body-fields signature.
+
+The proof also covers `x-llm-d-mm-placeholder-spans`, which the Coordinator sets on
+`content_parts` requests
+([Communication](communication.md#stage-4-encode-fan-out-one-per-media-entry)). The
+EPP keeps that header under the same conditions as the revision pin.
 
 On shared ingress, the EPP preserves the rollout revision pin only when
 `requestHandler.trustedCallerAuth` verifies a proof covering the configured
@@ -735,8 +783,9 @@ match `--port`.
 
 On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
 host field, so the prefill EPP reports the prefill pod on the prefill response instead.
-Configure the prefill EPP with `header-profile-handler` and set `prefillProfile` to the
-prefill profile name. When that profile ran, the handler adds
+Configure the prefill EPP with `header-profile-handler` and set `reportPrefillEndpoint:
+true`, and `prefillProfileName` when the prefill profile is not named `prefill`. When
+that profile ran, the handler adds
 `x-llm-d-prefiller-host-port` to the response with the endpoint the proxy reports it
 served, or the picked endpoint when the proxy reports none. The EPP `ext_proc` filter
 needs `response_header_mode: SEND`. This needs no gateway route rule and works on any
@@ -748,7 +797,7 @@ configured profile it runs that profile for every request.
 plugins:
 - type: header-profile-handler
   parameters:
-    prefillProfile: prefill
+    reportPrefillEndpoint: true
 ```
 
 For multi-rank SGLang prefill pools (port-per-rank on `sglang-server`), set
@@ -974,7 +1023,8 @@ type StepFactory func(gwClient *gateway.Client, params map[string]any) (Step, er
 `gwClient` is the shared gateway HTTP client; a step that does not call the gateway
 ignores it. `params` is the `params:` block from the step's config entry. The factory
 validates and typed-extracts the parameters it needs and returns the constructed step, or
-an error that aborts startup.
+an error that aborts startup. It rejects a key that it does not read, so that a misspelled
+key does not leave its setting on the default without notice.
 
 ### Steps over five points
 
@@ -1012,6 +1062,9 @@ type ExampleStep struct {
 }
 
 func NewExampleStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
+    if err := rejectUnknownParams(ExampleStepName, params, "threshold"); err != nil {
+        return nil, err
+    }
     threshold := 0
     if v, ok := params["threshold"].(int); ok {
         if v < 0 {
@@ -1099,6 +1152,21 @@ Configuration is a YAML file passed with `--config` (default `config/coordinator
 example: every recognized key is present, required keys uncommented, optional keys shown
 commented with their defaults. The loader is [pkg/coordinator/config/config.go](../pkg/coordinator/config/config.go).
 
+A key that the loader does not know fails startup, with or without a value, for example with
+`unknown config keys: pipeline.decode_headers_timeout`. What stands under a step's `params` is
+left to the step.
+
+To check a file before deploying it, add `--validate-config`. The coordinator then loads the
+file, builds the pipeline as a real start does, logs the result and exits with code 0 when the
+configuration is valid or 1 when it is not. It starts no server and does not read the secret of
+`gateway.auth_secret_env` or `gateway.auth_secret_file`, so it runs anywhere the binary does.
+Only a file with an `async-broker` step needs its Redis within reach, because that step connects
+when it is built.
+
+```bash
+coordinator --validate-config --config config/coordinator/coordinator.yaml
+```
+
 ### Top-level structure
 
 ```yaml
@@ -1123,6 +1191,7 @@ pipeline:             # connector defaults, force-stream settings + ordered step
   force_stream_buffer_size: 1GiB
   force_stream_max_request_size: 256KiB
   force_stream_delivery: buffered
+  decode_header_timeout: 0s             # decode and conditional-decode; see coordinator.yaml
   steps:
     - type: <step-type>
       params: { ... }
@@ -1161,7 +1230,32 @@ connector. They must agree with the connector configured on the vLLM pods.
 
 KV and EC are independent: `ec-nixl` can pair with `kv-shared-storage`, and so on. A
 single step may override the default in its own `params` (`kv_connector:` /
-`ec_connector:`), which is rarely needed.
+`ec_connector:`), which is rarely needed. Startup fails when an override
+makes a step drop the `kv-nixl`, `kv-offloading` or `ec-nixl` transfer params of an
+earlier step, for example `kv-nixl` on prefill with `kv-shared-storage` on decode.
+
+On HTTP worker requests, `kv-sglang` decode can forward the params from
+`kv-nixl` prefill. If prefill uses `kv-sglang` and decode uses a different
+connector, the coordinator forwards native HTTP `/generate` directly to
+the gateway. On `/v1/completions`, that decoder drops the SGLang
+bootstrap fields.
+
+With `worker_protocol: grpc`, startup rejects `kv-nixl` prefill with
+`kv-sglang` decode. The coordinator translates HTTP `/inference/v1/generate`
+to vLLM gRPC under this setting.
+vLLM gRPC rejects `kv-sglang` on both prefill and decode.
+Even if the pipeline starts with `kv-sglang` on both steps, the request
+fails. For NIXL workers, use `kv-nixl` on both steps.
+
+Native SGLang gRPC uses `/sglang.api.v1.SglangService/Generate` regardless
+of `worker_protocol`. Use `kv-sglang` on both steps for a KV handoff on
+that route. Native SGLang gRPC skips the `encode` step.
+
+After an `ec-nixl` encode, use `ec-nixl` on the consuming prefill or on
+decode if the pipeline has no prefill. A second encode with
+`ec-shared-storage` would erase pending descriptors. If encode runs after
+prefill, another prefill must consume the new `ec-nixl` descriptors because
+decode skips the encoder cache once prefill has run.
 
 ### Should the coordinator use the tokens-in format?
 
@@ -1235,6 +1329,24 @@ JSON requests to `/inference/v1/generate` on workers. When you set `worker_proto
 to `vllm.Inference` gRPC calls. It maps guided decoding, `logit_bias`, `bad_words`
 token sequences, `logprobs`, `top_logprobs`, `truncate_prompt_tokens`, and
 `allowed_token_ids`, and rejects unknown `sampling_params` keys with HTTP `400`.
+`sampling_params.stream_interval` maps to `GenerateRequest.stream_interval` and must be a positive
+32-bit unsigned integer. An omitted or null interval leaves the worker default in effect.
+For text vLLM render bodies, `reasoning_ended` and `reasoning_parser_kwargs.chat_template_kwargs`
+set the engine reasoning gate. Template arguments always use `Struct` (field 2).
+Numbers have the same float64 precision as on vLLM v0.35.0, so large integers may lose precision.
+Multimodal render bodies carrying `features.mm_metadata` return HTTP `400`.
+
+`sampling_params.extra_args` accepts an object or null. The coordinator removes router-owned
+fields and maps cache settings to `kv`. It leaves `GenerateRequest.extra_args_json` (field 21)
+unset if the object is empty or no custom entries remain after filtering.
+Numbers in custom entries are decoded as float64 before re-encoding, so integers above 2^53 may
+lose precision.
+Forwarding custom entries requires a gRPC worker newer than v0.35.0.
+Workers running v0.35.0 ignore field 21 without error.
+
+The coordinator uses the first nonempty `cache_salt` from `sampling_params.vllm_xargs`,
+the top level, then `sampling_params.extra_args`. Workers bypass the prefix cache if
+`sampling_params.skip_reading_prefix_cache` or any `bypass_prefix_cache` flag is true.
 Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
 
 With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
@@ -1252,10 +1364,18 @@ The pipeline runs a step again when no response byte reached the client and one 
 conditions is true:
 
 - A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
+- In `cmd/router`, a vLLM HTTP `prefill` or `decode` call fails before any response header,
+  such as on a refused connection. A header timeout does not count, since a second attempt
+  can wait as long again.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
 - With `kv-nixl`, a vLLM HTTP `prefill` leg returns `200` with a choice whose
   `finish_reason` is `abort` and no `kv_transfer_params.remote_block_ids`.
+
+`cmd/router` sends each call to the worker pod itself, so a failed HTTP call is a failure of
+the pod, and the re-run follows the `vllm.Inference` rows below. Behind a gateway, the
+coordinator cannot tell a failure of the pod from one of the gateway, so it does not run the
+step again.
 
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
@@ -1286,19 +1406,27 @@ that earlier step:
 | vLLM HTTP, `kv-nixl` | `prefill` | `encode`, `prefill` |
 
 When the earlier step did not run for the request, only the failed step runs again. The
-gateway schedules each leg of a re-run, so a leg can reach a different worker. After the
-last re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg
-answers the client `503`, also when re-runs are disabled. The `step_reruns_total` metric
-counts the re-runs.
+gateway schedules each leg of a re-run, so a leg can reach a different worker. A re-run
+does not relay response headers from the failed attempt it replaces. After the last
+re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg answers
+the client `503`, also when re-runs are disabled. The `step_reruns_total` metric counts
+the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
+
+The EPP can send a re-run to the worker that just failed. In `cmd/router`,
+[`retry-avoidance-filter`](../pkg/epp/framework/plugins/scheduling/filter/retryavoidance/README.md)
+in the scheduling profile prevents that. Give it the header `x-request-id` as a source: all
+legs of a request carry the same value. A call that fails before the response headers counts
+as `503`, which is in the filter's default `failureCodes`.
 
 ### The built-in steps
 
 | `type` | Purpose | Key params |
 | :---- | :---- | :---- |
 | `async-broker` | Optional, first when enabled. Bridge to the [llm-d-async](https://github.com/llm-d/llm-d-async) broker: requests carrying the mode header are labeled and passed through (`passthrough`) or queued (`enqueue`, `wait`); requests without it are untouched. Also registers `GET/DELETE /v1/requests/{id}` on the listener. Full doc: [coordinator_async_broker.md](coordinator_async_broker.md). | `redis_url` (required), `routes`, `objectives`, `quota`, `wait_cap_seconds` |
+| `epp-split` | Optional, first (or right after `async-broker`). Picks the EPP version of a request, sticky per session, and sets `x-llm-d-epp-version` on every gateway hop so the gateway routes all phases to one EPP version. See [EPP rollout](#epp-rollout-epp-split). | `percent`, `routes`, `default`, `session_headers` |
 | `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions), `input_image` references (Responses), or `image` blocks (Anthropic Messages) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. Required ahead of `render` when chat completions, Responses or Messages requests can carry media; `render` rejects such requests if media has not been registered by this step. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
 | `render` | Tokenize via the render service; populate `TokenIDs` and each entry's hash/placeholder/kwargs from the per-modality `mm_hashes` / `mm_placeholders` / `kwargs_data` maps. | `address` (required), `timeout`, `max_total_tokens`, `max_total_placeholder_tokens`, `mm_payload` |
 | `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on a cache miss continue, otherwise stream the response and stop. With `pipeline.force_stream`, a non-streaming request's served probe is reassembled into one reply, as on `decode`. A served probe runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
@@ -1310,6 +1438,51 @@ adds load, so use a small value.
 Parameter semantics and defaults are documented inline in
 [config/coordinator/coordinator.yaml](../config/coordinator/coordinator.yaml). The wire formats each step
 produces are in [communication.md](communication.md).
+
+#### EPP rollout (`epp-split`)
+
+Sends a share of conversations to a canary EPP, to compare it with the current EPP on live traffic and roll it
+back. The step picks a version once per request and sets `x-llm-d-epp-version` on every gateway hop, so
+encode, prefill and decode reach the same EPP. It gives control over:
+
+- Which tenants go to the canary.
+- What percent of everyone else goes to it.
+
+Sessions keep their version while the split is unchanged, so one EPP keeps their prefix-affinity state.
+
+```yaml
+- type: epp-split                   # first step, or right after async-broker
+  params:
+    routes:
+    - to: canary                    # canary EPP version
+      header: x-llm-d-inference-fairness-id   # default
+      values: [team-a, team-b]      # these tenants go to the canary
+    percent:
+      canary: 5                     # optional: 5% of everyone else
+```
+
+- Version names are free text, lowercased. Everything not routed or covered by `percent` goes to `default`
+  (`stable`).
+- `routes`: a request whose `header` value is in `values` goes to `to`; the first match wins.
+- `percent`: a fixed share per version, summing to at most 100. No `percent`: everyone goes to `default`.
+- A session keeps its version by `session_headers` (default `x-session-id`), else by its conversation up to the
+  first user message. Requests with neither (gRPC, completions, generate) are drawn per request.
+- A caller can pick its route by setting `routes[].header`: set or strip that header at the gateway. The
+  Coordinator strips a client-sent `x-llm-d-epp-version` on every path.
+- Paths without a pipeline (`/v1/embeddings`, `/v1/models`, allowlisted gRPC) are not split: they reach stable.
+- Not supported with `server.loopback`: the callback lacks the client headers.
+- Not for looser shared limits or pool-wide effects such as KV balance. For new vLLM versions, use the
+  rollout screener.
+- Change the split by editing `coordinator.yaml` and restarting the Coordinator. Rollback: set its percent to 0
+  and remove the routes that name it.
+
+Gateway and canary EPPs:
+
+- Envoy already routes each hop on `x-llm-d-epp-profile` (prefill or decode). On the listener the Coordinator
+  calls (not the client listener), add canary routes that also match the version header, ahead of the stable
+  routes. A version without a route reaches stable.
+- Put the canary EPPs in the stable EPPs' `k8s-peer-discovery` selector, with admission limits no looser
+  than stable's.
 
 ### Adding a step to the pipeline
 
@@ -1329,7 +1502,12 @@ pipeline:
 ```
 
 An unknown `type` fails startup with `unknown step type: <type>` from the registry. A
-factory that rejects its `params` fails startup with the factory's error.
+factory that rejects its `params` fails startup with the factory's error. A key that the
+step does not read fails startup with `<type>: unknown params: <keys>`, or, for
+`async-broker`, with `async-broker: invalid params: json: unknown field "<key>"`. Some
+pipeline settings have an error message of their own when a step sets them:
+`kv_connector_params` under any step, and `worker_format`, `use_openai_format` and the
+`force_stream` keys under `decode` and `conditional-decode`.
 
 ## References
 

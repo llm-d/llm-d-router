@@ -82,7 +82,10 @@ Plain-token workers use `tokenProcessorConfig.blockSizeTokens`.
 
 Set `kvEventsConfig.tracing` to `true` to emit OpenTelemetry spans for the
 KV-event pipeline (`events_receive`, `events_process`, `events_decode`) and for
-the index writes the events cause (`index_add`, `index_evict`). It defaults to
+the index writes the events cause (`index_add`, `index_evict`). The Redis index
+writes the events of a message in batches: `index_add` and `index_evict` then
+cover queueing the writes, `index_flush` each batch sent to Redis, and
+`index_resolve` each read of engine key mappings. The field defaults to
 `false`: KV events arrive at many times the inference request rate,
 so with a shared head sampler always-on event spans crowd request traces out of
 the exported volume. With `kvEventsSourceRef`, the `tracing` field of that
@@ -91,9 +94,11 @@ whole, so this field has no effect while that is off.
 
 Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
 sliding-window KV cache groups of hybrid models (for example gpt-oss) once a
-group's events report its window size. Their stores and removals go to a
-separate in-memory window index, keyed by group, which scoring does not read.
-It defaults to `false`, and sliding-window stores are then skipped. With it on,
+group's events report its window size, and the Mamba groups of models with
+recurrent layers. Their stores and removals go to a separate in-memory window
+index, keyed by group, which scoring does not read. A Mamba group has an entry
+only at the blocks where the engine saved a state, the positions it can resume
+from. The option defaults to `false`, and these stores are then skipped. With it on,
 a store whose engine blocks are larger than `blockSizeTokens` is skipped too,
 since the prefix index resolves such a block to only its last canonical block.
 `kvEventsConfig.windowIndexConfig` sizes the window index (`size` and
@@ -104,9 +109,11 @@ gauges (`llm_d_epp_kv_cache_index_resident_keys` and
 the memory backend's counters include the window index.
 
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
-vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
-to warm a pod's index from its current cache state. This is experimental: it
-requires a vLLM build with
+the engine serves KV-event snapshots (offset by data-parallel rank like
+`socketPort`) to warm a pod's index from its current cache state. This is
+experimental: it requires an SGLang build that includes
+[sgl-project/sglang#54706](https://github.com/sgl-project/sglang/pull/54706) or
+a vLLM build with
 [vllm-project/vllm#57789](https://github.com/vllm-project/vllm/pull/57789),
 whose wire format can still change.
 
@@ -118,7 +125,8 @@ ranks of one pod are scored separately. Without pod discovery, the index learns
 a pod's identity from the event topic, and all ranks of a pod share one score.
 
 A rank endpoint's subscriber dials `socketPort` plus the endpoint's
-data-parallel rank, as vLLM offsets each engine's publisher and snapshot ports.
+data-parallel rank, as vLLM and SGLang offset each engine's publisher and
+snapshot ports.
 
 For SGLang global rank discovery, set `kvEventsConfig.podDiscoveryConfig.grpcBasePort`.
 When using `kvEventsSourceRef`, configure it on the referenced source instead.
@@ -127,13 +135,35 @@ See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-ev
 A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
 the event sequence loads the snapshot, then follows live events after the
 snapshot's sequence number. A restart shows as a sequence that moves backwards
-or as a new publisher identity, which vLLM sends with every batch and snapshot.
-While the snapshot fails, is unavailable or comes from another publisher
-identity, the pod is indexed from live events alone and the load is retried
-after a 30-second cooldown. A sequence gap clears the pod's indexed state
-before the load, so a failed load after a gap leaves the pod to rebuild from
-live events. A snapshot that loads replaces that state. `replaySocketPort` is
-deprecated and ignored.
+or as a new publisher identity, which a vLLM or SGLang publisher that serves
+snapshots sends with every batch and snapshot. While the snapshot fails, is
+unavailable or comes from another publisher identity, the pod is indexed from
+live events alone and the load is retried after a 30-second cooldown. An SGLang
+publisher that reports a failed state is asked again only after it restarts
+with a new identity, and one that reports it is busy is asked again within the
+same load. A restart clears the pod's indexed state before the load. After a gap,
+the pod keeps its indexed state until a snapshot loads and replaces it. Once an
+SGLang publisher has reported a failed state, no load follows a gap.
+`replaySocketPort` is deprecated and ignored.
+
+An SGLang subscriber loads the snapshot as soon as it connects. Once the live
+stream has been silent for 5 seconds, the subscriber also asks the snapshot
+port every 5 seconds for the engine's last sequence number and publisher
+identity, so it sees a restart or a gap while the engine is idle. A sequence
+number that keeps moving while no live frame arrives
+means the connection delivers nothing, so the subscriber reconnects and loads
+the snapshot on connect. The pod keeps its indexed state through the reconnect.
+If that load fails and its reply does not show a restart, the state stays, with
+live events added to it, until a later load replaces it.
+
+Every SGLang reply names the engine's topic. When the topic does not start with
+`topicFilter`, which drops all of that engine's live events, the subscriber logs
+an error with both values and does not load the snapshot. It keeps asking for
+the sequence number, and loads a snapshot once the engine restarts with a
+matching topic.
+
+`kvEventsConfig.maxQueueDepth` bounds the events queued for each worker. See
+[KV-Events](../../../../../../kvevents/README.md#how-it-works).
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait

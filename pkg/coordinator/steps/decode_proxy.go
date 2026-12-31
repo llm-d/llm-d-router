@@ -95,7 +95,7 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 	if err != nil {
 		return nil, fmt.Errorf("%s: creating request: %w", step, err)
 	}
-	bodyLen := reqcommon.SetSegmentedBody(proxyReq, bodySegments)
+	bodyLen := gwClient.SetSegmentedBody(proxyReq, bodySegments)
 	proxyReq.Header.Set(gateway.ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range reqCtx.PhaseRequestHeaders() {
 		proxyReq.Header.Set(k, v)
@@ -132,11 +132,13 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 // answered 502. Both fields let the caller emit error metrics without another
 // write to the client, which is already committed by the proxy. Cancelled
 // carries the request context's error when the round trip failed because the
-// client's request ended.
+// client's request ended. Rerun is set when the round trip failed and the step
+// runs again; the proxy then answered nothing.
 type decodeOutcome struct {
 	Status       int
 	TransportErr error
 	Cancelled    error
+	Rerun        *pipeline.StepRerunError
 }
 
 // newDecodeProxy builds the streaming reverse proxy for a decode-phase request
@@ -147,8 +149,8 @@ type decodeOutcome struct {
 // swallowed so the miss falls through. An upstream 5xx with no body is
 // answered 502 too, or 503 when that is its status, but is not logged or
 // recorded as a transport error (see gateway.ErrEmptyServerError). A round trip
-// ended by the client's request context is recorded on the outcome and answered
-// with nothing.
+// ended by the client's request context, or by a StepRerunError (see
+// rerunTransport), is recorded on the outcome and answered with nothing.
 //
 // A failure after the upstream response has started streaming cannot become a
 // 502: the 200 status and partial body are already on the wire, so the proxy
@@ -193,6 +195,10 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 				logger.V(logutil.VERBOSE).Info("decode proxy: client cancelled", "error", proxyErr)
 				return
 			}
+			// The pipeline logs the cause when it runs the step again.
+			if errors.As(proxyErr, &out.Rerun) {
+				return
+			}
 			status := out.Status
 			if !errors.Is(proxyErr, gateway.ErrEmptyServerError) {
 				status = 0
@@ -226,11 +232,12 @@ func writeGatewayError(logger logr.Logger, w http.ResponseWriter, upstreamStatus
 
 // serveDecode wraps transport with instrumentedTransport itself, so callers
 // pass the raw transport. Passing an already instrumented one counts the call
-// twice in upstream_request_total.
+// twice in upstream_request_total. It also applies the header timeout that the
+// context of proxyReq carries.
 func serveDecode(logger logr.Logger, transport http.RoundTripper, w http.ResponseWriter, proxyReq *http.Request,
 	upstream string, modifyResponse func(*http.Response) error) (out *decodeOutcome) {
 	var proxy *httputil.ReverseProxy
-	proxy, out = newDecodeProxy(logger, instrumentedTransport(transport, upstream), modifyResponse)
+	proxy, out = newDecodeProxy(logger, headerTimeoutTransport{next: instrumentedTransport(transport, upstream)}, modifyResponse)
 	defer func() {
 		r := recover()
 		if r == nil {
@@ -250,11 +257,14 @@ func serveDecode(logger logr.Logger, transport http.RoundTripper, w http.Respons
 
 // streamedError converts a decode outcome to the error its step returns. A
 // Cancelled round trip returns the context error, so the caller ends the
-// request as a cancellation; otherwise a TransportErr takes precedence over a
-// recorded Status.
+// request as a cancellation, and Rerun returns as it is; otherwise a
+// TransportErr takes precedence over a recorded Status.
 func (o *decodeOutcome) streamedError(step string) error {
 	if o.Cancelled != nil {
 		return fmt.Errorf("%s: %w", step, o.Cancelled)
+	}
+	if o.Rerun != nil {
+		return o.Rerun
 	}
 	if o.TransportErr != nil {
 		return &pipeline.UpstreamStreamedError{Step: step, Cause: o.TransportErr}
