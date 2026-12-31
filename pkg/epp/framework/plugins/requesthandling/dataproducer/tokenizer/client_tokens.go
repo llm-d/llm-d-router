@@ -161,7 +161,7 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 		}
 		return true
 	case body.Messages != nil:
-		for _, msg := range body.Messages.Messages {
+		for _, msg := range body.Messages.Messages() {
 			for _, block := range msg.Content.Structured {
 				if _, ok := reqcommon.MessagesBlockModality(block.Type); ok {
 					return false

@@ -77,8 +77,9 @@ training.
 ## Disaggregated Serving
 
 Set `endpointRoleLabel` to the label distinguishing prefill from decode pods. TPOT is
-automatically neutralized for prefill endpoints (`TPOTValid=true`, `TPOTHeadroom=0`),
-ensuring TPOT doesn't affect scoring, admission, or tier classification for prefill pods.
+automatically neutralized for prefill-only endpoints (`prefill` and `encode-prefill`, setting
+`TPOTValid=true` and `TPOTHeadroom=0`), ensuring TPOT doesn't affect scoring, admission, or
+tier classification for pods that do not decode.
 
 ## Files
 
