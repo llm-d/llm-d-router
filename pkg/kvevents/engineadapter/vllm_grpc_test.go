@@ -243,7 +243,9 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 		}, "BlockExtraKeys field 1"},
 		{"wrong_wire_type_lookahead_ids", func(s *vllmpb.BlockStored) {
 			s.LookaheadTokenIds = []*vllmpb.TokenIds{{}}
-			setVarintField(s.LookaheadTokenIds[0], 1)
+			// ids also accepts an unpacked varint, so only another wire type is malformed.
+			wire := protowire.AppendTag(nil, 1, protowire.Fixed32Type)
+			s.LookaheadTokenIds[0].ProtoReflect().SetUnknown(protowire.AppendFixed32(wire, 3))
 		}, "TokenIds field 1"},
 		{"wrong_wire_type_extra_key_value", func(s *vllmpb.BlockStored) {
 			value := grpcExtraText("image")
@@ -273,8 +275,11 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 				TokenIds:    []uint32{2}, BlockSize: 1,
 			}
 			tc.corrupt(store)
-			response := grpcBatchResponse(grpcClearEvent(), grpcStoredEvent(store))
-			seq, batch, err := grpcBatchParser(t).ParseGRPCResponse(response)
+			wire, err := proto.Marshal(grpcBatchResponse(grpcClearEvent(), grpcStoredEvent(store)))
+			require.NoError(t, err)
+			var response vllmpb.SubscribeKvEventsResponse
+			require.NoError(t, proto.Unmarshal(wire, &response))
+			seq, batch, err := grpcBatchParser(t).ParseGRPCResponse(&response)
 			require.ErrorContains(t, err, tc.wantErr)
 			require.Zero(t, seq)
 			require.Zero(t, batch, "a malformed event must not expose an earlier clear")
