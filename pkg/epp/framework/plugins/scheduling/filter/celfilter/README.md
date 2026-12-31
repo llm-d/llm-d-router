@@ -85,38 +85,49 @@ The expression text is never a metric label or a log field.
 
 ## Configuration
 
-| Parameter | Required | Description |
+The filter is a plugin. Its `parameters` block holds the configuration, and a scheduling profile runs the filter with a `pluginRef`. Every parameter is optional except the `expression`.
+
+| Parameter | Required | What it is for |
 |---|---|---|
-| `expression` | yes | The endpoint-scope predicate, evaluated once per candidate endpoint. It must evaluate to a bool: true keeps the endpoint, false drops it. |
-| `when` | no | The request-scope guard, evaluated once per request. An absent guard matches every request. A guard that is false keeps every candidate unchanged. The guard may not read endpoint variables. |
-| `onError` | no | The action taken on an evaluation error, at either scope: `pass` keeps the endpoint, `fail` drops it. Default `pass`. |
-| `fallbackOnEmpty` | no | When `true`, return the unfiltered candidates if every endpoint was dropped, so the request can still be routed somewhere. Default `false`. |
+| `expression` | yes | The predicate that decides whether a candidate endpoint is kept. It is evaluated once per candidate endpoint and must evaluate to a bool: true keeps the endpoint, false drops it. |
+| `when` | no | The guard that decides whether the filter applies to the request at all. It is evaluated once per request, over the request state only: a guard that is false keeps every candidate unchanged, and a guard that is true lets the predicate run. Without it the filter applies to every request. |
+| `onError` | no | What an evaluation error does, at either scope: `pass` keeps the endpoint, `fail` drops it. It says nothing about a predicate that evaluates to false. Default `pass`. |
+| `fallbackOnEmpty` | no | Whether the request stays routable when the filter dropped every candidate. With `true` the unfiltered candidates are returned; with `false` the request fails as unroutable. Default `false`. |
 | `maxEvalCost` | no | The cost ceiling of an expression. An expression whose estimated cost is above the ceiling fails the load, and an evaluation that exceeds it is cancelled. Default `10000`. |
-| `attributes` | no | The request-store attributes the expression may read. Each entry has a `name`, a `key` and a `type`. |
+| `attributes` | no | The request-store attributes the expressions may read. Each entry has a `name` (the name the expression reads it under), a `key` (the request-store key it is read from) and a `type` (`string`, `int`, `double` or `bool`). |
 
 **Configuration example:**
 ```yaml
 plugins:
-  # The agent-identity plugin publishes the session and the thread of a request
-  # as the request attributes agent-identity and thread-id.
+  # The filter reads two request attributes, so the plugin that publishes them
+  # is configured too.
   - name: identity
     type: agent-identity
   - name: shed-subagents-from-hot-kv
     type: cel-filter
     parameters:
-      # A sub-agent's request carries a thread that differs from the session.
+      # The guard: the filter applies only to the requests of a sub-agent. A
+      # sub-agent's request carries a thread that differs from its session.
       when: request.threadId != request.agentId
+      # The predicate: an endpoint is kept when its metrics are younger than 30
+      # seconds and its KV cache is at most 70 percent full.
       expression: endpoint.metricsAgeSeconds < 30 && endpoint.kvCacheUsage <= 0.7
+      # An evaluation error drops the endpoint instead of keeping it.
       onError: fail
+      # The request stays routable when the predicate drops every candidate.
       fallbackOnEmpty: true
+      # The request attributes the guard reads.
       attributes:
         - { name: threadId, key: thread-id, type: string }
         - { name: agentId, key: agent-identity, type: string }
 schedulingProfiles:
   - name: default
     plugins:
+      # The profile runs the filter before the scorers and the picker.
       - pluginRef: shed-subagents-from-hot-kv
 ```
+
+The example sheds the requests of a sub-agent from the endpoints whose KV cache is full. A request of the main conversation keeps every candidate, and a request of a sub-agent reaches only an endpoint whose metrics are younger than 30 seconds and whose KV cache is at most 70 percent full. An expression that fails to evaluate drops the endpoint, and the request is routed to the candidates as they were when that leaves none.
 
 The `qos-contract` plugin publishes the service class a request is served at under `request-qos-class`, so a configuration that conditions on the class maps that key instead:
 
