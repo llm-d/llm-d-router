@@ -245,8 +245,8 @@ func registerInTreePlugins() {
 	fwkplugin.Register(mmcacheaffinity.Type, fwkplugin.StabilityBeta, mmcacheaffinity.Factory)
 	fwkplugin.RegisterWithPluginDependencies(preciseproducer.PluginType, fwkplugin.StabilityBeta, preciseproducer.PluginFactory, preciseproducer.ConfigParser)
 	fwkplugin.Register(endpointattribute.EndpointAttributeScorerType, fwkplugin.StabilityBeta, endpointattribute.EndpointAttributeScorerFactory)
+	fwkplugin.Register(headerprofile.HeaderProfileHandlerType, fwkplugin.StabilityBeta, headerprofile.HeaderProfileHandlerFactory)
 	// Alpha
-	fwkplugin.Register(headerprofile.HeaderProfileHandlerType, fwkplugin.StabilityAlpha, headerprofile.HeaderProfileHandlerFactory)
 	fwkplugin.RegisterWithPluginDependencies(disagg.NixlHealthPDDeciderPluginType, fwkplugin.StabilityAlpha, disagg.NixlHealthPDDeciderPluginFactory, disagg.NixlHealthPDDeciderConfigParser)
 	fwkplugin.Register(latencyobservation.ScorerType, fwkplugin.StabilityAlpha, latencyobservation.ScorerFactory)
 	fwkplugin.Register(topologyaffinityscorer.ScorerType, fwkplugin.StabilityAlpha, topologyaffinityscorer.Factory)
@@ -337,6 +337,7 @@ func registerInTreePlugins() {
 	fwkplugin.Register(sourcenotifications.NotificationSourceType, fwkplugin.StabilityBeta, sourcenotifications.NotificationSourceFactory)
 	fwkplugin.Register(sourcenotifications.EndpointNotificationSourceType, fwkplugin.StabilityBeta, sourcenotifications.EndpointSourceFactory)
 	fwkplugin.Register(srckvevents.PluginType, fwkplugin.StabilityAlpha, srckvevents.Factory)
+	fwkplugin.Register(srckvevents.SharedCPUPluginType, fwkplugin.StabilityAlpha, srckvevents.SharedCPUFactory)
 	fwkplugin.Register(attrloadsnapshot.LoadSnapshotSourceType, fwkplugin.StabilityAlpha, srcloadsnapshot.Factory)
 
 	// register request control plugins

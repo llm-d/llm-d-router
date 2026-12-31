@@ -58,8 +58,8 @@ type SubscriberTimersForTest = subscriberTimers
 
 // NewSubscriberManagerWithTimersForTest creates a SubscriberManager with
 // overridden timers for external package tests.
-func NewSubscriberManagerWithTimersForTest(pool *Pool, timers SubscriberTimersForTest) *SubscriberManager {
-	sm := NewSubscriberManager(pool)
+func NewSubscriberManagerWithTimersForTest(pool *Pool, timers SubscriberTimersForTest, options ...SubscriberOption) *SubscriberManager {
+	sm := NewSubscriberManager(pool, options...)
 	sm.subscriberTimers = timers.withDefaults()
 	return sm
 }

@@ -222,6 +222,12 @@ var (
 		Help: metricsutil.HelpMsgWithStability(
 			"Total number of KV-event sequence gaps detected by ZMQ subscribers", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
+	// EventsSequenceRepeats counts repeated sequences that reset live streams.
+	EventsSequenceRepeats = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_sequence_repeats_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Total number of repeated KV-event sequence numbers on live streams with reset on loss", compbasemetrics.ALPHA),
+	}, []string{podIdentifierLabel})
 	// EventsMissed counts missed KV-event sequence numbers inferred from gaps.
 	EventsMissed = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_missed_total",
@@ -307,7 +313,7 @@ func Collectors() []prometheus.Collector {
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,
-		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
+		EventsSequenceGaps, EventsSequenceRepeats, EventsMissed, EventsDropped, EventsProcessingLag,
 		IndexEvictions, IndexTruncatedEntries, IndexClearDuration,
 		IndexResidentKeys, IndexResidentBytes,
 	}
@@ -395,6 +401,7 @@ func CleanupSubscriber(podIdentifier string) {
 	MessagesReceived.DeleteLabelValues(podIdentifier)
 	ZMQErrors.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
 	EventsSequenceGaps.DeleteLabelValues(podIdentifier)
+	EventsSequenceRepeats.DeleteLabelValues(podIdentifier)
 	EventsMissed.DeleteLabelValues(podIdentifier)
 	EventsDropped.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
 	EventsProcessingLag.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})

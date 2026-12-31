@@ -377,6 +377,7 @@ type Pool struct {
 	// built from event fields absent from the Index.Evict signature (device
 	// tier, KV-cache group, DP rank) and a store must be counted only after
 	// Index.Add succeeds — both of which only the Pool observes.
+	// On a view from kvblock.BatchWrites, Add succeeds once the write is queued.
 	dedup *eventDedupFilter
 	// anchors lets a sub-canonical store chain from a parent that ends mid
 	// canonical block.
@@ -623,6 +624,42 @@ func (p *Pool) learnCacheFormat(podIdentifier string, format kvblock.CacheFormat
 	p.cacheFormats.Learn(podIdentifier, format)
 }
 
+// batchIndex is the prefix index as processEventBatch writes to it.
+type batchIndex struct {
+	kvblock.Index
+	// flush is the flush function of kvblock.BatchWrites.
+	flush func(context.Context) error
+	// formats are the cache formats of the queued stores. A request that finds
+	// a pod's format looks its blocks up under it, so they are learned once the
+	// stores are written.
+	formats []kvblock.CacheFormat
+}
+
+// learnStoreFormat leaves the format of a queued store to flushIndex.
+func (p *Pool) learnStoreFormat(index *batchIndex, podIdentifier string, format kvblock.CacheFormat) {
+	if index.flush == nil {
+		p.learnCacheFormat(podIdentifier, format)
+		return
+	}
+	if n := len(index.formats); n == 0 || index.formats[n-1] != format {
+		index.formats = append(index.formats, format)
+	}
+}
+
+func (p *Pool) flushIndex(ctx context.Context, index *batchIndex, podIdentifier string) {
+	if index.flush == nil {
+		return
+	}
+	if err := index.flush(ctx); err != nil {
+		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to write an event batch to the index",
+			"podIdentifier", podIdentifier)
+	}
+	for _, format := range index.formats {
+		p.learnCacheFormat(podIdentifier, format)
+	}
+	index.formats = nil
+}
+
 // Start begins the worker pool.
 // It is non-blocking.
 func (p *Pool) Start(ctx context.Context) {
@@ -731,31 +768,35 @@ func (p *Pool) worker(ctx context.Context, workerIndex int) {
 	}
 }
 
+func (p *Pool) resetSource(ctx context.Context, msg *RawMessage) {
+	podID := msg.SourceEndpoint
+	if podID == "" {
+		podID = p.adapter.ShardingKey(msg)
+	}
+	if msg.retire {
+		// An endpoint that comes back at this address is a different pod and
+		// reports its own clock. Dropping the entry also keeps the map from
+		// holding every address that has ever been retired.
+		p.loggedSkewedPods.Delete(podID)
+	}
+	if p.consumer != nil {
+		source := EventSource{
+			Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
+			Resync: msg.resync,
+		}
+		if err := p.consumer.Reset(ctx, source); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podID)
+		}
+		return
+	}
+	p.clearPod(ctx, podID, msg.retire)
+}
+
 // processRawMessage decodes the raw message payload using the adapter and processes the resulting event batch.
 func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	logger := log.FromContext(ctx)
 	if msg.reset {
-		podID := msg.SourceEndpoint
-		if podID == "" {
-			podID = p.adapter.ShardingKey(msg)
-		}
-		if msg.retire {
-			// An endpoint that comes back at this address is a different pod and
-			// reports its own clock. Dropping the entry also keeps the map from
-			// holding every address that has ever been retired.
-			p.loggedSkewedPods.Delete(podID)
-		}
-		if p.consumer != nil {
-			source := EventSource{
-				Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
-				Resync: msg.resync,
-			}
-			if err := p.consumer.Reset(ctx, source); err != nil {
-				logger.Error(err, "Failed to reset KV event consumer", "endpoint", podID)
-			}
-			return
-		}
-		p.clearPod(ctx, podID, msg.retire)
+		p.resetSource(ctx, msg)
 		return
 	}
 
@@ -791,6 +832,9 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 			span.SetStatus(codes.Error, err.Error())
 		}
 		logger.Error(err, "Failed to parse message")
+		if msg.resetOnDecodeError {
+			p.resetSource(ctx, msg)
+		}
 		return
 	}
 
@@ -1239,7 +1283,7 @@ func itemSpan(ef *kvblock.BlockExtraFeatures, k, engineBlockSize int) (int, int)
 // PodEntry was added to the index, so the caller knows the store took effect
 // and can reference-count it.
 func (p *Pool) handleDeviceTierUpdate(
-	ctx context.Context, tokens []uint32, engineKeys []kvblock.BlockHash,
+	ctx context.Context, index kvblock.Index, tokens []uint32, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string, specKind KVCacheSpecKind,
 ) bool {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
@@ -1254,14 +1298,14 @@ func (p *Pool) handleDeviceTierUpdate(
 	named := make([]kvblock.BlockHash, 0, len(engineKeys))
 	var readErr error
 	for _, ek := range engineKeys {
-		_, err := p.index.GetRequestKey(ctx, ek)
+		_, err := index.GetRequestKey(ctx, ek)
 		if err == nil {
 			named = append(named, ek)
 		} else if !errors.Is(err, kvblock.ErrNoRequestKey) {
 			readErr = err
 		}
 	}
-	groups, err := p.index.GetRequestKeys(ctx, named)
+	groups, err := index.GetRequestKeys(ctx, named)
 	if err != nil {
 		readErr = err
 	}
@@ -1290,7 +1334,7 @@ func (p *Pool) handleDeviceTierUpdate(
 	}
 
 	// The engine removes the block from the tier by the same engine keys.
-	if err := p.indexFor(ctx).Add(ctx, storedKeys, resolvedKeys, podEntries); err != nil {
+	if err := index.Add(ctx, storedKeys, resolvedKeys, podEntries); err != nil {
 		debugLogger.Error(err, "Failed to add device-tier update to index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
@@ -1303,19 +1347,19 @@ func (p *Pool) handleDeviceTierUpdate(
 // it handled the store. Such a store's tokens can arrive without the extra
 // keys of the first store, and recomputing would remap the blocks.
 func (p *Pool) addToMappedRequestKeys(
-	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
+	ctx context.Context, index *batchIndex, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
 ) bool {
-	storedKeys, requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	storedKeys, requestKeys := p.mappedRequestKeys(ctx, index, ev, engineKeys, format.BlockSize)
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.indexFor(ctx).Add(ctx, storedKeys, requestKeys, podEntries); err != nil {
+	if err := index.Add(ctx, storedKeys, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
 	}
-	p.learnCacheFormat(scope.podIdentifier, format)
+	p.learnStoreFormat(index, scope.podIdentifier, format)
 	p.dedup.trackStore(scope, ev.BlockHashes)
 	return true
 }
@@ -1327,14 +1371,14 @@ func (p *Pool) addToMappedRequestKeys(
 // completes each of them. The results are nil unless the request keys account
 // for every whole canonical block in ev's tokens.
 func (p *Pool) mappedRequestKeys(
-	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
+	ctx context.Context, index kvblock.Index, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
 ) (storedKeys, requestKeys []kvblock.BlockHash) {
 	want := len(ev.Tokens) / canonicalBlockSize
 	size := engineBlockSize(ev)
 	if want == 0 || size <= 0 {
 		return nil, nil
 	}
-	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
+	groups, err := index.GetRequestKeys(ctx, engineKeys)
 	if err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
 		return nil, nil
@@ -1373,14 +1417,16 @@ type windowStore struct {
 // vLLM publishes that store later in the batch, so processEventBatch holds
 // these stores until the batch ends or a removal from such a group comes.
 // Hashes the prefix index does not map are left out.
-func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIdentifier string, modelSeed uint64) {
+func (p *Pool) addWindowStores(
+	ctx context.Context, index kvblock.Index, stores []windowStore, podIdentifier string, modelSeed uint64,
+) {
 	for _, s := range stores {
 		var hashes []uint64
 		var engineKeys, requestKeys []kvblock.BlockHash
 		var readErr error
 		for _, hash := range s.hashes {
 			engineKey := namespacedEngineKey(modelSeed, hash)
-			rk, err := p.index.GetRequestKey(ctx, engineKey)
+			rk, err := index.GetRequestKey(ctx, engineKey)
 			if err != nil {
 				if !errors.Is(err, kvblock.ErrNoRequestKey) {
 					readErr = err
@@ -1475,7 +1521,7 @@ func eventBatchTime(timestamp float64) (time.Time, bool) {
 // tokens, so the request keys stay aligned with the keys a request produces.
 // Every engine block of the event is recorded as an anchor for later stores.
 func (p *Pool) anchoredStore(
-	ctx context.Context, ev *BlockStoredEvent, specKind KVCacheSpecKind, groupMeta kvblock.GroupMetadata,
+	ctx context.Context, index *batchIndex, ev *BlockStoredEvent, specKind KVCacheSpecKind, groupMeta kvblock.GroupMetadata,
 	engineKeys []kvblock.BlockHash, podEntries []kvblock.PodEntry, scope blockScope, modelSeed uint64, modelName string,
 ) {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
@@ -1502,7 +1548,7 @@ func (p *Pool) anchoredStore(
 		// first store of its blocks. An anchored block keeps the features it
 		// was first stored with.
 		recovered, anchored := p.anchors.features(podIdentifier, engineKeys)
-		if !anchored && p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, scope,
+		if !anchored && p.addToMappedRequestKeys(ctx, index, ev, engineKeys, podEntries, scope,
 			kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens}) {
 			return
 		}
@@ -1516,7 +1562,7 @@ func (p *Pool) anchoredStore(
 		allowIndex := ev.GroupIdx == nil || len(ev.Tokens) >= canonical ||
 			(groupMeta.Kind == string(specKind) && groupMeta.BlockSize == size)
 		var err error
-		head, err = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
+		head, err = p.resumeParent(ctx, index, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
 		if err != nil {
 			reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
 			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
@@ -1555,7 +1601,7 @@ func (p *Pool) anchoredStore(
 		rest := requestKeys
 		if len(head.tokens) > 0 {
 			headKeys = (canonical - len(head.tokens)) / size
-			if err := p.indexFor(ctx).Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
+			if err := index.Add(ctx, engineKeys[:headKeys], requestKeys[:1], podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
@@ -1564,13 +1610,13 @@ func (p *Pool) anchoredStore(
 		}
 		if len(rest) > 0 {
 			covered := engineKeys[headKeys : headKeys+len(rest)*canonical/size]
-			if err := p.indexFor(ctx).Add(ctx, covered, rest, podEntries); err != nil {
+			if err := index.Add(ctx, covered, rest, podEntries); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				return
 			}
 		}
-		p.learnCacheFormat(podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
+		p.learnStoreFormat(index, podIdentifier, kvblock.CacheFormat{BlockSize: canonical, MaskMMTokens: ev.MaskMMTokens})
 	}
 	if ev.GroupIdx != nil && (len(ev.Tokens) < canonical || ev.KVCacheSpecKind == "") {
 		// Removals and continuations need the kind even before the first
@@ -1602,7 +1648,8 @@ func (p *Pool) anchoredStore(
 // without an anchor only at a canonical block boundary. The error wraps
 // kvblock.ErrNoRequestKey unless the index could not be read.
 func (p *Pool) resumeParent(
-	ctx context.Context, scope blockScope, parentKey kvblock.BlockHash, size, canonical int, allowIndex bool,
+	ctx context.Context, index kvblock.Index, scope blockScope, parentKey kvblock.BlockHash,
+	size, canonical int, allowIndex bool,
 ) (residual, error) {
 	if parent, found := p.anchors.lookup(scope.podIdentifier, parentKey); found {
 		if parent.node.blockSize != size {
@@ -1619,7 +1666,7 @@ func (p *Pool) resumeParent(
 	if !allowIndex {
 		return residual{}, kvblock.ErrNoRequestKey
 	}
-	key, err := p.index.GetRequestKey(ctx, parentKey)
+	key, err := index.GetRequestKey(ctx, parentKey)
 	if err != nil {
 		return residual{}, err
 	}
@@ -1634,6 +1681,20 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 		"modelName", modelName,
 		"eventCount", len(batch.Events))
 	modelSeed := xxhash.Sum64String(modelName)
+
+	prefixIndex := &batchIndex{}
+	prefixIndex.Index, prefixIndex.flush = kvblock.BatchWrites(p.indexFor(ctx))
+	if prefixIndex.flush != nil && len(batch.Events) > 1 {
+		// Reading every mapping the batch resolves up front keeps its events
+		// from sending the queued writes to read one each. A single event reads
+		// what it needs, which can be nothing.
+		if keys := p.resolvedEngineKeys(batch, modelSeed); len(keys) > 0 {
+			if _, err := prefixIndex.GetRequestKeys(ctx, keys); err != nil {
+				debugLogger.Error(err, "Failed to read the engine keys of an event batch",
+					"podIdentifier", podIdentifier, "keyCount", len(keys))
+			}
+		}
+	}
 
 	var windowStores []windowStore
 	// Process each event in the batch
@@ -1754,7 +1815,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if canAnchor {
-				p.anchoredStore(ctx, ev, specKind, groupMeta, engineKeys, podEntries, storeScope, modelSeed, effectiveModelName)
+				p.anchoredStore(ctx, prefixIndex, ev, specKind, groupMeta, engineKeys, podEntries, storeScope, modelSeed, effectiveModelName)
 				continue
 			}
 
@@ -1767,14 +1828,14 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if deviceTier != defaultEventSourceDeviceTier && len(ev.Tokens) > 0 &&
-				p.addToMappedRequestKeys(ctx, ev, engineKeys, podEntries, storeScope, format) {
+				p.addToMappedRequestKeys(ctx, prefixIndex, ev, engineKeys, podEntries, storeScope, format) {
 				continue
 			}
 
 			parentRequestKey := kvblock.EmptyBlockHash
 			if ev.ParentHash != 0 {
 				parentEngineKey := namespacedEngineKey(modelSeed, ev.ParentHash)
-				key, err := p.index.GetRequestKey(ctx, parentEngineKey)
+				key, err := prefixIndex.GetRequestKey(ctx, parentEngineKey)
 				if err != nil {
 					// Engine blocks smaller than the canonical block that end mid
 					// canonical block yield no request key, so their hashes stay
@@ -1888,7 +1949,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			if len(requestKeys) == 0 {
-				resolved := p.handleDeviceTierUpdate(ctx, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier, specKind)
+				resolved := p.handleDeviceTierUpdate(ctx, prefixIndex, ev.Tokens, engineKeys, podEntries, podIdentifier, deviceTier, specKind)
 				// The dedup filter counts a tier that holds an anchored block
 				// whether or not the update named a request key, since an anchor
 				// lives while any scope references its block.
@@ -1906,7 +1967,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				BlockSize:          engineBlockSize(ev),
 				CanonicalBlockSize: format.BlockSize,
 			}
-			if err := p.indexFor(ctx).Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
+			if err := prefixIndex.Add(ctx, engineKeys, requestKeys, podEntries, geometry); err != nil {
 				debugLogger.Error(err, "Failed to add event to index",
 					"podIdentifier", podIdentifier, "event", ev)
 				continue
@@ -1915,12 +1976,12 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				groupMeta.BlockSize = ev.BlockSize
 				p.groupCatalog.Learn(podIdentifier, kvblock.GroupID(*ev.GroupIdx), groupMeta)
 			}
-			p.learnCacheFormat(podIdentifier, format)
+			p.learnStoreFormat(prefixIndex, podIdentifier, format)
 			p.dedup.trackStore(storeScope, ev.BlockHashes)
 
 		case *BlockRemovedEvent:
 			deviceTier := normalizeDeviceTier(ev.DeviceTier)
-			index := p.indexFor(ctx)
+			index := prefixIndex.Index
 			if ev.GroupIdx != nil {
 				groupIdx := kvblock.GroupID(*ev.GroupIdx)
 				meta, found := p.groupCatalog.Get(podIdentifier, groupIdx)
@@ -1928,7 +1989,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// By kind, not by a known window size: Evict of blocks the
 					// window index never stored is a no-op. The batch's earlier
 					// window stores go in first.
-					p.addWindowStores(ctx, windowStores, podIdentifier, modelSeed)
+					p.addWindowStores(ctx, prefixIndex, windowStores, podIdentifier, modelSeed)
 					windowStores = nil
 					index = p.windowIndex
 				} else if !found || !isPrefixIndexableSpecKind(KVCacheSpecKind(meta.Kind)) {
@@ -2000,7 +2061,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// Request keys completed over a removed engine block by a later
 			// store are not mapped from that block's engine key.
 			if len(dependents) > 0 {
-				if err := p.indexFor(ctx).Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
+				if err := prefixIndex.Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
 					debugLogger.Error(err, "Failed to evict dependent request keys from index",
 						"podIdentifier", podIdentifier, "keyCount", len(dependents))
 				}
@@ -2011,6 +2072,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				"podIdentifier", podIdentifier,
 				"deviceTier", ev.DeviceTier,
 				"modelName", modelName)
+
+			// The clear bypasses the queued writes of earlier events.
+			p.flushIndex(ctx, prefixIndex, podIdentifier)
 
 			// An event that names a tier clears that tier alone. Without one,
 			// AllBlocksCleared is pod-wide: vLLM reset its entire prefix cache
@@ -2031,5 +2095,34 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			debugLogger.Info("Unknown event", "podIdentifier", podIdentifier, "event", genericEvent)
 		}
 	}
-	p.addWindowStores(ctx, windowStores, podIdentifier, modelSeed)
+	p.addWindowStores(ctx, prefixIndex, windowStores, podIdentifier, modelSeed)
+	p.flushIndex(ctx, prefixIndex, podIdentifier)
+}
+
+// resolvedEngineKeys returns the engine keys whose request keys
+// processEventBatch looks up in the prefix index for batch.
+func (p *Pool) resolvedEngineKeys(batch *EventBatch, modelSeed uint64) []kvblock.BlockHash {
+	var keys []kvblock.BlockHash
+	resolve := func(hashes ...uint64) {
+		for _, hash := range hashes {
+			keys = append(keys, namespacedEngineKey(modelSeed, hash))
+		}
+	}
+	for _, event := range batch.Events {
+		switch ev := event.(type) {
+		case *BlockStoredEvent:
+			if ev.ParentHash != 0 {
+				resolve(ev.ParentHash)
+			}
+			// Stores from other tiers and window index stores look up their
+			// own blocks.
+			if len(ev.Tokens) == 0 || normalizeDeviceTier(ev.DeviceTier) != defaultEventSourceDeviceTier ||
+				(p.windowIndex != nil && ev.GroupIdx != nil) {
+				resolve(ev.BlockHashes...)
+			}
+		case *BlockRemovedEvent:
+			resolve(ev.BlockHashes...)
+		}
+	}
+	return keys
 }

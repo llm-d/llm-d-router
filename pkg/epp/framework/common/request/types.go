@@ -567,10 +567,10 @@ func (r *ChatCompletionsRequest) String() string {
 // The OpenAI parser fills it from the request envelope, so a new field needs a
 // case in parseResponsesEnvelope.
 type ResponsesRequest struct {
-	// input backs Input. json.Marshal omits it.
-	input Lazy[any]
-	// Instructions provides optional system-level guidance
-	Instructions any `json:"instructions,omitempty"`
+	// input and instructions back the methods of the same name. json.Marshal
+	// omits them.
+	input        Lazy[any]
+	instructions Lazy[any]
 	// Tools holds the function calling tools as the raw JSON the client sent,
 	// so their nested JSON Schema is not decoded on every request. It may hold
 	// any JSON value, including a literal null; use HasTools to test for a
@@ -602,27 +602,52 @@ func (r *ResponsesRequest) WithInput(input any) *ResponsesRequest {
 // WithRawInput makes the first call to Input decode raw. raw must be valid JSON
 // with every number in the float64 range, and must not change afterwards.
 func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
-	r.input = NewLazyFunc(func() any {
-		var input any
-		_ = json.Unmarshal(raw, &input)
-		return input
-	})
+	r.input = lazyJSON(raw)
 	return r
 }
 
-// UnmarshalJSON decodes every field, including input, with the key matching of
-// UnmarshalExactCase.
+// Instructions returns the optional system-level guidance, usually a string, or
+// nil if it is not set. It is safe for concurrent use. All calls share one value,
+// so callers must not modify it.
+func (r *ResponsesRequest) Instructions() any {
+	return r.instructions.Get()
+}
+
+// WithInstructions sets the value that Instructions returns.
+func (r *ResponsesRequest) WithInstructions(instructions any) *ResponsesRequest {
+	r.instructions = NewLazy(instructions)
+	return r
+}
+
+// WithRawInstructions is WithRawInput for Instructions.
+func (r *ResponsesRequest) WithRawInstructions(raw json.RawMessage) *ResponsesRequest {
+	r.instructions = lazyJSON(raw)
+	return r
+}
+
+// lazyJSON returns a Lazy whose first Get decodes raw with encoding/json.
+func lazyJSON(raw json.RawMessage) Lazy[any] {
+	return NewLazyFunc(func() any {
+		var value any
+		_ = json.Unmarshal(raw, &value)
+		return value
+	})
+}
+
+// UnmarshalJSON decodes every field, including input and instructions, with the
+// key matching of UnmarshalExactCase.
 func (r *ResponsesRequest) UnmarshalJSON(data []byte) error {
 	type fields ResponsesRequest
 	var decoded struct {
 		fields
-		Input any `json:"input"`
+		Input        any `json:"input"`
+		Instructions any `json:"instructions"`
 	}
 	if err := UnmarshalExactCase(data, &decoded); err != nil {
 		return err
 	}
 	*r = ResponsesRequest(decoded.fields)
-	r.WithInput(decoded.Input)
+	r.WithInput(decoded.Input).WithInstructions(decoded.Instructions)
 	return nil
 }
 
@@ -647,7 +672,7 @@ func (r *ResponsesRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input(), r.Instructions)
+	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input(), r.Instructions())
 }
 
 // TextToSpeechRequest represents the fields parsed from an OpenAI /v1/audio/speech request.
@@ -830,14 +855,48 @@ func (e *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*e = EmbeddingsRequest(req.embeddingsRequest)
-	if len(e.Messages) > 0 || len(req.Input) == 0 {
+	return e.setInput(req.Input)
+}
+
+// setInput decodes input unless the request has messages, which take its place.
+func (e *EmbeddingsRequest) setInput(input json.RawMessage) error {
+	if len(e.Messages) > 0 || len(input) == 0 {
 		return nil
 	}
-	if conversations, ok := conversationsInput(req.Input); ok {
+	if input[0] == '"' {
+		e.Input = EmbeddingsInput{Raw: reqcommon.DecodeValidJSONString(input, false)}
+		return nil
+	}
+	if conversations, ok := conversationsInput(input); ok {
 		e.Messages = conversations
 		return nil
 	}
-	return json.Unmarshal(req.Input, &e.Input)
+	return json.Unmarshal(input, &e.Input)
+}
+
+// EmbeddingsRequestFromEnvelope builds an EmbeddingsRequest from the top-level
+// fields of a body, in which input, objects and arrays are json.RawMessage values.
+// It returns false if a field needs UnmarshalJSON to read it or to report its error.
+func EmbeddingsRequestFromEnvelope(envelope map[string]any) (*EmbeddingsRequest, bool) {
+	r := &EmbeddingsRequest{}
+	switch salt := envelope["cache_salt"].(type) {
+	case nil:
+	case string:
+		r.CacheSalt = salt
+	default:
+		return nil, false
+	}
+	switch messages := envelope["messages"].(type) {
+	case nil:
+	case json.RawMessage:
+		if r.Messages.UnmarshalJSON(messages) != nil {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	input, _ := envelope["input"].(json.RawMessage)
+	return r, r.setInput(input) == nil
 }
 
 // IsEmpty reports whether the request carries nothing to embed.
@@ -1230,6 +1289,33 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 	r.TokenIDs = ids
 	r.setGenerateRequestFeatures(raw.Features)
 	return nil
+}
+
+// GenerateRequestFromEnvelope builds a GenerateRequest from token IDs that
+// ScanTokenIDList has read and from the other top-level fields of the body, in
+// which objects and arrays are json.RawMessage values. It returns false if a
+// field needs UnmarshalJSON to read it or to report its error.
+func GenerateRequestFromEnvelope(tokenIDs []uint32, envelope map[string]any) (*GenerateRequest, bool) {
+	r := &GenerateRequest{TokenIDs: tokenIDs}
+	switch salt := envelope["cache_salt"].(type) {
+	case nil:
+	case string:
+		r.CacheSalt = salt
+	default:
+		return nil, false
+	}
+	switch raw := envelope["features"].(type) {
+	case nil:
+	case json.RawMessage:
+		var features wireFeatures
+		if err := UnmarshalExactCase(raw, &features); err != nil {
+			return nil, false
+		}
+		r.setGenerateRequestFeatures(&features)
+	default:
+		return nil, false
+	}
+	return r, true
 }
 
 func (r *GenerateRequest) setGenerateRequestFeatures(features *wireFeatures) {

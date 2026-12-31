@@ -111,7 +111,7 @@ func (r *ResponsesRequest) WriteConversationPrefix(w PrefixWriter) bool {
 		return false
 	}
 	writePrefixField(w, r.CacheSalt)
-	switch instructions := r.Instructions.(type) {
+	switch instructions := r.Instructions().(type) {
 	case nil:
 		writePrefixField(w, "")
 	case string:
