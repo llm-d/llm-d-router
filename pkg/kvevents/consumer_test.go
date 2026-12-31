@@ -552,6 +552,20 @@ func TestIndexConsumerReportsFailedWindowIndexClear(t *testing.T) {
 	}
 }
 
+func TestIndexConsumerResetReportsFailedWindowIndexClear(t *testing.T) {
+	p, idx, _ := newTestPool(t, 16)
+	defer p.Shutdown(t.Context())
+	errClear, errWindow := errors.New("clear"), errors.New("window clear")
+	source := EventSource{Endpoint: "pod-a", ModelName: removalTestModel}
+	p.windowIndex = &failingRemovalIndex{Index: idx, clearErr: errWindow}
+	require.ErrorIs(t, p.Reset(t.Context(), source), errWindow)
+
+	p.index = &failingRemovalIndex{Index: idx, clearErr: errClear}
+	err := p.Reset(t.Context(), source)
+	require.ErrorIs(t, err, errClear)
+	require.ErrorIs(t, err, errWindow)
+}
+
 type fixedBatchAdapter struct {
 	sourceEndpointAdapter
 	batches map[byte]EventBatch
@@ -596,11 +610,11 @@ func TestStandalonePoolContinuesAfterFailedRemovals(t *testing.T) {
 	counts := map[string]int{}
 	for line := range refused {
 		require.Contains(t, line, endpoint)
-		for _, msg := range []string{"Failed to remove KV blocks from index", "Failed to clear pod from index"} {
+		for _, msg := range []string{"Failed to write KV block events to index", "Failed to clear pod from index"} {
 			if strings.Contains(line, msg) {
 				counts[msg]++
 			}
 		}
 	}
-	require.Equal(t, map[string]int{"Failed to remove KV blocks from index": 1, "Failed to clear pod from index": 1}, counts)
+	require.Equal(t, map[string]int{"Failed to write KV block events to index": 1, "Failed to clear pod from index": 1}, counts)
 }

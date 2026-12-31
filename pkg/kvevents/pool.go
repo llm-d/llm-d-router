@@ -1673,11 +1673,11 @@ func (p *Pool) resumeParent(
 }
 
 // processEventBatch indexes a batch for a pool without a consumer, where a
-// failed removal has no caller to report to.
-// It reports whether every removal reached the index.
+// failed write has no caller to report to.
+// It reports whether indexEventBatch returned no error.
 func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) bool {
 	if err := p.indexEventBatch(ctx, batch, podIdentifier, modelName); err != nil {
-		log.FromContext(ctx).Error(err, "Failed to remove KV blocks from index", "podIdentifier", podIdentifier)
+		log.FromContext(ctx).Error(err, "Failed to write KV block events to index", "podIdentifier", podIdentifier)
 		return false
 	}
 	return true

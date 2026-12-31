@@ -571,8 +571,8 @@ func TestSourceResyncsEndpointAfterFailedReset(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
-// A removal the shared index refuses resets the index consumer, and the resync
-// rebuilds the endpoint from the snapshot once the index accepts writes again.
+// After the shared index refuses a removal, the consumer keeps its entries until
+// the snapshot loads, and the resync rebuilds the endpoint from it.
 func TestSourceRebuildsIndexAfterFailedRemoval(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
