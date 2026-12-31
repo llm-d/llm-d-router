@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -72,6 +73,22 @@ func newStreamingServerWithEngine(eng *engine.Engine, maxPoolBufferSize int, req
 	return s
 }
 
+// joinChunks copies chunks into a single contiguous slice of size bytes.
+func joinChunks(chunks [][]byte, size int) []byte {
+	body := make([]byte, size)
+	off := 0
+	for _, chunk := range chunks {
+		off += copy(body[off:], chunk)
+	}
+	return body
+}
+
+// maxBufferedChunks bounds the per-chunk references collected before a request
+// body switches to the pooled bytes.Buffer. Normal gRPC frames are large, so
+// only uploads split into hundreds of tiny chunks reach it; bounding them keeps
+// slice headers from outgrowing the body itself.
+const maxBufferedChunks = 512
+
 // StreamingServer implements the Envoy external processing server as a thin
 // adapter over engine.Session.
 type StreamingServer struct {
@@ -94,9 +111,24 @@ type streamState struct {
 	reqHeaderResp   *extProcPb.ProcessingResponse
 	reqBodyResp     []*extProcPb.ProcessingResponse
 	respHeaderResp  *extProcPb.ProcessingResponse
+	respBodySingle  *extProcPb.ProcessingResponse
 	respBodyResp    []*extProcPb.ProcessingResponse
+	responseBody    responseBodyEnvelope
 	respTrailerResp *extProcPb.ProcessingResponse
 	localResp       *extProcPb.ProcessingResponse
+}
+
+// queueResponseBody stages the response body frames for the next sendIfNeeded.
+// A chunk that fits in one frame reuses the stream's envelope; larger chunks
+// are split into freshly allocated frames.
+func (st *streamState) queueResponseBody(body []byte, endOfStream bool, dynamicMetadata *structpb.Struct) {
+	if len(body) <= envoy.BodyByteLimit {
+		st.respBodySingle = st.responseBody.message(body, endOfStream, dynamicMetadata)
+		st.respBodyResp = nil
+		return
+	}
+	st.respBodySingle = nil
+	st.respBodyResp = generateResponseBodyResponses(body, endOfStream, dynamicMetadata)
 }
 
 // inboundRequest is what the handler records about the request headers frame it
@@ -135,6 +167,9 @@ const (
 type recvResult struct {
 	req *extProcPb.ProcessingRequest
 	err error
+	// ctrl marks a wake-up sent by the watcher when the response stream's
+	// cancellation context closes.
+	ctrl bool
 }
 
 func sendImmediateResponse(ctx context.Context, srv extProcPb.ExternalProcessor_ProcessServer, logger logr.Logger, resp *extProcPb.ProcessingResponse) error {
@@ -176,6 +211,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	loggerTrace.Info("Processing")
 
 	sess := s.newSession(ctx)
+	// Tool-calling telemetry compares the forwarded body with an unmodified
+	// baseline, so those streams keep a separate copy of the collected chunks.
+	needsBaseline := sess.NeedsRequestBodyBaseline()
 
 	var buf *bytes.Buffer
 	defer func() {
@@ -183,6 +221,12 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			s.putBuffer(buf)
 		}
 	}()
+	// Request body chunks are collected as references and assembled once at end
+	// of stream, instead of growing a contiguous bytes.Buffer as chunks arrive.
+	// The inline array keeps the usual few-chunk stream allocation-free.
+	var chunkScratch [8][]byte
+	chunks := chunkScratch[:0]
+	var chunksSize int
 	var reserved int64
 	var reservation *engine.RequestBodyReservation
 	releaseBody := func() {
@@ -217,6 +261,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	var st streamState
 	var respBodyMode engine.BodyMode
 	var headersReceived bool
+	var bodyStarted bool
 	var requestEnded bool
 
 	// An unbuffered handoff bounds in-flight decoded chunks to one per stream so
@@ -224,16 +269,21 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	recvCh := make(chan recvResult)
 	readerDone := make(chan struct{})
 	defer close(readerDone)
-	streamDone := srv.Context().Done()
 	go func() {
 		for {
 			req, err := srv.Recv()
+			msg := recvResult{req: req, err: err}
+			// A slot that is free takes the frame without a select; otherwise
+			// wait for the slot or for Process to return. A canceled stream
+			// surfaces through Recv itself.
 			select {
-			case recvCh <- recvResult{req: req, err: err}:
-			case <-readerDone:
-				return
-			case <-streamDone:
-				return
+			case recvCh <- msg:
+			default:
+				select {
+				case recvCh <- msg:
+				case <-readerDone:
+					return
+				}
 			}
 			if err != nil {
 				return
@@ -241,36 +291,64 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		}
 	}()
 
-	var sessDone <-chan struct{}
-
-	for {
-		var req *extProcPb.ProcessingRequest
-		var recvErr error
-
-		select {
-		case result := <-recvCh:
-			req = result.req
-			recvErr = result.err
-		case <-bodyTimeoutC:
-			stopBodyTimer()
-			err := errcommon.Error{
-				Code: errcommon.RequestTimeout,
-				Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
-			}
-			sess.RecordError(err)
-			return sendRequestError(ctx, srv, sess, logger, err)
-		case <-sessDone:
+	ctxDone := ctx.Done()
+	// stopCh is the one cancellation channel watched while the stream is
+	// idle: the caller context until response processing starts, then the
+	// eviction-aware session context, which is derived from the caller
+	// context and so also closes with it.
+	stopCh := ctxDone
+	evictionWatched := false
+	// Once response processing starts, cancellation is delivered through
+	// recvCh by the watcher below, so the hot loop blocks on a plain receive
+	// instead of going through the multi-way select for every frame.
+	watchedReceive := false
+	// stopStream handles stopCh or a watcher wake-up. It reports whether the
+	// stream ends and with what error; otherwise ctxDone alone is still watched.
+	stopStream := func() (bool, error) {
+		if evictionWatched {
 			if reply := sess.EvictionReply(); reply != nil {
-				return srv.Send(localReplyToImmediateResponse(reply))
+				return true, srv.Send(localReplyToImmediateResponse(reply))
 			}
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return true, ctx.Err()
 			}
-			sessDone = nil
-			continue
-		case <-ctx.Done():
-			return ctx.Err()
+			evictionWatched = false
+			stopCh = ctxDone
+			return false, nil
 		}
+		return true, ctx.Err()
+	}
+
+	for {
+		var result recvResult
+		if watchedReceive {
+			result = <-recvCh
+			if result.ctrl {
+				if stop, err := stopStream(); stop {
+					return err
+				}
+				continue
+			}
+		} else {
+			select {
+			case result = <-recvCh:
+			case <-bodyTimeoutC:
+				stopBodyTimer()
+				err := errcommon.Error{
+					Code: errcommon.RequestTimeout,
+					Msg:  fmt.Sprintf("request body not received within %s", s.requestBodyTimeout),
+				}
+				sess.RecordError(err)
+				return sendRequestError(ctx, srv, sess, logger, err)
+			case <-stopCh:
+				if stop, err := stopStream(); stop {
+					return err
+				}
+				continue
+			}
+		}
+		req := result.req
+		recvErr := result.err
 
 		if recvErr == io.EOF || status.Code(recvErr) == codes.Canceled {
 			return nil
@@ -289,7 +367,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		var err error
 		switch v := req.GetRequest().(type) {
 		case *extProcPb.ProcessingRequest_RequestHeaders:
-			if headersReceived || requestEnded || buf != nil {
+			if headersReceived || requestEnded || bodyStarted {
 				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request headers"}
 				sess.RecordError(err)
 				break
@@ -306,6 +384,10 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			action, err = sess.OnRequestHeaders(hdrCtx, reqIn.toEngineInput(v.RequestHeaders.GetEndOfStream()))
 			if callCtx := sess.CallContext(); callCtx != nil {
 				ctx = callCtx
+				ctxDone = ctx.Done()
+				if !evictionWatched {
+					stopCh = ctxDone
+				}
 				logger = sess.Logger()
 				loggerTrace = logger.V(logutil.TRACE)
 			}
@@ -326,23 +408,43 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				sess.RecordError(err)
 				break
 			}
+			bodyStarted = true
 			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
 			trailers := req.GetRequestTrailers() != nil
 			chunk := req.GetRequestBody().GetBody()
 			if loggerTrace.Enabled() {
 				loggerTrace.Info("Incoming body chunk", "EoS", req.GetRequestBody().GetEndOfStream(), "trailers", trailers)
 			}
-			if buf == nil {
-				buf = s.bufferPool.Get().(*bytes.Buffer)
-				buf.Reset()
+			buffered := chunksSize
+			if buf != nil {
+				buffered = buf.Len()
 			}
 			var added int64
-			if added, err = s.engine.ReserveRequestBodyChunk(buf.Len(), len(chunk)); err != nil {
+			if added, err = s.engine.ReserveRequestBodyChunk(buffered, len(chunk)); err != nil {
 				sess.RecordError(err)
 				break
 			}
 			reserved += added
-			buf.Write(chunk)
+			if len(chunk) > 0 {
+				if buf == nil {
+					chunks = append(chunks, chunk)
+					chunksSize += len(chunk)
+					if len(chunks) > maxBufferedChunks {
+						// Many tiny chunks: continue in the pooled buffer so the
+						// slice headers stay bounded.
+						buf = s.bufferPool.Get().(*bytes.Buffer)
+						buf.Reset()
+						for _, c := range chunks {
+							buf.Write(c)
+						}
+						clear(chunks)
+						chunks = nil
+						chunksSize = 0
+					}
+				} else {
+					buf.Write(chunk)
+				}
+			}
 			if rb := req.GetRequestBody(); rb != nil {
 				rb.Body = nil
 			}
@@ -351,18 +453,48 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				requestEnded = true
 				stopBodyTimer()
 				loggerTrace.Info("decoding")
-				inboundBody := buf.Bytes()
-				// Parsers may return strings that point into rawBody without
-				// copying, so rawBody must not go back to the pool or be modified
-				// while the request is live: an oversized buffer leaves the pool,
-				// and a pooled buffer is copied.
+				var inboundBody []byte
+				var baseline []byte
 				var rawBody []byte
-				if !s.poolKeeps(buf) {
-					rawBody = inboundBody
-					buf = nil
+				if buf != nil {
+					// Parsers may return strings that point into rawBody without
+					// copying, so rawBody must not go back to the pool or be modified
+					// while the request is live: an oversized buffer leaves the pool,
+					// and a pooled buffer is copied.
+					inboundBody = buf.Bytes()
+					if !s.poolKeeps(buf) {
+						rawBody = inboundBody
+						buf = nil
+					} else {
+						rawBody = make([]byte, len(inboundBody))
+						copy(rawBody, inboundBody)
+					}
 				} else {
-					rawBody = make([]byte, len(inboundBody))
-					copy(rawBody, inboundBody)
+					switch len(chunks) {
+					case 0:
+						rawBody = []byte{}
+					case 1:
+						if needsBaseline {
+							// Keep the chunk as the unmodified baseline; the
+							// request gets its own copy to mutate or release.
+							baseline = chunks[0]
+							rawBody = bytes.Clone(chunks[0])
+						} else {
+							rawBody = chunks[0]
+						}
+					default:
+						rawBody = joinChunks(chunks, chunksSize)
+						if needsBaseline {
+							baseline = bytes.Clone(rawBody)
+						}
+					}
+					if baseline != nil {
+						inboundBody = baseline
+					} else {
+						inboundBody = rawBody
+					}
+					clear(chunks)
+					chunks = nil
 				}
 
 				bodyCtx := ctx
@@ -372,13 +504,16 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, reservation.Retain)
 				}
 				var decision engine.RoutingDecision
-				if buf != nil {
+				switch {
+				case buf != nil:
 					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, inboundBody, envoy.ExtractMetadataValues(req))
 					// Nothing the request phase leaves behind references inboundBody:
 					// the tool-calling snapshot keeps rawBody, which is a copy.
 					s.putBuffer(buf)
 					buf = nil
-				} else {
+				case baseline != nil:
+					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, baseline, envoy.ExtractMetadataValues(req))
+				default:
 					decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				}
 				if err != nil {
@@ -397,7 +532,32 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					return nil
 				}
 				if !decision.SkipResponseProcessing {
-					sessDone = sess.Context().Done()
+					evictCh := sess.Context().Done()
+					stopCh = evictCh
+					evictionWatched = true
+					watchedReceive = true
+					go func(evictCh, callerDone <-chan struct{}) {
+						select {
+						case <-evictCh:
+						case <-readerDone:
+							return
+						}
+						select {
+						case recvCh <- recvResult{ctrl: true}:
+						case <-readerDone:
+							return
+						}
+						// After an eviction with no reply the caller context
+						// is still watched, as before.
+						select {
+						case <-callerDone:
+							select {
+							case recvCh <- recvResult{ctrl: true}:
+							case <-readerDone:
+							}
+						case <-readerDone:
+						}
+					}(evictCh, ctxDone)
 				}
 				st.reqHeaderResp = decisionToRequestHeaderResponse(&decision)
 				bodyToSend := decision.MutatedBody
@@ -432,7 +592,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			endOfStream := v.ResponseBody.GetEndOfStream()
 			out, dynMeta := sess.OnResponseBodyChunk(ctx, v.ResponseBody.GetBody(), endOfStream)
 			if respBodyMode == engine.BodyModeStream || respBodyMode == engine.BodyModeOpaque || endOfStream {
-				st.respBodyResp = generateResponseBodyResponses(out, endOfStream, dynMeta)
+				st.queueResponseBody(out, endOfStream, dynMeta)
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:
 			var trailers map[string]string
@@ -444,7 +604,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			out, dynMeta := sess.OnResponseBodyChunk(ctx, nil, true)
 			if !wasComplete {
 				if respBodyMode != engine.BodyModeStream || len(out) > 0 {
-					st.respBodyResp = generateResponseBodyResponses(out, false, dynMeta)
+					st.queueResponseBody(out, false, dynMeta)
 				}
 			}
 			st.respTrailerResp = &extProcPb.ProcessingResponse{
@@ -452,7 +612,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					ResponseTrailers: &extProcPb.TrailersResponse{},
 				},
 			}
-			if !wasComplete && len(st.respBodyResp) == 0 && dynMeta != nil {
+			if !wasComplete && st.respBodySingle == nil && len(st.respBodyResp) == 0 && dynMeta != nil {
 				st.respTrailerResp.DynamicMetadata = dynMeta
 			}
 		default:
@@ -517,6 +677,20 @@ func appendCorrelationHeaders(sess *engine.Session, imm *extProcPb.ImmediateResp
 		imm.Headers = &extProcPb.HeaderMutation{}
 	}
 	imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, envoy.GenerateHeadersMutation(set)...)
+}
+
+func sendResponseBody(srv extProcPb.ExternalProcessor_ProcessServer, sess *engine.Session, response *extProcPb.ProcessingResponse) error {
+	if err := srv.Send(response); err != nil {
+		return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+	}
+	if sess != nil {
+		body := response.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
+		sess.ObserveForwardedResponse(body.GetBody(), body.GetEndOfStream())
+		if body.GetEndOfStream() {
+			sess.MarkForwardedResponseComplete()
+		}
+	}
+	return nil
 }
 
 // sendIfNeeded sends queued responses in FULL_DUPLEX_STREAMING order: Header -> Body -> Trailer.
@@ -584,16 +758,15 @@ func (st *streamState) sendIfNeeded(srv extProcPb.ExternalProcessor_ProcessServe
 	}
 	if st.requestState == headerResponseResponseComplete {
 		loggerTrace.Info("Sending response body response(s)")
-		for _, response := range st.respBodyResp {
-			if err := srv.Send(response); err != nil {
-				return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", err)
+		if st.respBodySingle != nil {
+			if err := sendResponseBody(srv, sess, st.respBodySingle); err != nil {
+				return err
 			}
-			if sess != nil {
-				body := response.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
-				sess.ObserveForwardedResponse(body.GetBody(), body.GetEndOfStream())
-				if body.GetEndOfStream() {
-					sess.MarkForwardedResponseComplete()
-				}
+			st.respBodySingle = nil
+		}
+		for _, response := range st.respBodyResp {
+			if err := sendResponseBody(srv, sess, response); err != nil {
+				return err
 			}
 		}
 		if sess != nil && sess.ResponseComplete() {

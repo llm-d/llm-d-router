@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 )
 
@@ -256,6 +257,49 @@ func TestExtractRawUsage(t *testing.T) {
 				t.Errorf("extractRawUsage() mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestParseSSEChunkCountsWithCounter checks the event count of the fused
+// single-pass scanner against CountSSEDataEvents, the definition it replaces,
+// and checks ParseSSEChunk reports what parseStreamResponse reports.
+func TestParseSSEChunkCountsWithCounter(t *testing.T) {
+	chunks := []string{
+		"",
+		"\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+		"data:{\"choices\":[]}\r\n\r\n",
+		"event: message\ndata: {\"a\":1}\n\n",
+		"data: [DONE]\n\n",
+		": keep-alive\n\ndata: {\"a\":1}\n\n",
+		"data: {\"type\":\"speech.audio.done\",\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\ndata: {\"usage\":{\"prompt_tokens\":9}}\n\n",
+		"data: {\"type\":\"speech.audio.done\",\"usage\":null}\n\ndata: {\"usage\":{\"prompt_tokens\":9}}\n\n",
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":10,\"total_tokens\":17}}\n\n",
+		"data:{\"choices\":[],\"usage\":null}\ndata:{\"choices\":[]}",
+		"data: {\"response\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+		"data: {\"usage\":\"oops\"}\n\n",
+		"data: {\"usage\": null}\r\n",
+		"data",
+		"dat",
+		"data: ",
+		"data: {\"choices\":[]}\r\ndata: {\"choices\":[]}",
+	}
+	parser := NewOpenAIParser()
+	for _, chunk := range chunks {
+		usage, events := parser.ParseSSEChunk([]byte(chunk))
+		if want := reqcommon.CountSSEDataEvents([]byte(chunk)); events != want {
+			t.Errorf("ParseSSEChunk(%q) counted %d events, CountSSEDataEvents = %d", chunk, events, want)
+		}
+		parsed, err := parser.parseStreamResponse([]byte(chunk))
+		if err != nil {
+			t.Fatalf("parseStreamResponse(%q) error: %v", chunk, err)
+		}
+		if parsed.StreamedEvents != events {
+			t.Errorf("parseStreamResponse(%q) counted %d events, want %d", chunk, parsed.StreamedEvents, events)
+		}
+		if diff := cmp.Diff(parsed.Usage, usage); diff != "" {
+			t.Errorf("ParseSSEChunk(%q) usage differs from parseStreamResponse:\n%s", chunk, diff)
+		}
 	}
 }
 

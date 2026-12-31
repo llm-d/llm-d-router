@@ -370,6 +370,18 @@ func isHexDigit(c byte) bool {
 	return ok
 }
 
+// jsonSpecialBytes marks the lanes of w that hold a quote, backslash, control
+// byte, or non-ASCII byte.
+func jsonSpecialBytes(w uint64) uint64 {
+	hi := w & jsonHighBitMask
+	// Mask off bit 7 before adding 0x60 so no lane can carry into the
+	// next byte; lanes originally >= 0x80 are already flagged in hi.
+	ctl := ^((w &^ jsonHighBitMask) + jsonControlMask) & jsonHighBitMask
+	xq := w ^ jsonQuoteMask
+	xb := w ^ jsonBackslashMask
+	return hi | ctl | (((xq-jsonLowBitMask) & ^xq)|((xb-jsonLowBitMask) & ^xb))&jsonHighBitMask
+}
+
 // scanJSONString validates a JSON string starting at i and returns the index
 // after its closing quote. plainASCII is true when every byte inside the quotes
 // is unescaped ASCII (< utf8.RuneSelf and not '\'). Raw bytes >= 0x80 are
@@ -379,28 +391,23 @@ func scanJSONString(data []byte, i int) (int, bool, bool) {
 		return 0, false, false
 	}
 	i++
-	// SWAR fast path over the plain-ASCII prefix: scan 8 bytes at a time,
-	// stopping at the exact offset of the first '"', '\\', control byte
-	// (< 0x20), or non-ASCII byte (>= 0x80). The rest of the string is scanned
-	// one byte at a time, so escaped or mixed text does not restart the word
-	// scan after every escape or non-ASCII run.
-	for i+8 <= len(data) {
-		w := binary.LittleEndian.Uint64(data[i:])
-		hi := w & jsonHighBitMask
-		// Mask off bit 7 before adding 0x60 so no lane can carry into the
-		// next byte; lanes originally >= 0x80 are already flagged in hi.
-		ctl := ^((w &^ jsonHighBitMask) + jsonControlMask) & jsonHighBitMask
-		xq := w ^ jsonQuoteMask
-		xb := w ^ jsonBackslashMask
-		special := hi | ctl | (((xq-jsonLowBitMask) & ^xq)|((xb-jsonLowBitMask) & ^xb))&jsonHighBitMask
-		if special != 0 {
-			i += bits.TrailingZeros64(special) >> 3
-			break
-		}
-		i += 8
-	}
 	plainASCII := true
 	for i < len(data) {
+		// SWAR fast path: scan 8 bytes at a time, stopping at the exact offset
+		// of the first '"', '\\', control byte (< 0x20), or non-ASCII byte
+		// (>= 0x80), then resume after handling that byte so escaped or mixed
+		// text keeps the word-at-a-time scan rather than falling back to a
+		// byte loop for the rest of the string.
+		for i+8 <= len(data) {
+			if s := jsonSpecialBytes(binary.LittleEndian.Uint64(data[i:])); s != 0 {
+				i += bits.TrailingZeros64(s) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= len(data) {
+			break
+		}
 		c := data[i]
 		if c >= 0x20 && c < utf8.RuneSelf && c != '"' && c != '\\' {
 			i++
@@ -411,7 +418,8 @@ func scanJSONString(data []byte, i int) (int, bool, bool) {
 		}
 		if c >= utf8.RuneSelf {
 			plainASCII = false
-			i++
+			for i++; i < len(data) && data[i] >= utf8.RuneSelf; i++ {
+			}
 			continue
 		}
 		if c < 0x20 {

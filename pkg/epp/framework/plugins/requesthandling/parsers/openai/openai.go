@@ -433,11 +433,18 @@ func (c *completionChoices) completion(bodyLen int) *fwkrh.Completion {
 	return &fwkrh.Completion{Text: *choice.Text, FinishReason: choice.FinishReason}
 }
 
+// ParseSSEChunk extracts the usage and the data event count from one
+// event-stream chunk. It is the allocation-free form of ParseResponse for
+// callers that forward each chunk as it arrives.
+func (p *OpenAIParser) ParseSSEChunk(chunk []byte) (*request.Usage, int) {
+	return extractUsageAndCount(chunk)
+}
+
 func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse, error) {
-	usage := extractUsageStreaming(chunk)
+	usage, events := extractUsageAndCount(chunk)
 	return &fwkrh.ParsedResponse{
 		Usage:          usage,
-		StreamedEvents: reqcommon.CountSSEDataEvents(chunk),
+		StreamedEvents: events,
 	}, nil
 }
 
@@ -1165,8 +1172,9 @@ func usageFromFields(fields map[string]any) *request.Usage {
 }
 
 var (
-	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
-	jsonNull = []byte("null")
+	usageKey        = []byte(`"` + reqcommon.FieldUsage + `"`)
+	usageKeyMatcher = reqcommon.NewLiteralMatcher(usageKey)
+	jsonNull        = []byte("null")
 )
 
 // hasUsageObject reports whether payload contains a JSON "usage" property whose
@@ -1175,7 +1183,7 @@ var (
 func hasUsageObject(payload []byte) bool {
 	rest := payload
 	for {
-		idx := bytes.Index(rest, usageKey)
+		idx := usageKeyMatcher.Index(rest)
 		if idx < 0 {
 			return false
 		}
@@ -1224,17 +1232,41 @@ func trimLeadingJSONSpace(b []byte) []byte {
 //
 // It extracts usage from those three events and from "speech.audio.done".
 func extractUsageStreaming(responseBytes []byte) *request.Usage {
+	usage, _ := extractUsageAndCount(responseBytes)
+	return usage
+}
+
+// extractUsageAndCount returns the last usage event and the number of data
+// events in responseBytes, scanning the SSE lines once for both.
+func extractUsageAndCount(responseBytes []byte) (*request.Usage, int) {
 	// Keep the last usage event: a stream with continuous usage stats reports cumulative usage
 	// on every chunk, so a later event in the same body supersedes an earlier one.
 	var result *request.Usage
-	lines := bytes.SplitSeq(responseBytes, []byte("\n"))
-	for line := range lines {
-		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
-		if !ok {
+	events := 0
+	terminated := false
+	for len(responseBytes) > 0 {
+		line := responseBytes
+		if i := bytes.IndexByte(responseBytes, '\n'); i >= 0 {
+			line = responseBytes[:i]
+			responseBytes = responseBytes[i+1:]
+		} else {
+			responseBytes = nil
+		}
+		if n := len(line); n > 0 && line[n-1] == '\r' {
+			line = line[:n-1]
+		}
+		if len(line) < len("data:") || line[0] != 'd' || line[1] != 'a' || line[2] != 't' || line[3] != 'a' || line[4] != ':' {
 			continue
 		}
-		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
-		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
+		payload := line[len("data:"):]
+		if len(payload) > 0 && payload[0] == ' ' {
+			payload = payload[1:]
+		}
+		if reqcommon.SSEIsDone(payload) {
+			continue
+		}
+		events++
+		if terminated || !hasUsageObject(payload) {
 			continue
 		}
 		var streamResponse struct {
@@ -1251,10 +1283,12 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 		if len(streamResponse.Usage) > 0 {
 			if strings.HasPrefix(streamResponse.Type, reqcommon.SpeechAudioEventPrefix) {
 				if streamResponse.Type == reqcommon.SpeechAudioEventDone {
+					terminated = true
 					if bytes.Equal(streamResponse.Usage, jsonNull) {
-						return nil
+						result = nil
+					} else {
+						result = extractRawUsage(streamResponse.Usage)
 					}
-					return extractRawUsage(streamResponse.Usage)
 				}
 				continue
 			}
@@ -1271,7 +1305,7 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			}
 		}
 	}
-	return result
+	return result, events
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {
