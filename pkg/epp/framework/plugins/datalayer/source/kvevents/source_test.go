@@ -668,12 +668,12 @@ func TestSourceRebuildsIndexAfterFailedRemoval(t *testing.T) {
 	// A startup frame that is still on its way could start another rebuild, which
 	// would drop block 1, so the last frame sent must have arrived.
 	// The consumer never sees a frame that the snapshot covers, so another follows.
-	require.Eventually(t, func() bool {
-		if resident(t, 2) && other.lastSequence() == seq.Load() {
-			return true
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if resident(c, 2) && other.lastSequence() == seq.Load() {
+			return
 		}
-		send(t, payload())
-		return false
+		send(c, payload())
+		require.Fail(c, "the last frame sent has not arrived")
 	}, 5*time.Second, 20*time.Millisecond)
 	// Block 1 is stored once, since the pool holds back a removal until every
 	// store of the block is matched.
@@ -743,9 +743,14 @@ func TestSourceResetsAfterFailedRemovalOnlyForResync(t *testing.T) {
 
 	t.Run("rebuild_batch", func(t *testing.T) {
 		s, index, _ := setup()
+		var requests []string
+		s.requestResync = func(endpoint string) { requests = append(requests, endpoint) }
 		require.NoError(t, s.ProcessEvents(ctx, at(1, false), events.EventBatch{}))
 		require.NoError(t, s.Reset(ctx, at(1, true)))
+		require.Len(t, requests, 1)
 		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
+		// The running rebuild has used up the first request.
+		require.Equal(t, []string{"engine:8000", "engine:8000"}, requests)
 		index.err, index.operations = nil, nil
 		// The rest of the rebuild still arrives, and the next resync repeats it.
 		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
@@ -760,10 +765,12 @@ func TestSourceResyncsOnlyTheConsumerWhoseFullResetFailed(t *testing.T) {
 	ctx := t.Context()
 	index, other := &recordingConsumer{name: "index", resetErr: errors.New("refused")}, &recordingConsumer{name: "other"}
 	s := &Source{
-		consumers:     []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
-		requestResync: func(string) {},
+		consumers: []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
 	}
+	var requests []string
+	s.requestResync = func(endpoint string) { requests = append(requests, endpoint) }
 	require.ErrorIs(t, s.Reset(ctx, events.EventSource{Endpoint: "engine:8000"}), index.resetErr)
+	require.Equal(t, []string{"engine:8000"}, requests)
 	index.resetErr = nil
 
 	require.NoError(t, s.Reset(ctx, events.EventSource{Endpoint: "engine:8000", Sequence: 1, Resync: true}))

@@ -74,9 +74,9 @@ rebuilds from live events alone.
 
 `kvevents.ErrIndexWrite` is the exception. The consumer's index refused a write,
 so some blocks can be missing, and some that were due for removal can remain. The
-source keeps the consumer's state until the snapshot loads and resets it then. The
-first live message for the endpoint after the 30-second limit allows it requests
-the snapshot, so an idle endpoint keeps the entries. Without `snapshotSocketPort`,
+source keeps the consumer's state until the snapshot loads and resets it then. A
+live message for the endpoint requests the snapshot, no sooner than the 30-second
+limit allows, so an idle endpoint keeps the entries. Without `snapshotSocketPort`,
 the source does not reset the consumer, and the blocks that were not removed can
 stay routable.
 

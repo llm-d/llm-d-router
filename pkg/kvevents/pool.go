@@ -1686,8 +1686,8 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 // indexEventBatch processes a batch of events using type switches.
 // A failed removal does not stop the batch, so later events still reach the index.
 // The returned error wraps ErrIndexWrite and joins the failed removals.
-// A store that fails on its own is only logged, and one that was queued with
-// other writes is part of their error.
+// A store that the index refuses before it is queued is only logged, and a
+// failed write of queued stores is part of the error.
 func (p *Pool) indexEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) error {
 	var errs []error
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)

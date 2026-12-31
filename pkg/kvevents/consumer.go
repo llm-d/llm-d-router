@@ -27,9 +27,9 @@ import (
 )
 
 // ErrIndexWrite marks a batch whose block removals or clears the index refused.
-// It also marks a failed write of a queued batch, which can hold removals.
-// The batch's other events are still attempted, and a store that fails on its
-// own is only logged.
+// It also marks a failed write of a queued batch, even one that holds stores only.
+// The batch's other events are still attempted, and a store that the index
+// refuses before it is queued is only logged.
 // The index can hold blocks the engine no longer has.
 var ErrIndexWrite = errors.New("KV block index write failed")
 
@@ -103,7 +103,9 @@ func (p *Pool) ProcessEvents(ctx context.Context, source EventSource, batch Even
 	// A consumer indexes into its own index, so it records the freshness of
 	// that index rather than of the subscribing pool's. The caller's span is
 	// the one that applied the batch, which is what a request trace links to.
-	// A batch with a failed removal leaves the index behind it.
+	// Freshness is the age of the newest applied batch, and a batch with a failed
+	// removal was not applied whole.
+	// A later batch that succeeds is recorded.
 	if err == nil && !source.Replayed {
 		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
 			p.eventFreshness.Record(source.Endpoint, eventTime, trace.SpanContextFromContext(ctx))

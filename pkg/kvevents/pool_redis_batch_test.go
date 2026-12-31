@@ -259,9 +259,12 @@ func TestProcessEventBatch_RedisLearnsFormatAfterRefusedWrite(t *testing.T) {
 		return true
 	})
 
-	require.False(t, pool.processEventBatch(t.Context(), &EventBatch{Events: []GenericEvent{
+	batch := EventBatch{Events: []GenericEvent{
 		&BlockStoredEvent{BlockHashes: []uint64{100}, Tokens: makeTokens(16), BlockSize: 16},
-	}}, pod, "test-model"))
+	}}
+	require.False(t, pool.processEventBatch(t.Context(), &batch, pod, "test-model"))
+	// A consumer hears of a refused write that holds no removal too.
+	require.ErrorIs(t, pool.ProcessEvents(t.Context(), EventSource{Endpoint: pod, ModelName: "test-model"}, batch), ErrIndexWrite)
 
 	_, ok := pool.CacheFormats().Get(pod)
 	require.True(t, ok)
