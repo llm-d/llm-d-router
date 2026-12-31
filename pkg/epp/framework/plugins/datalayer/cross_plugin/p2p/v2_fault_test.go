@@ -600,13 +600,13 @@ func assertSequencedBytes(t *testing.T, s *P2PSyncer) {
 				want = size
 			}
 			assert.Equal(t, want, rv.seq.bytes, "bytes charged for %s from %s", endpointID, replica)
-			byPeer[replica] += rv.seq.bytes
-			total += rv.seq.bytes
+			if want > 0 {
+				byPeer[replica] += want
+				total += want
+			}
 		}
 	}
-	for replica, bytes := range byPeer {
-		assert.Equal(t, bytes, s.seqPeerBytes[replica], "bytes charged to %s", replica)
-	}
+	assert.Equal(t, byPeer, s.seqPeerBytes)
 	assert.Equal(t, total, s.seqTotalBytes)
 }
 
