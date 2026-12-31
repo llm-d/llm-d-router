@@ -1432,9 +1432,10 @@ func TestVLLMGRPCMooncakeBatchDuplicateRawImage(t *testing.T) {
 	requireMooncakeTransfers(t, decode.GetKv().GetEcTransferParams(), []string{key, key}, &enc)
 }
 
-// The worker rejects expanded media that has both an mm_hash and a uuid.
+// The worker rejects expanded media that has both an mm_hash and a uuid, so only
+// the raw image next to it gets a uuid. The transfer uses the hash as the key.
 func TestVLLMGRPCMooncakeExpandedMediaGetsNoUUID(t *testing.T) {
-	media := &vllmpb.MediaItem{
+	expanded := &vllmpb.MediaItem{
 		Modality: vllmpb.Modality_MODALITY_IMAGE,
 		Source: &vllmpb.MediaItem_Expanded{Expanded: &vllmpb.ExpandedMedia{
 			Source: &vllmpb.ExpandedMedia_RawBytes{RawBytes: []byte("png")},
@@ -1443,10 +1444,36 @@ func TestVLLMGRPCMooncakeExpandedMediaGetsNoUUID(t *testing.T) {
 			MmHash: proto.String("content:abc"),
 		}},
 	}
-	client := &vllmpb.GenerateRequest{
-		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 10, 10}}},
-		Media:  []*vllmpb.MediaItem{media},
+	raw := &vllmpb.MediaItem{
+		Modality: vllmpb.Modality_MODALITY_IMAGE,
+		Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("other")},
 	}
+	client := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 10, 10, 20}}},
+		Media:  []*vllmpb.MediaItem{expanded, raw},
+	}
+	scanned, err := vllmwire.ScanGenerateRequest(grpctest.Frame(t, client)[grpcframe.HeaderLen:])
+	require.NoError(t, err)
+	items, err := scanned.MediaItems()
+	require.NoError(t, err)
+	uuid := items[1].ContentDigest()
+	keys := []string{"content:abc", "uuid:" + uuid}
+
+	prepared := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 900, 900, 900, 900}}},
+	}
+	for i, key := range keys {
+		prepared.Media = append(prepared.Media, &vllmpb.MediaItem{
+			Modality: vllmpb.Modality_MODALITY_IMAGE,
+			Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: key, Offset: uint64(1 + 2*i), Length: 2, Kwargs: []byte{0x80}, //#nosec G115 -- i is small
+			}},
+		})
+	}
+	encoder := map[string]any{"encoder": "enc"}
+	reported, err := structpb.NewStruct(map[string]any{keys[0]: encoder, keys[1]: encoder})
+	require.NoError(t, err)
+
 	s := NewProxy(Config{
 		DecoderURL:      &url.URL{Host: "decode:8000"},
 		KVConnector:     constants.KVConnectorNIXLV2,
@@ -1454,20 +1481,23 @@ func TestVLLMGRPCMooncakeExpandedMediaGetsNoUUID(t *testing.T) {
 		ECMooncakePodIP: "10.0.0.3",
 		ECMooncakePort:  29777,
 	})
-	var enc vllmpb.GenerateRequest
-	s.encoderProxies.Add("encoder:8000", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		frame, err := grpcframe.ReadMessage(r.Body, grpcframe.MaxPayloadLen)
-		if assert.NoError(t, err) {
-			assert.NoError(t, proto.Unmarshal(frame[grpcframe.HeaderLen:], &enc))
-		}
-		grpcframe.WriteError(w, codes.InvalidArgument, "encode is not under test")
-	}))
-	s.decoderProxy = http.NotFoundHandler()
+	var enc, decode vllmpb.GenerateRequest
+	s.encoderProxies.Add("encoder:8000", captureVLLMLeg(t, &enc,
+		&vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{TokenIds: prepared.GetTokenIds().GetIds(), Media: prepared.Media}},
+		&vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
+			FinishReason: vllmpb.FinishInfo_LENGTH, EcTransferParams: reported,
+		}}},
+	))
+	s.decoderProxy = captureVLLMLeg(t, &decode, grpctest.DefaultVLLMResponse())
 
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, vllmpb.Inference_Generate_FullMethodName, bytes.NewReader(grpctest.Frame(t, client)))
-	s.handleECConnector(httptest.NewRecorder(), r, "", []string{"encoder:8000"}, p2pRouting{}, reqcommon.APITypeVLLMGenerate)
-	require.Len(t, enc.GetMedia(), 1)
-	require.Empty(t, cmp.Diff(media, enc.GetMedia()[0], protocmp.Transform()))
+	w := httptest.NewRecorder()
+	s.handleECConnector(w, r, "", []string{"encoder:8000"}, p2pRouting{}, reqcommon.APITypeVLLMGenerate)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	raw.Uuid = uuid
+	require.Empty(t, cmp.Diff([]*vllmpb.MediaItem{expanded, raw}, enc.GetMedia(), protocmp.Transform()))
+	requireMooncakeTransfers(t, decode.GetKv().GetEcTransferParams(), keys, &enc)
 }
 
 func requireMooncakeTransfers(t *testing.T, params *structpb.Struct, keys []string, encoders ...*vllmpb.GenerateRequest) {

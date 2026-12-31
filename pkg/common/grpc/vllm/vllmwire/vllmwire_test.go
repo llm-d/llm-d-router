@@ -1180,6 +1180,9 @@ func TestMediaItemsExpanded(t *testing.T) {
 		MmHash: proto.String("content:abc"),
 	}}})
 	raw := mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("png")}})
+	features := mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+		Identifier: "id", Offset: 7, Length: 1,
+	}}})
 
 	scanned, err := ScanGenerateRequest(request(expanded))
 	require.NoError(t, err)
@@ -1188,12 +1191,20 @@ func TestMediaItemsExpanded(t *testing.T) {
 	require.Equal(t, []MediaItem{{HasExpanded: true, HasMMHash: true, MMHash: []byte("content:abc"), Offset: 4, Length: 2, Body: expanded}}, items)
 
 	// The last source of the oneof wins.
-	body := slices.Concat(expanded, raw)
-	scanned, err = ScanGenerateRequest(request(body))
-	require.NoError(t, err)
-	items, err = scanned.MediaItems()
-	require.NoError(t, err)
-	require.Equal(t, []MediaItem{{Body: body}}, items)
+	for _, tc := range []struct {
+		last []byte
+		want MediaItem
+	}{
+		{last: raw},
+		{last: features, want: MediaItem{HasFeatures: true, Identifier: []byte("id"), Offset: 7, Length: 1}},
+	} {
+		tc.want.Body = slices.Concat(expanded, tc.last)
+		scanned, err = ScanGenerateRequest(request(tc.want.Body))
+		require.NoError(t, err)
+		items, err = scanned.MediaItems()
+		require.NoError(t, err)
+		require.Equal(t, []MediaItem{tc.want}, items)
+	}
 
 	truncated := protowire.AppendTag(nil, expandedOffset, protowire.VarintType)
 	_, err = ScanGenerateRequest(request(protowire.AppendBytes(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType), truncated)))

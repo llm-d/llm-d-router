@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -1223,4 +1224,13 @@ func TestVllmInferenceParser_ExpandedMedia(t *testing.T) {
 	before := promtestutil.ToFloat64(expandedMediaWithoutHash)
 	require.Nil(t, features(""))
 	require.Equal(t, before+1, promtestutil.ToFloat64(expandedMediaWithoutHash))
+}
+
+func TestVllmInferenceParserPluginFactory_RegistersMetric(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	_, err := VllmInferenceParserPluginFactory("vllm", nil, fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(registry)))
+	require.NoError(t, err)
+	count, err := promtestutil.GatherAndCount(registry, "llm_d_epp_vllm_expanded_media_without_hash_total")
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
 }
