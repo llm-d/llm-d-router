@@ -493,7 +493,7 @@ func execClearPipeline(ctx context.Context, pipe redis.Pipeliner, op string) err
 // blocks, so Evict would never prune them. O(keyspace), but Clear is rare and
 // off the Lookup/Add hot path. It deletes from the shared store, so one call
 // covers every replica, but it is not atomic: a field that a concurrent Add
-// rewrites between the HKEYS and the HDEL of its group is lost.
+// writes before the HDEL of its key can be lost.
 func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
 	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear").WithValues("deviceTiers", deviceTiers)
 
