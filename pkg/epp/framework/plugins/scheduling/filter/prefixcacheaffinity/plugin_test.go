@@ -822,9 +822,22 @@ func TestFilter_QueueCap(t *testing.T) {
 				makeQueuedEndpoint("warm", 100, attrconcurrency.InFlightLoad{Requests: 18}, 10, 0.1),
 				withCapacity(makeQueuedEndpoint("warm-seqs", 100, attrconcurrency.InFlightLoad{Requests: 18}, 10, 0.1),
 					&attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8))}),
+				withCapacity(makeQueuedEndpoint("warm-nil", 100, attrconcurrency.InFlightLoad{Requests: 18}, 10, 0.1), nil),
 				cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
 			},
-			want: []string{"warm", "warm-seqs"}, outcome: OutcomeSticky,
+			want: []string{"warm", "warm-seqs", "warm-nil"}, outcome: OutcomeSticky,
+		},
+		{
+			// A queue with three places keeps one free, a queue with one place uses it.
+			name: "short_queues",
+			endpoints: []fwksched.Endpoint{
+				withCapacity(cappedEndpoint("warm-three-full", 100, 10, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(3))}),
+				withCapacity(cappedEndpoint("warm-three", 100, 9, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(3))}),
+				withCapacity(cappedEndpoint("warm-one-full", 100, 9, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(1))}),
+				withCapacity(cappedEndpoint("warm-one", 100, 8, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(1))}),
+				cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm-three", "warm-one"}, outcome: OutcomeSticky,
 		},
 		{
 			// The scraped running requests stand in for the slots.
@@ -864,6 +877,14 @@ func TestFilter_QueueCap(t *testing.T) {
 				cappedEndpoint("warm-full", 100, 18, 8, 10, 0.1), cappedEndpoint("warm", 100, 15, 8, 7, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
 			},
 			want: []string{"warm", "cold"}, outcome: OutcomeLoadOverride,
+		},
+		{
+			// The cold endpoint has no in-flight load, so the TTFT gate cannot compare.
+			name: "a_missing_ttft_signal_does_not_bring_a_full_endpoint_back",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm-full", 100, 18, 8, 10, 0.1), cappedEndpoint("warm", 100, 9, 8, 1, 0.1), makeEndpoint("cold", 0, -1, -1, -1),
+			},
+			want: []string{"warm", "cold"}, outcome: outcomeMissingSignal,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
