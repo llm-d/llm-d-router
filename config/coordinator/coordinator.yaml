@@ -334,7 +334,7 @@ pipeline:
   # queue. SGLang sends the headers with the first token, so the wait then
   # includes the time to first token, and kv-sglang decode calls, which run
   # alongside prefill, are not bounded. Neither are gRPC calls.
-  # When the time is up the client gets a 502, as on gateway.timeout. EPP's
+  # When the time is up the client gets a 504, as on gateway.timeout. EPP's
   # endpoint-health-filter counts the call toward ejecting the worker when its
   # stallDuration is shorter than this timeout.
   # The default 0 leaves the wait to gateway.timeout.

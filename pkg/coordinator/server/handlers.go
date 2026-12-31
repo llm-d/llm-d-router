@@ -364,9 +364,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		var streamed *pipeline.UpstreamStreamedError
 		var written *pipeline.ResponseWrittenError
 		if errors.As(err, &streamed) || errors.As(err, &written) {
-			// Response bytes were already streamed to the client (or 502
-			// written by the reverse proxy's ErrorHandler, or an error
-			// response written by the step); do not overwrite.
+			// The proxy or step already answered the client.
 			return
 		}
 		status, msg := classifyPipelineError(err, reqCtx.RequestID)
@@ -461,8 +459,8 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
 // status and message (the request was the root cause). An upstream service that
-// cannot serve the request now (pipeline.ErrServiceUnavailable) is 503. Any other
-// upstream status, and every other error, is a 502 gateway fault.
+// cannot serve the request now (pipeline.ErrServiceUnavailable) is 503. Transport
+// timeouts are 504. Other errors, including other upstream 5xx responses, are 502.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)
@@ -471,8 +469,13 @@ func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
 		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
-	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
-		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
+	if errors.As(err, &upstream) {
+		if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
+			return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
+		}
+		if upstream.StatusCode == 0 && coordmetrics.IsTransportTimeout(err) {
+			return http.StatusGatewayTimeout, reqcommon.InternalErrorMessage(requestID)
+		}
 	}
 	return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)
 }

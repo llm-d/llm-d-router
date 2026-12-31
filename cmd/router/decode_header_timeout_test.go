@@ -111,7 +111,7 @@ epp:
 	for i := 0; i < 100 && status == http.StatusOK; i++ {
 		status = send()
 	}
-	require.Equal(t, http.StatusBadGateway, status)
+	require.Equal(t, http.StatusGatewayTimeout, status)
 	assert.Less(t, time.Since(start), 10*time.Second, "backend.timeout ended the wait")
 	for range 20 {
 		assert.Equal(t, http.StatusOK, send())

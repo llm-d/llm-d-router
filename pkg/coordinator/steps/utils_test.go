@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -1349,30 +1350,33 @@ func TestPostToGateway_TransportError(t *testing.T) {
 	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
 	server.Close()
 
-	tests := []struct {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Time{})
+	defer stop()
+	for _, tt := range []struct {
 		name string
-		ctx  func() context.Context
+		ctx  context.Context
 	}{
-		{name: "gateway unreachable", ctx: context.Background},
-		{name: "context cancelled", ctx: func() context.Context {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			return ctx
-		}},
-	}
-	for _, tt := range tests {
+		{"gateway_unreachable", t.Context()},
+		{"context_cancelled", cancelled},
+		{"context_expired", expired},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			resp, err := postToGateway(tt.ctx(), logr.Discard(), gwClient, testGatewayRequest)
+			resp, err := postToGateway(tt.ctx, logr.Discard(), gwClient, testGatewayRequest)
 			if resp != nil {
 				resp.Body.Close()
 				t.Error("expected no response with an error")
 			}
-			if err == nil || !strings.HasPrefix(err.Error(), "prefill: request: ") {
-				t.Fatalf("error = %v, want the prefix %q", err, "prefill: request: ")
-			}
 			var upstream *pipeline.UpstreamError
-			if errors.As(err, &upstream) {
-				t.Errorf("a transport failure must not be a pipeline.UpstreamError: %v", err)
+			if !errors.As(err, &upstream) || upstream.Step != testGatewayRequest.step || upstream.StatusCode != 0 {
+				t.Fatalf("expected a status-less upstream error for %s, got %v", testGatewayRequest.step, err)
+			}
+			if cause := tt.ctx.Err(); cause != nil && !errors.Is(err, cause) {
+				t.Errorf("error %v does not wrap %v", err, cause)
+			}
+			if pipeline.IsClientCancellation(tt.ctx, err) != (tt.ctx.Err() != nil) {
+				t.Errorf("incorrect cancellation classification for %v", err)
 			}
 		})
 	}

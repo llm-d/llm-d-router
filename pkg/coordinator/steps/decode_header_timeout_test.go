@@ -78,7 +78,7 @@ func TestDecodeHeaderTimeout(t *testing.T) {
 			var netErr net.Error
 			require.ErrorAs(t, err, &netErr)
 			assert.True(t, netErr.Timeout())
-			assert.Equal(t, coordmetrics.ErrorCodeUpstreamTransport, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
+			assert.Equal(t, coordmetrics.ErrorCodeUpstreamTimeout, coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts))
 			var answered *pipeline.UpstreamStreamedError
 			assert.Equal(t, tc.stream, errors.As(err, &answered), "only the proxied stream answers the client in the step")
 		})

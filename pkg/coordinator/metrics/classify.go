@@ -19,7 +19,9 @@ package metrics
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 )
 
 // ClassifyOptions injects the caller's error sentinels so ClassifyErrorCode
@@ -30,11 +32,29 @@ type ClassifyOptions struct {
 	// err with errors.Is(err, BadRequest) == true classifies to
 	// ErrorCodeBadRequest.
 	BadRequest error
+	// ServiceUnavailable marks a failed connection to a service. A dial
+	// timeout in this case stays in the upstream_transport bucket.
+	ServiceUnavailable error
 	// IsUpstream returns (status, true) when err carries an upstream HTTP
 	// status; the returned status routes into the ErrorCodeUpstream4xx /
 	// ErrorCodeUpstream5xx buckets. Returning ok=false means "not an
 	// upstream error"; classification falls through.
 	IsUpstream func(err error) (status int, ok bool)
+}
+
+// IsTransportTimeout reports a timeout after the caller has ruled out
+// cancellation or expiry of the incoming request context.
+func IsTransportTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// http.Client wraps the transport error in a url.Error whose Timeout
+	// method checks only its immediate cause.
+	if u, ok := errors.AsType[*url.Error](err); ok {
+		err = u.Err
+	}
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
 }
 
 // ClassifyErrorCode maps a pipeline error to the error_code label emitted on
@@ -50,6 +70,9 @@ func ClassifyErrorCode(err error, opts ClassifyOptions) string {
 		if status, ok := opts.IsUpstream(err); ok {
 			switch {
 			case status == 0:
+				if !errors.Is(err, opts.ServiceUnavailable) && IsTransportTimeout(err) {
+					return ErrorCodeUpstreamTimeout
+				}
 				return ErrorCodeUpstreamTransport
 			case status >= http.StatusBadRequest && status < http.StatusInternalServerError:
 				return ErrorCodeUpstream4xx
