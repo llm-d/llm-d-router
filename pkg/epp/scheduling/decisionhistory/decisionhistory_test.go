@@ -127,6 +127,12 @@ func TestNewCollectorKeepsEveryEndpoint(t *testing.T) {
 	require.Equal(t, 1, cap(d.Profiles[0].TopEndpoints), "the ring must not keep the other endpoints' scores alive")
 }
 
+func TestCommitWithoutCapacity(t *testing.T) {
+	r := NewRecorder(0, 5)
+	r.Commit(NewCollector("req-1", "model-a"), time.Now(), "pod1", "")
+	require.Empty(t, r.Snapshot())
+}
+
 func TestCollectorProfileFailed(t *testing.T) {
 	r := NewRecorder(10, 5)
 	c := r.Begin("req-1", "model-a")
@@ -187,20 +193,19 @@ func TestCollectorSanitizesNonFiniteScores(t *testing.T) {
 		"pod2": math.Inf(1),
 		"pod3": 0.5,
 	})
-	c.Picked("test-picker", []string{"pod1", "pod3"}, []float64{math.NaN(), 0.5}, []string{"pod3"})
-	r.Commit(c, time.Now(), "pod3", "")
+	c.Picked("test-picker", []string{"pod2", "pod3", "pod1"}, []float64{1, 0.5, math.NaN()}, []string{"pod2"})
+	r.Commit(c, time.Now(), "pod2", "")
 
 	d := r.Snapshot()[0]
 	require.Len(t, d.Profiles, 1)
-	p := d.Profiles[0]
-	require.Len(t, p.TopEndpoints, 2)
 
-	// A non-finite weighted score is recorded as 0, and the non-finite raw
-	// scores are dropped, so the entry stays marshalable.
-	require.InDelta(t, 0, p.TopEndpoints[0].WeightedScore, 0)
-	require.Empty(t, p.TopEndpoints[0].ScorerScores)
-	require.InDelta(t, 0.5, p.TopEndpoints[1].WeightedScore, 1e-9)
-	require.Equal(t, map[string]float64{"scorer-a/test-scorer": 0.5}, p.TopEndpoints[1].ScorerScores)
+	// Non-finite raw scores are recorded as the scheduler counts them, and a
+	// non-finite weighted score as 0, so the entry stays marshalable.
+	require.Equal(t, []EndpointScore{
+		{Endpoint: "pod2", WeightedScore: 1, ScorerScores: map[string]float64{"scorer-a/test-scorer": 1}},
+		{Endpoint: "pod3", WeightedScore: 0.5, ScorerScores: map[string]float64{"scorer-a/test-scorer": 0.5}},
+		{Endpoint: "pod1", WeightedScore: 0, ScorerScores: map[string]float64{"scorer-a/test-scorer": 0}},
+	}, d.Profiles[0].TopEndpoints)
 
 	_, err := json.Marshal(d)
 	require.NoError(t, err)

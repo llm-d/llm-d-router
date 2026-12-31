@@ -136,9 +136,10 @@ func (r *Recorder) Begin(requestID, model string) *Collector {
 
 // Commit stores the collected decision. timestamp is recorded as the
 // decision time; targetEndpoint and failureReason carry the attempt outcome,
-// with failureReason empty on success. No-op when c is nil.
+// with failureReason empty on success. No-op when c is nil or the recorder has
+// no capacity.
 func (r *Recorder) Commit(c *Collector, timestamp time.Time, targetEndpoint, failureReason string) {
-	if r == nil || c == nil {
+	if r == nil || c == nil || len(r.decisions) == 0 {
 		return
 	}
 	d := c.decision
@@ -247,8 +248,7 @@ func (c *Collector) FilterRan(pluginType, name string, before, after int) {
 }
 
 // ScorerRan records a scorer's identity, weight, and raw per-endpoint scores
-// keyed by endpoint ID. Non-finite raw scores are dropped: a scorer that
-// returns NaN or Inf must not make the retained entry unmarshalable.
+// keyed by endpoint ID.
 func (c *Collector) ScorerRan(typedName fwkplugin.TypedName, weight float64, scores map[string]float64) {
 	if c == nil || c.current == nil {
 		return
@@ -259,14 +259,24 @@ func (c *Collector) ScorerRan(typedName fwkplugin.TypedName, weight float64, sco
 		Weight: weight,
 	})
 	c.current.scorerKeys = append(c.current.scorerKeys, typedName.String())
-	bounded := make(map[string]float64, len(scores))
+	finite := make(map[string]float64, len(scores))
 	for endpoint, score := range scores {
-		if math.IsNaN(score) || math.IsInf(score, 0) {
-			continue
-		}
-		bounded[endpoint] = score
+		finite[endpoint] = finiteScore(score)
 	}
-	c.current.scorerScores = append(c.current.scorerScores, bounded)
+	c.current.scorerScores = append(c.current.scorerScores, finite)
+}
+
+// finiteScore replaces a score that JSON cannot hold by the one the scheduler
+// counts for it: 1 for +Inf, 0 for NaN and -Inf.
+func finiteScore(score float64) float64 {
+	switch {
+	case math.IsInf(score, 1):
+		return 1
+	case math.IsNaN(score), math.IsInf(score, -1):
+		return 0
+	default:
+		return score
+	}
 }
 
 // Picked finishes the profile: picker is the type of its picker, topNames and

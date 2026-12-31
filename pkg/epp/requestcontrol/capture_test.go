@@ -233,10 +233,10 @@ func TestHandleRequest_CapturesScoresOfEveryCandidate(t *testing.T) {
 	require.NoError(t, err)
 	scheduler := &endpointsScheduler{
 		Scheduler: scoringTestScheduler(
-			scheduling.NewWeightedScorer(nameScorer{"affinity", map[string]float64{"pod-a": 0.25, "pod-b": 1.5, "pod-c": 0.75}}, 2),
-			scheduling.NewWeightedScorer(nameScorer{"queue", map[string]float64{"pod-a": 1, "pod-b": -1}}, 0.5),
+			scheduling.NewWeightedScorer(nameScorer{"affinity", map[string]float64{"pod-a": 0.25, "pod-b": 1.5, "pod-c": 0.75, "pod-d": math.Inf(1)}}, 2),
+			scheduling.NewWeightedScorer(nameScorer{"queue", map[string]float64{"pod-a": 1, "pod-b": -1, "pod-d": math.NaN()}}, 0.5),
 		),
-		endpoints: []fwksched.Endpoint{captureTestEndpoint("pod-c"), captureTestEndpoint("pod-a"), captureTestEndpoint("pod-b")},
+		endpoints: []fwksched.Endpoint{captureTestEndpoint("pod-c"), captureTestEndpoint("pod-a"), captureTestEndpoint("pod-d"), captureTestEndpoint("pod-b")},
 	}
 	captureRequest(t, &recorder, scheduler, captureTestRequest(4), fwkrequest.Usage{})
 	recorder.Stop()
@@ -246,8 +246,8 @@ func TestHandleRequest_CapturesScoresOfEveryCandidate(t *testing.T) {
 	record := records[0]
 	require.Equal(t, maxscore.MaxScorePickerType, record.Picker)
 	require.Equal(t, []capture.Scorer{{Name: "affinity/test-scorer", Weight: 2}, {Name: "queue/test-scorer", Weight: 0.5}}, record.Scorers)
-	require.Equal(t, []string{"ns/pod-a", "ns/pod-b", "ns/pod-c"}, record.Candidates)
-	require.Equal(t, [][]float64{{0.25, 1}, {1.5, -1}, {0.75, 0}}, record.Scores)
+	require.Equal(t, []string{"ns/pod-a", "ns/pod-b", "ns/pod-c", "ns/pod-d"}, record.Candidates)
+	require.Equal(t, [][]float64{{0.25, 1}, {1.5, -1}, {0.75, 0}, {1, 0}}, record.Scores)
 
 	for _, scored := range scheduler.result.ProfileResults["default"].ScoredCandidates {
 		row := record.Scores[slices.Index(record.Candidates, endpointID(scored.Endpoint))]
