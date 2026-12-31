@@ -39,6 +39,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
+	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -232,6 +233,9 @@ var _ fwkrh.PreRequest = &EndpointHealthFilter{}
 var _ fwkrh.ResponseHeaderProcessor = &EndpointHealthFilter{}
 var _ fwkrh.ResponseBodyProcessor = &EndpointHealthFilter{}
 var _ fwkplugin.ConsumerPlugin = &EndpointHealthFilter{}
+var _ fwkplugin.ProducerPlugin = &EndpointHealthFilter{}
+var _ fwkdl.Registrant = &EndpointHealthFilter{}
+var _ fwkdl.EndpointExtractor = &EndpointHealthFilter{}
 
 // Factory defines the factory function for EndpointHealthFilter.
 func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -266,10 +270,11 @@ func NewEndpointHealthFilter(name string, params parameters) (*EndpointHealthFil
 		return nil, fmt.Errorf("invalid parameters of the '%s' filter - %w", EndpointHealthFilterType, err)
 	}
 	return &EndpointHealthFilter{
-		typedName:     fwkplugin.TypedName{Type: EndpointHealthFilterType, Name: name},
-		pollStatusKey: fwkdl.PollStatusDataKey(cfg.pollSource),
-		tracker:       newTracker(cfg, name),
-		now:           time.Now,
+		typedName:         fwkplugin.TypedName{Type: EndpointHealthFilterType, Name: name},
+		pollStatusKey:     fwkdl.PollStatusDataKey(cfg.pollSource),
+		responseStatusKey: fwkdl.ResponseStatusDataKey(name),
+		tracker:           newTracker(cfg, name),
+		now:               time.Now,
 	}, nil
 }
 
@@ -278,10 +283,11 @@ func NewEndpointHealthFilter(name string, params parameters) (*EndpointHealthFil
 // returns consecutive failed responses or makes no progress while requests
 // wait on it. When every candidate is unhealthy the filter keeps all of them.
 type EndpointHealthFilter struct {
-	typedName     fwkplugin.TypedName
-	pollStatusKey fwkplugin.DataKey
-	tracker       *tracker
-	now           func() time.Time
+	typedName         fwkplugin.TypedName
+	pollStatusKey     fwkplugin.DataKey
+	responseStatusKey fwkplugin.DataKey
+	tracker           *tracker
+	now               func() time.Time
 }
 
 // TypedName returns the typed name of the plugin.
@@ -298,6 +304,52 @@ func (f *EndpointHealthFilter) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{f.pollStatusKey: &fwkdl.PollStatus{}},
 	}
+}
+
+// Produces declares the run of failed responses of each endpoint when response
+// health is enabled.
+func (f *EndpointHealthFilter) Produces() map[fwkplugin.DataKey]any {
+	if f.tracker.cfg.responseFailureThreshold == 0 {
+		return nil
+	}
+	return map[fwkplugin.DataKey]any{f.responseStatusKey: &fwkdl.ResponseStatus{}}
+}
+
+// RegisterDependencies subscribes the filter to the endpoints of the pool, so it
+// can attach their ResponseStatus.
+func (f *EndpointHealthFilter) RegisterDependencies(r fwkdl.Registrar) error {
+	if f.tracker.cfg.responseFailureThreshold == 0 {
+		return nil
+	}
+	return r.Register(fwkdl.PendingRegistration{
+		Owner:      f.typedName,
+		SourceType: sourcenotifications.EndpointNotificationSourceType,
+		Extractor:  f,
+		DefaultSource: sourcenotifications.NewEndpointDataSource(
+			sourcenotifications.EndpointNotificationSourceType,
+			sourcenotifications.EndpointNotificationSourceType,
+		),
+	})
+}
+
+// Extract attaches the ResponseStatus of an endpoint that joined the pool. It is
+// resolved on access, so a reader sees the latest response.
+func (f *EndpointHealthFilter) Extract(_ context.Context, event fwkdl.EndpointEvent) error {
+	endpoint := event.Endpoint
+	if event.Type == fwkdl.EventDelete || endpoint == nil || endpoint.GetMetadata() == nil {
+		return nil
+	}
+	id := any(endpoint.GetMetadata().ID) // boxed once, so a read does not allocate
+	fwkdl.NewSlot[*fwkdl.DynamicAttribute](f.responseStatusKey).Put(endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
+		Get: func() fwkdl.Cloneable {
+			md := endpoint.GetMetadata()
+			if md == nil {
+				return nil
+			}
+			return f.tracker.publishedRun(id, addressOf(md))
+		},
+	})
+	return nil
 }
 
 // Filter keeps the endpoints that are not unhealthy, or every endpoint when
