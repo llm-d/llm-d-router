@@ -53,6 +53,26 @@ Router deployment name
 {{- end -}}
 
 {{/*
+Return the default container securityContext with user overrides merged. A key
+set to null removes that default key, and a null value renders no
+securityContext.
+*/}}
+{{- define "llm-d-router.containerSecurityContext" -}}
+{{- if kindIs "invalid" .overrides -}}
+{{- else -}}
+{{- $securityContext := dict
+    "allowPrivilegeEscalation" false
+    "readOnlyRootFilesystem" true
+    "runAsNonRoot" true
+    "capabilities" (dict "drop" (list "ALL"))
+-}}
+{{- $securityContext = mergeOverwrite $securityContext (deepCopy (.overrides | default dict)) -}}
+{{- include "llm-d-router.dropNulls" $securityContext -}}
+{{- toYaml $securityContext -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Cluster RBAC unique name
 */}}
 {{- define "llm-d-router.cluster-rbac-name" -}}
@@ -65,6 +85,57 @@ Cluster RBAC unique name
 {{- $hash := printf "%s/%s" $release $ns | sha256sum | trunc 8 }}
 {{- printf "%s-%s-%s-%s" ($release | trunc 40) ($ns | trunc 40) $hash (include "llm-d-router.nameSuffix" .) | quote }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Return the sidecar proxy ports used for metrics or Kubernetes probes. Service
+target ports are allowed separately.
+*/}}
+{{- define "llm-d-router.proxy.sidecarPolicyPorts" -}}
+{{- $ports := list -}}
+{{- $proxy := include "llm-d-router.proxy" . | fromYaml -}}
+{{- $proxyPorts := $proxy.ports | default list -}}
+{{- $servicePorts := .Values.router.extraServicePorts | default list -}}
+{{- $requiredPorts := dict -}}
+{{- $metricsPort := include "llm-d-router.proxy.metricsPort" . | int -}}
+{{- $_ := set $requiredPorts (toString $metricsPort) true -}}
+{{- range $probeKey := list "livenessProbe" "readinessProbe" "startupProbe" -}}
+  {{- $probe := index $proxy $probeKey | default dict -}}
+  {{- $probePort := "" -}}
+  {{- range $handlerKey := list "httpGet" "tcpSocket" "grpc" -}}
+    {{- $handler := index $probe $handlerKey | default dict -}}
+    {{- if hasKey $handler "port" -}}
+      {{- $probePort = index $handler "port" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $probePortString := trim (toString $probePort) -}}
+  {{- if regexMatch "^[0-9]+$" $probePortString -}}
+    {{- $_ := set $requiredPorts $probePortString true -}}
+  {{- else if ne $probePortString "" -}}
+    {{- range $proxyPort := $proxyPorts -}}
+      {{- if eq (toString $proxyPort.name) $probePortString -}}
+        {{- $_ := set $requiredPorts (toString $proxyPort.containerPort) true -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- range $proxyPort := $proxyPorts -}}
+  {{- $port := $proxyPort.containerPort -}}
+  {{- if hasKey $requiredPorts (toString $port) -}}
+  {{- $servicePort := false -}}
+  {{- range $servicePorts -}}
+      {{- $targetPort := .targetPort | default .port -}}
+      {{- $protocol := .protocol | default "TCP" -}}
+      {{- if and (eq (toString $protocol) "TCP") (or (eq (toString $targetPort) (toString $port)) (eq (toString $targetPort) (toString $proxyPort.name))) -}}
+      {{- $servicePort = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $servicePort -}}
+    {{- $ports = append $ports $port -}}
+  {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml $ports -}}
 {{- end -}}
 
 {{/*
@@ -333,6 +404,20 @@ entry of router.modelServers.targetPorts.
 {{- end -}}
 
 {{/*
+Whether router.extraServicePorts select the EPP pod template. In the standalone
+chart they reach the proxy, which uses its own Service in service mode and no
+Service for a per-role EPP.
+*/}}
+{{- define "llm-d-router.epp.extraServicePortsOnEPP" -}}
+{{- $eppRole := (.Values.router.coordinator | default dict).eppRole -}}
+{{- if not (and (eq (include "llm-d-router.isStandaloneChart" .) "true") (or $eppRole (eq (include "llm-d-router.proxyMode" .) "service"))) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{/*
 OTLP gRPC collector host and port for the Envoy tracer, from
 router.proxy.tracing.collectorEndpoint or router.tracing.otelExporterEndpoint.
 The port defaults to 4317.
@@ -592,9 +677,32 @@ reader from acting on settings its chart ignores.
     {{- $_ := set $resolved "ports" (append $ports (dict "containerPort" $gatewayPort "name" (printf "http-%d" $gatewayPort))) -}}
   {{- end -}}
 {{- end -}}
-{{- $resolved = omit $resolved "agentgateway" "presets" "proxyType" -}}
+{{- $resolved = omit $resolved "agentgateway" "metricsPort" "presets" "proxyType" -}}
 {{- toYaml $resolved -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Return the sidecar proxy metrics port override or the selected preset default.
+*/}}
+{{- define "llm-d-router.proxy.metricsPort" -}}
+{{- $proxy := .Values.router.proxy | default dict -}}
+{{- $proxyType := include "llm-d-router.proxyType" . -}}
+{{- $presets := index $proxy "presets" | default dict -}}
+{{- $preset := index $presets $proxyType | default dict -}}
+{{- $port := index $proxy "metricsPort" -}}
+{{- if or (not (hasKey $proxy "metricsPort")) (kindIs "invalid" $port) -}}
+  {{- $port = index $preset "metricsPort" -}}
+{{- end -}}
+{{- $portString := trim (toString $port) -}}
+{{- if not (regexMatch "^[0-9]+$" $portString) -}}
+  {{- fail (printf "router.proxy.metricsPort must be an integer between 1 and 65535, got %q" $portString) -}}
+{{- end -}}
+{{- $portNumber := atoi $portString -}}
+{{- if or (lt $portNumber 1) (gt $portNumber 65535) -}}
+  {{- fail (printf "router.proxy.metricsPort must be between 1 and 65535, got %d" $portNumber) -}}
+{{- end -}}
+{{- $portNumber -}}
 {{- end -}}
 
 {{/*
@@ -1352,11 +1460,28 @@ and the one role, and fullnameOverride cleared.
 {{- $_ = set $router "proxy" $proxy -}}
 {{- $_ = set $router "coordinator" (dict "enabled" false "eppRole" .role "roles" (dict .role $role)) -}}
 {{- $_ = set $router "epp" (mergeOverwrite $router.epp (deepCopy ($role.epp | default dict))) -}}
+{{- $epp := $router.epp -}}
+{{- $hasSecurityContext := hasKey $epp "securityContext" -}}
+{{- $securityContext := index $epp "securityContext" -}}
+{{- if not (kindIs "invalid" $securityContext) -}}
+  {{- $securityContext = deepCopy $securityContext -}}
+{{- end -}}
+{{- $hasNetworkPolicy := hasKey $epp "networkPolicy" -}}
+{{- $networkPolicy := index $epp "networkPolicy" -}}
+{{- if not (kindIs "invalid" $networkPolicy) -}}
+  {{- $networkPolicy = deepCopy $networkPolicy -}}
+{{- end -}}
 {{- $modelServers := $router.modelServers | default dict -}}
 {{- $_ = set $modelServers "matchLabels" (mergeOverwrite ($modelServers.matchLabels | default dict) (deepCopy ($role.matchLabels | default dict))) -}}
 {{- $_ = set $router "modelServers" $modelServers -}}
 {{- /* Helm drops a null value only when the chart has a default for the key. */ -}}
-{{- include "llm-d-router.dropNulls" $router.epp -}}
+{{- include "llm-d-router.dropNulls" $epp -}}
+{{- if $hasSecurityContext -}}
+  {{- $_ = set $epp "securityContext" $securityContext -}}
+{{- end -}}
+{{- if $hasNetworkPolicy -}}
+  {{- $_ = set $epp "networkPolicy" $networkPolicy -}}
+{{- end -}}
 {{- include "llm-d-router.dropNulls" $modelServers.matchLabels -}}
 {{- toYaml $router -}}
 {{- end -}}

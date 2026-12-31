@@ -43,6 +43,43 @@ The cross-replica type, empty when router.epp.crossReplica.enabled is false.
 {{- if or (eq $port $extProcPort) (eq $port $grpcHealthPort) (eq $port $metricsPort) -}}
   {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP built-in port (grpc=%d, grpc-health=%d, metrics=%d)" $port $extProcPort $grpcHealthPort $metricsPort) -}}
 {{- end -}}
+{{- $namedEPPPorts := dict "grpc" $extProcPort "grpc-health" $grpcHealthPort "metrics" $metricsPort -}}
+{{- $hasAutomaticP2PPort := true -}}
+{{- range .Values.router.epp.extraContainerPorts | default list -}}
+  {{- if or (eq (toString .name) "p2p") (eq (int (.containerPort | default 0)) $port) -}}
+    {{- $hasAutomaticP2PPort = false -}}
+  {{- end -}}
+  {{- if and (hasKey . "name") (hasKey . "containerPort") -}}
+    {{- $_ := set $namedEPPPorts (toString .name) (int .containerPort) -}}
+  {{- end -}}
+{{- end -}}
+{{- if $hasAutomaticP2PPort -}}
+  {{- $_ := set $namedEPPPorts "p2p" $port -}}
+{{- end -}}
+{{- if eq (include "llm-d-router.epp.extraServicePortsOnEPP" .) "true" -}}
+  {{- range $index, $servicePort := .Values.router.extraServicePorts | default list -}}
+    {{- $targetPort := $servicePort.targetPort | default $servicePort.port -}}
+    {{- $targetPortString := trim (toString $targetPort) -}}
+    {{- if regexMatch "^[0-9]+$" $targetPortString -}}
+      {{- if eq $port (atoi $targetPortString) -}}
+        {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP-selected Service target port (%d)" $port (atoi $targetPortString)) -}}
+      {{- end -}}
+    {{- else if and (hasKey $namedEPPPorts $targetPortString) (eq $port (int (index $namedEPPPorts $targetPortString))) -}}
+      {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with an EPP-selected Service target port named %q" $port $targetPortString) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq (include "llm-d-router.isStandaloneChart" .) "true") (eq (include "llm-d-router.proxyMode" .) "sidecar") -}}
+  {{- $proxy := include "llm-d-router.proxy" . | fromYaml -}}
+  {{- if eq (toString (dig "enabled" false $proxy)) "true" -}}
+    {{- range $proxy.ports | default list -}}
+      {{- $proxyPort := int (.containerPort | default 0) -}}
+      {{- if eq $port $proxyPort -}}
+        {{- fail (printf "router.epp.crossReplica.p2p.port (%d) conflicts with a sidecar proxy port (%s, %d)" $port (toString .name) $proxyPort) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $port -}}
 {{- end -}}
 

@@ -125,7 +125,7 @@ spec:
           {{- with include "llm-d-router.containerLifecycle" (dict "root" . "lifecycle" $linked.lifecycle "reason" "Give the Service time to drop this pod before SIGTERM.") }}
           {{- . | nindent 10 }}
           {{- end }}
-          {{- with $linked.securityContext }}
+          {{- with include "llm-d-router.containerSecurityContext" (dict "overrides" $linked.securityContext) | fromYaml }}
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -190,7 +190,19 @@ spec:
       port: {{ $metricsPort }}
       targetPort: {{ $metricsPort }}
 ---
-{{- if and $p2pPort (dig "enabled" true ($linked.networkPolicy | default dict)) }}
+{{- $networkPolicy := $linked.networkPolicy | default dict -}}
+{{- $policyEnabled := true -}}
+{{- if kindIs "map" $networkPolicy -}}
+  {{- if hasKey $networkPolicy "enabled" -}}
+    {{- $enabled := index $networkPolicy "enabled" -}}
+    {{- if kindIs "invalid" $enabled -}}
+      {{- $policyEnabled = true -}}
+    {{- else -}}
+      {{- $policyEnabled = eq (toString $enabled) "true" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $p2pPort $policyEnabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -210,6 +222,7 @@ spec:
           port: {{ $port }}
         - protocol: TCP
           port: {{ $metricsPort }}
+    {{- if $p2pPort }}
     # The p2p port has no encryption and no authentication.
     - from:
         - podSelector:
@@ -218,6 +231,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $p2pPort }}
+    {{- end }}
     {{- with ($linked.networkPolicy | default dict).extraIngress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

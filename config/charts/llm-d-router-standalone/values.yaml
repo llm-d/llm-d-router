@@ -1,4 +1,7 @@
 router:
+  epp:
+    networkPolicy:
+      extraIngress: []
   # Internal marker read by the templates this chart shares with
   # llm-d-router-gateway. They cannot rely on the chart name, which Helm
   # replaces with the alias when the chart is a dependency. Do not modify.
@@ -38,6 +41,10 @@ router:
   proxy:
     enabled: true
     proxyType: envoy
+    # Metrics port for the selected proxy preset. Null uses the preset default.
+    # Update with the matching router.proxy.ports[].containerPort when changing
+    # the metrics listener.
+    metricsPort: null
 
     # Deployment mode for the proxy:
     #   sidecar - proxy runs as a container in the EPP pod (default).
@@ -53,6 +60,7 @@ router:
 
     # Opt in to listener draining for the built-in Envoy configuration in service mode.
     # Set router.proxy.image to an Envoy image with bash, GNU timeout, awk, sleep, and cat.
+    # An image without a non-root USER needs a nonzero numeric router.proxy.securityContext.runAsUser.
     gracefulDrain:
       enabled: false
 
@@ -88,6 +96,10 @@ router:
     # router.epp.podSecurityContext apply instead.
     podAnnotations: {}
     podSecurityContext: {}
+    # Container-level securityContext for the proxy container. For an image
+    # without a non-root USER, replace {} with:
+    #   runAsUser: 10000
+    securityContext: {}
 
     # Autoscaling configuration for the proxy Deployment (when mode=service).
     # When enabled, a HorizontalPodAutoscaler (HPA) resource is created targeting the proxy Deployment.
@@ -184,6 +196,7 @@ router:
     # top-level proxy.* fields below, so explicit user overrides still win.
     presets:
       envoy:
+        metricsPort: 19001
         configMap:
           # Empty means <release>-envoy. Set a name to override it.
           name: ""
@@ -911,6 +924,7 @@ router:
                 - key: envoy.yaml
                   path: envoy.yaml
       agentgateway:
+        metricsPort: 15020
         configMap:
           # Empty means <release>-agentgateway. Set a name to override it.
           name: ""

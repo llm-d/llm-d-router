@@ -1,4 +1,7 @@
 router:
+  epp:
+    networkPolicy:
+      extraIngress: []
   modelServers:
     # matchLabels: # REQUIRED
     #   app: vllm-qwen3-32b

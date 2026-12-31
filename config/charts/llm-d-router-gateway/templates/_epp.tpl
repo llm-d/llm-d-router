@@ -15,4 +15,6 @@ time for the release, or one time for each role of a coordinator in the perRole 
 {{ include "llm-d-epp.service" . }}
 {{ include "llm-d-epp.service-monitor" . }}
 {{ include "llm-d-epp.pod-disruption-budget" . }}
+---
+{{ include "llm-d-epp.networkpolicy" . }}
 {{- end -}}
