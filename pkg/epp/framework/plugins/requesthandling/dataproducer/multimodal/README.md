@@ -154,6 +154,13 @@ schedulingProfiles:
 - Request references are acquired before forwarding and released when the first
   response body chunk arrives. Cancellation and state cleanup also release them,
   so active encoder outputs are not selected for eviction.
+- When a request fails before a successful first chunk, or before a buffered
+  response completes, the items it used are dropped if every other request that
+  used them also failed. A request the EPP answers without forwarding it counts as
+  failed. An error event inside a `200` stream counts only when the first chunk
+  carries both the event and the end of the stream. In linked mode
+  (`cmd/router`) the end of the stream arrives separately, so the items are kept.
+  A request whose response the EPP does not see drops nothing.
 - Per-endpoint state is managed and cleaned up automatically, with no manual intervention
   required. State removal happens through two distinct mechanisms:
   - **Event-driven:** an endpoint delete event drops that endpoint's state immediately.

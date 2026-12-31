@@ -37,11 +37,11 @@ func TestPodCacheEvictsByEmbeddingWeight(t *testing.T) {
 		{requestID: "request-c", item: matchItem("c", 64)},
 	} {
 		require.True(t, cache.acquire(tc.requestID, tc.item))
-		cache.release(tc.requestID, tc.item.Hash)
+		cache.release(tc.requestID, tc.item.Hash, false)
 	}
 
 	require.True(t, cache.acquire("request-d", matchItem("d", 512)))
-	cache.release("request-d", "d")
+	cache.release("request-d", "d", false)
 
 	assert.False(t, cache.contains("a"))
 	assert.True(t, cache.contains("b"))
@@ -55,9 +55,9 @@ func TestPodCacheDoesNotEvictReferencedEntries(t *testing.T) {
 	require.True(t, cache.acquire("active", matchItem("a", 512)))
 
 	require.True(t, cache.acquire("request-b", matchItem("b", 64)))
-	cache.release("request-b", "b")
+	cache.release("request-b", "b", false)
 	require.True(t, cache.acquire("request-c", matchItem("c", 64)))
-	cache.release("request-c", "c")
+	cache.release("request-c", "c", false)
 
 	require.True(t, cache.acquire("request-d", matchItem("d", 64)))
 
@@ -70,15 +70,15 @@ func TestPodCacheDoesNotEvictReferencedEntries(t *testing.T) {
 func TestPodCacheSharedReferencesBlockReclamation(t *testing.T) {
 	cache := newPodCache(512)
 	require.True(t, cache.acquire("request-1", matchItem("shared", 512)))
-	cache.release("request-1", "shared")
+	cache.release("request-1", "shared", false)
 	require.True(t, cache.acquire("request-2", matchItem("shared", 512)))
 	require.True(t, cache.acquire("request-3", matchItem("shared", 512)))
 
-	cache.release("request-2", "shared")
+	cache.release("request-2", "shared", false)
 	assert.False(t, cache.commit(matchItem("replacement", 512)))
 	assert.True(t, cache.contains("shared"))
 
-	cache.release("request-3", "shared")
+	cache.release("request-3", "shared", false)
 	assert.True(t, cache.commit(matchItem("replacement", 512)))
 	assert.False(t, cache.contains("shared"))
 	assert.True(t, cache.contains("replacement"))
@@ -87,12 +87,12 @@ func TestPodCacheSharedReferencesBlockReclamation(t *testing.T) {
 func TestPodCacheHitRefreshesReclaimOrder(t *testing.T) {
 	cache := newPodCache(2)
 	require.True(t, cache.acquire("request-a", matchItem("a", 1)))
-	cache.release("request-a", "a")
+	cache.release("request-a", "a", false)
 	require.True(t, cache.acquire("request-b", matchItem("b", 1)))
-	cache.release("request-b", "b")
+	cache.release("request-b", "b", false)
 
 	require.True(t, cache.acquire("request-a-2", matchItem("a", 1)))
-	cache.release("request-a-2", "a")
+	cache.release("request-a-2", "a", false)
 	require.True(t, cache.commit(matchItem("c", 1)))
 
 	assert.True(t, cache.contains("a"))
@@ -113,8 +113,8 @@ func TestPodCacheReleaseIsIdempotent(t *testing.T) {
 	cache := newPodCache(1)
 	require.True(t, cache.acquire("request", matchItem("item", 1)))
 
-	cache.release("request", "item")
-	cache.release("request", "item")
+	cache.release("request", "item", false)
+	cache.release("request", "item", false)
 
 	assert.Equal(t, 1, cache.freeable.Len())
 	assert.Equal(t, 1, cache.used)

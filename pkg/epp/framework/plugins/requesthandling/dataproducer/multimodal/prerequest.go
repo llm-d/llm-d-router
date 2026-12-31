@@ -31,10 +31,23 @@ import (
 )
 
 type podPlacement struct {
-	pod      string
+	// cache identifies one pod instance, because a replacement pod can reuse the
+	// name.
+	cache    *podCache
 	acquired []string
 	pending  []attrmm.MatchItem
 }
+
+// placementOutcome is what the producer learned about a routed request.
+type placementOutcome int
+
+const (
+	// outcomeUnknown is a request whose response was never seen. Its entries
+	// stay, as reclaimable ones.
+	outcomeUnknown placementOutcome = iota
+	outcomeSucceeded
+	outcomeFailed
+)
 
 // placementState owns the references acquired for one routed request. The
 // shared completion flag makes cleanup idempotent when response processing and
@@ -54,7 +67,7 @@ func (s *placementState) Clone() plugin.StateData {
 	placements := make([]podPlacement, len(s.placements))
 	for i := range s.placements {
 		placements[i] = podPlacement{
-			pod:      s.placements[i].pod,
+			cache:    s.placements[i].cache,
 			acquired: append([]string(nil), s.placements[i].acquired...),
 			pending:  attrmm.CloneMatchItems(s.placements[i].pending),
 		}
@@ -70,14 +83,14 @@ func (s *placementState) OnEvicted(requestID string, _ plugin.StateKey) {
 	if !s.claimCompletion() {
 		return
 	}
-	go s.producer.completePlacements(requestID, s.placements, false)
+	go s.producer.completePlacements(requestID, s.placements, outcomeUnknown)
 }
 
-func (s *placementState) complete(requestID string, commitPending bool) {
+func (s *placementState) complete(requestID string, outcome placementOutcome) {
 	if !s.claimCompletion() {
 		return
 	}
-	s.producer.completePlacements(requestID, s.placements, commitPending)
+	s.producer.completePlacements(requestID, s.placements, outcome)
 }
 
 func (s *placementState) claimCompletion() bool {
@@ -129,8 +142,8 @@ func (p *Producer) acquirePlacements(requestID string, targets []scheduling.Endp
 		if metadata == nil {
 			continue
 		}
-		placement := podPlacement{pod: metadata.ID.String()}
-		cache := p.getOrCreatePodCache(placement.pod)
+		cache := p.getOrCreatePodCache(metadata.ID.String())
+		placement := podPlacement{cache: cache}
 		for _, item := range items {
 			item = p.cacheItem(item)
 			if cache.acquire(requestID, item) {
@@ -144,19 +157,16 @@ func (p *Producer) acquirePlacements(requestID string, targets []scheduling.Endp
 	return placements
 }
 
-func (p *Producer) completePlacements(requestID string, placements []podPlacement, commitPending bool) {
+func (p *Producer) completePlacements(requestID string, placements []podPlacement, outcome placementOutcome) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
 	for _, placement := range placements {
-		cache, ok := p.caches[placement.pod]
-		if !ok {
-			continue
-		}
+		cache := placement.cache
 		for _, hash := range placement.acquired {
-			cache.release(requestID, hash)
+			cache.release(requestID, hash, outcome == outcomeFailed)
 		}
-		if commitPending {
+		if outcome == outcomeSucceeded {
 			for _, item := range placement.pending {
 				cache.commit(item)
 			}
@@ -175,8 +185,9 @@ func (p *Producer) cacheItem(item attrmm.MatchItem) attrmm.MatchItem {
 
 // ResponseBody releases active encoder-cache references when prefill has
 // completed. The director marks an abort before the first response chunk as
-// both StartOfStream and EndOfStream, so only a natural one-chunk response may
-// commit pending items on that combined callback.
+// both StartOfStream and EndOfStream, so on that combined callback only a
+// natural end counts as success. A buffered response arrives only that way. An
+// error status counts as failure.
 func (p *Producer) ResponseBody(
 	_ context.Context,
 	request *scheduling.InferenceRequest,
@@ -188,12 +199,16 @@ func (p *Producer) ResponseBody(
 	}
 	state, err := plugin.ReadPluginStateKey[*placementState](p.pluginState, request.RequestID, plugin.StateKey(ProducerType))
 	if err == nil {
-		commitPending := response.StartOfStream &&
-			(!response.EndOfStream || response.TerminationCause == fwkrh.TerminationCauseNatural)
-		if commitPending {
-			state.complete(request.RequestID, true)
-		} else if response.EndOfStream {
-			state.complete(request.RequestID, false)
+		switch {
+		case response.IsErrorResponse():
+			state.complete(request.RequestID, outcomeFailed)
+		case response.StartOfStream && !response.EndOfStream,
+			response.TerminationCause == fwkrh.TerminationCauseNatural:
+			state.complete(request.RequestID, outcomeSucceeded)
+		case response.TerminationCause == fwkrh.TerminationCauseNotObserved:
+			state.complete(request.RequestID, outcomeUnknown)
+		case response.EndOfStream:
+			state.complete(request.RequestID, outcomeFailed)
 		}
 	}
 	if response.EndOfStream {
@@ -228,7 +243,12 @@ func (p *Producer) targetEncodeEndpoints(ctx context.Context, schedulingResult *
 }
 
 // RequestAbandoned releases the per-request state when the request is abandoned
-// before reaching PreRequest.
+// before dispatch. After PreRequest that state holds cache references, and the
+// request counts as failed.
 func (p *Producer) RequestAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+	state, err := plugin.ReadPluginStateKey[*placementState](p.pluginState, request.RequestID, plugin.StateKey(ProducerType))
+	if err == nil {
+		state.complete(request.RequestID, outcomeFailed)
+	}
 	p.pluginState.Delete(request.RequestID)
 }
