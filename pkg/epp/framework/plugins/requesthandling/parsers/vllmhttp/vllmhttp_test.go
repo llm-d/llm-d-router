@@ -135,8 +135,14 @@ func TestVllmHTTPParser_ParseRequest_GenerateForms(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseRequest() error = %v", err)
 			}
+			if !got.JSONValidated {
+				t.Error("JSONValidated = false, want true")
+			}
 			if diff := cmp.Diff(&want, got.Body.Generate); diff != "" {
 				t.Errorf("Generate mismatch (-typed +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(fwkrequest.RequestPayload(fwkrequest.RawPayload(body)), got.Body.WirePayload()); diff != "" {
+				t.Errorf("WirePayload() mismatch (-body +got):\n%s", diff)
 			}
 			payload := got.Body.Payload.(fwkrequest.PayloadMap)
 			if _, isRaw := payload["sampling_params"].(json.RawMessage); isRaw {
@@ -413,6 +419,7 @@ func TestVllmHTTPParser_ParseRequest_Generate(t *testing.T) {
 			if got.SkipResponseProcessing {
 				t.Errorf("ParseRequest() got.SkipResponseProcessing = true, want false")
 			}
+			tt.want.RawBody = bodyBytes
 			if diff := cmp.Diff(tt.want, got.Body); diff != "" {
 				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
 			}

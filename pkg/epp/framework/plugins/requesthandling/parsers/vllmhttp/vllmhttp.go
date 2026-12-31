@@ -151,24 +151,25 @@ func (p *VllmHTTPParser) RequestStreamUsage(requestPath string, payload request.
 // the slices that the scan returns. A body it cannot read this way goes through
 // encoding/json, which reads the remaining forms and returns the errors.
 func decodeGenerateRequest(rawBody []byte) (*request.GenerateRequest, map[string]any, error) {
-	if envelope, ok := parserutil.UnmarshalStrictEnvelope(rawBody); ok {
-		if generate, ok := request.GenerateRequestFromEnvelope(envelope); ok {
-			if limits, ok := parserutil.ObjectField(envelope, reqcommon.FieldSamplingParams); ok {
-				envelope[reqcommon.FieldSamplingParams] = limits
-			}
-			return generate, envelope, nil
+	bodyMap, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	var generate *request.GenerateRequest
+	if ok {
+		generate, ok = request.GenerateRequestFromEnvelope(bodyMap)
+	}
+	if !ok {
+		var err error
+		if bodyMap, err = parserutil.UnmarshalEnvelope(rawBody, "token_ids"); err != nil {
+			return nil, nil, err
+		}
+		generate = &request.GenerateRequest{}
+		if err := request.UnmarshalExactCase(rawBody, generate); err != nil {
+			return nil, nil, fmt.Errorf("invalid generate request: %w", err)
 		}
 	}
-
-	bodyMap, err := parserutil.UnmarshalMapWithRawField(rawBody, "token_ids")
-	if err != nil {
-		return nil, nil, err
+	if limits, ok := parserutil.ObjectField(bodyMap, reqcommon.FieldSamplingParams); ok {
+		bodyMap[reqcommon.FieldSamplingParams] = limits
 	}
-	var generate request.GenerateRequest
-	if err := request.UnmarshalExactCase(rawBody, &generate); err != nil {
-		return nil, nil, fmt.Errorf("invalid generate request: %w", err)
-	}
-	return &generate, bodyMap, nil
+	return generate, bodyMap, nil
 }
 
 // parseGenerateRequest decodes a /inference/v1/generate body into an
@@ -185,6 +186,7 @@ func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResul
 	body := &request.InferenceRequestBody{
 		Generate: generate,
 		Payload:  request.PayloadMap(bodyMap),
+		RawBody:  rawBody,
 	}
 	if model, ok := bodyMap["model"].(string); ok {
 		body.Model = model
@@ -199,5 +201,5 @@ func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResul
 		return nil, fmt.Errorf("invalid generate stream field: %w", err)
 	}
 	body.Stream = stream
-	return &fwkrh.ParseResult{Body: body, SkipResponseProcessing: false}, nil
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
 }
