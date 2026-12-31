@@ -84,7 +84,12 @@ func NewVllmInferenceParser() *VllmInferenceParser {
 }
 
 // VllmInferenceParserPluginFactory is the factory function used to register the plugin.
-func VllmInferenceParserPluginFactory(name string, params *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+func VllmInferenceParserPluginFactory(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+	if handle != nil {
+		if err := registerMetrics(handle.Metrics()); err != nil {
+			return nil, err
+		}
+	}
 	parser := NewVllmInferenceParser()
 	if params != nil {
 		var cfg Parameters
@@ -226,7 +231,8 @@ func convertGenerateRequest(req *vllmwire.Request, stream bool) (*fwkrequest.Inf
 // extractMMFeatures reads one hash per media item into MMHashes, keyed by
 // modality and in request order. Consumers zip MMPlaceholders[modality] with
 // MMHashes[modality] by index, so a modality gets placeholder ranges only
-// when every hashed item of that modality carries PreprocessedMediaFeatures.
+// when every hashed item of that modality carries PreprocessedMediaFeatures or
+// ExpandedMedia.
 // A raw item with a uuid has no token span, and mixing it into the same
 // modality would pair its hash with another item's range.
 func extractMMFeatures(req *vllmwire.Request) (*tokenization.MultiModalFeatures, error) {
@@ -241,7 +247,10 @@ func extractMMFeatures(req *vllmwire.Request) (*tokenization.MultiModalFeatures,
 	var placeholders map[string][]kvblock.PlaceholderRange
 	for i := range items {
 		item := &items[i]
-		if !item.HasFeatures {
+		if item.HasExpanded && item.UUID == "" && len(item.MMHash) == 0 {
+			expandedMediaWithoutHash.Inc()
+		}
+		if !item.HasFeatures && !item.HasExpanded {
 			if item.UUID == "" {
 				continue
 			}

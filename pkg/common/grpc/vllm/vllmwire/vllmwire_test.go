@@ -1169,6 +1169,30 @@ func TestEncoderSubFrameAllocations(t *testing.T) {
 	}), 1.0, "only the output frame")
 }
 
+func TestMediaItemsExpanded(t *testing.T) {
+	expanded := mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_Expanded{Expanded: &vllmpb.ExpandedMedia{
+		Source: &vllmpb.ExpandedMedia_RawBytes{RawBytes: []byte("png")},
+		Offset: 4,
+		Length: 2,
+		MmHash: proto.String("content:abc"),
+	}}})
+	raw := mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("png")}})
+
+	item, err := parseMediaItem(expanded)
+	require.NoError(t, err)
+	require.Equal(t, MediaItem{HasExpanded: true, HasMMHash: true, MMHash: []byte("content:abc"), Offset: 4, Length: 2, Body: expanded}, item)
+
+	// The last source of the oneof wins.
+	body := slices.Concat(expanded, raw)
+	item, err = parseMediaItem(body)
+	require.NoError(t, err)
+	require.Equal(t, MediaItem{Body: body}, item)
+
+	truncated := protowire.AppendTag(nil, expandedOffset, protowire.VarintType)
+	_, err = parseMediaItem(protowire.AppendBytes(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType), truncated))
+	require.Error(t, err)
+}
+
 func TestMediaItems(t *testing.T) {
 	orig := sampleGenerateRequest(t)
 	payload := mustMarshal(t, orig)

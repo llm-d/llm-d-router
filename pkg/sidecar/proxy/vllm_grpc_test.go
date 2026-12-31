@@ -1432,6 +1432,44 @@ func TestVLLMGRPCMooncakeBatchDuplicateRawImage(t *testing.T) {
 	requireMooncakeTransfers(t, decode.GetKv().GetEcTransferParams(), []string{key, key}, &enc)
 }
 
+// The worker rejects expanded media that has both an mm_hash and a uuid.
+func TestVLLMGRPCMooncakeExpandedMediaGetsNoUUID(t *testing.T) {
+	media := &vllmpb.MediaItem{
+		Modality: vllmpb.Modality_MODALITY_IMAGE,
+		Source: &vllmpb.MediaItem_Expanded{Expanded: &vllmpb.ExpandedMedia{
+			Source: &vllmpb.ExpandedMedia_RawBytes{RawBytes: []byte("png")},
+			Offset: 1,
+			Length: 2,
+			MmHash: proto.String("content:abc"),
+		}},
+	}
+	client := &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 10, 10}}},
+		Media:  []*vllmpb.MediaItem{media},
+	}
+	s := NewProxy(Config{
+		DecoderURL:      &url.URL{Host: "decode:8000"},
+		KVConnector:     constants.KVConnectorNIXLV2,
+		ECConnector:     constants.ECConnectorMooncake,
+		ECMooncakePodIP: "10.0.0.3",
+		ECMooncakePort:  29777,
+	})
+	var enc vllmpb.GenerateRequest
+	s.encoderProxies.Add("encoder:8000", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		frame, err := grpcframe.ReadMessage(r.Body, grpcframe.MaxPayloadLen)
+		if assert.NoError(t, err) {
+			assert.NoError(t, proto.Unmarshal(frame[grpcframe.HeaderLen:], &enc))
+		}
+		grpcframe.WriteError(w, codes.InvalidArgument, "encode is not under test")
+	}))
+	s.decoderProxy = http.NotFoundHandler()
+
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, vllmpb.Inference_Generate_FullMethodName, bytes.NewReader(grpctest.Frame(t, client)))
+	s.handleECConnector(httptest.NewRecorder(), r, "", []string{"encoder:8000"}, p2pRouting{}, reqcommon.APITypeVLLMGenerate)
+	require.Len(t, enc.GetMedia(), 1)
+	require.Empty(t, cmp.Diff(media, enc.GetMedia()[0], protocmp.Transform()))
+}
+
 func requireMooncakeTransfers(t *testing.T, params *structpb.Struct, keys []string, encoders ...*vllmpb.GenerateRequest) {
 	t.Helper()
 	require.NotNil(t, params)
