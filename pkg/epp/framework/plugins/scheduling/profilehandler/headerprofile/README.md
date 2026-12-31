@@ -53,7 +53,7 @@ and makes one separate scheduling call per profile.
 | Scheduling calls per request | One per profile (caller drives the cascade) | One cycle picks every stage the request needs |
 | Primary profile | Whichever profile the header named | Always decode |
 | `requesthandling.PreRequest` | Not implemented -- nothing downstream reads pod addresses from request headers | Implemented: stamps `x-llm-d-prefiller-host-port` / `x-llm-d-encoder-hosts-ports` for the decode sidecar |
-| `requesthandling.ResponseHeaderProcessor` | Implemented when `prefillProfile` is set: reports the prefill pod on the response as `x-llm-d-prefiller-host-port` for the coordinator | Not implemented |
+| `requesthandling.ResponseHeaderProcessor` | Implemented when `reportPrefillEndpoint` is set: reports the prefill pod on the response as `x-llm-d-prefiller-host-port` for the coordinator | Not implemented |
 | Fits | The coordinator model, which tracks cross-profile state itself | The sidecar model (llm-d-router), where the decode sidecar orchestrates the remaining hops |
 
 ## Configuration
@@ -64,8 +64,8 @@ and makes one separate scheduling call per profile.
 |---|---|---|---|
 | `headerName` | string | `x-llm-d-epp-profile` | Request header whose value names the scheduling profile to run. Matched case-insensitively: the EPP lowercases every incoming header name, so this is normalized to lowercase regardless of how it's written here. |
 | `defaultProfile` | string | `decode` | Scheduling profile to run when the header is missing or blank and more than one profile is configured. Matched case-sensitively against `schedulingProfiles` names, like the header value itself. An explicit name must match a configured scheduling profile. Ignored when only one profile is configured, since that profile always runs. |
-| `prefillProfile` | string | empty | Scheduling profile whose endpoint `ResponseHeader` reports on the response as `x-llm-d-prefiller-host-port`. Matched case-sensitively. An explicit name must match a configured scheduling profile. Empty reports nothing. Set it only on an EPP that serves the coordinator, since the header names a pod address and reaches whoever receives the response. |
-| `prefillProfileName` | string | empty | Scheduling profile that runs the prefill stage. The handler reports it in the `SchedulingResult` so prefill-aware plugins honor a prefill profile that is not named `prefill`. An explicit name must match a configured scheduling profile. Empty follows `prefillProfile`; with both empty the scheduler reports `prefill` when that profile ran. |
+| `prefillProfileName` | string | empty | Scheduling profile that runs the prefill stage. The handler reports it in the `SchedulingResult` so prefill-aware plugins honor a prefill profile that is not named `prefill`. Matched case-sensitively. An explicit name must match a configured scheduling profile. Empty is `prefill` with `reportPrefillEndpoint`; without it the scheduler reports `prefill` when that profile ran. |
+| `reportPrefillEndpoint` | bool | `false` | Report the endpoint of the prefill profile on the response as `x-llm-d-prefiller-host-port`. The profile, `prefillProfileName`, must be configured. Set it only on an EPP that serves the coordinator, since the header names a pod address and reaches whoever receives the response. |
 | `reportPrefillRank` | bool | `false` | Report the selected prefill endpoint `RankIndex` in `x-llm-d-prefiller-data-parallel-rank` even when `RankByHeader` is false. Set to `true` on multi-port prefill pools (such as SGLang Rust server) when the coordinator forwards `disagg_prefill_dp_rank` to decode. Rank-by-header endpoints always report their rank. |
 
 ### Example
@@ -107,12 +107,9 @@ prefill stage, and they take it from `SchedulingResult.PrefillProfileName`. With
 `prefillProfileName` set, this handler fills that field, so a deployment whose prefill
 profile is named e.g. `prefill-h200` keeps its prefill handling.
 
-The parameter is separate from `prefillProfile` because the two configure different
-things. `prefillProfile` turns on a response header that carries a pod address to
-whoever receives the response, which only a coordinator EPP can use;
-`prefillProfileName` only names the prefill stage to the scheduling plugins and is safe
-on any EPP. A coordinator EPP that already sets `prefillProfile` needs no second
-parameter, since the handler falls back to it.
+`prefillProfileName` only names the prefill stage and is safe on any EPP. The response
+header with the prefill pod's address, which only a coordinator EPP can use, has a
+switch of its own, `reportPrefillEndpoint`.
 
 ```yaml
 - type: header-profile-handler
@@ -125,8 +122,8 @@ parameter, since the handler falls back to it.
 The coordinator makes one scheduling call per phase and cannot see which pod the
 gateway forwarded its prefill request to. Some KV connectors learn it from the prefill
 response body (vLLM returns `kv_transfer_params`), but `sglang.api.v1.GenerateResponse`
-has no such field. With `prefillProfile` set, the handler adds
-`x-llm-d-prefiller-host-port` to the prefill response when that profile ran, and the
+has no such field. With `reportPrefillEndpoint` set, the handler adds
+`x-llm-d-prefiller-host-port` to the prefill response when the prefill profile ran, and the
 coordinator reads the prefill pod address from there. This works on any gateway that
 runs the EPP, with no gateway-specific route rules:
 
@@ -134,7 +131,7 @@ runs the EPP, with no gateway-specific route rules:
 plugins:
 - type: header-profile-handler
   parameters:
-    prefillProfile: prefill
+    reportPrefillEndpoint: true
 ```
 
 The value is the endpoint the proxy reports it sent the request to

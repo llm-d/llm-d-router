@@ -30,7 +30,7 @@ Position B. The [token producer](../../../pkg/epp/framework/plugins/requesthandl
 - Prefill shares the full rendered prompt unless the wire body uses `content_parts`.[^pr-5622-r4992733299]
 - Decode can [reuse the cached prefill prompt](../../../pkg/coordinator/steps/pretokenized_test.go#L211-L249) even when Coordinator does not forward token IDs.
 
-[TestPreTokenizedRoutingParity](../../../pkg/epp/framework/plugins/scheduling/scorer/contextlengthaware/pretokenized_parity_test.go) compares routing in both modes. Issue #5642 tracks exposing expanded tokens for `mm_payload: none` in both modes.[^pr-5622-r4992733299]
+[TestPreTokenizedRoutingParity](../../../pkg/epp/framework/plugins/scheduling/scorer/contextlengthaware/pretokenized_parity_test.go) compares routing in both modes. [#5972](https://github.com/llm-d/llm-d-router/pull/5972) added `x-llm-d-mm-placeholder-spans` so `token-producer` reconstructs expanded tokens for `mm_payload: none` in both modes (#5642).[^pr-5622-r4992733299]
 
 [^pr-5622-r4992118339]: [#5622](https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4992118339) (human:nilig)
 [^pr-5622-r4992733299]: [#5622](https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4992733299) (human:ahg-g)

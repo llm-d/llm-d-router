@@ -13,16 +13,16 @@ sources:
 
 # Question
 
-How `pkg/kvevents` should handle tier-scoped `AllBlocksCleared` events and offload-tier medium mismatches across vLLM (`cpu/manager.py`, `fs` tier), `llmd_fs_backend`, and `kv-cache-evictor` (#5010, #5422, open PR #5910).[^issue-5010-ic-7872704055][^issue-5422-ic-7987440602]
+How `pkg/kvevents` should handle tier-scoped `AllBlocksCleared` events and offload-tier medium mismatches across vLLM (`cpu/manager.py`, `fs` tier), `llmd_fs_backend`, and `kv-cache-evictor` (#5010, #5422).[^issue-5010-ic-7872704055][^issue-5422-ic-7987440602]
 
 # Context
 
-In #5010, source verification against vLLM showed `AllBlocksCleared` carries no medium: `reset_external=false` keeps CPU offload blocks while `pkg/kvevents/pool.go` clears all tiers, yet with `reset_external=true`, `vllm/v1/kv_offload/cpu/manager.py` clears the CPU tier with zero KV events, so scoping router `AllBlocksCleared` to GPU alone would retain stale CPU entries until vLLM emits scoped clears for every reset tier.[^issue-5010-ic-7872704055] In #5422, `llmd_fs_backend` (`shared_storage`, final release 0.23) leaves `all_success` uncleared and counts full-queue drops as done, requiring router-side suppression of `BlockStored` while excluded; meanwhile vLLM's `fs` and object tiers report `STORAGE`, while `kv-cache-evictor` crawls vLLM's `fs` layout yet emits `BlockRemoved` as `SHARED_STORAGE`.[^issue-5422-ic-7849993944][^issue-5422-ic-7899809594]
+In #5010, source verification against vLLM showed `AllBlocksCleared` carries no medium: `reset_external=false` keeps CPU offload blocks while `pkg/kvevents/pool.go` clears all tiers, yet with `reset_external=true`, `vllm/v1/kv_offload/cpu/manager.py` clears the CPU tier with zero KV events, so scoping un-annotated `AllBlocksCleared` to GPU alone would retain stale CPU entries until vLLM emits scoped clears for every reset tier.[^issue-5010-ic-7872704055] PR #5910 merged optional tier-scoped `Index.Clear(ctx, podIdentifier, deviceTiers...)` and clears only the named tier when `AllBlocksCleared` specifies a `DeviceTier`, while leaving un-annotated `AllBlocksCleared` pod-wide. In #5422, `llmd_fs_backend` (`shared_storage`, final release 0.23) leaves `all_success` uncleared and counts full-queue drops as done, requiring router-side suppression of `BlockStored` while excluded; meanwhile vLLM's `fs` and object tiers report `STORAGE`, while `kv-cache-evictor` crawls vLLM's `fs` layout yet emits `BlockRemoved` as `SHARED_STORAGE`.[^issue-5422-ic-7849993944][^issue-5422-ic-7899809594]
 
 # Positions
 
 - **Position A**: Keep un-annotated `AllBlocksCleared` pod-wide until upstream vLLM emits scoped clears for both GPU and CPU (`reset_external=true`), and have `kv-cache-evictor` emit the engine's native medium (`STORAGE`) so the router maintains no source-to-tier mapping.[^issue-5010-ic-7872704055][^issue-5422-ic-7987440602]
-- **Position B**: Support optional tier-scoped `Index.Clear(tier...)` in the router (#5910) and map evictor source tiers inside the router to match the endpoint's own events.[^issue-5422-ic-7899809594][^issue-5422-ic-7987440602]
+- **Position B**: Pair router tier-scoped `Index.Clear` (#5910) with router-side evictor source-tier mapping so `SHARED_STORAGE` matches the endpoint's own `STORAGE` events.[^issue-5422-ic-7899809594][^issue-5422-ic-7987440602]
 
 # Resolution criteria
 

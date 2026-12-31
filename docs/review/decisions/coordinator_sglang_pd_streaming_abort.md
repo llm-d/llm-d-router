@@ -23,12 +23,12 @@ SGLang workers expose `/generate` directly, so intercepting every request would 
 
 # Outcome
 
-Position B. [Coordinator registers the route](../../../pkg/coordinator/server/server.go#L368-L370) for compatible HTTP pipelines ending in `kv-sglang` prefill and decode, or for SGLang Loopback. Other pipelines keep passthrough.[^pr-5470-r5017186880] The [bootstrap port](../../coordinator_architecture.md#connector-selection) comes from `pipeline.kv_connector_params.bootstrap_port`, then `SGLANG_BOOTSTRAP_PORT`, then `8998`.
+Position B. [Coordinator registers the route](../../../pkg/coordinator/server/server.go#L380-L382) for compatible HTTP pipelines ending in `kv-sglang` prefill and decode, or for SGLang Loopback. Other pipelines keep passthrough.[^pr-5470-r5017186880] The [bootstrap port](../../coordinator_architecture.md#connector-selection) comes from `pipeline.kv_connector_params.bootstrap_port`, then `SGLANG_BOOTSTRAP_PORT`, then `8998`.
 
-[Prefill logs the stream error](../../../pkg/coordinator/steps/prefill.go#L344-L351) and signals decode. The direct HTTP path has two outcomes:
+[Prefill logs the stream error](../../../pkg/coordinator/steps/prefill.go#L351-L363) and signals decode. The direct HTTP path has two outcomes:
 
-- If `serveDecode` returns normally with `out.Cancelled` and the client request remains active, [DecodeStep returns the prefill cause](../../../pkg/coordinator/steps/decode.go#L201-L210) via `context.Cause(ctx)`.
-- If the proxy aborts a committed response because prefill failed, [serveDecode re-panics](../../../pkg/coordinator/steps/decode_proxy.go#L225-L239) with `http.ErrAbortHandler`. This bypasses the cancellation return. The [pipeline](../../../pkg/coordinator/pipeline/pipeline.go#L356-L362) and [direct HTTP handler](../../../pkg/coordinator/server/handlers.go#L85-L99) count the step and request errors as `internal`.
+- If `serveDecode` returns normally with `out.Cancelled` and the client request remains active, [DecodeStep returns the prefill cause](../../../pkg/coordinator/steps/decode.go#L229-L231) via `context.Cause(ctx)`.
+- If the proxy aborts a committed response because prefill failed, [serveDecode re-panics](../../../pkg/coordinator/steps/decode_proxy.go#L225-L239) with `http.ErrAbortHandler`. This bypasses the cancellation return. The [pipeline](../../../pkg/coordinator/pipeline/pipeline.go#L370-L377) and [direct HTTP handler](../../../pkg/coordinator/server/handlers.go#L86-L100) count the step and request errors as `internal`.
 
 [^pr-3511]: [#3511](https://github.com/llm-d/llm-d-router/pull/3511) (human:sagearc)
 [^pr-3511-r4377231436]: [#3511](https://github.com/llm-d/llm-d-router/pull/3511#discussion_r4377231436) (human:roytman)

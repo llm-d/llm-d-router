@@ -140,6 +140,16 @@ type CrossReplicaPeerReader interface {
 	PeerSnapshot(spec CrossReplicaSpec, endpointID string) (peer any, version uint64, ok bool)
 }
 
+// EncodedValue is an optional interface for a Read value that keeps its own
+// encoding. A syncer publishes these bytes instead of encoding the value on every
+// Set, and peers tell from them whether the value changed.
+type EncodedValue interface {
+	Cloneable
+	// Encoded returns a gob stream that decodes into the value's type. Callers
+	// keep the bytes, so neither side modifies them.
+	Encoded() ([]byte, error)
+}
+
 // MaxSequencedElementBytes is the largest encoded element payload a sequenced
 // value publishes, excluding transport framing added by a syncer. A larger
 // element is a retraction of its own generation.
@@ -151,6 +161,10 @@ const MaxSequencedElementBytes = 1 << 20
 // value's generations keep increasing. An element bigger than
 // MaxSequencedElementBytes is a retraction of that generation. A syncer can
 // replicate such a value by sending only the elements it has not sent before.
+//
+// In NewSequence and Advance, each encoded element consumes one generation,
+// even if its payload is empty. An empty list adds no generations. Both
+// methods return an error if the exclusive tip would overflow uint64.
 //
 // A syncer can count all payload bytes in a suffix before it applies
 // retractions. If a later element in the same suffix retracts an earlier
@@ -177,11 +191,12 @@ type SequencedValue interface {
 	// must pass SequenceBase() <= gen < SequenceTip().
 	AppendElement(dst []byte, gen uint64) []byte
 	// Advance returns a value holding the receiver's elements at or above base
-	// followed by elems, the encoded elements starting at the larger of base and
-	// SequenceTip.
+	// followed by elems. The encoded elements start at max(base, SequenceTip()).
+	// The exclusive tip is max(base, SequenceTip()) + uint64(len(elems)).
 	Advance(base uint64, elems [][]byte) (SequencedValue, error)
 	// NewSequence returns a value of the receiver's type holding elems, the
-	// encoded elements starting at generation base.
+	// encoded elements starting at generation base. Its exclusive tip is
+	// base + uint64(len(elems)).
 	NewSequence(base uint64, elems [][]byte) (SequencedValue, error)
 }
 
@@ -230,7 +245,8 @@ type CrossReplicaSpec struct {
 	StateKey StateKey
 
 	// AttributeKey is the attribute map key the plugin installs in Extract.
-	// The runtime overwrites this key with a syncer-reading closure.
+	// The runtime overwrites this key with a syncer-reading closure. Zero
+	// installs none, for a CrossReplicaImporter that writes the endpoint itself.
 	AttributeKey fwkplugin.DataKey
 
 	// Ownership is OwnershipPerReplica unless set.

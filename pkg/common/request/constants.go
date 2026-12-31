@@ -26,10 +26,17 @@ const (
 	// trace a request belongs to, inbound and on the forwarded request, and back
 	// to the client when the EPP is configured to return it.
 	TraceparentHeaderKey = "traceparent"
+	// SessionIDHeaderKey names a client's session, the default sticky key of
+	// session affinity and of the coordinator epp-split step.
+	SessionIDHeaderKey = "x-session-id"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
 	// request. The coordinator sets it on every phase call, Envoy routes on it,
 	// and the header-profile-handler reads it.
 	EPPProfileHeaderKey = "x-llm-d-epp-profile"
+	// EPPVersionHeaderKey names the EPP version the coordinator epp-split step
+	// picked for a request. The coordinator sets it on every phase call and
+	// Envoy routes on it to that version's EPPs.
+	EPPVersionHeaderKey = "x-llm-d-epp-version"
 	// DisaggregatedRevisionHeaderKey carries the selected rollout revision
 	// between phases of a disaggregated request.
 	DisaggregatedRevisionHeaderKey = "x-llm-d-disagg-revision"
@@ -54,7 +61,8 @@ const (
 	// it before preserving router-owned body fields and removes it before
 	// forwarding the request upstream.
 	TrustedCallerAuthHeaderKey = "x-llm-d-trusted-caller-auth" //#nosec G101 -- HTTP header name, not a credential
-	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases.
+	// TrustedRoutingAuthHeaderKey authenticates response headers relayed between Coordinator phases
+	// and MMPlaceholderSpansHeaderKey.
 	TrustedRoutingAuthHeaderKey = "x-llm-d-trusted-routing-auth" //#nosec G101 -- HTTP header name, not a credential
 
 	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
@@ -90,6 +98,10 @@ const (
 	// status in. HeaderStatus is the bare name, which the EPP also accepts.
 	PseudoHeaderStatus = ":status"
 	HeaderStatus       = "status"
+	// HeaderEnvoyUpstreamServiceTime is set by Envoy on a response it received
+	// from the upstream, and is absent from one it wrote itself, such as the 503
+	// for a connection it could not open.
+	HeaderEnvoyUpstreamServiceTime = "x-envoy-upstream-service-time"
 
 	FieldKVTransferParams = "kv_transfer_params"
 	// FieldPromptTokenIDs is the kv_transfer_params field carrying
@@ -122,6 +134,7 @@ const (
 	FieldKVCacheReportMode    = "kv_cache_report_mode" // vllm_xargs / sampling_params extra_args field controlling KV event reporting mode
 	FieldN                    = "n"
 	FieldCacheSalt            = "cache_salt"
+	FieldExtraKey             = "extra_key"
 	FieldPriority             = "priority"
 	FieldDoRemotePrefill      = "do_remote_prefill"
 	FieldDoRemoteDecode       = "do_remote_decode"
@@ -151,6 +164,7 @@ const (
 	FieldMessages              = "messages"
 	FieldModel                 = "model"
 	FieldRole                  = "role"
+	FieldSystem                = "system"
 	FieldText                  = "text"
 	FieldType                  = "type"
 	FieldURL                   = "url"
@@ -294,6 +308,22 @@ const (
 const (
 	MessageEventStart = "message_start"
 	MessageEventDelta = "message_delta"
+)
+
+// Responses API stream event types, the values a data line's FieldType takes,
+// for the terminal events. Each carries the final response object, with its
+// usage, nested under FieldResponse.
+const (
+	ResponsesEventCompleted  = "response.completed"
+	ResponsesEventIncomplete = "response.incomplete"
+	ResponsesEventFailed     = "response.failed"
+)
+
+// Audio speech stream event types. Every event type starts with
+// SpeechAudioEventPrefix, and only SpeechAudioEventDone carries the final usage.
+const (
+	SpeechAudioEventPrefix = "speech.audio."
+	SpeechAudioEventDone   = "speech.audio.done"
 )
 
 // ThinkingTypeEnabled is the Messages thinking.type that carries a budget_tokens

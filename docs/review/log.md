@@ -1,5 +1,14 @@
 # Update Log
 
+## 2026-12-31
+
+* **Update**: Merged `origin/main` into the `2026-12-23` refresh branch: kept [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md) (`#6302`) and the updated ZMQ KV-events forward-gap rule (`#6188`) from `origin/main`, updated shifted Go line anchors in [coordinator_sglang_pd_streaming_abort.md](decisions/coordinator_sglang_pd_streaming_abort.md) and [p2p_syncer_v2_incremental_and_ttl_expiry.md](decisions/p2p_syncer_v2_incremental_and_ttl_expiry.md), updated [in_process_router_remote_gateway_parity.md](decisions/in_process_router_remote_gateway_parity.md) for `#5972` and [kvevents_tier_scoped_clear_and_offload_tier_names.md](open_questions/kvevents_tier_scoped_clear_and_offload_tier_names.md) for merged `#5910`, and regenerated [`docs/review_playbook.md`](../review_playbook.md).
+
+## 2026-12-28
+
+* **Update**: Revised [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md), [decisions/index.md](decisions/index.md), and `pkg/epp/flowcontrol/doc.go` to Position C (Hybrid: named wrappers on core per-request and data-layer hooks, `EvictionQueue` panic isolation for `EvictionFilterPolicy` and `EvictionOrderingPolicy`, `streamRecoveryInterceptor` on the `ext_proc` gRPC server with failure recording in `StreamingServer.Process` before `Session.Close`, and fail-stop for processor-loop flow-control, health-probe, and startup hooks), reverted the waiting-queue half of `#5902`, and verified [`docs/review_playbook.md`](../review_playbook.md) (`#6302`, `#5567`).
+* **Update**: Changed the ZMQ KV-events rule in [external_wire_and_engine_contracts.md](rules/external_wire_and_engine_contracts.md) to keep pod state on a forward gap until a snapshot loads, updated its consequence and first example in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#6188`).
+
 ## 2026-12-24
 
 * **Update**: Dropped the `llm-d.ai/v1` migration clause from the N+2 deprecation rule in [governance_and_compatibility_policy.md](rules/governance_and_compatibility_policy.md) and the `v1alpha1` test clause from its consequence in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) when removing the `llm-d.ai/v1alpha1` EndpointPickerConfig apiVersion (`#5723`).

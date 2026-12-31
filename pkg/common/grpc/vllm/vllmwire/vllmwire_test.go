@@ -1627,6 +1627,40 @@ func TestScanGenerateResponse(t *testing.T) {
 	require.ErrorIs(t, err, ErrMalformed)
 }
 
+func TestOnlyPrefillProgress(t *testing.T) {
+	frame := func(resp *vllmpb.GenerateResponse) []byte {
+		framed, err := grpcframe.MarshalProto(resp)
+		require.NoError(t, err)
+		return framed
+	}
+	message := &vllmpb.GenerateResponse{PrefillProgress: &vllmpb.PrefillProgress{RemainingPrefillTokens: 4096}}
+	progress := frame(message)
+	output := frame(&vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{NumTokens: 1}})
+	// The second field has a tag and no value.
+	malformed, err := grpcframe.FinishFrame(slices.Concat(make([]byte, grpcframe.HeaderLen), mustMarshal(t, message),
+		protowire.AppendTag(nil, respPrefillProgress, protowire.BytesType)))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		body []byte
+		want bool
+	}{
+		{name: "progress_frames", body: slices.Concat(progress, progress), want: true},
+		{name: "progress_then_output", body: slices.Concat(progress, output)},
+		{name: "prompt_info", body: frame(&vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 3}})},
+		{name: "cut_frame", body: progress[:len(progress)-1]},
+		{name: "progress_then_cut_output", body: slices.Concat(progress, output[:3])},
+		{name: "progress_then_malformed_field", body: malformed},
+		{name: "empty_message", body: frame(&vllmpb.GenerateResponse{})},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, OnlyPrefillProgress(tc.body))
+		})
+	}
+}
+
 func TestScanGenerateResponseTransferParamsJSON(t *testing.T) {
 	successCases := []struct {
 		name   string
@@ -2194,6 +2228,33 @@ func TestPreparedPromptLastTokenNeedsMedia(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, tc.prepared.LastTokenNeedsMedia())
+		})
+	}
+}
+
+func TestPreparedPromptCoveredByECDescriptors(t *testing.T) {
+	item := func(identifier string) []byte {
+		return mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+			Identifier: identifier, MmHash: proto.String("hash-" + identifier),
+		}}})
+	}
+	desc := map[string]any{"peer_host": "h"}
+	tests := []struct {
+		name   string
+		bodies [][]byte
+		params map[string]any
+		want   bool
+	}{
+		{name: "all_items", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc, "b": desc}, want: true},
+		{name: "missing_last_item", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc}},
+		{name: "keyed_by_mm_hash", bodies: [][]byte{item("a")}, params: map[string]any{"hash-a": desc}},
+		{name: "empty_identifier", bodies: [][]byte{item("")}, params: map[string]any{"": desc}},
+		{name: "malformed_media", bodies: [][]byte{{0x12, 0x05, 'a'}}, params: map[string]any{"a": desc}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared := &PreparedPrompt{MediaBodies: tc.bodies}
+			require.Equal(t, tc.want, prepared.CoveredByECDescriptors(tc.params))
 		})
 	}
 }

@@ -22,8 +22,12 @@ limitations under the License.
 // registry/managedqueue.go and queue/priorityqueue.go); caller- and plugin-supplied values are
 // validated at the boundary and surfaced as errors; long-lived goroutines defer
 // utilruntime.HandleCrashWithLogger so an unknown bug is logged with component context before the
-// process exits. Recover-and-continue is not used: a goroutine that panicked mid-mutation cannot
-// prove its state is consistent.
+// process exits. Inside pkg/epp/flowcontrol, recover-and-continue is limited to the eviction
+// filter and ordering policies that EvictionQueue calls: a policy only classifies or compares, so
+// the queue keeps every request in flight when one panics and restores heap order without the
+// panicked entries. The ext_proc stream recovery interceptor in pkg/epp/server also recovers
+// panics from WithConnection, Track, and Untrack when they run on the stream goroutine.
+// Elsewhere, a goroutine that panicked mid-mutation cannot prove its state is consistent.
 //
 // If SafeQueue ever becomes an injectable extension point again, queue-reported stats become
 // plugin output and accounting must move to booked-charge, settle-at-most-once validation at the

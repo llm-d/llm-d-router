@@ -18,12 +18,31 @@ The datalayer collector records each outcome as the endpoint's `PollStatus` for 
 
 Use it to decide endpoint health from a dedicated health URL rather than from metric scrapes:
 
-- **vLLM.** `/health` checks that the engine core answers a heartbeat and returns `503` when the engine is dead or hung, which a `/metrics` scrape served by the API server does not reveal.
+- **vLLM.** `/health` returns `503` once the engine core has died, which a `/metrics` scrape served by the API server does not reveal. It stays `200` while the engine is hung. `/health_generate` covers both; see [Hung vLLM engines](#hung-vllm-engines).
 - **SGLang.** With `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0`, `/health` answers without running a generation. `/ready` answers `503` while the engine loads.
 - **A proxy in front of the model server.** Probe the proxy's health route so that the probe also fails when the proxy is down or not ready, since every request goes through it.
 - **Behind the P/D sidecar.** The routing sidecar (`pd-sidecar`) answers `GET /health` with `200 OK` without checking the model server, and the InferencePool's target port is the sidecar's. Set `port` to the model server's port so that the probe reaches the model server directly. Alternatively, run the sidecar with `--health-path` set to another path so that `GET /health` passes through to the model server.
 
 Probe only lightweight health URLs. Each probe must answer within the collector's one-second limit, so a health URL that runs a generation (such as SGLang's `/health_generate`, or `/health` with generation enabled) queues behind traffic and fails probes on a loaded but working engine. In a prefill/decode disaggregated deployment, a generation sent to a prefill engine alone cannot finish, because no decode engine takes the KV cache.
+
+### Hung vLLM engines
+
+An engine stuck in a collective or a GPU call leaves its API server running: `/metrics` and `/health` still answer while its requests wait. In vLLM 0.35 and later, `/health_generate` returns `503` when the engine loop does not answer. Poll health on it finds such an endpoint whatever its requests look like, including non-streaming disaggregated requests and requests routed by other EPP replicas, which the filter's stall health does not see.
+
+```yaml
+- type: health-data-source
+  name: health
+  parameters:
+    path: /health_generate
+    interval: 2s
+```
+
+- A busy engine answers between two steps without extra GPU work, so long generations pass. A step longer than the collector's one-second limit fails the probe. Set the filter's `pollFailureDuration` above the longest step.
+- An idle engine runs one dummy forward pass on every worker per probe, so set `interval`.
+- An endpoint's sources are polled in turn, so its metric scrapes wait while a probe does. `/health_generate?timeout_s=0.5` makes a hung engine answer sooner.
+- A sleeping or paused engine answers `503` as well, and its endpoint is dropped for that time.
+- The P/D sidecar forwards `/health_generate` to the model server, so the probe needs no `port`.
+- In vLLM 0.35, an engine loop that keeps running without scheduling any request still answers `200`.
 
 ## Configuration
 

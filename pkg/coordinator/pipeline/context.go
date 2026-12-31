@@ -63,6 +63,7 @@ var canonicalHopByHopHeaders = []string{
 var internalForwardingHeaders = map[string]bool{
 	reqcommon.EPPProfileHeaderKey:         true,
 	reqcommon.RevisionDecisionIDHeaderKey: true,
+	reqcommon.EPPVersionHeaderKey:         true,
 	reqcommon.PeerTopologyHeaderKey:       true,
 	reqcommon.UnsanitizedBodyHeaderKey:    true,
 	reqcommon.MMPlaceholderSpansHeaderKey: true,
@@ -74,6 +75,10 @@ var internalForwardingHeaders = map[string]bool{
 	routing.PrefillEndpointHeader:         true,
 	routing.LegacyPrefillEndpointHeader:   true,
 	routing.PrefillDataParallelRankHeader: true,
+
+	// Set by the gateway's Envoy for EPP's endpoint-health-filter. A client of
+	// the coordinator has no use for it.
+	reqcommon.HeaderEnvoyUpstreamServiceTime: true,
 
 	reqcommon.SGLangOverrideBootstrapHostHeaderKey:       true,
 	reqcommon.SGLangOverrideBootstrapPortHeaderKey:       true,
@@ -153,6 +158,9 @@ func (rc *RequestContext) ForwardedHeaders() map[string]string {
 	}
 	if rc.RevisionDecisionID != "" {
 		out[reqcommon.RevisionDecisionIDHeaderKey] = rc.RevisionDecisionID
+	}
+	if rc.EPPVersion != "" {
+		out[reqcommon.EPPVersionHeaderKey] = rc.EPPVersion
 	}
 	return out
 }
@@ -235,6 +243,10 @@ type RequestContext struct {
 	Body               map[string]any
 	Model              string
 	Stream             bool
+
+	// EPPVersion is the EPP version the epp-split step picked, sent as
+	// x-llm-d-epp-version on every phase call. Empty sends no header.
+	EPPVersion string
 
 	// Route is the bounded route label (coordmetrics.Route*) for the inbound
 	// URL path. Set by the server handler so the pipeline can slice metrics
@@ -500,10 +512,13 @@ type MultimodalEntry struct {
 
 // PlaceholderRange is the span of placeholder tokens for one multimodal entry
 // in the tokenized prompt: Offset is the index of the first placeholder token
-// and Length is the number of placeholder tokens.
+// and Length is the number of placeholder tokens. IsEmbed, when set, has Length
+// entries marking which positions in the span take an embedding (vLLM's
+// is_embed); nil means every position does.
 type PlaceholderRange struct {
-	Offset int `json:"offset"`
-	Length int `json:"length"`
+	Offset  int
+	Length  int
+	IsEmbed []bool
 }
 
 // ConnectionTokens returns the lowercase header names nominated by Connection.

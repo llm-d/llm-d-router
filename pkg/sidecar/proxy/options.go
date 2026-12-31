@@ -389,7 +389,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&opts.PrefillMaxRetries, prefillMaxRetries, opts.PrefillMaxRetries, "max retry attempts when a prefill request fails with a 5xx error; 0 means no retries (default)")
 	fs.DurationVar(&opts.PrefillRetryBackoff, prefillRetryBackoff, opts.PrefillRetryBackoff, "delay between prefill retry attempts")
 	fs.DurationVar(&opts.PrefillTimeout, prefillTimeout, opts.PrefillTimeout, "timeout for the first prefill attempt and each retry separately; an attempt that times out before the response arrives is retried under --prefill-max-retries, and a timed-out last attempt answers 504; 0 means no timeout (default)")
-	fs.DurationVar(&opts.DecodeHeaderTimeout, decodeHeaderTimeout, opts.DecodeHeaderTimeout, "timeout for the decoder's response headers on a streaming HTTP nixlv2 decode request, sent after prefill completes; when it expires the sidecar cancels decode and answers 504; 0 means no timeout (default)")
+	fs.DurationVar(&opts.DecodeHeaderTimeout, decodeHeaderTimeout, opts.DecodeHeaderTimeout, "timeout for the decoder's response headers on a streaming HTTP decode request of the nixlv2, shared-storage and offloading connectors; when it expires the sidecar cancels decode and answers 504; 0 means no timeout (default)")
 	fs.StringArrayVar(&opts.prefillerPathRewrites, prefillerPathRewrite, opts.prefillerPathRewrites,
 		"rewrite the path of prefill requests, as <exact|prefix>:<from>=<to>; repeat for more rules. "+
 			"Rules apply in order and the first match wins, so list specific rules first. "+
@@ -852,13 +852,12 @@ func (opts *Options) extractYAMLConfiguration() error {
 		return fmt.Errorf("failed to unmarshal sidecar configuration: %w", err)
 	}
 
-	opts.mergeYAMLConfiguration(yamlConfiguration)
-	return nil
+	return opts.mergeYAMLConfiguration(yamlConfiguration)
 }
 
 // mergeYAMLConfiguration merges provided yamlConfiguration into Options struct,
 // respecting precedence of command-line flags (i.e., YAML values are only applied if corresponding flag was not explicitly set by user)
-func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
+func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) error {
 	if cfg.Port != 0 && !opts.isFlagSet(port) {
 		opts.Port = strconv.Itoa(cfg.Port)
 	}
@@ -941,11 +940,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.PrefillRetryBackoff != "" && !opts.isFlagSet(prefillRetryBackoff) {
 		d, err := time.ParseDuration(cfg.PrefillRetryBackoff)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
-				prefillRetryBackoff, cfg.PrefillRetryBackoff, err, opts.PrefillRetryBackoff)
-		} else {
-			opts.PrefillRetryBackoff = d
+			return fmt.Errorf("invalid %s in sidecar configuration: %w", prefillRetryBackoff, err)
 		}
+		opts.PrefillRetryBackoff = d
 	}
 	if len(cfg.PrefillerPathRewrites) > 0 && !opts.isFlagSet(prefillerPathRewrite) {
 		opts.PrefillerPathRewrites = cfg.PrefillerPathRewrites
@@ -953,20 +950,16 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.PrefillTimeout != "" && !opts.isFlagSet(prefillTimeout) {
 		d, err := time.ParseDuration(cfg.PrefillTimeout)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
-				prefillTimeout, cfg.PrefillTimeout, err, opts.PrefillTimeout)
-		} else {
-			opts.PrefillTimeout = d
+			return fmt.Errorf("invalid %s in sidecar configuration: %w", prefillTimeout, err)
 		}
+		opts.PrefillTimeout = d
 	}
 	if cfg.DecodeHeaderTimeout != "" && !opts.isFlagSet(decodeHeaderTimeout) {
 		d, err := time.ParseDuration(cfg.DecodeHeaderTimeout)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: ignoring invalid %s value %q: %v; using default %v\n",
-				decodeHeaderTimeout, cfg.DecodeHeaderTimeout, err, opts.DecodeHeaderTimeout)
-		} else {
-			opts.DecodeHeaderTimeout = d
+			return fmt.Errorf("invalid %s in sidecar configuration: %w", decodeHeaderTimeout, err)
 		}
+		opts.DecodeHeaderTimeout = d
 	}
 	if cfg.DecodeChunkSize != 0 && !opts.isFlagSet(decodeChunkSize) {
 		opts.DecodeChunkSize = cfg.DecodeChunkSize
@@ -983,6 +976,7 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) {
 	if cfg.EnableToolCallingTelemetry != nil && !opts.isFlagSet(toolCallingTelemetryFlag) {
 		opts.EnableToolCallingTelemetry = *cfg.EnableToolCallingTelemetry
 	}
+	return nil
 }
 
 func (opts *Options) isSecureServingFlagSet() bool {
