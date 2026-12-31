@@ -488,10 +488,13 @@ func TestResponseBody_ForceStreamCloseOutcome(t *testing.T) {
 		rest        io.Reader
 		readAll     bool
 		abort       bool
+		streamErr   int
 		wantCause   fwkrh.TerminationCause
 		wantOutcome string
 	}{
-		{name: "scan_gives_up", rest: strings.NewReader(streamEvent), abort: true, wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeCancelled},
+		{name: "pod_ends_in_the_drain", rest: strings.NewReader("\n"), wantOutcome: engine.OutcomeCompleted},
+		{name: "scan_gives_up", rest: strings.NewReader("\n"), abort: true, wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeCancelled},
+		{name: "scan_stops_at_an_error_event", rest: strings.NewReader("\n"), abort: true, streamErr: 503, wantCause: fwkrh.TerminationCauseClientDisconnect, wantOutcome: engine.OutcomeFailed},
 		{name: "pod_breaks_off_in_the_scan", rest: broken, readAll: true, abort: true, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
 		{name: "pod_breaks_off_in_the_drain", rest: broken, wantCause: fwkrh.TerminationCauseError, wantOutcome: engine.OutcomeFailed},
 	} {
@@ -503,6 +506,7 @@ func TestResponseBody_ForceStreamCloseOutcome(t *testing.T) {
 				_, err := io.ReadAll(resp.Body)
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 			}
+			obs.RecordStreamError(tc.streamErr)
 			if tc.abort {
 				obs.MarkAborted()
 			}
