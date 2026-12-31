@@ -36,6 +36,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -383,6 +384,18 @@ func TestEstimateBackend_Conversations(t *testing.T) {
 	assert.Equal(t, referencePack(raw), tp.Prompts[0].TokenIDs)
 }
 
+// producedTokenIDs returns the token IDs that an estimating token-producer
+// attaches to a request with one prompt.
+func producedTokenIDs(t *testing.T, body *fwkrequest.InferenceRequestBody) []uint32 {
+	t.Helper()
+	p, err := PluginFactory("estimate", plugin.StrictDecoder(json.RawMessage(`{"estimate":{}}`)), plugin.NewEppHandle(t.Context(), nil))
+	require.NoError(t, err)
+	req := &fwksched.InferenceRequest{Body: body}
+	require.NoError(t, p.(fwkrh.DataProducer).Produce(t.Context(), req, nil))
+	require.Len(t, body.TokenizedRequest.Prompts, 1)
+	return body.TokenizedRequest.Prompts[0].TokenIDs
+}
+
 // TestEstimateBackend_ConversationsRawItems asserts that the raw items of the
 // payload pack like the decoded ones.
 func TestEstimateBackend_ConversationsRawItems(t *testing.T) {
@@ -394,12 +407,11 @@ func TestEstimateBackend_ConversationsRawItems(t *testing.T) {
 		"decoded": {"items": []any{}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			tp, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			got := producedTokenIDs(t, &fwkrequest.InferenceRequestBody{
 				Conversations: &fwkrequest.ConversationsRequest{Items: items},
 				Payload:       payload,
 			})
-			require.NoError(t, err)
-			require.Equal(t, referencePack([]byte(`[{"type":"message","role":"user","content":[{"text":"hi","type":"input_text"}]},{"type":"reasoning"}]`)), tp.Prompts[0].TokenIDs)
+			require.Equal(t, referencePack([]byte(`[{"type":"message","role":"user","content":[{"text":"hi","type":"input_text"}]},{"type":"reasoning"}]`)), got)
 		})
 	}
 }
@@ -2788,13 +2800,12 @@ func TestEstimateBackend_MessagesRawTools(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tp, err := estimateBackend{}.produce(t.Context(), &fwkrequest.InferenceRequestBody{
+			got := producedTokenIDs(t, &fwkrequest.InferenceRequestBody{
 				Messages: (&fwkrequest.MessagesRequest{}).WithRawTools(json.RawMessage(tc.tools)).WithMessages([]fwkrequest.AnthropicMessage{
 					{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}},
 				}),
 			})
-			require.NoError(t, err)
-			require.Equal(t, referencePack([]byte(tc.want+"userhi")), tp.Prompts[0].TokenIDs)
+			require.Equal(t, referencePack([]byte(tc.want+"userhi")), got)
 		})
 	}
 }

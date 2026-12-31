@@ -329,12 +329,14 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 	if body.Conversations != nil {
 		p := b.newPacker()
 		payload, _ := body.Payload.(fwkrequest.PayloadMap)
-		if raw, ok := payload["items"].(json.RawMessage); !ok || !p.writeCompactJSONObjects(raw, "type", "role", "content") {
-			raw, err := json.Marshal(body.Conversations.Items)
+		raw, _ := payload["items"].(json.RawMessage)
+		p.Grow(len(raw))
+		if !p.writeCompactJSONObjects(raw, "type", "role", "content") {
+			items, err := json.Marshal(body.Conversations.Items)
 			if err != nil {
 				return nil, err
 			}
-			p.WriteBytes(raw)
+			p.WriteBytes(items)
 		}
 		return promptTokens(p.Finish(), nil), nil
 	}
