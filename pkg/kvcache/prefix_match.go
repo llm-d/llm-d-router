@@ -179,6 +179,13 @@ func matchWalk(ctx context.Context, walker kvblock.KeyWalker, keys []kvblock.Blo
 	defer releaseAccumulator(acc)
 
 	err := walker.WalkKeys(ctx, keys, func(pos int, found bool, entries []kvblock.EntryRef) bool {
+		// Keys along a cached prefix often visit with the same slice, which
+		// never changes, so its entries need no comparison.
+		if last := acc.visited; len(entries) > 0 && len(entries) == len(last) && &entries[0] == &last[0] && !acc.hintEnds() {
+			acc.repeat()
+			return true
+		}
+		acc.visited = entries
 		return ((found && len(entries) > 0) || acc.hinted(pos)) && acc.key(entries)
 	})
 	if err != nil {
@@ -431,6 +438,9 @@ type prefixAccumulator struct {
 	prev       []entrySig
 	pendingRun int
 
+	// visited is the slice of the walk's last visit.
+	visited []kvblock.EntryRef
+
 	// hints maps a pod passing filter to the number of leading keys a
 	// speculative hint covers for it, and hintReach is the longest of them.
 	// hintSlots ties each hinted pod to its slot from the first key on, in
@@ -489,7 +499,7 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 }
 
 func releaseAccumulator(a *prefixAccumulator) {
-	a.weights, a.tailOnly, a.filter, a.hints = nil, nil, nil, nil
+	a.weights, a.tailOnly, a.filter, a.hints, a.visited = nil, nil, nil, nil, nil
 	for i := range a.slots {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)

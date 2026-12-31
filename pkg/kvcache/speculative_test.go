@@ -293,6 +293,26 @@ func TestMatchBlockKeysSpeculativeHints(t *testing.T) {
 	}
 }
 
+// A key scores its own tiers when it has the same entries as the last key before a
+// gap that only a hint covers. The materialized lookup ends at the gap.
+func TestMatchBlockKeysPastAHintedGap(t *testing.T) {
+	keys := []kvblock.BlockHash{10, 20, 30}
+	speculative := kvcache.NewSpeculativeIndex(time.Minute)
+	speculative.Add(keys, "pod-a")
+	backends := append(kvcache.DefaultKVCacheBackendConfig(),
+		&kvcache.KVCacheBackendConfig{Name: kvcache.SpeculativeTier, Weight: 0.5})
+	walked, _, idx := hintMatcher(t, backends, speculative)
+	gpu := []kvblock.PodEntry{{PodIdentifier: "pod-a", DeviceTier: "gpu"}}
+	populateIndex(t, idx, map[kvblock.BlockHash][]kvblock.PodEntry{10: gpu, 30: gpu})
+
+	got, err := walked.MatchBlockKeys(t.Context(), keys, nil)
+	require.NoError(t, err)
+	assertPodMatches(t, map[string]kvcache.PodMatch{
+		"pod-a": {WeightedScore: 2.5, MatchedBlocks: 3, ConfirmedBlocks: 1,
+			BlocksByTier: map[string]int{"gpu": 1, kvcache.SpeculativeTier: 3}},
+	}, got)
+}
+
 // A hint is held outside the index, so a key at its pod cap with confirmed
 // entries only still matches a hinted pod the key does not hold. A
 // speculative index row for that pod is dropped at the cap.

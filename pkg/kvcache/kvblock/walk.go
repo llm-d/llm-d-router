@@ -49,7 +49,8 @@ type EntryRef struct {
 //     entries; the walk continues.
 //   - entries is every unfiltered record in that generation, in an order the
 //     consumer must not rely on. It is read-only: other readers share it, and
-//     a write publishes a new slice and leaves this one unchanged.
+//     a write publishes a new slice and leaves this one unchanged. Two visits
+//     with the same slice have the same entries.
 //   - visit runs without an index lock, so it does not hold up writers or
 //     other readers.
 //   - A visit sees an internally consistent generation. Capacity eviction may
