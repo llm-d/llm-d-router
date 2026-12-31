@@ -161,8 +161,16 @@ func TestSSEChunkErrorStatus(t *testing.T) {
 	}
 }
 
-func TestSSEOpeningOnlyComments(t *testing.T) {
+func TestSSEOpeningBeforeContent(t *testing.T) {
 	longComment := ": " + strings.Repeat("x", 4<<20)
+	const (
+		created    = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n"
+		queued     = "event: response.queued\ndata: {\"type\":\"response.queued\"}\n\n"
+		inProgress = "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n"
+		itemAdded  = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"}\n\n"
+	)
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	bytewise := func(s string) []string { return strings.Split(s, "") }
 	tests := []struct {
 		name   string
 		chunks []string
@@ -190,16 +198,35 @@ func TestSSEOpeningOnlyComments(t *testing.T) {
 		{"comment_after_data", []string{"data: {}\n\n", ": keepalive\n\n"}, []bool{false, false}},
 		{"carriage_return_then_data", []string{"\r", "data: {}\n"}, []bool{true, false}},
 		{"space_before_colon", []string{" : keepalive\n"}, []bool{false}},
+		{"responses_events", []string{created, queued, inProgress, itemAdded}, []bool{true, true, true, false}},
+		{"responses_events_in_one_chunk", []string{created + inProgress, itemAdded}, []bool{true, false}},
+		{"responses_events_and_content_in_one_chunk", []string{created + inProgress + itemAdded}, []bool{false}},
+		{"responses_event_then_keepalive", []string{created, ": keepalive\n\n", itemAdded}, []bool{true, true, false}},
+		{"responses_event_after_content", []string{itemAdded, inProgress}, []bool{false, false}},
+		{"responses_event_ends_the_stream", []string{created, "event: response.failed\ndata: {}\n\n"}, []bool{true, false}},
+		{"responses_event_without_space", []string{"event:response.created\ndata:{}\n\n", itemAdded}, []bool{true, false}},
+		{"responses_event_crlf", []string{crlf(created + inProgress), crlf(itemAdded)}, []bool{true, false}},
+		{"responses_event_crlf_split", []string{"event: response.created\r", "\ndata: {}\r", "\n\r", "\ndata: {}\r\n"}, []bool{true, true, true, false}},
+		{"responses_event_cr", []string{"event: response.created\rdata: {}\r\r", "data: {}\r"}, []bool{true, false}},
+		{"responses_event_split_in_data", []string{created[:40], created[40:] + inProgress[:50], inProgress[50:], itemAdded}, []bool{true, true, true, false}},
+		{"responses_event_with_long_data", []string{"event: response.created\ndata: " + strings.Repeat("x", 4<<20), "\n\n", itemAdded}, []bool{true, true, false}},
+		{"responses_event_with_two_data_lines", []string{"event: response.created\ndata: {\n", "data: }\n\n", itemAdded}, []bool{true, true, false}},
+		{"responses_event_ended_before_data", []string{"event: response.created\n\n", "data: {}\n\n"}, []bool{true, false}},
+		{"responses_event_bytewise", bytewise(created + inProgress), slices.Repeat([]bool{true}, len(created+inProgress))},
+		{"responses_event_name_cut", []string{"event: response.", "output_text.delta\n"}, []bool{true, false}},
+		{"responses_event_longer_name", []string{"event: response.created", ".more\n"}, []bool{true, false}},
+		{"responses_event_shorter_name", []string{"event: response.create\n"}, []bool{false}},
+		{"responses_type_without_event_line", []string{"data: {\"type\":\"response.created\"}\n\n"}, []bool{false}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var opening SSEOpening
 			got := make([]bool, 0, len(tt.chunks))
 			for _, chunk := range tt.chunks {
-				got = append(got, opening.OnlyComments([]byte(chunk)))
+				got = append(got, opening.BeforeContent([]byte(chunk)))
 			}
 			if !slices.Equal(got, tt.want) {
-				t.Fatalf("OnlyComments over %q = %v, want %v", tt.name, got, tt.want)
+				t.Fatalf("BeforeContent over %q = %v, want %v", tt.name, got, tt.want)
 			}
 		})
 	}

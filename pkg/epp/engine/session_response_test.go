@@ -163,6 +163,14 @@ const (
 	respStreamingBodyWithUsage = `data: {"id":"cmpl-41764c93-f9d2-4f31-be08-3ba04fa25394","object":"text_completion","created":1740002445,"model":"food-review-0","choices":[],"usage":{"prompt_tokens":7,"total_tokens":17,"completion_tokens":10}}
 data: [DONE]
 	`
+	// The events of a streamed Responses API reply: a model server sends the first
+	// two when it accepts the request, the third with its first output, and the
+	// last at the end.
+	responsesCreatedEvent    = "event: response.created\ndata: {\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"usage\":null},\"sequence_number\":0,\"type\":\"response.created\"}\n\n"
+	responsesInProgressEvent = "event: response.in_progress\ndata: {\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"usage\":null},\"sequence_number\":1,\"type\":\"response.in_progress\"}\n\n"
+	responsesOutputEvent     = "event: response.output_item.added\ndata: {\"item\":{\"id\":\"msg_1\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":2,\"type\":\"response.output_item.added\"}\n\n"
+	responsesCompletedEvent  = "event: response.completed\ndata: {\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":10,\"total_tokens\":17}},\"sequence_number\":3,\"type\":\"response.completed\"}\n\n"
+
 	//#nosec G101 -- JSON response body fixture, not a credential
 	respStreamingBodyWithUsageAndCachedTokens = `data: {"id":"cmpl-41764c93-f9d2-4f31-be08-3ba04fa25394","object":"text_completion","created":1740002445,"model":"food-review-0","choices":[],"usage":{"prompt_tokens":7,"total_tokens":17,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":5}}}
 data: [DONE]
@@ -601,10 +609,10 @@ func TestSessionBatchPrefillDisconnect(t *testing.T) {
 }
 
 // TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks covers body frames
-// that carry no bytes, or only the SSE comment lines a stream opens with: the
-// plugins see a chunk only when it delivers response content, so the first
-// chunk they see is the first response byte, and they always see the end of
-// the stream.
+// that carry no bytes, or only the SSE comment lines and Responses API events a
+// stream opens with before any output: the plugins see a chunk only when it
+// delivers response content, so the first chunk they see is the first response
+// byte, and they always see the end of the stream.
 func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 	t.Parallel()
 	type frame struct {
@@ -722,6 +730,34 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 			},
 			wantBodyCalls: []bool{false, true},
 		},
+		{
+			name: "responses_events_before_output",
+			chunks: []frame{
+				{body: []byte(responsesCreatedEvent)},
+				{body: []byte(responsesInProgressEvent)},
+				{body: []byte(responsesOutputEvent)},
+				{body: []byte(responsesCompletedEvent), endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "responses_events_and_output_in_one_frame",
+			chunks: []frame{
+				{body: []byte(responsesCreatedEvent + responsesInProgressEvent + responsesOutputEvent)},
+				{body: []byte(responsesCompletedEvent), endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
+		{
+			name: "oversized_responses_event_split",
+			chunks: []frame{
+				{body: []byte("event: response.created\ndata: " + strings.Repeat("x", maxSSELineBytes))},
+				{body: []byte("\n\n" + responsesInProgressEvent)},
+				{body: []byte(responsesOutputEvent)},
+				{body: []byte(responsesCompletedEvent), endOfStream: true},
+			},
+			wantBodyCalls: []bool{false, true},
+		},
 	}
 
 	for _, tc := range tests {
@@ -745,48 +781,76 @@ func TestSessionHandleResponseBody_SkipsEmptyIntermediateChunks(t *testing.T) {
 	}
 }
 
-// A stream that ends while it holds only keepalives, as when prefill fails,
-// still reaches the plugins, which release the request's load at its end.
-func TestSessionHandleResponseBody_EndsStreamOfOnlyComments(t *testing.T) {
+// A stream that ends before any output, as when prefill fails, still reaches
+// the plugins, which release the request's load at its end.
+func TestSessionHandleResponseBody_EndsStreamBeforeContent(t *testing.T) {
 	t.Parallel()
-	director := &recordingSessionDirector{}
-	sess := NewSession(t.Context(), SessionDeps{
-		ParserRegistry: newTestParserRegistry(),
-		Director:       director,
-	})
-	sess.ModelServerStreaming = true
-	sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
-	sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "keepalives", chunks: []string{": keepalive\n\n", ": keepalive\n\n"}},
+		{name: "responses_events", chunks: []string{responsesCreatedEvent, responsesInProgressEvent}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			director := &recordingSessionDirector{}
+			sess := NewSession(t.Context(), SessionDeps{
+				ParserRegistry: newTestParserRegistry(),
+				Director:       director,
+			})
+			sess.ModelServerStreaming = true
+			sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+			sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
 
-	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
-	sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), true)
+			for i, chunk := range tc.chunks {
+				sess.OnResponseBodyChunk(t.Context(), []byte(chunk), i == len(tc.chunks)-1)
+			}
 
-	assert.Equal(t, []bool{true}, director.bodyCalls)
-	assert.True(t, sess.FirstTokenTimestamp.IsZero())
+			assert.Equal(t, []bool{true}, director.bodyCalls)
+			assert.True(t, sess.FirstTokenTimestamp.IsZero())
+		})
+	}
 }
 
-// The keepalives a stream opens with set neither the first token time nor an
-// inter-token latency sample: TTFT is the time of the first event.
-func TestSessionHandleResponseBody_TimesFirstTokenPastOpeningComments(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sess := NewSession(t.Context(), SessionDeps{
-			ParserRegistry: newTestParserRegistry(),
-			Director:       &recordingSessionDirector{},
+// What a stream opens with before any output sets neither the first token time
+// nor an inter-token latency sample: TTFT is the time of the first output.
+func TestSessionHandleResponseBody_TimesFirstTokenAtContent(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		opening []string
+		content string
+	}{
+		{name: "keepalives", opening: []string{": keepalive\n\n", ": keepalive\n\n"}, content: respStreamingBodyWithUsage},
+		{name: "responses_events", opening: []string{responsesCreatedEvent, responsesInProgressEvent}, content: responsesOutputEvent},
+		{name: "keepalive_between_responses_events", opening: []string{responsesCreatedEvent, ": keepalive\n\n", responsesInProgressEvent}, content: responsesOutputEvent},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				sess := NewSession(t.Context(), SessionDeps{
+					ParserRegistry: newTestParserRegistry(),
+					Director:       &recordingSessionDirector{},
+				})
+				sess.ModelServerStreaming = true
+				sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
+				sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+
+				for _, chunk := range tc.opening {
+					sess.OnResponseBodyChunk(t.Context(), []byte(chunk), false)
+					time.Sleep(15 * time.Second)
+				}
+				contentReceived := time.Now()
+				sess.OnResponseBodyChunk(t.Context(), []byte(tc.content), false)
+
+				assert.True(t, contentReceived.Equal(sess.FirstTokenTimestamp), "FirstTokenTimestamp = %v, want %v", sess.FirstTokenTimestamp, contentReceived)
+				assert.Nil(t, sess.itlObserver, "no inter-token latency is observed before the second content chunk")
+			})
 		})
-		sess.ModelServerStreaming = true
-		sess.Response.Headers = map[string]string{"content-type": "text/event-stream"}
-		sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
-
-		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
-		time.Sleep(15 * time.Second)
-		sess.OnResponseBodyChunk(t.Context(), []byte(": keepalive\n\n"), false)
-		time.Sleep(15 * time.Second)
-		dataReceived := time.Now()
-		sess.OnResponseBodyChunk(t.Context(), []byte(respStreamingBodyWithUsage), false)
-
-		assert.True(t, dataReceived.Equal(sess.FirstTokenTimestamp), "FirstTokenTimestamp = %v, want %v", sess.FirstTokenTimestamp, dataReceived)
-		assert.Nil(t, sess.itlObserver, "no inter-token latency is observed before the second event chunk")
-	})
+	}
 }
 
 // vLLM with --enable-prefill-progress sends frames before the first output that hold only the number of prompt tokens

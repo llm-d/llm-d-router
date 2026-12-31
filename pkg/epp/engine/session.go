@@ -1495,9 +1495,10 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 
 	s.ResponseSize += len(responseBytes)
 	contentType := s.Response.Headers[reqcommon.HeaderContentType]
-	// beforeContent reports a chunk that a stream opens with while prefill runs, such as the keepalives of the P/D
-	// sidecar. It carries no response content, so it is not the first response byte.
-	beforeContent := reqcommon.IsEventStream(contentType) && s.sseOpening.OnlyComments(responseBytes) ||
+	// beforeContent reports a chunk that a stream opens with before any output, such as the keepalives the P/D sidecar
+	// sends while prefill runs, or the Responses API events a model server sends when it accepts the request. It
+	// carries no response content, so it is not the first response byte.
+	beforeContent := reqcommon.IsEventStream(contentType) && s.sseOpening.BeforeContent(responseBytes) ||
 		s.isPrefillProgress(contentType, responseBytes)
 	if !beforeContent && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
 		s.FirstTokenTimestamp = now

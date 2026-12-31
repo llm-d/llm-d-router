@@ -86,8 +86,9 @@ type Response struct {
 	Headers map[string]string
 	// StartOfStream when true indicates that this invocation contains the first chunk of the response.
 	// The chunks a stream opens with before any content are not a chunk of the response: the SSE
-	// comment lines of an event stream, such as P/D sidecar keepalives, and the prefill progress
-	// frames of vLLM's gRPC stream.
+	// comment lines of an event stream, such as P/D sidecar keepalives, the response.created,
+	// response.queued and response.in_progress events of the Responses API, and the prefill
+	// progress frames of vLLM's gRPC stream.
 	StartOfStream bool
 	BatchPrefill  BatchPrefillProgress
 	// EndOfStream when true indicates that this invocation contains the last chunk of the response

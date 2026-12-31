@@ -110,8 +110,9 @@ type RequestContext struct {
 	FlowControlQueueDuration time.Duration
 
 	// FirstTokenTimestamp is when the first response body bytes were received, past the chunks a
-	// stream opens with before any content: SSE comment lines, or the prefill progress frames of
-	// vLLM's gRPC stream. Zero if none were. The handler sets it.
+	// stream opens with before any content: SSE comment lines, the opening events of the Responses
+	// API, or the prefill progress frames of vLLM's gRPC stream. Zero if none were. The handler
+	// sets it.
 	FirstTokenTimestamp time.Time
 	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
 	// sets it.

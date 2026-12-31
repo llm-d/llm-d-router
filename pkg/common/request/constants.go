@@ -318,6 +318,14 @@ const (
 	ResponsesEventFailed     = "response.failed"
 )
 
+// Responses API stream event types for the events that report the state of a
+// request before it has output.
+const (
+	ResponsesEventCreated    = "response.created"
+	ResponsesEventQueued     = "response.queued"
+	ResponsesEventInProgress = "response.in_progress"
+)
+
 // Audio speech stream event types. Every event type starts with
 // SpeechAudioEventPrefix, and only SpeechAudioEventDone carries the final usage.
 const (

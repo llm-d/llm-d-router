@@ -183,10 +183,16 @@ func SSEChunkErrorStatus(chunk []byte) int {
 }
 
 // SSEOpening follows the start of an event stream, chunk by chunk, until the
-// stream holds a line that is not a comment line or a blank line. A comment
-// line starts with a colon. The zero value is at the start of a stream.
+// stream holds content: a line that is not a comment line, a blank line, or a
+// line of an opening event. A comment line starts with a colon. An opening
+// event is one that sseOpeningEvents names. The zero value is at the start of a
+// stream.
 type SSEOpening struct {
 	state sseOpeningState
+	// A line in state sseOpeningInName starts with the first matched bytes of
+	// sseOpeningEvents[event].
+	event   uint8
+	matched uint8
 }
 
 type sseOpeningState uint8
@@ -194,35 +200,90 @@ type sseOpeningState uint8
 const (
 	sseOpeningLineStart sseOpeningState = iota
 	sseOpeningInComment
+	sseOpeningInName
+	sseOpeningInEvent
+	sseOpeningEventLineStart
+	sseOpeningEventAfterCR
 	sseOpeningContent
 )
 
+// sseOpeningEvents are the lines that name an opening event. vLLM and SGLang
+// open a streamed Responses API reply with response.created and
+// response.in_progress when they accept the request, before it has output.
+var sseOpeningEvents = [...]string{
+	"event: " + ResponsesEventCreated, "event:" + ResponsesEventCreated,
+	"event: " + ResponsesEventQueued, "event:" + ResponsesEventQueued,
+	"event: " + ResponsesEventInProgress, "event:" + ResponsesEventInProgress,
+}
+
 // sseLineBreaks are the bytes that end an SSE line: CR, LF, or both as CRLF.
-// The check needs no CRLF pair, because the LF of a CRLF reads as a blank line.
 const sseLineBreaks = "\r\n"
 
-// OnlyComments adds the next chunk of the stream, which can end at any byte,
-// and reports whether the stream holds only comment lines and blank lines.
-// A line of any length is classified by its first byte, so the check holds
-// for a line that the response parsing drops for its size.
-func (o *SSEOpening) OnlyComments(chunk []byte) bool {
-	for o.state != sseOpeningContent {
-		if o.state == sseOpeningInComment {
+// BeforeContent adds the next chunk of the stream, which can end at any byte,
+// and reports whether the stream still holds no content. A line is classified
+// by its first bytes, so the check holds for a line that the response parsing
+// drops for its size.
+func (o *SSEOpening) BeforeContent(chunk []byte) bool {
+	for len(chunk) > 0 && o.state != sseOpeningContent {
+		switch o.state {
+		case sseOpeningLineStart:
+			// The LF of a CRLF reads as a blank line, which changes nothing here.
+			chunk = bytes.TrimLeft(chunk, sseLineBreaks)
+			switch {
+			case len(chunk) == 0:
+			case chunk[0] == ':':
+				o.state = sseOpeningInComment
+			default:
+				o.state, o.matched = sseOpeningInName, 0
+			}
+		case sseOpeningInComment:
 			end := bytes.IndexAny(chunk, sseLineBreaks)
 			if end < 0 {
 				return true
 			}
 			chunk = chunk[end:]
 			o.state = sseOpeningLineStart
+		case sseOpeningInName:
+			switch {
+			case o.matchName(chunk[0]):
+				chunk = chunk[1:]
+			case int(o.matched) == len(sseOpeningEvents[o.event]) && strings.IndexByte(sseLineBreaks, chunk[0]) >= 0:
+				o.state = sseOpeningInEvent
+			default:
+				o.state = sseOpeningContent
+			}
+		case sseOpeningInEvent:
+			end := bytes.IndexAny(chunk, sseLineBreaks)
+			if end < 0 {
+				return true
+			}
+			o.state = sseOpeningEventLineStart
+			if chunk[end] == '\r' {
+				o.state = sseOpeningEventAfterCR
+			}
+			chunk = chunk[end+1:]
+		case sseOpeningEventAfterCR:
+			// The LF of a CRLF is not the blank line that ends the event.
+			chunk = bytes.TrimPrefix(chunk, []byte{'\n'})
+			o.state = sseOpeningEventLineStart
+		case sseOpeningEventLineStart:
+			o.state = sseOpeningInEvent
+			if strings.IndexByte(sseLineBreaks, chunk[0]) >= 0 {
+				o.state = sseOpeningLineStart
+			}
 		}
-		chunk = bytes.TrimLeft(chunk, sseLineBreaks)
-		switch {
-		case len(chunk) == 0:
+	}
+	return o.state != sseOpeningContent
+}
+
+// matchName reports whether c is the next byte of a line of sseOpeningEvents
+// that starts with the bytes matched so far, and adds it to them.
+func (o *SSEOpening) matchName(c byte) bool {
+	matched := sseOpeningEvents[o.event][:o.matched]
+	for i, line := range sseOpeningEvents {
+		if rest, ok := strings.CutPrefix(line, matched); ok && rest != "" && rest[0] == c {
+			o.event, o.matched = uint8(i), o.matched+1 //#nosec G115 -- an index of the fixed table
 			return true
-		case chunk[0] == ':':
-			o.state = sseOpeningInComment
-		default:
-			o.state = sseOpeningContent
 		}
 	}
 	return false
