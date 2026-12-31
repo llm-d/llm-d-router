@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -302,10 +301,10 @@ func parseStream(value any) (bool, error) {
 }
 
 func parseText(data json.RawMessage) (string, error) {
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
+	if data[0] != '"' {
 		return "", errors.New("text must be a string")
 	}
+	value := reqcommon.DecodeValidJSONString(data, false)
 	if len(value) == 0 {
 		return "", errors.New("text cannot be empty")
 	}
@@ -523,26 +522,23 @@ func parseStringListField(field string, data json.RawMessage) ([]string, error) 
 	if trimmed[0] != '[' {
 		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
 	}
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
-		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+	values := []string{}
+	ok, err := reqcommon.VisitJSONArrayElements(trimmed, func(elem json.RawMessage) error {
+		switch elem[0] {
+		case '"':
+			values = append(values, reqcommon.DecodeValidJSONString(elem, false))
+			return nil
+		case '[':
+			return fmt.Errorf("unsupported generate request: batched %s is not supported", field)
+		default:
+			return fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
-	values := make([]string, 0, len(rawItems))
-	for _, item := range rawItems {
-		it := bytes.TrimSpace(item)
-		if len(it) > 0 && it[0] == '[' {
-			return nil, fmt.Errorf("unsupported generate request: batched %s is not supported", field)
-		}
-		// Reject JSON null and non-string items because json.Unmarshal decodes
-		// null into an empty string.
-		if len(it) == 0 || it[0] != '"' {
-			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
-		}
-		var s string
-		if err := json.Unmarshal(it, &s); err != nil {
-			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
-		}
-		values = append(values, s)
+	if !ok {
+		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
 	}
 	return values, nil
 }
@@ -726,7 +722,7 @@ func (p *SGLangHTTPParser) ParseResponse(_ context.Context, body []byte, headers
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
 	}
-	if isEventStream(headers) {
+	if contentType, _ := request.HeaderValue(headers, reqcommon.HeaderContentType); reqcommon.IsEventStream(contentType) {
 		return parseStreamingResponse(body), nil
 	}
 	usage, err := parseGenerateResponseUsage(body)
@@ -767,16 +763,6 @@ func parseGenerateResponseUsage(body []byte) (*request.Usage, error) {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 	return usage, nil
-}
-
-func isEventStream(headers map[string]string) bool {
-	for key, value := range headers {
-		if strings.EqualFold(key, reqcommon.HeaderContentType) &&
-			strings.Contains(strings.ToLower(value), reqcommon.MediaTypeEventStream) {
-			return true
-		}
-	}
-	return false
 }
 
 // parseStreamingResponse counts SSE data events and reads usage from terminal
