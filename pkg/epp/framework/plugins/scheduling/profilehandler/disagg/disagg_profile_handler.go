@@ -246,8 +246,8 @@ var (
 //   - Prefill (P): schedules a prefill pod for KV-cache disaggregation
 //   - Decode  (D): schedules the decode pod
 //
-// In decode-first mode (default), stages run: decode → encode → prefill.
-// In prefill-first mode, stages run: prefill → encode → decode.
+// In decode-first mode (default), stages run: decode → prefill → encode.
+// In prefill-first mode, stages run: prefill → decode → encode.
 //
 // All four handler types (D, P/D, E/PD, E/P/D) share this single implementation;
 // active stages are selected by setting encodeProfile / prefillProfile.
