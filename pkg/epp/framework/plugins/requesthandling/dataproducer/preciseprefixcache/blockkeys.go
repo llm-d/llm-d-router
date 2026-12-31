@@ -55,20 +55,28 @@ type mmPromptContent struct {
 	features     []fwkrequest.MultiModalFeature
 }
 
+// keyedPrompt describes a prompt that has block keys.
+type keyedPrompt struct {
+	// index is the prompt's position in the request. A prompt without a full
+	// block has no keys, and which prompts that are depends on the block size.
+	index int
+	// servable is how many leading keys an engine can serve from cache.
+	servable int
+}
+
 // computeBlockKeys hashes the request's TokenizedRequest into per-prompt
 // KV-block keys, folding CacheSalt into each prompt's first block. The second
 // return value holds one MM content value per returned prompt (nil for
 // text-only prompts), aligned positionally with the keys.
 //
-// The third return value holds, per returned prompt, how many leading keys an
-// engine can serve from cache. vLLM caps a prefix hit at prompt_len - 1 tokens
+// The third return value describes each returned prompt. vLLM caps a prefix hit at prompt_len - 1 tokens
 // because it must compute the last prompt token's logits, so a prompt that ends
 // on a block boundary never gets its last block from cache; SGLang caps at
 // prompt_len - 1 raw tokens before taking the bigram view (see
 // servableBlockKeys).
 func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 	request *scheduling.InferenceRequest, format kvblock.CacheFormat,
-) ([][]kvblock.BlockHash, []*mmPromptContent, []int, error) {
+) ([][]kvblock.BlockHash, []*mmPromptContent, []keyedPrompt, error) {
 	if request == nil || request.Body == nil {
 		return nil, nil, nil, nil
 	}
@@ -79,8 +87,8 @@ func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 
 	result := make([][]kvblock.BlockHash, 0, len(tp.Prompts))
 	mmContent := make([]*mmPromptContent, 0, len(tp.Prompts))
-	servable := make([]int, 0, len(tp.Prompts))
-	for _, p := range tp.Prompts {
+	prompts := make([]keyedPrompt, 0, len(tp.Prompts))
+	for i, p := range tp.Prompts {
 		if len(p.TokenIDs) == 0 {
 			continue
 		}
@@ -93,9 +101,9 @@ func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 		}
 		result = append(result, keys)
 		mmContent = append(mmContent, mm)
-		servable = append(servable, servableBlockKeys(len(keys), len(p.TokenIDs), format))
+		prompts = append(prompts, keyedPrompt{index: i, servable: servableBlockKeys(len(keys), len(p.TokenIDs), format)})
 	}
-	return result, mmContent, servable, nil
+	return result, mmContent, prompts, nil
 }
 
 // servableBlockKeys returns how many of a prompt's numKeys leading block keys

@@ -49,6 +49,7 @@ import (
 
 type fakeKVCacheIndexer struct {
 	computeFromTokens func(ctx context.Context, tokens []uint32, model string, extra []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error)
+	computeForFormat  func(tokens []uint32, format kvblock.CacheFormat) []kvblock.BlockHash
 	matchBlockKeys    func(ctx context.Context, keys []kvblock.BlockHash, podFilter sets.Set[string]) (map[string]kvcache.PodMatch, error)
 	index             kvblock.Index
 	cacheFormat       func(string) kvblock.CacheFormat
@@ -71,8 +72,11 @@ func (f *fakeKVCacheIndexer) CacheFormat(pod string) kvblock.CacheFormat {
 }
 
 func (f *fakeKVCacheIndexer) ComputeBlockKeysForFormat(ctx context.Context, tokens []uint32, model string,
-	extra []*kvblock.BlockExtraFeatures, _ kvblock.CacheFormat,
+	extra []*kvblock.BlockExtraFeatures, format kvblock.CacheFormat,
 ) ([]kvblock.BlockHash, error) {
+	if f.computeForFormat != nil {
+		return f.computeForFormat(tokens, format), nil
+	}
 	return f.ComputeBlockKeysFromTokens(ctx, tokens, model, extra)
 }
 
@@ -201,7 +205,7 @@ func TestMatchEndpointBlockKeys_ReusesPodID(t *testing.T) {
 			results, err := p.matchEndpointBlockKeys(ctx, trace.SpanFromContext(ctx),
 				tokenizedRequest("reuse-pod-id", 12),
 				[]endpointWithPodID{{endpoint: endpoint, podID: podID}},
-				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil}, []int{2},
+				[][]kvblock.BlockHash{{1, 2}}, []*mmPromptContent{nil}, []keyedPrompt{{servable: 2}},
 				kvblock.CacheFormat{Bigram: bigram, BlockSize: 4})
 			require.NoError(t, err)
 			require.Len(t, results, 1)

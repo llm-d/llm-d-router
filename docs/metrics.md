@@ -835,7 +835,8 @@ tokens were in the GPU memory of another endpoint and in a lower tier of the cho
 the engine restores instead. `lower_tier` tokens were in no endpoint's GPU memory and in a lower tier
 of the chosen endpoint, which is eviction the engine restores from. `peer_lower_tier` tokens were only in a lower
 tier of another endpoint, and `uncached` tokens were confirmed nowhere, which covers the new part of
-a prompt and prefixes every tier has evicted. Read `filtered` only for a producer whose index covers
+a prompt and prefixes every tier has evicted. The prompts of a batched request are split one by one, so
+a restore of one does not hide what another recomputes. Read `filtered` only for a producer whose index covers
 one role, because a decode pod holding the prefix in a shared index counts as removed by the role
 filter.
 

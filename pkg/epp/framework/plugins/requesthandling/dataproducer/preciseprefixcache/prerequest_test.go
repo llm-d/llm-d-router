@@ -686,6 +686,82 @@ func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
 	}
 }
 
+// A batch goes to one endpoint, so what the chosen endpoint restores of one
+// prompt must not hide what it computes again of another. The peers use blocks
+// of twice the size, so the first prompt has keys on the chosen endpoint only.
+func TestProduceThenPreRequest_AttributesGPUMissPerPrompt(t *testing.T) {
+	const chosenPod, scoredPod, filteredPod = "10.0.0.1:8080", "10.0.0.2:8080", "10.0.0.3:8080"
+	ctx := utils.NewTestContext(t)
+	prefixmetrics.Register()
+	name := uniqueName("precise-gpu-miss-batch")
+	// The first token of a prompt names it.
+	shortPrompt := append([]uint32{1}, make([]uint32, testBlockSize)...)
+	restored := append([]uint32{2}, make([]uint32, 8*testBlockSize)...)
+	recomputed := append([]uint32{3}, make([]uint32, 8*testBlockSize)...)
+	held := func(tier string, blocks int) kvcache.PodMatch {
+		return kvcache.PodMatch{
+			WeightedScore: float64(blocks), MatchedBlocks: blocks, ConfirmedBlocks: blocks,
+			BlocksByTier: map[string]int{tier: blocks},
+		}
+	}
+	matches := map[uint32]map[string]kvcache.PodMatch{
+		1: {chosenPod: held(kvcache.GPUTier, 1)},
+		2: {chosenPod: held("cpu", 6), filteredPod: held(kvcache.GPUTier, 1)},
+		3: {scoredPod: held(kvcache.GPUTier, 3), filteredPod: held(kvcache.GPUTier, 4)},
+	}
+	idx := &fakeKVCacheIndexer{
+		cacheFormat: func(pod string) kvblock.CacheFormat {
+			if pod == chosenPod {
+				return kvblock.CacheFormat{BlockSize: testBlockSize}
+			}
+			return kvblock.CacheFormat{BlockSize: 2 * testBlockSize}
+		},
+		computeForFormat: func(tokens []uint32, format kvblock.CacheFormat) []kvblock.BlockHash {
+			keys := make([]kvblock.BlockHash, len(tokens)/format.BlockSize)
+			for i := range keys {
+				keys[i] = kvblock.BlockHash(tokens[0])
+			}
+			return keys
+		},
+		matchBlockKeys: func(_ context.Context, keys []kvblock.BlockHash, pods sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+			found := map[string]kvcache.PodMatch{}
+			for pod, match := range matches[uint32(keys[0])] {
+				if pods.Has(pod) {
+					found[pod] = match
+				}
+			}
+			return found, nil
+		},
+	}
+	p := newProducerForProduceAndPreRequest(ctx, name, idx)
+	endpoints := append(freshEndpoints(),
+		scheduling.NewEndpoint(&datalayer.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-c"}, Address: "10.0.0.3", Port: "8080"}, nil, nil),
+	)
+	req := tokenizedRequest("req-gpu-miss-batch", 0)
+	req.TargetModel = "test-model"
+	req.Body.TokenizedRequest.Prompts = []fwkrequest.PromptTokens{
+		{TokenIDs: shortPrompt}, {TokenIDs: restored}, {TokenIDs: recomputed},
+	}
+
+	require.NoError(t, p.Produce(ctx, req, endpoints))
+	require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1])))
+
+	for reason, tokens := range map[string]int{
+		// Of the second prompt, two blocks are on the filtered peer's GPU and in
+		// the chosen endpoint's CPU tier, and four in that tier only.
+		prefixmetrics.GPUMissPlacementLowerTier: 2 * testBlockSize,
+		prefixmetrics.GPUMissLowerTier:          4 * testBlockSize,
+		// The chosen endpoint holds nothing of the third.
+		prefixmetrics.GPUMissNotPicked:     6 * testBlockSize,
+		prefixmetrics.GPUMissFiltered:      2 * testBlockSize,
+		prefixmetrics.GPUMissPeerLowerTier: 0,
+		// The last token of each prompt, and the last two blocks of the second.
+		prefixmetrics.GPUMissUncached: 3 + 2*testBlockSize,
+	} {
+		assert.Equal(t, float64(tokens), gpuMissTokens(t, name, reason), reason)
+	}
+}
+
 // With no state from Produce the scored maxima are unknown, so the chosen
 // endpoint stands in for them and the miss reads as a lower-tier and uncached
 // split on that endpoint alone.

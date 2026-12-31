@@ -523,7 +523,7 @@ func (p *Producer) Produce(ctx context.Context,
 
 	var keysByFormat map[kvblock.CacheFormat][][]kvblock.BlockHash
 	if multiGroups == nil {
-		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, firstFormat)
+		perPromptKeys, perPromptMMContent, prompts, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, firstFormat)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -538,7 +538,7 @@ func (p *Producer) Produce(ctx context.Context,
 			keysByFormat = map[kvblock.CacheFormat][][]kvblock.BlockHash{firstFormat: perPromptKeys}
 		}
 		state, totalBlocks, maxMatch, maxMMMatch, mmTracked, err := p.matchAndPublishFormat(ctx, span, request, all,
-			perPromptKeys, perPromptMMContent, perPromptServable, firstFormat)
+			perPromptKeys, perPromptMMContent, prompts, firstFormat)
 		if err != nil {
 			return err
 		}
@@ -552,7 +552,7 @@ func (p *Producer) Produce(ctx context.Context,
 	hasKeys := false
 	results := make([]endpointResult, 0, len(endpoints))
 	for format, group := range multiGroups {
-		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
+		perPromptKeys, perPromptMMContent, prompts, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -565,7 +565,7 @@ func (p *Producer) Produce(ctx context.Context,
 			keysByFormat[format] = perPromptKeys
 		}
 		groupResults, err := p.matchEndpointBlockKeys(ctx, span, request, group,
-			perPromptKeys, perPromptMMContent, perPromptServable, format)
+			perPromptKeys, perPromptMMContent, prompts, format)
 		if err != nil {
 			return err
 		}
@@ -585,7 +585,7 @@ func (p *Producer) Produce(ctx context.Context,
 	totalBlocks, maxMatch, maxMMMatch := 0, 0, 0
 	mmTracked := false
 	for _, result := range results {
-		p.accumulateResult(state, result.endpoint.GetMetadata().ID, result.info, len(results),
+		p.accumulateResult(state, result.endpoint.GetMetadata().ID, result.info, result.prompts, len(results),
 			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
 	}
 	p.finishProduce(request, span, state, keysByFormat, maskMM, totalBlocks, maxMatch, maxMMMatch, mmTracked)
@@ -616,7 +616,7 @@ func (p *Producer) finishProduce(request *scheduling.InferenceRequest, span trac
 }
 
 func (p *Producer) accumulateResult(state *bestAvailableState, id datalayer.ID, info *attrprefix.PrefixCacheMatchInfo,
-	capacityHint int, totalBlocks, maxMatch, maxMMMatch *int, mmTracked *bool,
+	prompts []promptPrediction, capacityHint int, totalBlocks, maxMatch, maxMMMatch *int, mmTracked *bool,
 ) {
 	predicted := predictedCachedTokens(info)
 	gpu := gpuCachedTokens(info)
@@ -624,7 +624,7 @@ func (p *Producer) accumulateResult(state *bestAvailableState, id datalayer.ID, 
 		if state.predictions == nil {
 			state.predictions = make(map[datalayer.ID]endpointPrediction, capacityHint)
 		}
-		state.predictions[id] = endpointPrediction{predicted: predicted, gpu: gpu}
+		state.predictions[id] = endpointPrediction{predicted: predicted, gpu: gpu, prompts: prompts}
 	}
 	state.cachedTokens = max(state.cachedTokens, predicted)
 	state.maxGPUCachedTokens = max(state.maxGPUCachedTokens, gpu)
@@ -641,7 +641,9 @@ func (p *Producer) accumulateResult(state *bestAvailableState, id datalayer.ID, 
 // formatMatchAggregate holds the per-format prompt-match aggregates shared by
 // the single-format publish path and matchEndpointBlockKeys.
 type formatMatchAggregate struct {
-	matches           map[string]kvcache.PodMatch
+	matches map[string]kvcache.PodMatch
+	// prompts holds each pod's counts per prompt; nil for a single prompt.
+	prompts           map[string][]promptPrediction
 	mmMatches         map[string]int
 	mmTokens          map[string]int
 	mmTracked         bool
@@ -653,7 +655,7 @@ type formatMatchAggregate struct {
 func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	perPromptServable []int, format kvblock.CacheFormat,
+	prompts []keyedPrompt, format kvblock.CacheFormat,
 ) (formatMatchAggregate, error) {
 	blockSizeTokens := format.BlockSize
 	endpointSet := extractEndpointSet(endpoints)
@@ -670,7 +672,7 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 		// every block of the prompt.
 		agg.totalBlocks += len(blockKeys)
 		var promptMatches map[string]kvcache.PodMatch
-		if servable := blockKeys[:perPromptServable[i]]; len(servable) > 0 {
+		if servable := blockKeys[:prompts[i].servable]; len(servable) > 0 {
 			var err error
 			promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, servable, endpointSet)
 			if err != nil {
@@ -688,6 +690,9 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 				agg.mmMatches[pod] += countMMMatchedBlocks(mm.blockIndices, m.MatchedBlocks)
 				agg.mmTokens[pod] += countMMMatchedTokens(mm.features, m.MatchedBlocks, blockSizeTokens)
 			}
+		}
+		if n := len(request.Body.TokenizedRequest.Prompts); n > 1 {
+			agg.addPrompt(prompts[i].index, n, promptMatches, blockSizeTokens)
 		}
 		if agg.matches == nil {
 			agg.matches = promptMatches
@@ -708,6 +713,22 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 		}
 	}
 	return agg, nil
+}
+
+// addPrompt records what each pod holds of prompt i, of n.
+func (agg *formatMatchAggregate) addPrompt(i, n int, matches map[string]kvcache.PodMatch, blockSizeTokens int) {
+	if agg.prompts == nil {
+		agg.prompts = make(map[string][]promptPrediction, len(matches))
+	}
+	for pod, m := range matches {
+		if agg.prompts[pod] == nil {
+			agg.prompts[pod] = make([]promptPrediction, n)
+		}
+		agg.prompts[pod][i] = promptPrediction{
+			gpu:       m.BlocksByTier[kvcache.GPUTier] * blockSizeTokens,
+			confirmed: m.ConfirmedBlocks * blockSizeTokens,
+		}
+	}
 }
 
 // weightedScoreRoundOff absorbs float error in the summed tier weights
@@ -743,10 +764,10 @@ func populateMatchInfo(info *attrprefix.PrefixCacheMatchInfo, podKey string, agg
 func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	perPromptServable []int, format kvblock.CacheFormat,
+	prompts []keyedPrompt, format kvblock.CacheFormat,
 ) (*bestAvailableState, int, int, int, bool, error) {
 	agg, err := p.matchFormatPrompts(ctx, span, request, endpoints,
-		perPromptKeys, perPromptMMContent, perPromptServable, format)
+		perPromptKeys, perPromptMMContent, prompts, format)
 	if err != nil {
 		return nil, 0, 0, 0, false, err
 	}
@@ -771,7 +792,7 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 		if p.aliasSlot != nil {
 			p.aliasSlot.Put(ep, &scratch)
 		}
-		p.accumulateResult(state, md.ID, &scratch, capacityHint,
+		p.accumulateResult(state, md.ID, &scratch, agg.prompts[candidate.podID], capacityHint,
 			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
 	}
 	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {
@@ -784,10 +805,10 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 	request *scheduling.InferenceRequest, endpoints []endpointWithPodID,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
-	perPromptServable []int, format kvblock.CacheFormat,
+	prompts []keyedPrompt, format kvblock.CacheFormat,
 ) ([]endpointResult, error) {
 	agg, err := p.matchFormatPrompts(ctx, span, request, endpoints,
-		perPromptKeys, perPromptMMContent, perPromptServable, format)
+		perPromptKeys, perPromptMMContent, prompts, format)
 	if err != nil {
 		return nil, err
 	}
@@ -803,7 +824,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 		}
 		info := &attrprefix.PrefixCacheMatchInfo{}
 		populateMatchInfo(info, candidate.podID, &agg)
-		results = append(results, endpointResult{endpoint: ep, info: info})
+		results = append(results, endpointResult{endpoint: ep, info: info, prompts: agg.prompts[candidate.podID]})
 	}
 	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {
 		v.WithName(p.typedName.String()).Info("Produce completed", "blockKeys", agg.totalBlocks/agg.scale, "matches", agg.matches)
@@ -834,6 +855,7 @@ type endpointWithPodID struct {
 type endpointResult struct {
 	endpoint scheduling.Endpoint
 	info     *attrprefix.PrefixCacheMatchInfo
+	prompts  []promptPrediction
 }
 
 func (p *Producer) publishEndpointResults(ctx context.Context, results []endpointResult) error {
