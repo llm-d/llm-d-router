@@ -678,6 +678,7 @@ decision is made by decider plugins (EPP-side configuration):
 | Decider | Stage | Logic |
 | :---- | :---- | :---- |
 | `always-disagg-multimodal-decider` | Encode | Disaggregate to encode if the request contains any `image_url`, `video_url`, or `input_audio` content block. |
+| `prefix-based-encode-decider` | Encode | Disaggregate to encode if a media item is not in the prefix cache of the decode endpoint. |
 | `always-disagg-pd-decider` | Prefill | Always disaggregate prefill from decode. |
 | `prefix-based-pd-decider` | Prefill | Disaggregate prefill when `(inputTokens - hitPrefixTokens) >= nonCachedTokens`. `nonCachedTokens = 0` disables it. |
 

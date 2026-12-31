@@ -677,6 +677,7 @@ func (h *Handler) PreRequest(ctx context.Context, request *scheduling.InferenceR
 
 	// Encode header
 	routing.DeleteRoutingHeader(request.Headers, routing.EncoderEndpointsHeader)
+	routing.DeleteRoutingHeader(request.Headers, routing.EncoderCachedItemsHeader)
 	encodeProfileRunResult := schedulingResult.ProfileResults[h.encodeProfile]
 	if encodeProfileRunResult == nil {
 		span.SetAttributes(
@@ -701,11 +702,28 @@ func (h *Handler) PreRequest(ctx context.Context, request *scheduling.InferenceR
 	}
 
 	routing.SetRoutingHeader(request.Headers, routing.EncoderEndpointsHeader, strings.Join(encodeHostPorts, ","))
+	if cached, total := h.cachedMediaItems(request, schedulingResult); cached > 0 {
+		routing.SetRoutingHeader(request.Headers, routing.EncoderCachedItemsHeader, fmt.Sprintf("%d/%d", cached, total))
+	}
 	span.SetAttributes(
 		semconv.LLMDEPPEncodeDisaggregationUsed(true),
 		semconv.LLMDEPPEncodeEndpoints(strings.Join(encodeHostPorts, ",")),
 	)
 	return nil
+}
+
+// cachedMediaItems asks the encode decider which media items the endpoint that reads the
+// encoder output has cached: the prefill endpoint if one was picked, else the decode endpoint.
+func (h *Handler) cachedMediaItems(request *scheduling.InferenceRequest, schedulingResult *scheduling.SchedulingResult) (cached, total int) {
+	counter, ok := h.encodeDecider.(cachedMediaCounter)
+	if !ok {
+		return 0, 0
+	}
+	reader := schedulingResult.PrimaryEndpoint()
+	if prefill := schedulingResult.ProfileResults[h.prefillProfile]; prefill != nil && len(prefill.TargetEndpoints) > 0 {
+		reader = prefill.TargetEndpoints[0]
+	}
+	return counter.cachedMediaItems(request, reader)
 }
 
 func hasRankEndpoint(res *scheduling.ProfileRunResult) bool {

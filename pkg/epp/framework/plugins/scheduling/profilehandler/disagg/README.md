@@ -11,6 +11,7 @@ Plugins for disaggregated inference scheduling: a profile handler that selects t
   - [AlwaysDisaggPDDecider](#alwaysdisaggpddecider)
   - [NixlHealthPDDecider](#nixlhealthpddecider)
   - [AlwaysDisaggMultimodalDecider](#alwaysdisaggmultimodaldecider)
+  - [PrefixBasedEncodeDecider](#prefixbasedencodedecider)
   - [KVCompatPDDecider](#kvcompatpddecider)
 - [Filter Plugins](#filter-plugins)
   - [KVCompatFilter](#kvcompatfilter)
@@ -291,6 +292,57 @@ Inspects the chat completions message content blocks for `image_url`, `video_url
 ##### Parameters
 
 None.
+
+---
+
+### PrefixBasedEncodeDecider
+
+**Type:** `prefix-based-encode-decider` (Alpha)
+
+Approves encode disaggregation only when a media item of the request is not in the prefix cache of the decode endpoint.
+
+#### What it does
+
+A chat request carries the images of all earlier turns. When the prefix cache of the endpoint covers their placeholder tokens, the model server does not look up the embeddings, so the encode stage would only delay the request.
+
+1. If the request has no multimodal content, return false.
+2. Read the cached prefix length from the `PrefixCacheMatchInfo` attribute of the endpoint.
+3. If a media item ends after the cached prefix, return true, otherwise false.
+4. When the encode stage runs, the profile handler sends the number of cached items in the `x-llm-d-encoder-cached-items` header, so that the sidecar can encode only the others. In E/P/D it counts them on the prefill endpoint, which reads the embeddings.
+
+The decider returns true when it cannot tell: without a prefix match, for an item without a length, and for a request with several prompts. It also returns true for a request that makes vLLM compute the whole prompt, such as one with `prompt_logprobs`.
+
+#### Inputs consumed
+
+- `TokenizedRequest`: the offset and the length of each media item, from the `token-producer`.
+- `PrefixCacheMatchInfo`: endpoint attribute of the selected prefix-cache producer.
+
+#### Configuration
+
+##### Parameters
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `prefixMatchInfoProducerName` | `string` | No | approximate-prefix producer | Prefix-cache producer whose `PrefixCacheMatchInfo` is read. |
+
+##### Example
+
+E/PD disaggregation:
+```yaml
+plugins:
+  - type: prefix-based-encode-decider
+  - type: disagg-profile-handler
+    parameters:
+      deciders:
+        encode: prefix-based-encode-decider
+```
+
+#### Limitations
+
+- The plugin is Alpha, so the EPP must run with `--allow-experimental-plugins`.
+- The `ec-mooncake` connector and vLLM gRPC requests encode every item of the request.
+- The prefix match is an estimate. When the endpoint has evicted the prefix, it encodes the media itself, as it does for any request without an encode stage.
+- The decider sees the decode endpoint. In E/P/D, the prefill endpoint can have less of the prefix, and then it encodes the media itself.
+- In the `prefill-first` stage order the decider gets no endpoint and approves every multimodal request.
 
 ---
 

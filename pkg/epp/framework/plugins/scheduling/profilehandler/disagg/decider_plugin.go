@@ -45,6 +45,14 @@ func acceptPrefillPick(ctx context.Context, decider deciderPlugin, decodeEndpoin
 	return !ok || d.acceptPrefillPick(ctx, decodeEndpoint, prefillEndpoint)
 }
 
+// cachedMediaCounter is implemented by encode deciders that know which media items an
+// endpoint has in its prefix cache.
+type cachedMediaCounter interface {
+	// cachedMediaItems returns how many media items of the request, from the first, the
+	// endpoint has cached, and how many the request has.
+	cachedMediaItems(request *scheduling.InferenceRequest, endpoint scheduling.Endpoint) (cached, total int)
+}
+
 // prefixMatchInfoConsumer is implemented by deciders that read PrefixCacheMatchInfo
 // from endpoint attributes. The profile handler declares the decider's key in its own
 // Consumes() so the data layer wires the producer the decider reads.
