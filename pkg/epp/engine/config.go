@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
@@ -58,7 +59,7 @@ type Config struct {
 	ConfigText               string   // Configuration specified as text, in lieu of a file.
 	WatchConfigFile          bool     // Watches ConfigFile and reloads supported changes.
 	StartupConfigRevision    string   // Expected revision of the watched file at startup. Empty disables revision checks.
-	ObjectivesFile           string   // Objectives (name, priority) loaded in file-discovery mode.
+	ObjectivesFile           string   // Objectives loaded at startup with file discovery or an endpoint selector.
 	FeatureGates             []string // Feature gates applied on top of the configuration's featureGates.
 	AllowExperimentalPlugins bool     // Allows loading of experimental Alpha plugins.
 
@@ -128,6 +129,22 @@ func SanitizeSizeString(s string) string {
 		return s[:len(s)-1]
 	}
 	return s
+}
+
+// RemoveDuplicatePorts returns ports without repeated values, in their original
+// order. The datastore creates one endpoint per target port, so a repeated port
+// would register the same server twice.
+func RemoveDuplicatePorts(ports []int) []int {
+	seen := sets.NewInt()
+	unique := make([]int, 0, len(ports))
+
+	for _, val := range ports {
+		if !seen.Has(val) {
+			unique = append(unique, val)
+			seen.Insert(val)
+		}
+	}
+	return unique
 }
 
 // DefaultConfig returns a Config initialized with transport-neutral defaults.

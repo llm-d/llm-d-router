@@ -46,9 +46,10 @@ const (
 
 // compile-time type validation
 var (
-	_ fwkrh.Parser            = &VllmHTTPParser{}
-	_ fwkrh.ModelNameRewriter = &VllmHTTPParser{}
-	_ fwkrh.PriorityRewriter  = &VllmHTTPParser{}
+	_ fwkrh.Parser               = &VllmHTTPParser{}
+	_ fwkrh.ModelNameRewriter    = &VllmHTTPParser{}
+	_ fwkrh.PriorityRewriter     = &VllmHTTPParser{}
+	_ fwkrh.StreamUsageRequester = &VllmHTTPParser{}
 )
 
 // VllmHTTPParser implements fwkrh.Parser for vLLM HTTP endpoints. It handles
@@ -129,6 +130,23 @@ func (p *VllmHTTPParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, paylo
 	return p.openai.RewritePriority(ctx, payload, priority)
 }
 
+// RequestStreamUsage sets stream_options.include_usage on a streamed
+// /inference/v1/generate request that does not ask for usage. The director only
+// calls this when requestHandler.requestStreamUsage is enabled.
+func (p *VllmHTTPParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
+	m, ok := payload.(request.PayloadMap)
+	if !ok || !request.MatchPathSuffix(requestPath, generatePathSuffix) {
+		return payload, false
+	}
+	// An unreadable stream field fails the parse, which rejects the request itself.
+	stream, err := reqcommon.StreamRequested(m)
+	if err != nil {
+		return payload, false
+	}
+	injected, _ := reqcommon.InjectIncludeUsage(m, stream, reqcommon.APITypeVLLMGenerate)
+	return m, injected
+}
+
 // parseGenerateRequest decodes a /inference/v1/generate body into an
 // InferenceRequestBody. Token IDs are required; everything else is optional.
 func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResult, error) {
@@ -138,7 +156,7 @@ func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResul
 	}
 
 	var generate request.GenerateRequest
-	if err := json.Unmarshal(rawBody, &generate); err != nil {
+	if err := request.UnmarshalExactCase(rawBody, &generate); err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 	if len(generate.TokenIDs) == 0 {

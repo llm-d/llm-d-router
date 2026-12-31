@@ -46,41 +46,53 @@ import (
 )
 
 const (
-	stepRerunMetric = "llm_d_coordinator_step_reruns_total"
-	rerunMediaHash  = "hash-img-1"
+	stepRerunMetric        = "llm_d_coordinator_step_reruns_total"
+	rerunMediaHash         = "hash-img-1"
+	rerunCustomRouteHeader = "x-custom-route"
 )
 
 var unavailableWire = grpcStatusWire{status: unavailableStatus}
 
-// rerunGateway is a fake gateway that records the request of each worker leg.
+// rerunGateway is a fake gateway that records the request and headers of each worker leg.
 type rerunGateway struct {
-	mu   sync.Mutex
-	reqs map[string][]*vllmpb.GenerateRequest
+	mu      sync.Mutex
+	reqs    map[string][]*vllmpb.GenerateRequest
+	headers map[string][]http.Header
 }
 
 // newRerunGateway starts a fake gateway. For each worker leg it records the
-// request, then calls respond with the phase and the attempt number of that
-// phase. The attempt number starts at 1.
-func newRerunGateway(t *testing.T, respond func(w http.ResponseWriter, phase string, attempt int)) (*gateway.Client, *rerunGateway) {
+// request and headers, then calls respond with the phase and the attempt number
+// of that phase. The attempt number starts at 1.
+func newRerunGateway(t *testing.T, respond func(w http.ResponseWriter, phase string, attempt int), opts ...gateway.Option) (*gateway.Client, *rerunGateway) {
 	t.Helper()
-	gw := &rerunGateway{reqs: map[string][]*vllmpb.GenerateRequest{}}
+	gw := &rerunGateway{
+		reqs:    map[string][]*vllmpb.GenerateRequest{},
+		headers: map[string][]http.Header{},
+	}
 	srv := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := &vllmpb.GenerateRequest{}
 		grpctest.ReadRequest(t, r, req)
 		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
 		gw.mu.Lock()
 		gw.reqs[phase] = append(gw.reqs[phase], req)
+		gw.headers[phase] = append(gw.headers[phase], r.Header.Clone())
 		attempt := len(gw.reqs[phase])
 		gw.mu.Unlock()
 		respond(w, phase, attempt)
 	}))
-	return gateway.New(config.GatewayConfig{Address: srv.URL}), gw
+	return gateway.New(config.GatewayConfig{Address: srv.URL}, opts...), gw
 }
 
 func (g *rerunGateway) requests(phase string) []*vllmpb.GenerateRequest {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return slices.Clone(g.reqs[phase])
+}
+
+func (g *rerunGateway) requestHeaders(phase string) []http.Header {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.headers[phase])
 }
 
 // attemptHost returns the host that a successful leg reports for its attempt,
@@ -580,4 +592,69 @@ func TestRerunOnUnavailable(t *testing.T) {
 			require.Equal(t, http.StatusBadGateway, upstream.StatusCode)
 		})
 	}
+}
+
+func TestVLLMGRPCRerun_RestoresForwardedHeadersOnDecodeUnavailable(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+	gwClient, gw := newRerunGateway(t, func(w http.ResponseWriter, phase string, attempt int) {
+		switch {
+		case phase == gateway.PhasePrefill && attempt == 1:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-draining")
+			w.Header().Set(rerunCustomRouteHeader, "shard-old")
+			writeLegOK(t, w, phase, attempt)
+		case phase == gateway.PhaseDecode && attempt == 1:
+			writeStatusInHeaders(w, codes.Unavailable)
+		case phase == gateway.PhasePrefill && attempt == 2:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-healthy")
+			writeLegOK(t, w, phase, attempt)
+		default:
+			writeLegOK(t, w, phase, attempt)
+		}
+	}, gateway.WithTrustedCallerAuth(auth))
+
+	connectors := map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL}
+	prefill, err := NewPrefillStep(gwClient, connectors)
+	require.NoError(t, err)
+	decode, err := NewDecodeStep(gwClient, connectors)
+	require.NoError(t, err)
+	p, err := pipeline.NewWithForwardResponseHeaders(
+		[]pipeline.Step{prefill, decode},
+		[]string{reqcommon.DisaggregatedRevisionHeaderKey, rerunCustomRouteHeader},
+	)
+	require.NoError(t, err)
+	p.SetMaxStepReruns(1)
+
+	reqCtx, rec := newRerunRequest(t, nil, true)
+	require.NoError(t, p.Execute(rerunTestContext(t), reqCtx))
+
+	prefillHdrs := gw.requestHeaders(gateway.PhasePrefill)
+	decodeHdrs := gw.requestHeaders(gateway.PhaseDecode)
+	require.Len(t, prefillHdrs, 2)
+	require.Len(t, decodeHdrs, 2)
+
+	decisionID := prefillHdrs[0].Get(reqcommon.RevisionDecisionIDHeaderKey)
+	require.NotEmpty(t, decisionID)
+	require.Equal(t, decisionID, reqCtx.RevisionDecisionID)
+
+	require.Empty(t, prefillHdrs[0].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, prefillHdrs[0].Get(rerunCustomRouteHeader))
+	require.Empty(t, prefillHdrs[0].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+
+	require.Equal(t, "rev-draining", decodeHdrs[0].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Equal(t, "shard-old", decodeHdrs[0].Get(rerunCustomRouteHeader))
+	require.NotEmpty(t, decodeHdrs[0].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	require.Equal(t, decisionID, decodeHdrs[0].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Empty(t, prefillHdrs[1].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, prefillHdrs[1].Get(rerunCustomRouteHeader))
+	require.Empty(t, prefillHdrs[1].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	require.Equal(t, decisionID, prefillHdrs[1].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Equal(t, "rev-healthy", decodeHdrs[1].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, decodeHdrs[1].Get(rerunCustomRouteHeader))
+	require.NotEmpty(t, decodeHdrs[1].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	require.Equal(t, decisionID, decodeHdrs[1].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Equal(t, grpcframe.StatusOK, rec.Header().Get(http.TrailerPrefix+grpcframe.HeaderStatus))
 }

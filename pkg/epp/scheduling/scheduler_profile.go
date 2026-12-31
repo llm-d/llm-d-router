@@ -209,7 +209,7 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 		scopedRequest, scoped, _ := scopeBuf.ScopeInvocation(logger, filterExtensionPoint, filter, request, filteredEndpoints)
 		candidates := len(filteredEndpoints)
 		before := time.Now()
-		kept := filter.Filter(ctx, scopedRequest, scoped)
+		kept := callFilter(ctx, logger, filter, typedName, scopedRequest, scoped)
 		metrics.RecordPluginProcessingLatency(filterExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 		result := fwksched.FilterResult{Name: typedName.Name}
 		// Unscope reuses the input slice from the preceding filter.
@@ -382,7 +382,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 
 	if !tracingActive {
 		before := time.Now()
-		scores := scorer.Score(ctx, scopedRequest, scoped)
+		scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped)
 		metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 		return scores
 	}
@@ -397,7 +397,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 	)
 
 	before := time.Now()
-	scores := scorer.Score(ctx, scopedRequest, scoped)
+	scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped)
 	metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 
 	if len(scores) > 0 {
@@ -486,7 +486,7 @@ func (p *SchedulerProfile) runPickerPlugin(ctx context.Context, logger logr.Logg
 	}
 
 	before := time.Now()
-	result := p.picker.Pick(ctx, scoredEndpoints)
+	result := callPicker(ctx, logger, p.picker, typedName, scoredEndpoints)
 	metrics.RecordPluginProcessingLatency(pickerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 	for i := range storage {
 		storage[i].Endpoint = endpoints[i]

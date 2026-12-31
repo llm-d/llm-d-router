@@ -25,6 +25,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestUnmarshalUsesNumber(t *testing.T) {
@@ -78,6 +80,55 @@ func TestUnmarshalEnvelopeScalars(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("scalar mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestUnmarshalStrictEnvelope(t *testing.T) {
+	got, ok := UnmarshalStrictEnvelope([]byte(`{"model":"m","prompt":"1e400","extra":{"a":1.5,"a":2}}`), "prompt")
+	want := map[string]any{"model": "m", "prompt": json.RawMessage(`"1e400"`), "extra": json.RawMessage(`{"a":1.5,"a":2}`)}
+	if diff := cmp.Diff(want, got); !ok || diff != "" {
+		t.Errorf("ok = %v, envelope mismatch (-want +got):\n%s", ok, diff)
+	}
+	for _, input := range []string{`{"a":{"b":-1E5}}`, `{"a":1e-5}`, `{"a":1e-400}`, `{"a":1.5e+0299}`, `{"a":` + strings.Repeat("9", 300) + `}`} {
+		if _, ok := UnmarshalStrictEnvelope([]byte(input)); !ok {
+			t.Errorf("rejected %s", input)
+		}
+	}
+	for _, input := range []string{`{"a":1,"a":1}`, `{"a":1,"\u0061":2}`, `{"a":1`, `[]`, `{} {}`, `{"a":[1e400]}`, `{"a":{"b":-1E400}}`, `{"a":1e18446744073709551616}`, `{"a":` + strings.Repeat("9", 400) + `}`, `{"a":` + strings.Repeat("9", 200) + `e200}`} {
+		if _, ok := UnmarshalStrictEnvelope([]byte(input)); ok {
+			t.Errorf("accepted %s", input)
+		}
+	}
+}
+
+// A field scanner must not change the envelope, whatever type its value has.
+func TestUnmarshalStrictEnvelopeFunc(t *testing.T) {
+	for _, value := range []string{`[{"a":1}]`, `{"a":1}`, `"a\nb"`, `1.50`, `true`, `null`} {
+		data := []byte(`{"model":"m","heavy":` + value + `,"prompt":"p"}`)
+		var scanned string
+		scan := func(key []byte, i int) (int, bool) {
+			if string(key) != "heavy" {
+				return i, true
+			}
+			end, _, ok := reqcommon.ScanJSONValue(data, i, 1)
+			scanned = string(data[i:end])
+			return end, ok
+		}
+		for _, rawFields := range [][]string{{"prompt"}, {"prompt", "heavy"}} {
+			want, _ := UnmarshalStrictEnvelope(data, rawFields...)
+			got, ok := UnmarshalStrictEnvelopeFunc(data, scan, rawFields...)
+			if diff := cmp.Diff(want, got); !ok || diff != "" {
+				t.Errorf("%s: ok = %v, envelope mismatch (-want +got):\n%s", value, ok, diff)
+			}
+			if scanned != value {
+				t.Errorf("scanner read %s, want %s", scanned, value)
+			}
+		}
+	}
+
+	refuse := func([]byte, int) (int, bool) { return 0, false }
+	if _, ok := UnmarshalStrictEnvelopeFunc([]byte(`{"model":"m"}`), refuse); ok {
+		t.Error("accepted a value that the scanner refused")
 	}
 }
 

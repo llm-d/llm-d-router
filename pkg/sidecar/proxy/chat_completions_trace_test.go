@@ -639,7 +639,7 @@ func TestPDToolCallingStageSpans(t *testing.T) {
 						s.handleP2P(rw, r, prefillURL.Host, p2pRouting{prefill: &p2pPeer{host: routing.ExtractHost(prefillURL.Host), port: p2pConnectorPort}}, api)
 					case "mooncake":
 						s.mooncakeEngineIDs.Add(prefillURL.Host, map[string]string{"0": "engine"})
-						s.handleMooncake(rw, r, prefillURL.Host, api)
+						s.handleMooncake(rw, r, prefillURL.Host, p2pRouting{}, api)
 					case "sglang":
 						s.handleSGLang(rw, r, prefillURL.Host)
 					}
@@ -714,7 +714,7 @@ func TestPDToolCallingSummaryOnSetupFailure(t *testing.T) {
 				rw := httptest.NewRecorder()
 				before := toolFieldCounters(t)
 				if connector == "mooncake" {
-					s.handleMooncake(rw, r, bootstrapURL.Host, tt.api)
+					s.handleMooncake(rw, r, bootstrapURL.Host, p2pRouting{}, tt.api)
 				} else {
 					s.handleNIXLV2(rw, r, bootstrapURL.Host, p2pRouting{}, tt.api)
 				}

@@ -46,7 +46,7 @@ const (
 )
 
 // APISurface identifies a generation API for observability. Its zero value is unknown.
-type APISurface int
+type APISurface int32
 
 const APISurfaceUnknown APISurface = 0
 

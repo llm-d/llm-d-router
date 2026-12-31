@@ -108,7 +108,8 @@ type subscriberManager interface {
 // index by subscribing to engine KV-events and writes per-endpoint
 // PrefixCacheMatchInfo for each request. Operators pair it with the
 // generic prefix-cache-scorer (set prefixMatchInfoProducerName to this
-// producer's instance name) to route requests by precise cache locality.
+// producer's instance name, or omit it when no other plugin produces
+// PrefixCacheMatchInfo) to route requests by precise cache locality.
 //
 // Speculative-indexing logic lives in prerequest.go; per-pod ZMQ subscriber
 // lifecycle in extractor.go.
@@ -121,6 +122,9 @@ type Producer struct {
 	podSelector        labels.Selector // nil matches every endpoint.
 
 	dk plugin.DataKey
+	// aliasSlot publishes the match info under a default key as well. Nil unless
+	// EnableDefaultKeyAlias set a key.
+	aliasSlot *datalayer.Slot[*attrprefix.PrefixCacheMatchInfo]
 
 	pluginState *plugin.PluginState
 
@@ -225,7 +229,8 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 
 // New constructs a precise-prefix-cache-producer. The instance name becomes
 // the producer name on PrefixCacheMatchInfoDataKey, which downstream
-// consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName).
+// consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName)
+// unless EnableDefaultKeyAlias adds the key they read by default.
 // The kvcache indexer, KV-events pool, and any local ZMQ subscriber start
 // in background goroutines bound to ctx. Callers that want the conditional
 // ResponseBodyProcessor hook for SpeculativeLifecycleRelease should construct
@@ -398,12 +403,28 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the endpoint matches and the request's prefix prediction.
+// Produces declares the endpoint matches, under the default key as well once
+// EnableDefaultKeyAlias was called, and the request's prefix prediction.
 func (p *Producer) Produces() map[plugin.DataKey]any {
-	return map[plugin.DataKey]any{
+	produced := map[plugin.DataKey]any{
 		p.dk: attrprefix.PrefixCacheMatchInfo{},
 		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
 	}
+	if p.aliasSlot != nil {
+		produced[p.aliasSlot.DataKey()] = attrprefix.PrefixCacheMatchInfo{}
+	}
+	return produced
+}
+
+// EnableDefaultKeyAlias makes the producer publish its match info under
+// defaultKey as well; the empty key turns that off. The engine calls it at
+// startup, before the first request.
+func (p *Producer) EnableDefaultKeyAlias(defaultKey plugin.DataKey) {
+	if defaultKey == (plugin.DataKey{}) {
+		p.aliasSlot = nil
+		return
+	}
+	p.aliasSlot = datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](defaultKey)
 }
 
 // Consumes declares the TokenizedRequest dependency from token-producer so
@@ -747,6 +768,9 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 		}
 		populateMatchInfo(&scratch, candidate.podID, &agg)
 		slot.Put(ep, &scratch)
+		if p.aliasSlot != nil {
+			p.aliasSlot.Put(ep, &scratch)
+		}
 		p.accumulateResult(state, md.ID, &scratch, capacityHint,
 			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
 	}
@@ -819,6 +843,9 @@ func (p *Producer) publishEndpointResults(ctx context.Context, results []endpoin
 	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, result := range results {
 		slot.Put(result.endpoint, result.info)
+		if p.aliasSlot != nil {
+			p.aliasSlot.Put(result.endpoint, result.info)
+		}
 	}
 	return nil
 }

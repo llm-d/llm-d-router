@@ -34,4 +34,4 @@ The configuration is captured at startup and after each successful reload. A rej
 - The `parameters` of every plugin, whatever they contain and even when none are set. A reload that changes only plugin parameters is therefore not visible in this response.
 - `requestHandler.trustedCallerAuth.secretFile`, when it is configured.
 
-The response is the `v1` configuration after conversion and defaulting, so it can differ from the configuration file. The other fields are not redacted. For example, `secretEnv` shows the name of the environment variable that holds the secret. Plugin names and references are also shown, so do not use a secret as a name.
+The response is the configuration after defaulting, so it can differ from the configuration file. The other fields are not redacted. For example, `secretEnv` shows the name of the environment variable that holds the secret. Plugin names and references are also shown, so do not use a secret as a name.

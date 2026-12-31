@@ -194,6 +194,50 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 	}
 }
 
+// errTokenIDList stops the scan of a flat token-ID list at its first element.
+var errTokenIDList = errors.New("flat token-ID list")
+
+// PromptCount returns the number of prompts vLLM reads from a /v1/completions
+// body. A string, a flat token-ID list, and a single embedding are one prompt
+// each, and prompt_embeds add to prompt.
+func PromptCount(body map[string]any) int {
+	return countPrompts(body[FieldPrompt]) + countPrompts(body[FieldPromptEmbeds])
+}
+
+func countPrompts(v any) int {
+	switch p := v.(type) {
+	case nil:
+		return 0
+	case json.RawMessage:
+		if string(bytes.TrimSpace(p)) == "null" {
+			return 0
+		}
+		n := 0
+		isArray, err := VisitJSONArrayElements(p, func(elem json.RawMessage) error {
+			if elem[0] != '"' && elem[0] != '[' {
+				return errTokenIDList
+			}
+			n++
+			return nil
+		})
+		if !isArray || err != nil {
+			return 1
+		}
+		return n
+	case []any:
+		if len(p) > 0 {
+			switch p[0].(type) {
+			case string, []any:
+			default:
+				return 1
+			}
+		}
+		return len(p)
+	default:
+		return 1
+	}
+}
+
 // SkipsPrefixCache reports whether to assume vLLM skips prefix cache reads.
 func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
 	switch apiType {
@@ -224,6 +268,37 @@ func fieldTrue(body map[string]any, field string) bool {
 	v, _ := FieldValue(body, field)
 	b, _ := v.(bool)
 	return b
+}
+
+// PlaceholderIsEmbed reads the optional is_embed mask of a JSON-decoded
+// mm_placeholders entry. Absent or null means every position takes an
+// embedding and returns nil. vLLM rejects a mask whose length is not the span
+// length, so a mask must be an array of exactly length booleans.
+func PlaceholderIsEmbed(raw any, length int) ([]bool, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("must be an array of booleans or null, got %T", raw)
+	}
+	if len(arr) != length {
+		return nil, fmt.Errorf("has %d entries, want length %d", len(arr), length)
+	}
+	if length == 0 {
+		// gRPC cannot tell an empty repeated field from an absent one, so the
+		// HTTP body sends no key either.
+		return nil, nil
+	}
+	mask := make([]bool, len(arr))
+	for i, v := range arr {
+		b, isBool := v.(bool)
+		if !isBool {
+			return nil, fmt.Errorf("entry %d must be a boolean, got %T", i, v)
+		}
+		mask[i] = b
+	}
+	return mask, nil
 }
 
 // NonNegativeInt coerces a JSON-decoded number into a non-negative int. A client

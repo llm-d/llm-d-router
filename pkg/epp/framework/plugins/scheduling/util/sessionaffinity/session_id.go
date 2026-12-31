@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/common/duration"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -37,7 +38,7 @@ import (
 
 // DefaultSessionIDHeader is the header a SessionIDConfig reads when no sources
 // are configured.
-const DefaultSessionIDHeader = "x-session-id"
+const DefaultSessionIDHeader = reqcommon.SessionIDHeaderKey
 
 // SessionIDConfig configures the session_id strategy.
 type SessionIDConfig struct {

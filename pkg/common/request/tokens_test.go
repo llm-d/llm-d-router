@@ -651,6 +651,45 @@ func TestOutputChoiceCount(t *testing.T) {
 	}
 }
 
+func TestPromptCount(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"no_prompt", `{"model":"m"}`, 0},
+		{"null", `{"prompt":null}`, 0},
+		{"string", `{"prompt":"a"}`, 1},
+		{"empty_list", `{"prompt":[]}`, 0},
+		{"one_string", `{"prompt":["a"]}`, 1},
+		{"strings", `{"prompt": [ "a", "b", "c" ]}`, 3},
+		{"token_ids", `{"prompt":[1,2,3]}`, 1},
+		{"one_token_id_list", `{"prompt":[[1,2,3]]}`, 1},
+		{"token_id_lists", `{"prompt":[[1,2],[3]]}`, 2},
+		{"embedding", `{"prompt_embeds":"b64"}`, 1},
+		{"embeddings", `{"prompt_embeds":["b64","b64"]}`, 2},
+		{"prompt_and_embedding", `{"prompt":"a","prompt_embeds":"b64"}`, 2},
+		{"prompt_and_empty_embeddings", `{"prompt":"a","prompt_embeds":[]}`, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := DecodeRequestBody([]byte(tt.body), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(tt.body), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			for form, body := range map[string]map[string]any{"raw": raw, "decoded": decoded} {
+				if got := PromptCount(body); got != tt.want {
+					t.Errorf("%s: PromptCount(%s) = %d, want %d", form, tt.body, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestSkipsExternalKV(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -738,6 +777,48 @@ func TestNonNegativeInt(t *testing.T) {
 			got, err := NonNegativeInt(tc.v)
 			if got != tc.want || (err == nil) != tc.wantOK {
 				t.Errorf("NonNegativeInt(%#v) = (%d, %v), want (%d, ok=%v)", tc.v, got, err, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPlaceholderIsEmbed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		raw    any
+		length int
+		want   []bool
+	}{
+		{name: "absent_or_null", raw: nil, length: 2},
+		{name: "mask", raw: []any{false, true}, length: 2, want: []bool{false, true}},
+		{name: "empty_mask_on_empty_span_is_no_mask", raw: []any{}, length: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PlaceholderIsEmbed(tc.raw, tc.length)
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("PlaceholderIsEmbed(%v, %d) = (%#v, %v), want (%#v, nil)", tc.raw, tc.length, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlaceholderIsEmbedInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     any
+		length  int
+		wantErr string
+	}{
+		{name: "short", raw: []any{true}, length: 2, wantErr: "has 1 entries, want length 2"},
+		{name: "long", raw: []any{true, true, true}, length: 2, wantErr: "has 3 entries, want length 2"},
+		{name: "null_entry", raw: []any{true, nil}, length: 2, wantErr: "entry 1 must be a boolean"},
+		{name: "number_entry", raw: []any{float64(1), float64(0)}, length: 2, wantErr: "entry 0 must be a boolean"},
+		{name: "not_an_array", raw: map[string]any{"0": true}, length: 1, wantErr: "must be an array of booleans or null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PlaceholderIsEmbed(tc.raw, tc.length)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
 	}

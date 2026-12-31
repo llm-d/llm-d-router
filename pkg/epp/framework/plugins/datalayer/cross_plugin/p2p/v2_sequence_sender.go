@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -41,8 +43,7 @@ const (
 	v2CapSnapshot  int32 = 1
 	v2CapSequenced int32 = 2
 
-	// maxLiveFramesPerRepair bounds queued frames sent before one pending repair
-	// page so continuous live traffic cannot starve repairs.
+	// maxLiveFramesPerRepair bounds live bulk frames between repair pages.
 	maxLiveFramesPerRepair = 4
 )
 
@@ -52,6 +53,8 @@ type failedSnapshot struct {
 }
 
 type sentSequence struct {
+	elemSizes  []int
+	elemCap    int // Original allocation length across successive trims.
 	value      fwkdl.SequencedValue
 	epoch      uint64
 	base       uint64
@@ -102,19 +105,6 @@ func (s *P2PSyncer) sequencedPeerModes() (hasV1, hasV2Snap, hasV2Seq bool, v2Sna
 		}
 	}
 	return hasV1, hasV2Snap, hasV2Seq, v2SnapLimit
-}
-
-func (s *P2PSyncer) enqueueV2WithCap(capMode int32, frame []byte) {
-	for _, link := range *s.linkList.Load() {
-		if link.v2Cap.Load() != capMode {
-			continue
-		}
-		q := link.queue.Load()
-		if q == nil || q.protocol != linkProtocolV2 {
-			continue
-		}
-		s.enqueueFrameToLink(link, q, maxV2QueuedBytes, queuedFrame{data: frame})
-	}
 }
 
 func snapshotFrameLimit(hasV2Snap bool, v2SnapLimit int) int {
@@ -246,6 +236,7 @@ func (s *P2PSyncer) setBatchSequencedV2(
 	// Commit seqSent and cache before enqueueing frames so immediate
 	// RepairRequest messages observe the new epoch and value.
 	anySeqSend := false
+	anySeqDelta := false
 	anySnapSend := false
 	s.sendMu.Lock()
 	hasV1, hasV2Snap, hasV2Seq, v2SnapLimit = s.sequencedPeerModes()
@@ -294,7 +285,14 @@ func (s *P2PSyncer) setBatchSequencedV2(
 				seqByEp = make(map[string]*sentSequence, len(reads))
 				s.seqSent[key] = seqByEp
 			}
+			var sizes []int
+			var elemCap int
+			if prev != nil && prev.elemSizes != nil && prev.epoch == r.epoch && prev.tip == r.tip && r.base < r.tip {
+				sizes, elemCap = trimSizes(prev.elemSizes, prev.elemCap, r.base-prev.base)
+			}
 			prev = &sentSequence{
+				elemSizes:  sizes,
+				elemCap:    elemCap,
 				value:      r.val,
 				epoch:      r.epoch,
 				base:       r.base,
@@ -305,6 +303,7 @@ func (s *P2PSyncer) setBatchSequencedV2(
 			seqByEp[r.endpointID] = prev
 		}
 		anySeqSend = anySeqSend || r.sendSeq
+		anySeqDelta = anySeqDelta || (r.sendSeq && r.sendFrom < r.tip)
 		if (hasV2Seq || !needAnySnap) && !prev.registered {
 			prev.registered = true
 			s.cache.LoadOrStore(s.cacheKey(key, r.endpointID), &aggregateCacheEntry{})
@@ -323,11 +322,12 @@ func (s *P2PSyncer) setBatchSequencedV2(
 			}
 		}
 	}
+	allSeqIdle := anySeqDelta && s.allSequencedPeersIdle(isPriorityStateKey(key))
 	s.sendMu.Unlock()
 
 	queued := 0
 	if anySeqSend {
-		queued += s.enqueueSequencedPagesV2(key, reads, failures)
+		queued += s.enqueueSequencedPagesV2(key, reads, allSeqIdle, failures)
 	}
 	if anySnapSend {
 		queued += s.sendSequencedSnapshotsV2(key, reads, hasV1, hasV2Snap, v2SnapLimit, now, failures)
@@ -366,41 +366,91 @@ func (s *P2PSyncer) markSequencedPartial(key fwkdl.StateKey, reads []sequencedRe
 	return failures
 }
 
-func (s *P2PSyncer) enqueueSequencedPagesV2(key fwkdl.StateKey, reads []sequencedRead, failures map[string]error) int {
-	packer := newSequenceFramePacker(string(key), maxV2MessageBytes, func(frame []byte) {
-		s.enqueueV2WithCap(v2CapSequenced, frame)
-	})
-	var seqFailed []string
-	queued := 0
+func (s *P2PSyncer) enqueueSequencedPagesV2(key fwkdl.StateKey, reads []sequencedRead, allSeqIdle bool, failures map[string]error) int {
+	var seqFailed []*sequencedRead
+	n := 0
+	for i := range reads {
+		if reads[i].sendSeq {
+			n++
+		}
+	}
+	backing := make([]transfer, n)
+	jobs := make([]*transfer, 0, n)
 	for i := range reads {
 		r := &reads[i]
 		if !r.sendSeq {
 			continue
 		}
-		if err := packer.addRange(r.endpointID, r.epoch, r.base, r.sendFrom, r.tip, r.val); err != nil {
-			failures[r.endpointID] = err
-			seqFailed = append(seqFailed, r.endpointID)
-			continue
+		header := v2SequencePageHeaderSize(r.endpointID, r.epoch, r.base, r.tip)
+		fits := func(n int) bool {
+			return v2SequenceFrameSize(v2StringFieldSize(string(key))+v2SequencePageEntrySize(header+n)) <= maxV2MessageBytes
 		}
-		queued++
-	}
-	if err := packer.flush(); err != nil {
-		for i := range reads {
-			r := &reads[i]
-			if r.sendSeq {
-				failures[r.endpointID] = err
-				seqFailed = append(seqFailed, r.endpointID)
+		valid := fits(0)
+		var sizes []int
+		if valid && r.sendFrom < r.tip {
+			from := r.base
+			if allSeqIdle {
+				from = r.sendFrom
+			}
+			sizes = sequenceElementSizes(r.val, from, r.tip)
+			for _, size := range sizes[r.sendFrom-from:] {
+				if size == 0 || !fits(size) {
+					valid = false
+					break
+				}
 			}
 		}
-	}
-	if len(seqFailed) > 0 {
-		s.sendMu.Lock()
-		for _, endpointID := range seqFailed {
-			deleteMapEntry(s.seqSent, key, endpointID)
+		switch {
+		case !valid:
+			failures[r.endpointID] = errMessageTooLarge
+		case !utf8.ValidString(string(key)) || !utf8.ValidString(r.endpointID):
+			_, failures[r.endpointID] = marshalSequenceBatch(string(key), []*v2pb.SequencePage{{EndpointId: r.endpointID}})
+		default:
+			job := &backing[len(jobs)]
+			*job = transfer{
+				id: s.cacheKey(key, r.endpointID), kind: transferSequence, priority: isPriorityStateKey(key),
+				epoch: r.epoch, base: r.base, from: r.sendFrom, tip: r.tip, elemSizes: sizes,
+			}
+			if r.sendFrom < r.tip {
+				job.val = r.val
+			}
+			jobs = append(jobs, job)
+			continue
 		}
-		s.sendMu.Unlock()
+		seqFailed = append(seqFailed, r)
 	}
-	return queued
+	// Delete may have retired this epoch while we measured its elements.
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	for _, r := range seqFailed {
+		if cur := s.seqSent[key][r.endpointID]; cur != nil && cur.epoch == r.epoch {
+			deleteMapEntry(s.seqSent, key, r.endpointID)
+		}
+	}
+	jobs = slices.DeleteFunc(jobs, func(j *transfer) bool {
+		cur := s.seqSent[key][j.id[1]]
+		if cur == nil || cur.epoch != j.epoch {
+			// Other entries can keep the publication array reachable.
+			j.releaseInputs()
+			return true
+		}
+		// A trim can commit while a delta is being measured.
+		if j.from < j.tip && cur.tip == j.tip && cur.base > j.base {
+			if cur.base >= j.sizeBase() {
+				j.trim(cur)
+			} else {
+				j.base, j.val = cur.base, cur.value
+			}
+		}
+		if j.elemSizes != nil && cur.base == j.sizeBase() && cur.tip == j.tip && cur.elemSizes == nil {
+			cur.elemSizes, cur.elemCap = j.elemSizes, len(j.elemSizes)
+		}
+		return false
+	})
+	if len(jobs) > 0 {
+		s.scheduleBatch(time.Now(), v2CapSequenced, jobs, s.seqSent[key])
+	}
+	return len(jobs)
 }
 
 func (s *P2PSyncer) sendSequencedSnapshotsV2(
@@ -428,15 +478,17 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 		}
 		snapValues[r.endpointID] = data
 	}
-	var v2Frames, v1Msgs [][]byte
+	var jobs []*transfer
+	var v1Msgs [][]byte
 	var recordFailures map[string]error
 	if len(snapValues) > 0 {
-		v2Frames, v1Msgs, recordFailures = s.encodeSnapshotsV2(key, snapValues, hasV1, hasV2Snap, v2SnapLimit, failures)
+		jobs, v1Msgs, recordFailures = s.encodeSnapshotsV2(key, snapValues, hasV1, hasV2Snap, v2SnapLimit, failures)
 	}
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	stillV1, stillV2Snap, _, _ := s.sequencedPeerModes()
 	keep := stillV1 || stillV2Snap
+	stale := false
 	if !keep {
 		s.clearSentSnapshotsLocked(key)
 	}
@@ -450,6 +502,8 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 		id := r.endpointID
 		cur := s.seqSent[key][id]
 		if cur == nil || cur.epoch != r.epoch || cur.base != r.base || cur.tip != r.tip {
+			delete(snapValues, id)
+			stale = true
 			continue
 		}
 		cur.failure = nil
@@ -476,10 +530,25 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 			cur.registered = true
 		}
 	}
-	// Queued after they are recorded, as in SetBatch.
-	for _, frame := range v2Frames {
-		s.enqueueV2WithCap(v2CapSnapshot, frame)
+	if !keep {
+		return 0
 	}
+	if stale {
+		jobs = slices.DeleteFunc(jobs, func(j *transfer) bool {
+			_, ok := snapValues[j.id[1]]
+			if !ok {
+				j.releaseInputs()
+			}
+			return !ok
+		})
+		if hasV1 {
+			v1Msgs = nil
+			if len(snapValues) > 0 {
+				_, v1Msgs, _ = s.encodeSnapshotsV2(key, snapValues, hasV1, hasV2Snap, v2SnapLimit, failures)
+			}
+		}
+	}
+	s.queueTransfersV2(v2CapSnapshot, jobs)
 	for _, msg := range v1Msgs {
 		s.enqueue(msg)
 	}
@@ -497,57 +566,47 @@ func deleteMapEntry[V any](m map[fwkdl.StateKey]map[string]V, key fwkdl.StateKey
 	}
 }
 
-type sequenceMarker struct {
-	endpointID string
-	epoch      uint64
-	base       uint64
-	tip        uint64
-}
-
-func (s *P2PSyncer) enqueueSequenceMarkersTo(link *peerLink, q *linkQueue, limit int) {
-	s.sendMu.Lock()
-	if len(s.seqSent) == 0 {
-		s.sendMu.Unlock()
+func (s *P2PSyncer) enqueueSequenceMarkersTo(link *peerLink, q *linkQueue) {
+	if s.isLeaving() || link.v2Cap.Load() != v2CapSequenced {
 		return
 	}
-	byKey := make(map[fwkdl.StateKey][]sequenceMarker, len(s.seqSent))
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	s.outbound.mu.Lock()
+	defer s.outbound.mu.Unlock()
 	for key, byEp := range s.seqSent {
-		if len(byEp) == 0 {
-			continue
+		for id, win := range byEp {
+			if s.isLeaving() {
+				return
+			}
+			q.offer(&transfer{
+				id: s.cacheKey(key, id), kind: transferSequence, priority: isPriorityStateKey(key),
+				epoch: win.epoch, base: win.base, from: win.tip, tip: win.tip,
+			}, false)
 		}
-		markers := make([]sequenceMarker, 0, len(byEp))
-		for endpointID, ss := range byEp {
-			markers = append(markers, sequenceMarker{
-				endpointID: endpointID,
-				epoch:      ss.epoch,
-				base:       ss.base,
-				tip:        ss.tip,
-			})
-		}
-		byKey[key] = markers
-	}
-	s.sendMu.Unlock()
-
-	emit := func(frame []byte) {
-		s.enqueueFrameToLink(link, q, maxV2QueuedBytes, queuedFrame{data: frame})
-	}
-	for key, markers := range byKey {
-		packer := newSequenceFramePacker(string(key), limit, emit)
-		for _, m := range markers {
-			_ = packer.addRange(m.endpointID, m.epoch, m.base, m.tip, m.tip, nil)
-		}
-		_ = packer.flush()
 	}
 }
 
 func (s *P2PSyncer) lookupSequencedWindow(key fwkdl.StateKey, endpointID string) (sentSequence, bool) {
 	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
 	ss := s.seqSent[key][endpointID]
 	if ss == nil {
+		s.sendMu.Unlock()
 		return sentSequence{}, false
 	}
-	return *ss, true
+	w := *ss
+	s.sendMu.Unlock()
+	if w.elemSizes == nil && w.base < w.tip {
+		w.elemSizes = sequenceElementSizes(w.value, w.base, w.tip)
+		w.elemCap = len(w.elemSizes)
+		s.sendMu.Lock()
+		// Each window change replaces the entire sentSequence, including its value.
+		if cur := s.seqSent[key][endpointID]; cur == ss && len(cur.elemSizes) == 0 {
+			cur.elemSizes, cur.elemCap = w.elemSizes, w.elemCap
+		}
+		s.sendMu.Unlock()
+	}
+	return w, true
 }
 
 type validRepair struct {
@@ -585,11 +644,11 @@ func (s *P2PSyncer) matchSequencedRepairs(key fwkdl.StateKey, ranges []*v2pb.Rep
 	return valid
 }
 
-func v2StringFieldSize(num protowire.Number, s string) int {
+func v2StringFieldSize(s string) int {
 	if len(s) == 0 {
 		return 0
 	}
-	return protowire.SizeTag(num) + protowire.SizeBytes(len(s))
+	return protowire.SizeTag(1) + protowire.SizeBytes(len(s))
 }
 
 func v2Uint64FieldSize(num protowire.Number, v uint64) int {
@@ -600,7 +659,7 @@ func v2Uint64FieldSize(num protowire.Number, v uint64) int {
 }
 
 func v2SequencePageHeaderSize(endpointID string, epoch, base, start uint64) int {
-	return v2StringFieldSize(1, endpointID) +
+	return v2StringFieldSize(endpointID) +
 		v2Uint64FieldSize(2, epoch) +
 		v2Uint64FieldSize(3, base) +
 		v2Uint64FieldSize(4, start)
@@ -618,25 +677,64 @@ func v2SequenceFrameSize(batchSize int) int {
 	return protowire.SizeTag(4) + protowire.SizeBytes(batchSize)
 }
 
-func fitSequenceElements(headerSize, batchSize int, start, end uint64, limit int, v fwkdl.SequencedValue) (next uint64, payloadBytes, entrySize int) {
-	pageSize := headerSize
-	next = start
-	for next < end {
-		elemLen := v.ElementSize(next)
-		if elemLen < 0 {
-			break
+// Compact geometrically so one-at-a-time trims have linear total copy cost.
+func trimSizes(sizes []int, elemCap int, drop uint64) ([]int, int) {
+	tail := sizes[drop:]
+	if elemCap >= 64 && len(tail)*2 <= elemCap {
+		return slices.Clone(tail), len(tail)
+	}
+	return tail, elemCap
+}
+
+func sequenceElementSizes(v fwkdl.SequencedValue, base, tip uint64) []int {
+	sizes := make([]int, tip-base)
+	for i := range sizes {
+		n := v.ElementSize(base + uint64(i))
+		if n >= 0 && n <= fwkdl.MaxSequencedElementBytes {
+			sizes[i] = v2SequenceElemSize(n)
 		}
-		candPageSize := pageSize + v2SequenceElemSize(elemLen)
+	}
+	return sizes
+}
+
+func (j *transfer) sizeBase() uint64 {
+	return j.tip - uint64(len(j.elemSizes))
+}
+
+// The scratch buffer stores raw payloads without the tag or length prefix.
+func (j *transfer) payloadSize(end uint64) int {
+	if j.from >= end {
+		return 0
+	}
+	base := j.sizeBase()
+	total := 0
+	for _, wire := range j.elemSizes[j.from-base : end-base] {
+		n := wire - protowire.SizeTag(5)
+		width := 1
+		for v2SequenceElemSize(n-width) > wire {
+			width++
+		}
+		total += n - width
+	}
+	return total
+}
+
+func (j *transfer) fitSequenceElements(headerSize, batchSize int, end uint64, limit int) (next uint64, payloadBytes, entrySize int) {
+	pageSize := headerSize
+	next = j.from
+	base := j.sizeBase()
+	for next < end {
+		wire := j.elemSizes[next-base]
+		candPageSize := pageSize + wire
 		candEntrySize := v2SequencePageEntrySize(candPageSize)
-		if v2SequenceFrameSize(batchSize+candEntrySize) > limit {
+		if wire == 0 || v2SequenceFrameSize(batchSize+candEntrySize) > limit {
 			break
 		}
 		pageSize = candPageSize
-		payloadBytes += elemLen
 		entrySize = candEntrySize
 		next++
 	}
-	return next, payloadBytes, entrySize
+	return next, j.payloadSize(next), entrySize
 }
 
 func appendSequenceElements(slab []byte, start, end uint64, payloadBytes int, v fwkdl.SequencedValue) ([]byte, [][]byte) {
@@ -665,140 +763,6 @@ func marshalSequenceBatch(stateKey string, pages []*v2pb.SequencePage) ([]byte, 
 	return frame, nil
 }
 
-type sequenceFramePacker struct {
-	stateKey  string
-	baseSize  int
-	limit     int
-	batchSize int
-	pages     []*v2pb.SequencePage
-	slab      []byte
-	emit      func([]byte)
-}
-
-func newSequenceFramePacker(stateKey string, limit int, emit func([]byte)) *sequenceFramePacker {
-	baseSize := v2StringFieldSize(1, stateKey)
-	return &sequenceFramePacker{
-		stateKey:  stateKey,
-		baseSize:  baseSize,
-		limit:     limit,
-		batchSize: baseSize,
-		emit:      emit,
-	}
-}
-
-func (p *sequenceFramePacker) addRange(endpointID string, epoch, base, start, end uint64, v fwkdl.SequencedValue) error {
-	if start >= end {
-		pageSize := v2SequencePageHeaderSize(endpointID, epoch, base, start)
-		entrySize := v2SequencePageEntrySize(pageSize)
-		if single := v2SequenceFrameSize(p.baseSize + entrySize); single > p.limit {
-			return fmt.Errorf("p2p-syncer: %w: %d bytes, limit %d", errMessageTooLarge, single, p.limit)
-		}
-		if len(p.pages) > 0 && v2SequenceFrameSize(p.batchSize+entrySize) > p.limit {
-			if err := p.flush(); err != nil {
-				return err
-			}
-		}
-		p.pages = append(p.pages, &v2pb.SequencePage{
-			EndpointId: endpointID,
-			Epoch:      epoch,
-			Base:       base,
-			Start:      start,
-		})
-		p.batchSize += entrySize
-		return nil
-	}
-
-	for cur := start; cur < end; {
-		headerSize := v2SequencePageHeaderSize(endpointID, epoch, base, cur)
-		next, payloadBytes, entrySize := fitSequenceElements(headerSize, p.batchSize, cur, end, p.limit, v)
-		if next == cur {
-			if len(p.pages) > 0 {
-				if err := p.flush(); err != nil {
-					return err
-				}
-				continue
-			}
-			elemLen := max(v.ElementSize(cur), 0)
-			single := v2SequenceFrameSize(p.baseSize + v2SequencePageEntrySize(headerSize+v2SequenceElemSize(elemLen)))
-			return fmt.Errorf("p2p-syncer: %w: %d bytes, limit %d", errMessageTooLarge, single, p.limit)
-		}
-		var elems [][]byte
-		p.slab, elems = appendSequenceElements(p.slab, cur, next, payloadBytes, v)
-		p.pages = append(p.pages, &v2pb.SequencePage{
-			EndpointId: endpointID,
-			Epoch:      epoch,
-			Base:       base,
-			Start:      cur,
-			Elements:   elems,
-		})
-		p.batchSize += entrySize
-		cur = next
-		if cur < end {
-			if err := p.flush(); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (p *sequenceFramePacker) flush() error {
-	if len(p.pages) == 0 {
-		return nil
-	}
-	frame, err := marshalSequenceBatch(p.stateKey, p.pages)
-	p.pages = p.pages[:0]
-	p.batchSize = p.baseSize
-	p.slab = p.slab[:0]
-	if err != nil {
-		return err
-	}
-	p.emit(frame)
-	return nil
-}
-
-func buildRepairFrame(
-	key fwkdl.StateKey,
-	endpointID string,
-	win sentSequence,
-	start uint64,
-	limit int,
-	slab []byte,
-) ([]byte, uint64, []byte, error) {
-	stateKey := string(key)
-	baseSize := v2StringFieldSize(1, stateKey)
-	headerSize := v2SequencePageHeaderSize(endpointID, win.epoch, win.base, start)
-	if start >= win.tip {
-		single := v2SequenceFrameSize(baseSize + v2SequencePageEntrySize(headerSize))
-		if single > limit {
-			return nil, 0, slab[:0], fmt.Errorf("p2p-syncer: %w: %d bytes, limit %d", errMessageTooLarge, single, limit)
-		}
-		frame, err := marshalSequenceBatch(stateKey, []*v2pb.SequencePage{{
-			EndpointId: endpointID,
-			Epoch:      win.epoch,
-			Base:       win.base,
-			Start:      start,
-		}})
-		return frame, win.tip, slab[:0], err
-	}
-	next, payloadBytes, _ := fitSequenceElements(headerSize, baseSize, start, win.tip, limit, win.value)
-	if next == start {
-		elemLen := max(win.value.ElementSize(start), 0)
-		single := v2SequenceFrameSize(baseSize + v2SequencePageEntrySize(headerSize+v2SequenceElemSize(elemLen)))
-		return nil, 0, slab[:0], fmt.Errorf("p2p-syncer: %w: %d bytes, limit %d", errMessageTooLarge, single, limit)
-	}
-	var elems [][]byte
-	slab, elems = appendSequenceElements(slab[:0], start, next, payloadBytes, win.value)
-	frame, err := marshalSequenceBatch(stateKey, []*v2pb.SequencePage{{
-		EndpointId: endpointID,
-		Epoch:      win.epoch,
-		Base:       win.base,
-		Start:      start,
-		Elements:   elems,
-	}})
-	return frame, next, slab[:0], err
-}
-
 type repairKey struct {
 	stateKey   fwkdl.StateKey
 	endpointID string
@@ -816,11 +780,13 @@ type repairEntry struct {
 // window for one outbound v2 stream. It serves windows in arrival order,
 // finishing each window up to the tip seen on the first page of its turn
 // before yielding, and yields when an accepted retry rewinds or replaces an
-// active turn. Never nest mu with P2PSyncer.sendMu.
+// active turn. Nested locks follow recvMu -> sendMu -> repairTracker.mu ->
+// outbound.mu. Release the tracker lock before looking up a window.
 type repairTracker struct {
 	mu        sync.Mutex
 	entries   map[repairKey]*repairEntry
 	queue     []repairKey
+	pending   atomic.Bool
 	turnEnd   uint64
 	restart   bool
 	nextPrune time.Time
@@ -850,10 +816,17 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 
 	t.mu.Lock()
 	t.pruneLocked(now, s.refreshInterval)
-	accepted := 0
+	accepted, capped := 0, 0
 	for _, vr := range valid {
 		rk := repairKey{stateKey: key, endpointID: vr.endpointID}
 		e := t.entries[rk]
+		if e != nil && e.queued && e.epoch == vr.epoch && e.next == vr.from {
+			continue
+		}
+		if (e == nil || !e.queued) && len(t.queue) >= sendQueueLimit {
+			capped++
+			continue
+		}
 		if e == nil {
 			e = &repairEntry{}
 			t.entries[rk] = e
@@ -868,6 +841,7 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 		if !e.queued {
 			e.queued = true
 			t.queue = append(t.queue, rk)
+			t.pending.Store(true)
 		}
 		accepted++
 	}
@@ -875,52 +849,35 @@ func (t *repairTracker) addBatch(s *P2PSyncer, req *v2pb.RepairRequest, now time
 	if s.metricsEnabled {
 		recordRepairRequestOutcome("ignored", len(req.GetRanges())-len(valid))
 		recordRepairRequestOutcome("accepted", accepted)
-		recordRepairRequestOutcome("suppressed", len(valid)-accepted)
+		recordRepairRequestOutcome("suppressed", len(valid)-accepted-capped)
+		recordRepairRequestOutcome("capped", capped)
 	}
 	if accepted > 0 {
 		t.signal()
 	}
 }
 
-// nextFrame builds one page for the window at the front of the queue. Only the
-// stream's sender calls it, so the front entry stays in place while mu is free.
-func (t *repairTracker) nextFrame(s *P2PSyncer, limit int, slab []byte, now time.Time) ([]byte, []byte, bool, bool) {
-	for {
-		t.mu.Lock()
-		t.pruneLocked(now, s.refreshInterval)
-		if len(t.queue) == 0 {
-			t.mu.Unlock()
-			return nil, slab, false, false
-		}
-		if t.restart {
-			t.yieldLocked()
-		}
-		rk := t.queue[0]
+// Called after releasing outbound.mu. The writer promotes the next range on notify.
+func (t *repairTracker) failRange(job *transfer, now time.Time) {
+	rk := repairKey{fwkdl.StateKey(job.id[0]), job.id[1]}
+	t.mu.Lock()
+	t.advanceLocked(rk, job.epoch, job.requested, 0, 0, 0, false, now, 0)
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *repairTracker) advanceLocked(rk repairKey, epoch, from, next, target, tip uint64, sent bool, now time.Time, refresh time.Duration) {
+	if len(t.queue) > 0 && t.queue[0] == rk {
 		e := t.entries[rk]
-		epoch, from := e.epoch, e.next
-		t.mu.Unlock()
-
-		var frame []byte
-		var next uint64
-		win, live := s.lookupSequencedWindow(rk.stateKey, rk.endpointID)
-		if live && win.epoch == epoch && (from < win.base || from < win.tip) {
-			var err error
-			if frame, next, slab, err = buildRepairFrame(rk.stateKey, rk.endpointID, win, max(from, win.base), limit, slab); err != nil {
-				frame = nil
-			}
-		}
-
-		t.mu.Lock()
 		done := true
 		switch {
 		case e.epoch != epoch || e.next != from:
 			// A newer request replaced this range while the page was built.
 			done = false
-			frame = nil
 			if t.turnEnd != 0 && (e.epoch != epoch || e.next < from) {
 				t.yieldLocked()
 			}
-		case frame == nil:
+		case !sent:
 			delete(t.entries, rk)
 		default:
 			if !e.started || t.turnEnd == 0 {
@@ -928,9 +885,9 @@ func (t *repairTracker) nextFrame(s *P2PSyncer, limit int, slab []byte, now time
 			}
 			e.next = next
 			if t.turnEnd == 0 {
-				t.turnEnd = win.tip
+				t.turnEnd = target
 			}
-			done = next >= win.tip
+			done = next >= tip
 			if !done && next >= t.turnEnd {
 				t.yieldLocked()
 			}
@@ -940,20 +897,16 @@ func (t *repairTracker) nextFrame(s *P2PSyncer, limit int, slab []byte, now time
 			t.turnEnd = 0
 			t.queue[0] = repairKey{}
 			t.queue = t.queue[1:]
+			t.pending.Store(len(t.queue) > 0)
 			if len(t.queue) == 0 {
 				t.queue = nil
 			}
 			e.queued = false
-			if frame != nil {
-				if expiry := e.passStartedAt.Add(s.refreshInterval); t.nextPrune.IsZero() || expiry.Before(t.nextPrune) {
+			if sent {
+				if expiry := e.passStartedAt.Add(refresh); t.nextPrune.IsZero() || expiry.Before(t.nextPrune) {
 					t.nextPrune = expiry
 				}
 			}
-		}
-		more := len(t.queue) > 0
-		t.mu.Unlock()
-		if frame != nil {
-			return frame, slab, more, true
 		}
 	}
 }
