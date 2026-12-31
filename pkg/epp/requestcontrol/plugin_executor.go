@@ -163,7 +163,7 @@ func dataProducerPluginsWithTimeout(ctx context.Context, logger logr.Logger, ext
 			}
 			*scopeBuf = datalayer.ScopeBuffer{}
 			if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
-				return fmt.Errorf("DataProducer execution timed out: %w", timeoutCtx.Err())
+				return fmt.Errorf("DataProducer execution timed out for %q: %w", plugin.TypedName().String(), timeoutCtx.Err())
 			}
 			return timeoutCtx.Err()
 		}

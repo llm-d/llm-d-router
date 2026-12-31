@@ -132,6 +132,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdPluginProcessingLatencies)
 		metrics.Registry.MustRegister(llmdPluginDataScopeViolations)
 		metrics.Registry.MustRegister(llmdPluginPanics)
+		metrics.Registry.MustRegister(llmdDataProducerFailures)
 		metrics.Registry.MustRegister(llmdRequestProcessingLatency)
 		metrics.Registry.MustRegister(llmdResponseProcessingLatency)
 		metrics.Registry.MustRegister(llmdInferenceExtensionInfo)
@@ -233,6 +234,7 @@ func Reset() {
 	llmdPluginProcessingLatencies.Reset()
 	llmdPluginDataScopeViolations.Reset()
 	llmdPluginPanics.Reset()
+	llmdDataProducerFailures.Reset()
 	llmdRequestProcessingLatency.Reset()
 	llmdResponseProcessingLatency.Reset()
 	llmdInferenceExtensionInfo.Reset()
@@ -702,6 +704,19 @@ func RecordPluginDataScopeViolation(extensionPoint, pluginType, pluginName, acce
 // RecordPluginPanic records a recovered panic of a plugin at an extension point.
 func RecordPluginPanic(extensionPoint, pluginType, pluginName string) {
 	llmdPluginPanics.WithLabelValues(extensionPoint, pluginType, pluginName).Inc()
+}
+
+// Reasons for RecordDataProducerFailure.
+const (
+	DataProducerFailureError   = "error"
+	DataProducerFailureTimeout = "timeout"
+	DataProducerFailureSkipped = "skipped"
+)
+
+// RecordDataProducerFailure records a data producer whose data is missing from
+// a request that goes on without it.
+func RecordDataProducerFailure(extensionPoint, pluginType, pluginName, reason string) {
+	llmdDataProducerFailures.WithLabelValues(extensionPoint, pluginType, pluginName, reason).Inc()
 }
 
 func RecordInferenceExtensionInfo(commitSha, buildRef string) {

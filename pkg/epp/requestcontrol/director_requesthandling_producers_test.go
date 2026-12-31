@@ -33,6 +33,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 func TestConfigApplyDataProducerPhases(t *testing.T) {
@@ -161,6 +162,9 @@ func TestDirector_RunsRequestHandlingProducersBeforeScreeners(t *testing.T) {
 // TestDirector_RequestHandlingProducerFailureSkipsDependents verifies that a failed
 // RequestHandling producer leaves its keys missing for the Scheduling phase.
 func TestDirector_RequestHandlingProducerFailureSkipsDependents(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
 	preKey := fwkplugin.NewDataKey("pre", "recording")
 	schedKey := fwkplugin.NewDataKey("sched", "recording")
 	recorder := &phaseRecorder{}
@@ -181,6 +185,10 @@ func TestDirector_RequestHandlingProducerFailureSkipsDependents(t *testing.T) {
 	require.NoError(t, err, "a failed producer must not fail the request")
 
 	assert.Equal(t, []string{"pre"}, recorder.order)
+	assert.Equal(t, map[string]float64{
+		"extension_point=RequestHandlingDataProducer,plugin_name=pre,plugin_type=recording,reason=error": 1,
+		"extension_point=DataProducer,plugin_name=sched,plugin_type=recording,reason=skipped":            1,
+	}, counterSeries(t, dataProducerFailuresMetric))
 }
 
 // TestDirector_ReleasesRequestHandlingProducerStateWhenScreenersEliminateAll

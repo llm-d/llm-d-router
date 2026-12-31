@@ -324,6 +324,17 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name"},
 	)
 
+	llmdDataProducerFailures = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "data_producer_failures_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of data producer runs that failed, timed out or were "+
+				"skipped while the request went on without their data, by extension point, plugin type, plugin name "+
+				"and reason (error, timeout or skipped).", compbasemetrics.ALPHA),
+		},
+		[]string{"extension_point", "plugin_type", "plugin_name", "reason"},
+	)
+
 	llmdRequestProcessingLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
