@@ -1232,7 +1232,7 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			want:            []string{},
 		},
 		{
-			name:            "multimodal, high uncached tokens → run prefill before encode",
+			name:            "multimodal_high_uncached_tokens_runs_prefill_before_encode",
 			req:             multimodalLong,
 			nonCachedTokens: 1,
 			results: map[string]*scheduling.ProfileRunResult{
@@ -1259,7 +1259,7 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			want: []string{},
 		},
 		{
-			name:            "multimodal, short prompt → skip prefill, run encode",
+			name:            "multimodal_short_prompt_skips_prefill",
 			req:             withPrompt(chatRequest(true, false, false), "hello world"),
 			nonCachedTokens: 4,
 			results: map[string]*scheduling.ProfileRunResult{
@@ -1268,7 +1268,7 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			want: []string{defaultEncodeProfile},
 		},
 		{
-			name:            "prefill done → run encode",
+			name:            "prefill_done_runs_encode",
 			req:             multimodalLong,
 			nonCachedTokens: 1, cachedTokens: 0,
 			results: map[string]*scheduling.ProfileRunResult{
@@ -1278,7 +1278,7 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			want: []string{defaultEncodeProfile},
 		},
 		{
-			name:            "encode failed → done",
+			name:            "encode_failed_is_done",
 			req:             multimodalLong,
 			nonCachedTokens: 1, cachedTokens: 0,
 			results: map[string]*scheduling.ProfileRunResult{
@@ -1342,8 +1342,8 @@ func TestHandler_Pick_EPD_Full_EncodeDecider(t *testing.T) {
 		allow    bool
 		wantNext []string // expected next profile from Pick (encode not yet run)
 	}{
-		{"decider approves → run encode next", true, []string{defaultEncodeProfile}},
-		{"decider rejects → skip encode, done", false, []string{}},
+		{"decider_approves_runs_encode", true, []string{defaultEncodeProfile}},
+		{"decider_rejects_skips_encode", false, []string{}},
 	}
 
 	for _, tt := range tests {
@@ -2044,7 +2044,7 @@ func TestHandler_Pick_PrefillFirst_EPD_Full(t *testing.T) {
 			want:           []string{DefaultPrefillProfile},
 		},
 		{
-			name:          "prefill done, multimodal → run decode before encode",
+			name:          "prefill_done_multimodal_runs_decode_before_encode",
 			req:           multimodalReq,
 			encodeDecider: NewAlwaysDisaggEncodeDecider(),
 			profileResults: map[string]*scheduling.ProfileRunResult{
@@ -2053,7 +2053,7 @@ func TestHandler_Pick_PrefillFirst_EPD_Full(t *testing.T) {
 			want: []string{defaultDecodeProfile},
 		},
 		{
-			name:          "prefill done, decode done, multimodal → run encode",
+			name:          "prefill_and_decode_done_multimodal_runs_encode",
 			req:           multimodalReq,
 			encodeDecider: NewAlwaysDisaggEncodeDecider(),
 			profileResults: map[string]*scheduling.ProfileRunResult{
@@ -2063,7 +2063,7 @@ func TestHandler_Pick_PrefillFirst_EPD_Full(t *testing.T) {
 			want: []string{defaultEncodeProfile},
 		},
 		{
-			name:          "prefill done, decode done, text-only → skip encode, done",
+			name:          "prefill_and_decode_done_text_only_skips_encode",
 			req:           textReq,
 			encodeDecider: NewAlwaysDisaggEncodeDecider(),
 			profileResults: map[string]*scheduling.ProfileRunResult{
@@ -2084,7 +2084,7 @@ func TestHandler_Pick_PrefillFirst_EPD_Full(t *testing.T) {
 			want: []string{},
 		},
 		{
-			name:          "prefill failed, multimodal → run decode",
+			name:          "prefill_failed_multimodal_runs_decode",
 			req:           multimodalReq,
 			encodeDecider: NewAlwaysDisaggEncodeDecider(),
 			profileResults: map[string]*scheduling.ProfileRunResult{
