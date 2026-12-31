@@ -161,6 +161,34 @@ func TestVLLMGRPCPreservesSparseStore(t *testing.T) {
 	}, batch.Events)
 }
 
+// vLLM sends a window or Mamba store even when it kept none of the blocks. The
+// batch must decode as it does over ZMQ, with the other stores in it.
+func TestVLLMGRPCKeepsBatchWithEmptyWindowStore(t *testing.T) {
+	for _, kind := range []string{"sliding_window", "mamba"} {
+		t.Run(kind, func(t *testing.T) {
+			payload, err := msgpack.Marshal([]any{10.25, []any{
+				[]any{"BlockStored", []uint64{9}, nil, []uint32{1, 2}, 2, nil, "GPU", nil, nil, 0, "full_attention"},
+				[]any{"BlockStored", []uint64{}, nil, []uint32{1, 2}, 2, nil, "GPU", nil, nil, 1, kind},
+			}, 0})
+			require.NoError(t, err)
+			_, _, want, err := NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+			require.NoError(t, err)
+
+			store := func(group uint32, kind string, hashes ...*vllmpb.BlockHash) *vllmpb.KvCacheEvent {
+				return grpcStoredEvent(&vllmpb.BlockStored{
+					BlockHashes: hashes, TokenIds: []uint32{1, 2}, BlockSize: 2,
+					Medium: proto.String("GPU"), GroupIdx: proto.Uint32(group), KvCacheSpecKind: proto.String(kind),
+				})
+			}
+			_, got, err := grpcBatchParser(t).ParseGRPCResponse(grpcBatchResponse(
+				store(0, "full_attention", &vllmpb.BlockHash{Value: &vllmpb.BlockHash_UnsignedValue{UnsignedValue: 9}}),
+				store(1, kind)))
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -168,6 +196,16 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 		wantErr string
 	}{
 		{"missing_hash_list", func(s *vllmpb.BlockStored) { s.BlockHashes = nil }, "block_hashes"},
+		{"dense_group_without_hashes", func(s *vllmpb.BlockStored) {
+			s.BlockHashes = nil
+			s.GroupIdx = proto.Uint32(0)
+			s.KvCacheSpecKind = proto.String("full_attention")
+		}, "block_hashes"},
+		{"window_group_without_hashes_or_tokens", func(s *vllmpb.BlockStored) {
+			s.BlockHashes, s.TokenIds = nil, nil
+			s.GroupIdx = proto.Uint32(0)
+			s.KvCacheSpecKind = proto.String("sliding_window")
+		}, "block_hashes"},
 		{"missing_hash_value", func(s *vllmpb.BlockStored) { s.BlockHashes[0] = &vllmpb.BlockHash{} }, "block_hashes[0]"},
 		{"empty_digest", func(s *vllmpb.BlockStored) { s.BlockHashes[0].Value = &vllmpb.BlockHash_Digest{} }, "digest"},
 		{"oversize_digest", func(s *vllmpb.BlockStored) {

@@ -136,9 +136,20 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 	if _, err := grpcUnknownFields(store); err != nil {
 		return nil, err
 	}
-	hashes, err := grpcBlockHashes(store.BlockHashes)
-	if err != nil {
-		return nil, err
+	specKind := kvevents.KVCacheSpecKind(store.GetKvCacheSpecKind())
+	// Window-indexed groups can include tokens for null pages without
+	// hashes. Dense stores must identify every token block. A group store
+	// may omit its kind; the stream checks it against the learned layout.
+	sparse := store.GroupIdx != nil && (specKind == "" ||
+		specKind == kvevents.KVCacheSpecKindSlidingWindow ||
+		specKind == kvevents.KVCacheSpecKindMamba)
+	hashes := []uint64{}
+	var err error
+	// vLLM sends a window-indexed store even when all of its pages are null.
+	if len(store.BlockHashes) > 0 || len(store.TokenIds) == 0 || !sparse {
+		if hashes, err = grpcBlockHashes(store.BlockHashes); err != nil {
+			return nil, err
+		}
 	}
 	fields := typedEventFields{
 		blockHashes: hashes,
@@ -146,7 +157,7 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		medium:      store.GetMedium(),
 		locality:    store.GetLocality(),
 		ownership:   store.GetOwnership(),
-		specKind:    kvevents.KVCacheSpecKind(store.GetKvCacheSpecKind()),
+		specKind:    specKind,
 	}
 	if store.ParentBlockHash != nil {
 		fields.parentHash, err = grpcBlockHash(store.ParentBlockHash)
@@ -163,12 +174,6 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		if fields.blockSize == 0 {
 			return nil, errors.New("block_size is zero for a store with tokens")
 		}
-		// Window-indexed groups can include tokens for null pages without
-		// hashes. Dense stores must identify every token block. A group store
-		// may omit its kind; the stream checks it against the learned layout.
-		sparse := store.GroupIdx != nil && (fields.specKind == "" ||
-			fields.specKind == kvevents.KVCacheSpecKindSlidingWindow ||
-			fields.specKind == kvevents.KVCacheSpecKindMamba)
 		blocks := n / fields.blockSize
 		if n%fields.blockSize != 0 || blocks < len(hashes) || (!sparse && blocks != len(hashes)) {
 			return nil, errors.New("token_ids do not match block_size and block_hashes")
