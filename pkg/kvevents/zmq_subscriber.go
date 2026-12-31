@@ -404,7 +404,6 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		if z.hasLastLiveSeq && seq == z.lastLiveSeq {
 			continue
 		}
-		prevLiveSeq, hadLiveSeq := z.lastLiveSeq, z.hasLastLiveSeq
 		seen, known := z.countedThrough()
 		z.lastLiveSeq = seq
 		z.hasLastLiveSeq = true
@@ -415,15 +414,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		if z.hasLastSeq && seq > z.lastSeq+1 {
 			missed := seq - z.lastSeq - 1
-			// A dropped frame leaves lastSeq behind, and the sequences up to it are
-			// already counted.
-			countedThrough := z.lastSeq
-			if hadLiveSeq {
-				countedThrough = max(countedThrough, prevLiveSeq)
-			}
-			if seq > countedThrough+1 {
+			// While the snapshot waits, lastSeq stays behind, and the sequences up to
+			// seen are already counted.
+			if seq > seen+1 {
 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
-				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - countedThrough - 1))
+				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - seen - 1))
 			}
 			if z.snapshotsFailed() {
 				// No snapshot can fill the gap, so the pod follows live events alone.
