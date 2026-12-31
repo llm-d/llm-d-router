@@ -117,7 +117,7 @@ func predictedCachedTokens(endpoint fwksched.Endpoint, matchKey fwkplugin.DataKe
 	if !ok || match == nil {
 		return nil
 	}
-	tokens := match.CachedBlockCount() * match.BlockSizeTokens()
+	tokens := match.CachedTokens()
 	if promptTokens > 0 {
 		tokens = min(tokens, promptTokens)
 	}

@@ -185,6 +185,40 @@ func TestHandleRequest_CapturesPredictionBoundedByPrompt(t *testing.T) {
 	require.Nil(t, records[0].EngineCachedTokens)
 }
 
+func TestHandleRequest_CapturesBatchedPrediction(t *testing.T) {
+	a, b := make([]uint32, 12), make([]uint32, 12)
+	a[0], b[0] = 7, 8
+	for _, tt := range []struct {
+		name         string
+		prompts      [][]uint32
+		totalBlocks  int
+		cachedTokens int
+	}{
+		{"two_short_prompts", [][]uint32{a, b}, 2, 24},
+		{"with_cold_prompt", [][]uint32{a, b, make([]uint32, 128)}, 4, 24},
+		{"explicit_zero", [][]uint32{a, b}, 2, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var recorder capture.Recorder
+			session, err := recorder.Start(capture.Config{BlockSize: 64})
+			require.NoError(t, err)
+
+			request := captureTestRequest(0)
+			request.Body.TokenizedRequest = fwkrequest.NewTokenizedRequest(tt.prompts)
+			endpoint := captureTestEndpoint("pod-a")
+			match := attrprefix.NewPrefixCacheMatchInfo(2, tt.totalBlocks, 64).WithCachedTokens(tt.cachedTokens)
+			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, match)
+			captureRequest(t, &recorder, &mockScheduler{scheduleResults: singleProfileResult(endpoint, endpoint)}, request, fwkrequest.Usage{})
+			recorder.Stop()
+
+			_, records := readCapture(t, session)
+			require.Len(t, records, 1)
+			require.NotNil(t, records[0].PredictedCachedTokens)
+			require.Equal(t, tt.cachedTokens, *records[0].PredictedCachedTokens)
+		})
+	}
+}
+
 // Every configured prefix producer publishes its own match. The capture reads
 // the default producer's, or that of the producer it was started with.
 func TestHandleRequest_CapturesPredictionOfOneProducer(t *testing.T) {
