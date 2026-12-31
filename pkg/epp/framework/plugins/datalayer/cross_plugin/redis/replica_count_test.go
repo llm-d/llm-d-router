@@ -65,12 +65,12 @@ func TestObserveReplicasUsesLargestRecentCount(t *testing.T) {
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
 
 	t0 := time.Unix(1000, 0)
-	syncer.observeReplicasAt("a", map[string]string{"epp-b": ""}, t0)
-	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0)
+	syncer.observeReplicasAt("a", map[string]string{"epp-b": ""}, testStateTTL, t0)
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, testStateTTL, t0)
 	count, _ := syncer.ActiveReplicas()
 	require.Equal(t, 2, count, "this replica counts itself and the largest hash wins")
 
-	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0.Add(2*testStateTTL))
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, testStateTTL, t0.Add(2*testStateTTL))
 	count, _ = syncer.ActiveReplicas()
 	require.Equal(t, 1, count, "an observation older than stateTTL stops counting")
 }
@@ -80,16 +80,79 @@ func TestObserveReplicasExpiresSupportingMax(t *testing.T) {
 	syncer, _ := newTestSyncer(t, server, testReplicaID)
 
 	t0 := time.Unix(1000, 0)
-	syncer.observeReplicasAt("a", map[string]string{testReplicaID: "", "epp-b": ""}, t0)
-	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0.Add(testStateTTL/2))
+	syncer.observeReplicasAt("a", map[string]string{testReplicaID: "", "epp-b": ""}, testStateTTL, t0)
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, testStateTTL, t0.Add(testStateTTL/2))
 	count, ok := syncer.ActiveReplicas()
 	require.True(t, ok)
 	require.Equal(t, 2, count, "hash a is still within stateTTL")
 
-	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, t0.Add(testStateTTL+time.Second))
+	syncer.observeReplicasAt("b", map[string]string{testReplicaID: ""}, testStateTTL, t0.Add(testStateTTL+time.Second))
 	count, ok = syncer.ActiveReplicas()
 	require.True(t, ok)
 	require.Equal(t, 1, count, "hash a expired so the cached maximum must drop to 1")
+}
+
+func TestObserveReplicasPrefersStateTTLHash(t *testing.T) {
+	server := miniredis.RunT(t)
+	syncer, _ := newTestSyncer(t, server, testReplicaID)
+	alone := map[string]string{testReplicaID: ""}
+	withPeer := map[string]string{testReplicaID: "", "epp-b": ""}
+
+	t0 := time.Unix(1000, 0)
+	syncer.observeReplicasAt("extended", withPeer, 5*testStateTTL, t0)
+	count, ok := syncer.ActiveReplicas()
+	require.True(t, ok)
+	require.Equal(t, 2, count, "an extended hash counts when no other hash was read")
+
+	syncer.observeReplicasAt("default", alone, testStateTTL, t0)
+	syncer.observeReplicasAt("other-extended", alone, 5*testStateTTL, t0)
+	count, _ = syncer.ActiveReplicas()
+	require.Equal(t, 1, count, "a stateTTL hash wins over a larger extended one")
+
+	syncer.observeReplicasAt("extended", withPeer, 5*testStateTTL, t0.Add(testStateTTL))
+	syncer.observeReplicasAt("other-extended", alone, 5*testStateTTL, t0.Add(testStateTTL))
+	count, _ = syncer.ActiveReplicas()
+	require.Equal(t, 1, count, "the stateTTL hash is still within stateTTL")
+
+	syncer.observeReplicasAt("other-extended", alone, 5*testStateTTL, t0.Add(testStateTTL+time.Second))
+	count, _ = syncer.ActiveReplicas()
+	require.Equal(t, 2, count, "extended hashes count again once the stateTTL hash is stale")
+}
+
+func TestActiveReplicasDropsCrashedPeerWithExtendedTTL(t *testing.T) {
+	server := miniredis.RunT(t)
+	crashed, _ := newTestSyncer(t, server, "epp-crashed")
+	survivor, _ := newTestSyncer(t, server, "epp-survivor")
+	replacement, _ := newTestSyncer(t, server, "epp-replacement")
+	load, prefix := ttlSpec(0), ttlSpec(5*testStateTTL)
+	load.StateKey, prefix.StateKey = "load", "prefix"
+	endpoints := []string{testEndpointID}
+	// The survivor publishes with Set and the replacement with SetBatch.
+	publishSurvivor := func() {
+		require.NoError(t, survivor.Set(t.Context(), load, testEndpointID))
+		require.NoError(t, survivor.Set(t.Context(), prefix, testEndpointID))
+	}
+	publishReplacement := func() {
+		require.Empty(t, replacement.SetBatch(t.Context(), load, endpoints, time.Second))
+		require.Empty(t, replacement.SetBatch(t.Context(), prefix, endpoints, time.Second))
+	}
+
+	require.NoError(t, crashed.Set(t.Context(), load, testEndpointID))
+	require.NoError(t, crashed.Set(t.Context(), prefix, testEndpointID))
+	publishSurvivor()
+	count, _ := survivor.ActiveReplicas()
+	require.Equal(t, 2, count)
+
+	server.FastForward(testStateTTL + time.Second)
+	publishReplacement()
+	publishSurvivor()
+	publishReplacement()
+	require.NotEmpty(t, server.HGet(survivor.hashKey(prefix.StateKey, testEndpointID), "epp-crashed"),
+		"the crashed replica's prefix value is kept")
+	count, _ = survivor.ActiveReplicas()
+	require.Equal(t, 2, count, "the survivor counts itself and the replacement")
+	count, _ = replacement.ActiveReplicas()
+	require.Equal(t, 2, count, "the replacement counts itself and the survivor")
 }
 
 func TestActiveReplicasExcludesDrainingPeer(t *testing.T) {

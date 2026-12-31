@@ -28,6 +28,9 @@ import (
 type replicaObservation struct {
 	count int64
 	at    time.Time
+	// extended is set when the hash's fields outlive stateTTL, so a crashed
+	// peer stays in count until its field expires.
+	extended bool
 }
 
 // replicaCounts tracks the live replica count across the hashes this replica
@@ -39,15 +42,15 @@ type replicaCounts struct {
 	mu sync.Mutex
 	// seen is the last observation of each hash, keyed by hash key.
 	seen map[string]replicaObservation
-	// maxAt is the newest observation timestamp among the hashes supporting active.
-	maxAt time.Time
+	// live is the newest observation supporting active.
+	live replicaObservation
 }
 
 // observeReplicas records how many replicas a successful HGETALL of one hash
 // found, this replica included. Every value field holds one replica's state and
-// expires stateTTL after that replica last published it. A peer with a
-// draining marker is not counted: it still publishes in-flight load but takes
-// no new requests.
+// expires ttl after that replica last published it. A peer with a draining
+// marker is not counted: it still publishes in-flight load but takes no new
+// requests.
 //
 // The reported count is the largest across the hashes read within stateTTL: a
 // read can see a peer's field expire in one hash before another, and the
@@ -55,12 +58,16 @@ type replicaCounts struct {
 // observation older than stateTTL is dropped the next time the count is
 // derived, so a hash this replica no longer publishes does not keep its peers
 // counted.
-func (s *RedisSyncer) observeReplicas(hashKey string, raw map[string]string) {
-	s.observeReplicasAt(hashKey, raw, time.Now())
+//
+// A hash whose ttl is longer than stateTTL keeps the field of a crashed peer
+// for that time. It counts only while no hash with stateTTL fields was read
+// within stateTTL.
+func (s *RedisSyncer) observeReplicas(hashKey string, raw map[string]string, ttl time.Duration) {
+	s.observeReplicasAt(hashKey, raw, ttl, time.Now())
 }
 
-func (s *RedisSyncer) observeReplicasAt(hashKey string, raw map[string]string, now time.Time) {
-	count := int64(s.liveReplicas(raw))
+func (s *RedisSyncer) observeReplicasAt(hashKey string, raw map[string]string, ttl time.Duration, now time.Time) {
+	observed := replicaObservation{count: int64(s.liveReplicas(raw)), at: now, extended: ttl > s.stateTTL}
 
 	s.replicas.mu.Lock()
 	defer s.replicas.mu.Unlock()
@@ -68,32 +75,44 @@ func (s *RedisSyncer) observeReplicasAt(hashKey string, raw map[string]string, n
 		s.replicas.seen = map[string]replicaObservation{}
 	}
 	previous, seen := s.replicas.seen[hashKey]
-	s.replicas.seen[hashKey] = replicaObservation{count: count, at: now}
-	if seen && previous.count == count && now.Sub(s.replicas.maxAt) <= s.stateTTL {
-		if count == s.replicas.active.Load() && now.After(s.replicas.maxAt) {
-			s.replicas.maxAt = now
+	s.replicas.seen[hashKey] = observed
+	if seen && previous.count == observed.count && now.Sub(s.replicas.live.at) <= s.stateTTL {
+		// live already ranks at least as high, so this only refreshes its time.
+		if observed.supersedes(s.replicas.live) {
+			s.replicas.live = observed
 		}
 		// Rescanning every hash on each publication is quadratic in the number of
 		// hashes, so an unchanged count reuses a derivation while an observation
 		// supporting the cached maximum is still within stateTTL.
 		return
 	}
-	live := int64(0)
-	var maxAt time.Time
+	var live replicaObservation
 	for key, observation := range s.replicas.seen {
 		if now.Sub(observation.at) > s.stateTTL {
 			delete(s.replicas.seen, key)
 			continue
 		}
-		if observation.count > live {
-			live = observation.count
-			maxAt = observation.at
-		} else if observation.count == live && observation.at.After(maxAt) {
-			maxAt = observation.at
+		if observation.supersedes(live) {
+			live = observation
 		}
 	}
-	s.replicas.maxAt = maxAt
-	s.replicas.active.Store(live)
+	s.replicas.live = live
+	s.replicas.active.Store(live.count)
+}
+
+// supersedes reports whether the live count comes from o rather than from
+// current, which is zero before the first observation.
+func (o replicaObservation) supersedes(current replicaObservation) bool {
+	switch {
+	case current.count == 0:
+		return true
+	case o.extended != current.extended:
+		return current.extended
+	case o.count != current.count:
+		return o.count > current.count
+	default:
+		return o.at.After(current.at)
+	}
 }
 
 // liveReplicas counts this replica plus each peer that published a value field
