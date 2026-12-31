@@ -270,6 +270,14 @@ func TestFormatError(t *testing.T) {
 			},
 		},
 		{
+			name: "unsupported_media_type_derives_grpc_status_from_http",
+			err:  Error{Code: UnsupportedMediaType, Msg: "unsupported Content-Encoding"},
+			want: Response{
+				StatusCode: http.StatusUnsupportedMediaType,
+				Body:       []byte(`{"error":{"message":"unsupported Content-Encoding","type":"invalid_request_error","code":415}}`),
+			},
+		},
+		{
 			name:      "headers_request_id_and_anthropic_envelope",
 			err:       Error{Code: ResourceExhausted, Msg: "no capacity", Headers: map[string]string{RetryAfterHeaderKey: "5"}},
 			apiType:   reqcommon.APITypeMessages,

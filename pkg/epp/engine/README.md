@@ -52,6 +52,9 @@ Callers embed `Engine` with this sequence:
      is non-nil, use it for later session calls. Derive any child contexts from
      `sess.CallContext()` to keep the request span, attribution, and logger.
      Keep the `OnRequestBody` context active until the request ends.
+   - Pass the complete body to `eng.DecodeRequestBody` before `OnRequestBody`.
+     When it returns a decoded body, use that one for `OnRequestBody` and for the
+     upstream request.
    - Drive the session with `OnRequestBody`, `OnResponseHeaders`,
      `OnResponseBodyChunk`, and `OnResponseTrailers` (for transports that
      deliver response trailers).

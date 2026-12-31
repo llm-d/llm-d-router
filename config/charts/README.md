@@ -513,7 +513,9 @@ OOM kills during large or concurrent uploads.
   or rejection, so size flow-control queue `maxBytes` within this limit.
 - `router.epp.flags.max-request-body-size` caps a single request body. The
   default is `32MiB` (or half of `request-body-memory-limit` if smaller). Larger
-  bodies receive HTTP 413. Set it to `0` to disable the per-request cap.
+  bodies receive HTTP 413. Set it to `0` to disable the per-request cap. A body
+  the EPP decompresses must fit this cap and the memory limit in both its
+  compressed and its decompressed size.
 - `router.epp.flags.request-body-timeout` bounds the total time to receive a
   complete request body. The default is `60s`. Requests that do not finish
   uploading within this duration receive HTTP 408 and release their buffered

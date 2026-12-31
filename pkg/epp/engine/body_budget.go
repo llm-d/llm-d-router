@@ -17,16 +17,23 @@ limitations under the License.
 package engine
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
+
+// decodeChunkBytes is how much of a decoded request body is reserved at a time.
+const decodeChunkBytes = 32 << 10
 
 var errRequestBodyBudgetExhausted = errors.New("EPP request body memory budget exhausted")
 
@@ -175,6 +182,71 @@ func (e *Engine) ReserveRequestBodyChunk(buffered, chunkLen int) (int64, error) 
 		return 0, RejectRequestBodyBudget()
 	}
 	return n, nil
+}
+
+// DecodeRequestBody decodes a body the client sent with a Content-Encoding and
+// removes that header from the request of s, so the upstream receives the plain
+// body. It returns nil when there is nothing to decode: the body has no coding,
+// the request is gRPC, or the passthrough parser forwards the body unread.
+//
+// The decoded bytes count against the same limits as received bytes. reserved
+// is their share of the shared budget, which the caller must release. It is
+// zero when err is not nil.
+func (e *Engine) DecodeRequestBody(s *Session, body []byte) (decoded []byte, reserved int64, err error) {
+	if s.Request == nil || s.requestIsGRPC {
+		return nil, 0, nil
+	}
+	coding := s.Request.Headers[reqcommon.HeaderContentEncoding]
+	repeated := s.inboundReqDuplicates.Has(reqcommon.HeaderContentEncoding)
+	if reqcommon.IsIdentityContentEncoding(coding) && !repeated {
+		return nil, 0, nil
+	}
+	// OnRequestBody answers a path without a parser.
+	parser, parserErr := s.getOrResolveParser()
+	if parserErr != nil || parser.TypedName().Type == passthrough.PassthroughParserType {
+		return nil, 0, nil
+	}
+	r, err := reqcommon.NewContentDecoder(coding, bytes.NewReader(body))
+	if repeated || errors.Is(err, reqcommon.ErrUnsupportedContentEncoding) {
+		return nil, 0, errcommon.Error{
+			Code:    errcommon.UnsupportedMediaType,
+			Msg:     fmt.Sprintf("%v, supported codings are %s", reqcommon.ErrUnsupportedContentEncoding, reqcommon.SupportedContentCodings),
+			Headers: map[string]string{"accept-encoding": reqcommon.SupportedContentCodings},
+		}
+	}
+	if err != nil {
+		return nil, 0, invalidContentCodingError(coding, err)
+	}
+
+	defer func() {
+		if err != nil && reserved > 0 {
+			e.requestBodyBudget.Release(reserved)
+			reserved = 0
+		}
+	}()
+	decoded = []byte{}
+	chunk := make([]byte, decodeChunkBytes)
+	for {
+		n, readErr := r.Read(chunk)
+		// Reserving before keeping the chunk stops a small body that expands past a limit.
+		added, reserveErr := e.ReserveRequestBodyChunk(len(decoded), n)
+		if reserveErr != nil {
+			return nil, reserved, reserveErr
+		}
+		reserved += added
+		decoded = append(decoded, chunk[:n]...)
+		if readErr == io.EOF {
+			delete(s.Request.Headers, reqcommon.HeaderContentEncoding)
+			return decoded, reserved, nil
+		}
+		if readErr != nil {
+			return nil, reserved, invalidContentCodingError(coding, readErr)
+		}
+	}
+}
+
+func invalidContentCodingError(coding string, err error) error {
+	return errcommon.Error{Code: errcommon.BadRequest, Msg: fmt.Sprintf("invalid %s request body: %v", coding, err)}
 }
 
 func (e *Engine) payloadTooLargeError() error {

@@ -19,6 +19,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -729,6 +730,103 @@ func TestRoundTrip_RequestBodyLimits(t *testing.T) {
 			if budget := eng.RequestBodyBudget(); budget != nil {
 				assert.Zero(t, budget.UsedBytes())
 			}
+		})
+	}
+}
+
+func gzipBody(t *testing.T, body []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, err := w.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return buf.Bytes()
+}
+
+func TestRoundTrip_ContentEncoding(t *testing.T) {
+	t.Parallel()
+	encoded := gzipBody(t, chatBody)
+	tests := []struct {
+		name string
+		path string
+		// stream sends the body without GetBody and a declared length.
+		stream       bool
+		wantBody     []byte
+		wantEncoding string
+	}{
+		{name: "replayable_body_is_decoded", path: chatPath, wantBody: chatBody},
+		{name: "streamed_body_is_decoded", path: chatPath, stream: true, wantBody: chatBody},
+		{name: "passthrough_body_is_kept", path: opaquePath, wantBody: encoded, wantEncoding: "gzip"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got http.Header
+			var gotLength int64
+			var gotBody []byte
+			pod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, gotLength = r.Header.Clone(), r.ContentLength
+				gotBody, _ = io.ReadAll(r.Body)
+				w.Header().Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+				_, _ = io.WriteString(w, `{"model":"m","choices":[]}`)
+			}))
+			t.Cleanup(pod.Close)
+			d := &director{pod: podEndpoint(t, pod.Listener.Addr().String())}
+			eng := newEngine(t, d, engine.Config{RequestBodyMemoryLimit: 1 << 20})
+			var charged int64
+			d.onRequestHook = func() { charged = eng.RequestBodyBudget().UsedBytes() }
+			req := newRequest(t.Context(), t, http.MethodPost, tc.path, encoded)
+			req.Header.Set("Content-Encoding", "gzip")
+			if tc.stream {
+				req.Body = io.NopCloser(bytes.NewReader(encoded))
+				req.ContentLength, req.GetBody = -1, nil
+			}
+
+			resp, err := NewRoundTripper(eng, Config{}).RoundTrip(req)
+			require.NoError(t, err)
+			_, err = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, tc.wantBody, gotBody)
+			assert.Equal(t, int64(len(tc.wantBody)), gotLength)
+			assert.Equal(t, tc.wantEncoding, got.Get("Content-Encoding"))
+			assert.Equal(t, int64(len(tc.wantBody)), charged)
+			assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
+		})
+	}
+}
+
+func TestRoundTrip_ContentEncodingRejected(t *testing.T) {
+	t.Parallel()
+	encoded := gzipBody(t, append(bytes.Clone(chatBody), bytes.Repeat([]byte(" "), 64<<10)...))
+	for _, tc := range []struct {
+		name       string
+		coding     string
+		wantStatus int
+		wantAccept string
+	}{
+		{name: "unsupported_coding", coding: "zstd", wantStatus: http.StatusUnsupportedMediaType, wantAccept: "gzip, deflate"},
+		{name: "corrupt_body", coding: "deflate", wantStatus: http.StatusBadRequest},
+		{name: "decoded_body_over_limit", coding: "gzip", wantStatus: http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pods := &countingTransport{}
+			eng := newEngine(t, &director{}, engine.Config{MaxRequestBodySize: 32 << 10, RequestBodyMemoryLimit: 1 << 20})
+			req := newRequest(t.Context(), t, http.MethodPost, chatPath, encoded)
+			req.Header.Set("Content-Encoding", tc.coding)
+
+			resp, err := NewRoundTripper(eng, Config{PodTransport: pods}).RoundTrip(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.Equal(t, tc.wantAccept, resp.Header.Get("Accept-Encoding"))
+			assert.Zero(t, pods.calls.Load())
+			assert.Zero(t, eng.RequestBodyBudget().UsedBytes())
 		})
 	}
 }

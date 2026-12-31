@@ -84,6 +84,8 @@ const (
 	ResourceExhausted  = "ResourceExhausted"
 	// ModelServerClientError is a 4xx response from a model server. ModelServerError is a 5xx.
 	ModelServerClientError = "ModelServerClientError"
+	// UnsupportedMediaType is a request body in a content coding the EPP does not decode.
+	UnsupportedMediaType = "UnsupportedMediaType"
 )
 
 // Error returns a string version of the error.
@@ -118,16 +120,17 @@ func ModelServerStatusCode(status string) string {
 // httpCodes maps a canonical code to the HTTP status it is answered with. The
 // envelope derives its error type from the status (reqcommon.ErrorEnvelope).
 var httpCodes = map[string]int{
-	BadRequest:         http.StatusBadRequest,
-	Unauthorized:       http.StatusUnauthorized,
-	Forbidden:          http.StatusForbidden,
-	NotFound:           http.StatusNotFound,
-	PreconditionFailed: http.StatusPreconditionFailed,
-	PayloadTooLarge:    http.StatusRequestEntityTooLarge,
-	RequestTimeout:     http.StatusRequestTimeout,
-	ResourceExhausted:  http.StatusTooManyRequests,
-	Internal:           http.StatusInternalServerError,
-	ServiceUnavailable: http.StatusServiceUnavailable,
+	BadRequest:           http.StatusBadRequest,
+	Unauthorized:         http.StatusUnauthorized,
+	Forbidden:            http.StatusForbidden,
+	NotFound:             http.StatusNotFound,
+	PreconditionFailed:   http.StatusPreconditionFailed,
+	PayloadTooLarge:      http.StatusRequestEntityTooLarge,
+	UnsupportedMediaType: http.StatusUnsupportedMediaType,
+	RequestTimeout:       http.StatusRequestTimeout,
+	ResourceExhausted:    http.StatusTooManyRequests,
+	Internal:             http.StatusInternalServerError,
+	ServiceUnavailable:   http.StatusServiceUnavailable,
 }
 
 // grpcCodes maps a canonical code to the gRPC status of the answer to a gRPC

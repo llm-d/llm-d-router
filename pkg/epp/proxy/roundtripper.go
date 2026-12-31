@@ -122,6 +122,7 @@ type call struct {
 
 	body        []byte
 	bodyRead    bool
+	decoded     bool // body is the decoded form of the caller's body
 	reserved    int64
 	reservation *engine.RequestBodyReservation
 
@@ -189,6 +190,16 @@ func (c *call) run() (*http.Response, error) {
 	if engineErr != nil {
 		c.sess.RecordError(engineErr)
 		return c.fail(engineErr)
+	}
+
+	decoded, decodedReserved, err := c.rt.engine.DecodeRequestBody(c.sess, c.body)
+	if err != nil {
+		c.sess.RecordError(err)
+		return c.fail(err)
+	}
+	if decoded != nil {
+		c.rt.engine.RequestBodyBudget().Release(c.reserved)
+		c.body, c.reserved, c.decoded = decoded, decodedReserved, true
 	}
 
 	bodyCtx := c.callCtx
@@ -378,7 +389,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	switch {
 	case d.MutatedBody != nil:
 		up = c.attach(out, d.MutatedBody)
-	case c.bodyRead && c.req.GetBody != nil:
+	case c.bodyRead && c.req.GetBody != nil && !c.decoded:
 		// The caller's body is in memory, so the copy can go before the send.
 		n := int64(len(c.body))
 		c.releaseBody()
