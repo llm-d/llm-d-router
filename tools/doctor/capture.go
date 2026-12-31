@@ -234,11 +234,12 @@ func (r replica) open(ctx context.Context, method, endpoint string, params url.V
 
 // saveRecords writes the records of the running capture to the replica's file
 // until the capture stops. The file holds whole records only, also when the
-// connection breaks.
+// connection breaks. The replica ends a capture whose reader leaves, but not one
+// that never had a reader.
 func (r replica) saveRecords(ctx context.Context) (err error) {
 	resp, err := r.open(ctx, http.MethodGet, "records", nil)
 	if err != nil {
-		return err
+		return errors.Join(err, r.call(ctx, http.MethodPost, "stop", nil, &capture.Status{}))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	f, err := os.Create(r.path)

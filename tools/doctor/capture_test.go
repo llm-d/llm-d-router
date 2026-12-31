@@ -23,6 +23,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,11 +116,10 @@ func recordsOf(t *testing.T, dir string, r testReplica) []capture.Record {
 func TestCaptureWritesTheRecordsOfEachReplica(t *testing.T) {
 	replicas := []testReplica{newTestReplica(t), newTestReplica(t)}
 	dir := filepath.Join(t.TempDir(), "captures")
+	args := captureArgs(t, dir, replicas, "--duration", "1h", "--block-size", "16")
 	var out bytes.Buffer
 	done := make(chan error, 1)
-	go func() {
-		done <- captureReplicas(t.Context(), captureArgs(t, dir, replicas, "--duration", "1h", "--block-size", "16"), &out)
-	}()
+	go func() { done <- captureReplicas(t.Context(), args, &out) }()
 	replicas[0].record(t, record(0, "e1", both, 1), record(2, "e1", both, 3))
 	replicas[1].record(t, record(1, "e2", both, 2))
 	for _, r := range replicas {
@@ -137,9 +138,10 @@ func TestCaptureWritesTheRecordsOfEachReplica(t *testing.T) {
 func TestCaptureInterruptKeepsTheRecords(t *testing.T) {
 	replicas := []testReplica{newTestReplica(t), newTestReplica(t)}
 	dir := t.TempDir()
+	args := captureArgs(t, dir, replicas)
 	ctx, interrupt := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- captureReplicas(ctx, captureArgs(t, dir, replicas), io.Discard) }()
+	go func() { done <- captureReplicas(ctx, args, io.Discard) }()
 	for i, r := range replicas {
 		r.record(t, record(i, "e1", both, 1))
 	}
@@ -163,14 +165,35 @@ func TestCaptureStopsWhenOneReplicaCannotStart(t *testing.T) {
 	require.Equal(t, capture.StateRunning, other.Status().State, "the capture of another client goes on")
 }
 
+func TestCaptureStopsAReplicaThatRefusesItsRecords(t *testing.T) {
+	replica := newTestReplica(t)
+	target, err := url.Parse("http://" + replica.address)
+	require.NoError(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/records") {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	refusing := testReplica{recorder: replica.recorder, address: strings.TrimPrefix(server.URL, "http://")}
+
+	err = captureReplicas(t.Context(), captureArgs(t, t.TempDir(), []testReplica{refusing}), io.Discard)
+	require.ErrorContains(t, err, refusing.address+": records: 403 Forbidden")
+	require.Equal(t, capture.StopRequested, refusing.recorder.Status().StopReason)
+}
+
 func TestCaptureKeepsWholeRecordsWhenTheConnectionBreaks(t *testing.T) {
+	flushed := make(chan error, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /debug/capture/start", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"state":"running","duration":"5m0s"}`)
 	})
 	mux.HandleFunc("GET /debug/capture/records", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"profile":"default"}`+"\n"+`{"prof`)
-		require.NoError(t, http.NewResponseController(w).Flush())
+		flushed <- http.NewResponseController(w).Flush()
 		panic(http.ErrAbortHandler)
 	})
 	server := httptest.NewServer(mux)
@@ -178,6 +201,7 @@ func TestCaptureKeepsWholeRecordsWhenTheConnectionBreaks(t *testing.T) {
 	dir := t.TempDir()
 
 	err := captureReplicas(t.Context(), []string{"--replicas", server.URL, "--out", dir}, io.Discard)
+	require.NoError(t, <-flushed)
 	require.ErrorContains(t, err, server.URL+": records:")
 	require.Len(t, recordsOf(t, dir, testReplica{address: strings.TrimPrefix(server.URL, "http://")}), 1)
 }
