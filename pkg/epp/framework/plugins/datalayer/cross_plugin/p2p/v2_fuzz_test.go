@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -32,6 +33,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/internal/crossreplica"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 )
 
@@ -102,6 +104,8 @@ func requireSequencedAccounting(t *testing.T, s *P2PSyncer) {
 					require.True(t, ok, "%s of %s from %s has no value", key, endpointID, replica)
 					want, ok = sequencedValueBytes(sequence, math.MaxInt64)
 					require.True(t, ok, "%s of %s from %s is no window", key, endpointID, replica)
+				} else {
+					require.Nil(t, value.value, "%s of %s from %s retained a value after rejection", key, endpointID, replica)
 				}
 				require.Equal(t, want, value.seq.bytes)
 				require.LessOrEqual(t, want, s.seqLimits.window)
@@ -136,11 +140,14 @@ func FuzzV2Sync(f *testing.F) {
 		sequenceRequest(page(testEndpointID, 1, 0, 0, encodePrompt(1), encodePrompt(2), encodePrompt(3))),
 		sequenceRequest(page(testEndpointID, 2, 9, 9, encodePrompt(4))),
 		sequenceRequest(page(testEndpointID, 3, math.MaxUint64-1, math.MaxUint64-1, encodePrompt(5), encodePrompt(6))))
-	snapshot := encodeFrames(f,
+	payload, err := crossreplica.EncodeValue(makePrefixSet(0, []uint64{1}))
+	require.NoError(f, err)
+	// The snapshot replaces one of the peer's windows and deletes the other.
+	snapshot := slices.Concat(growing, encodeFrames(f,
 		&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Snapshot{Snapshot: &v2pb.SnapshotBatch{
-			StateKey: string(testPrefixStateKey), Values: []*v2pb.EndpointValue{{EndpointId: testEndpointID, Payload: []byte{1}}}, Deleted: []string{"ep-2"},
+			StateKey: string(testPrefixStateKey), Values: []*v2pb.EndpointValue{{EndpointId: testEndpointID, Payload: payload}}, Deleted: []string{"ep-2"},
 		}}},
-		&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Leaving{Leaving: &v2pb.Leaving{}}})
+		&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Leaving{Leaving: &v2pb.Leaving{}}}))
 	overLimit := encodeFrames(f, sequenceRequest(page(testEndpointID, 1, 0, 0, encodePrompt(make([]uint64, 200)...))))
 	for _, frames := range [][]byte{growing, gap, snapshot, overLimit} {
 		f.Add(frames, growing)
