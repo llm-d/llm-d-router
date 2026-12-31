@@ -1781,8 +1781,6 @@ var ignoreLazyFields = cmpopts.IgnoreUnexported(request.ChatCompletionsRequest{}
 // for the API the expected body belongs to.
 func wantEnvelopeRawFields(want *request.InferenceRequestBody) []string {
 	switch {
-	case want.AudioGenerate != nil || want.Conversations != nil || want.Images != nil:
-		return []string{}
 	case want.Responses != nil:
 		return envelopeRawFields[responsesAPI]
 	case want.Completions != nil || want.ChatCompletions != nil:

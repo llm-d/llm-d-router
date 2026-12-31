@@ -263,10 +263,6 @@ var envelopeRawFields = map[string][]string{
 	// can be a large inline data URI, and the object and array conditioning
 	// fields stay raw on their own shape.
 	audioSpeechAPI: {reqcommon.FieldInput, reqcommon.FieldInstructions, "ref_audio", "ref_audio_2"},
-
-	audioGenerateAPI:     nil,
-	conversationsAPI:     nil,
-	imagesGenerationsAPI: nil,
 }
 
 // hasResponsesTruncation reports whether a Responses payload sets "truncation"
