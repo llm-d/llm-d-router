@@ -19,6 +19,7 @@ package tokenizer
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -67,9 +68,9 @@ func hasContentParts(body *fwkrequest.InferenceRequestBody) bool {
 // a token-array completions prompt, a token-array embeddings input, or
 // kv_transfer_params.prompt_token_ids on a text-only chat-path request (see
 // chatPathTextOnly). Returns nil otherwise, when truncate_prompt_tokens is set
-// on completions or embeddings, or when echo is set, since vLLM then transforms
-// or renders the input instead of using the raw IDs. When the request carries
-// IDs that are not used, ignored names the reason.
+// on completions or embeddings, or when echo or return_prompt_text is set, since
+// vLLM then transforms or renders the input instead of using the raw IDs. When
+// the request carries IDs that are not used, ignored names the reason.
 func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32, ignored string) {
 	if body.Completions != nil {
 		// The completions path reads the prompt; it does not read
@@ -107,10 +108,61 @@ func clientPromptTokenIDs(body *fwkrequest.InferenceRequestBody) (ids [][]uint32
 	if echo, _ := payload[reqcommon.FieldEcho].(bool); echo {
 		return nil, "echo is set"
 	}
+	// vLLM renders chat completions and Responses requests that ask for the
+	// prompt text; Messages requests drop the field on conversion.
+	if returnPromptTextEnabled(body, payload) {
+		return nil, "return_prompt_text is set"
+	}
 	if parsed := parseTokenIDList(rawIDs); parsed != nil {
 		return [][]uint32{parsed}, ""
 	}
 	return nil, "malformed or empty"
+}
+
+// returnPromptTextEnabled reports whether vLLM renders the request instead of
+// reusing kv_transfer_params.prompt_token_ids because the client asked for the
+// prompt text. A chat completions request parses the field as a pydantic bool,
+// so false, 0, and their spellings count as unset; a Responses request carries
+// it as an extra field, where any value but false or null counts as set.
+// Messages requests drop the field when vLLM converts them.
+func returnPromptTextEnabled(body *fwkrequest.InferenceRequestBody, payload fwkrequest.PayloadMap) bool {
+	if body.Messages != nil {
+		return false
+	}
+	if body.ChatCompletions != nil {
+		value, set := reqcommon.FieldValue(payload, reqcommon.FieldReturnPromptText)
+		return set && pydanticBoolSet(value)
+	}
+	return reqcommon.BoolFieldEnabled(payload, reqcommon.FieldReturnPromptText)
+}
+
+// pydanticBoolSet reports whether pydantic reads a boolean field value as true.
+// It accepts booleans, 0 and 1, and the true/false spellings in any letter
+// case; a value it cannot parse reaches the worker as a request error, so count
+// it as set.
+func pydanticBoolSet(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case float64:
+		return v != 0
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f != 0
+		}
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case string:
+		switch strings.ToLower(v) {
+		case "0", "off", "f", "false", "n", "no":
+			return false
+		case "1", "on", "t", "true", "y", "yes":
+			return true
+		}
+	}
+	return true
 }
 
 // hasTruncatePromptTokens reports whether the request carries a non-null
@@ -225,11 +277,12 @@ func responsesNeedsRender(body *fwkrequest.InferenceRequestBody) bool {
 
 // isTextPartType reports whether a chat or Responses content part of this type
 // counts as text for the prompt_token_ids check. The set matches vLLM's
-// TEXT_PART_TYPES. The ContentBlock decoder types an untyped part by its media
-// field, so an untyped media part is not text here.
+// _TEXT_CONTENT_PART_TYPES. The ContentBlock decoder types an untyped part by its
+// media field, so an untyped media part is not text here.
 func isTextPartType(partType string) bool {
 	switch partType {
-	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText, reqcommon.PartTypeRefusal, blockTypeThinking:
+	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText, reqcommon.PartTypeRefusal,
+		reqcommon.PartTypeToolReference, blockTypeThinking:
 		return true
 	}
 	return false

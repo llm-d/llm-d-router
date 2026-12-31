@@ -25,10 +25,14 @@ Messages, or Responses request, which vLLM's chat path consumes in place of
 templating and tokenizing the messages. The EPP drops a client-supplied
 `kv_transfer_params` before this plugin runs unless
 `requestHandler.bodyFieldsSanitizationPolicy` is `trustCaller`, so only a
-trusted caller or an EPP plugin supplies these IDs. A request with media content or `echo`
-set is rendered, since vLLM then ignores the field; for media, the render also
-supplies the multimodal features. The supplied IDs are stored in
-`TokenizedRequest` as sent, so other engine-side preprocessing such as
+trusted caller or an EPP plugin supplies these IDs. A request with media content
+or `echo` set skips the supplied IDs, since vLLM then ignores the field; for
+media, the render also supplies the multimodal features. So does a chat
+completions or Responses request whose `return_prompt_text` vLLM renders (chat
+completions parse it as a pydantic bool, so false, `0`, and their spellings are
+unset; a Responses request treats any value but false or null as set). The
+supplied IDs are stored in `TokenizedRequest` as sent, so other engine-side
+preprocessing such as
 `add_special_tokens` is not reflected. Multi-modal features are flattened into the upstream
 list shape, sorted by placeholder offset.
 
