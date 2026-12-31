@@ -19,6 +19,7 @@ package inflightload
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -387,25 +388,39 @@ func TestInFlightLoadProducer_KVBlocksAfterTheBlockSizeChanges(t *testing.T) {
 	bed.requireBlocks(t, "e", 0)
 }
 
-// Two requests hold the same 250 chunks of 64 token ids, the first at a prompt token scale of 0.7.
-// The chunks count the 45 tokens each that the first request counted, until the second ends.
+// Two requests hold the same 250 chunks of 64 token ids, and the prompt token scale is calibrated
+// from 1 to 0.7 between them. The chunks count the 45 tokens each of the later request, also after
+// it ends.
 func TestInFlightLoadProducer_KVBlocksOfChunksHeldAtTwoScales(t *testing.T) {
 	t.Parallel()
-	bed := newKVBlocksBed(t, `{"kvBlocks":true}`)
-	ep := bed.pod(t, "e", vllm16(), nil)
-	scaled := withScale(kvRequest("scaled", kvPrompt(1, 1, 16000, 17600)), 0.7)
-	exact := kvRequest("exact", kvPrompt(1, 2, 16000, 17600))
-	bed.start(t, scaled, ep, "default")
-	// 274 chunks of 45 tokens are 771 blocks, and the last 64 ids are 45 tokens in 3 blocks.
-	bed.requireBlocks(t, "e", 771+3)
-	bed.start(t, exact, ep, "default")
-	// The 24 chunks that only the exact request holds count 64 tokens each.
-	bed.requireBlocks(t, "e", 867+3+4)
-	bed.p.ResponseBody(t.Context(), scaled, &fwkrh.Response{EndOfStream: true}, nil)
-	// 250 chunks of 45 tokens and 24 of 64.
-	bed.requireBlocks(t, "e", 800+4)
-	bed.p.ResponseBody(t.Context(), exact, &fwkrh.Response{EndOfStream: true}, nil)
-	bed.requireBlocks(t, "e", 0)
+	for _, tc := range []struct {
+		name, first, last string
+		want              float64
+	}{
+		// 274 chunks of 45 tokens are 771 blocks, and the last 64 ids are 45 tokens in 3 blocks.
+		{name: "the_earlier_request_ends_first", first: "uncalibrated", last: "calibrated", want: 771 + 3},
+		// 250 chunks of 45 tokens and 24 of 64 are 800 blocks.
+		{name: "the_later_request_ends_first", first: "calibrated", last: "uncalibrated", want: 800 + 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bed := newKVBlocksBed(t, `{"kvBlocks":true}`)
+			ep := bed.pod(t, "e", vllm16(), nil)
+			requests := map[string]*fwksched.InferenceRequest{
+				"uncalibrated": withScale(kvRequest("uncalibrated", kvPrompt(1, 1, 16000, 17600)), 1),
+				"calibrated":   withScale(kvRequest("calibrated", kvPrompt(1, 2, 16000, 17600)), 0.7),
+			}
+			bed.start(t, requests["uncalibrated"], ep, "default")
+			bed.requireBlocks(t, "e", 1100)
+			bed.start(t, requests["calibrated"], ep, "default")
+			// 274 chunks of 45 tokens and the 24 of 64 that only the earlier request holds.
+			bed.requireBlocks(t, "e", 867+4+3)
+			bed.p.ResponseBody(t.Context(), requests[tc.first], &fwkrh.Response{EndOfStream: true}, nil)
+			bed.requireBlocks(t, "e", tc.want)
+			bed.p.ResponseBody(t.Context(), requests[tc.last], &fwkrh.Response{EndOfStream: true}, nil)
+			bed.requireBlocks(t, "e", 0)
+		})
+	}
 }
 
 // Requests start, stream and end on one endpoint while Prometheus scrapes it.
@@ -442,7 +457,7 @@ func TestInFlightLoadProducer_KVBlocksConcurrentWithScrapes(t *testing.T) {
 }
 
 // Compare the count with sets of (prompt prefix) chunks kept by a plain model, over random
-// arrivals, output and ends.
+// arrivals, prompt token scales, output and ends.
 func TestKVBlocksMatchesSetModel(t *testing.T) {
 	t.Parallel()
 	const size, chunkBlocks = 16, 4
@@ -451,25 +466,29 @@ func TestKVBlocksMatchesSetModel(t *testing.T) {
 	type live struct {
 		entry     *kvBlocksEntry
 		chunks    []string
-		lengths   []int
+		tails     []int64
 		sequences int
 		output    int64
 	}
 	var running []live
+	// The engine tokens of a chunk at the scale of the request dispatched last.
+	chunkTokens := map[string]int64{}
 	check := func(step int) {
 		held := map[string]struct{}{}
-		var private int64
+		var private, shared int64
 		for _, l := range running {
 			for _, c := range l.chunks {
 				held[c] = struct{}{}
 			}
 			perSequence := (l.output + int64(l.sequences) - 1) / int64(l.sequences)
-			for _, length := range l.lengths {
-				tail := int64(length - (length-1)/(chunkBlocks*size)*chunkBlocks*size)
-				private += int64(l.sequences/len(l.lengths)) * ((tail + perSequence + size - 1) / size)
+			for _, tail := range l.tails {
+				private += int64(l.sequences/len(l.tails)) * ((tail + perSequence + size - 1) / size)
 			}
 		}
-		require.Equal(t, private+chunkBlocks*int64(len(held)), tracker.blocks("e"), "step %d", step)
+		for c := range held {
+			shared += chunkTokens[c]
+		}
+		require.Equal(t, private+(shared+size-1)/size, tracker.blocks("e"), "step %d", step)
 	}
 	for step := range 400 {
 		// With few requests in flight, a batch often brings the first use of a prefix.
@@ -484,19 +503,22 @@ func TestKVBlocksMatchesSetModel(t *testing.T) {
 		}
 		check(step)
 		choices := 1 + rng.Intn(3)
+		scale := []float64{1, 0.7, 1.3}[rng.Intn(3)]
 		l := live{}
 		prompts := make([][]uint32, 1+rng.Intn(3))
 		for i := range prompts {
 			length := 1 + rng.Intn(640)
 			prompts[i] = kvPrompt(rng.Intn(3), 3*step+i, rng.Intn(length+1), length)
-			for c := range (length - 1) / (chunkBlocks * size) {
+			full := (length - 1) / (chunkBlocks * size)
+			for c := range full {
 				raw, _ := json.Marshal(prompts[i][:(c+1)*chunkBlocks*size])
 				l.chunks = append(l.chunks, string(raw))
+				chunkTokens[string(raw)] = int64(math.Round(chunkBlocks * size * scale))
 			}
-			l.lengths = append(l.lengths, length)
+			l.tails = append(l.tails, int64(math.Round(float64(length-full*chunkBlocks*size)*scale)))
 		}
 		l.sequences = choices * len(prompts)
-		request := withChoices(kvRequest("r", prompts...), choices)
+		request := withScale(withChoices(kvRequest("r", prompts...), choices), scale)
 		request.Headers = map[string]string{":path": "/v1/completions"}
 		request.Body.Completions = &fwkrequest.CompletionsRequest{Prompt: fwkrequest.Prompt{Strings: make([]string, len(prompts))}}
 		l.entry = tracker.add("e", newKVBlocksRequest(t.Context(), request, size, false))

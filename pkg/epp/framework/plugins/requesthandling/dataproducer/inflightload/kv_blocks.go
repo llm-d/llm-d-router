@@ -95,8 +95,8 @@ func (r *kvBlocksRequest) private() int64 {
 // kvChunk is a prompt chunk that requests in flight hold.
 type kvChunk struct {
 	requests int64
-	// tokens is the engine tokens the first of the requests counted for the chunk. The chunk
-	// leaves with the same tokens, whatever the last request counted for it.
+	// tokens is the engine tokens of the chunk at the prompt token scale of the request dispatched
+	// last. Calibration changes the scale while a prefix stays in use.
 	tokens int64
 }
 
@@ -118,10 +118,9 @@ func (b *endpointKVBlocks) add(r *kvBlocksRequest) {
 	for _, prompt := range r.shared {
 		for _, hash := range prompt {
 			chunk := b.chunks[hash]
-			if chunk.requests++; chunk.requests == 1 {
-				chunk.tokens = r.chunkTokens
-				b.sharedTokens += chunk.tokens
-			}
+			chunk.requests++
+			b.sharedTokens += r.chunkTokens - chunk.tokens
+			chunk.tokens = r.chunkTokens
 			b.chunks[hash] = chunk
 		}
 	}

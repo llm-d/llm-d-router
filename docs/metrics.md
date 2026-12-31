@@ -1670,7 +1670,10 @@ load reported for a replacement endpoint with the same labels.
     read at scrape time. Registered only when the producer sets `kvBlocks: true`.
 *   **Usage:** The difference between the two sources is how far the producer's count is from the
     engine's. The router's count is higher while the engine has requests queued or computes their
-    prompts, and lower when requests reach the engine without passing this replica.
+    prompts, and lower when requests reach the engine without passing this replica. Compare the
+    two only on an endpoint with one engine. When an endpoint covers several data-parallel ranks,
+    `router` counts the requests of all of them, and `engine` is the highest usage of a rank times the
+    blocks of one rank. [Rank endpoints](data-parallel-ranks.md#rank-endpoints) give each rank its own series.
 
 #### TTFT prediction
 
