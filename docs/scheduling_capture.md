@@ -27,14 +27,37 @@ A capture keeps its records in memory until the next `start`. The status counts 
 
 ## Example
 
+Each router replica records only its own decisions, so capture all of them at the same time. `doctor capture` does that and writes one file per replica:
+
 ```shell
-# METRICS is the router's metrics/admin server, reached with the credentials /metrics needs.
-curl -X POST "$METRICS/debug/capture/start?duration=2m"
-curl -N "$METRICS/debug/capture/records" > capture.ndjson
-go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
+# One port-forward for the metrics port of each router pod, and a token of a client with the access below.
+kubectl port-forward pod/epp-0 9090:9090 &
+kubectl port-forward pod/epp-1 9091:9090 &
+kubectl create token capture > token
+
+go run ./tools/doctor capture --replicas localhost:9090,localhost:9091 --token-file token --duration 2m --out captures
+go run ./tools/doctor analyze --fleet-kv-blocks 20000 captures/*.ndjson
 ```
 
-`records` returns when the capture stops. With several router replicas, capture each and pass all files to `doctor analyze`, which merges them by time. `--fleet-kv-blocks` counts KV-cache blocks of the capture's block size.
+The first command waits until the captures have stopped and prints their counters:
+
+```text
+capturing on 2 replicas for up to 2m0s, an interrupt stops earlier
+replica         records  dropped  unfinished  stopped by  file
+localhost:9090  976      0        0           duration    captures/localhost_9090.ndjson
+localhost:9091  994      0        0           duration    captures/localhost_9091.ndjson
+```
+
+An interrupt keeps the records so far. If one replica cannot start, the others stop again. `--sample-rate`, `--max-bytes`, `--block-size` and `--prefix-producer` set the other parameters of `start`. `doctor analyze` merges the files by time, and `--fleet-kv-blocks` counts KV-cache blocks of the capture's block size.
+
+The same for one replica with curl, where `METRICS` is its metrics/admin server:
+
+```shell
+curl -X POST -H "Authorization: Bearer $TOKEN" "$METRICS/debug/capture/start?duration=2m"
+curl -N -H "Authorization: Bearer $TOKEN" "$METRICS/debug/capture/records" > capture.ndjson
+```
+
+`records` returns when the capture stops.
 
 ## What a record holds
 
