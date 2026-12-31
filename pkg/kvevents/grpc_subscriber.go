@@ -18,6 +18,7 @@ package kvevents
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -164,8 +165,17 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 		return false, err
 	}
 
-	delivered := false
+	delivered, loggedRejection := false, false
 	s.firstOnStream = true
+	// Only the first rejection of a stream is logged; the metric counts all.
+	reject := func(response *vllmpb.SubscribeKvEventsResponse, err error) {
+		s.metrics.RecordEventDropped("decode_error")
+		if !loggedRejection {
+			loggedRejection = true
+			log.FromContext(ctx).Error(err, "Rejected KV event batch",
+				"endpoint", s.source, "sequence", response.GetBatch().GetSequenceNumber())
+		}
+	}
 	for ctx.Err() == nil {
 		response, err := stream.Recv()
 		if err != nil {
@@ -173,8 +183,11 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 		}
 		metrics.MessagesReceived.WithLabelValues(s.key).Inc()
 		seq, batch, err := s.decoder.ParseGRPCResponse(response)
-		if err != nil || math.IsNaN(batch.Timestamp) || math.IsInf(batch.Timestamp, 0) {
-			s.metrics.RecordEventDropped("decode_error")
+		if err == nil && (math.IsNaN(batch.Timestamp) || math.IsInf(batch.Timestamp, 0)) {
+			err = errors.New("batch timestamp is not finite")
+		}
+		if err != nil {
+			reject(response, err)
 			continue
 		}
 		if batch.DataParallelRank != nil && int64(*batch.DataParallelRank) != int64(rank) {
@@ -183,7 +196,7 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 		}
 		layouts, ok := s.checkLayouts(batch)
 		if !ok {
-			s.metrics.RecordEventDropped("decode_error")
+			reject(response, errors.New("token_ids do not match block_size and block_hashes"))
 			continue
 		}
 		if !s.deliver(ctx, seq, batch) {
