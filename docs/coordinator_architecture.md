@@ -782,8 +782,9 @@ match `--port`.
 
 On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
 host field, so the prefill EPP reports the prefill pod on the prefill response instead.
-Configure the prefill EPP with `header-profile-handler` and set `prefillProfile` to the
-prefill profile name. When that profile ran, the handler adds
+Configure the prefill EPP with `header-profile-handler` and set `reportPrefillEndpoint:
+true`, and `prefillProfileName` when the prefill profile is not named `prefill`. When
+that profile ran, the handler adds
 `x-llm-d-prefiller-host-port` to the response with the endpoint the proxy reports it
 served, or the picked endpoint when the proxy reports none. The EPP `ext_proc` filter
 needs `response_header_mode: SEND`. This needs no gateway route rule and works on any
@@ -795,7 +796,7 @@ configured profile it runs that profile for every request.
 plugins:
 - type: header-profile-handler
   parameters:
-    prefillProfile: prefill
+    reportPrefillEndpoint: true
 ```
 
 For multi-rank SGLang prefill pools (port-per-rank on `sglang-server`), set
