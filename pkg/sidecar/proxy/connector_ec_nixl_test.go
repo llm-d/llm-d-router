@@ -1201,6 +1201,17 @@ func TestHandleECNIXLMetadataOnly(t *testing.T) {
 			},
 			wantContent: []any{withUUID(imageURLItem(img)), withUUID(videoItem)},
 		},
+		{
+			name:    "remote_video_with_an_audio_track_keeps_all_media",
+			content: `{"type":"image_url","image_url":{"url":"` + img + `"}},{"type":"video_url","video_url":{"url":"` + remote + `"}}`,
+			respond: func(url, uuid string) string {
+				if url == remote {
+					return `{"v":{"metadata":{"video_grid_thw":[[2,4,6]]},` + published + `},"a":{"metadata":{"audio_num_tokens":[5]},` + published + `}}`
+				}
+				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{withUUID(imageURLItem(img)), videoURLItem(remote)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

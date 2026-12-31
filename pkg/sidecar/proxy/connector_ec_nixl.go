@@ -42,8 +42,7 @@ type ecNIXLItem struct {
 	// uuid is set only for an item whose media may be replaced by metadata. It
 	// is sent to the encoder so both sides key the item the same way.
 	uuid string
-	// mmHash and metadata are the encoder's ec_transfer_params entry for an
-	// item with a uuid.
+	// mmHash and metadata are the encoder's ec_transfer_params entry for the item.
 	mmHash   string
 	metadata map[string]any
 	// split is true when the encoder reported several features for the item, as
@@ -140,9 +139,7 @@ func (s *Server) fanoutEncoderCollect(
 				"item", idx, "requestID", requestID)
 			return nil
 		}
-		if items[idx].uuid != "" {
-			items[idx].setReported(ecMap)
-		}
+		items[idx].setReported(ecMap)
 		paramsMu.Lock()
 		defer paramsMu.Unlock()
 		for k, v := range ecMap {
