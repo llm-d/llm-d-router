@@ -163,6 +163,11 @@ func (r *replica) link(peer string) *peerLink {
 	return r.syncer.links[types.NamespacedName{Namespace: testNamespace, Name: peer}]
 }
 
+// linkProtocol is the protocol version that r speaks to peer, which is v1 after a fallback.
+func (r *replica) linkProtocol(peer string) string {
+	return protocolLabels[r.link(peer).protocol()]
+}
+
 func peerOf(name, address string) fwkdl.PeerMetadata {
 	host, port, _ := net.SplitHostPort(address)
 	return fwkdl.PeerMetadata{ID: types.NamespacedName{Namespace: testNamespace, Name: name}, Address: host, Port: port}
@@ -175,8 +180,17 @@ func newReplica(t testing.TB, name string, stateTTL, refreshInterval time.Durati
 
 func newReplicaAt(t testing.TB, name, listenAddress string, stateTTL, refreshInterval time.Duration) *replica {
 	t.Helper()
+	return newReplicaWithProtocol(t, name, protocolVersionV1, listenAddress, stateTTL, refreshInterval)
+}
+
+// protocolVersions are the outbound protocols of the tests that run over each of them.
+var protocolVersions = []string{protocolVersionV1, protocolVersionV2}
+
+func newReplicaWithProtocol(t testing.TB, name, protocolVersion, listenAddress string, stateTTL, refreshInterval time.Duration) *replica {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	syncer := newP2PSyncer(ctx, "p2p", name, listenAddress, "", stateTTL, refreshInterval)
+	syncer.protocolVersion = protocolVersion
 	require.NoError(t, syncer.Start(ctx))
 	r := &replica{name: name, syncer: syncer, loads: newLoads(), peers: &staticPeers{ready: make(chan struct{})}, cancel: cancel}
 	syncer.SetPeerSource(r.peers)
@@ -2185,8 +2199,26 @@ func TestRestartedPeerOnSameAddressGetsStateBeforeRefresh(t *testing.T) {
 }
 
 func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
-	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	for _, protocolVersion := range protocolVersions {
+		t.Run(protocolVersion, func(t *testing.T) { testPeerSetChurn(t, protocolVersion) })
+	}
+}
+
+func testPeerSetChurn(t *testing.T, protocolVersion string) {
+	_, before := goroutineStacks()
+	a := newReplicaWithProtocol(t, "a", protocolVersion, "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	b := newReplicaWithProtocol(t, "b", protocolVersion, "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	// Goroutines that are still ending would raise the baseline of the next subtest.
+	t.Cleanup(func() {
+		a.cancel()
+		a.syncer.close()
+		b.cancel()
+		b.syncer.close()
+		assert.Eventually(t, func() bool {
+			_, total := goroutineStacks()
+			return total <= before+2
+		}, eventually, 10*time.Millisecond)
+	})
 	mesh(a, b)
 	// A value delivered in each direction shows that both links are connected
 	// and served, so the baseline includes the goroutines of the link that the
@@ -2194,6 +2226,7 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 	a.loads.set(testEndpointID, 2)
 	b.loads.set(testEndpointID, 1)
 	publishUntil(t, func() bool { return a.requests(testEndpointID) == 3 && b.requests(testEndpointID) == 3 }, a, b)
+	require.Equal(t, protocolVersion, a.linkProtocol("b"))
 	baseline, baselineTotal := goroutineStacks()
 
 	for range 20 {
