@@ -41,3 +41,29 @@ DOCKER_ARGS="--gpus all" EXPECT_VERSION=<version> \
 ```
 
 Commit both release directories with the version in the commit message.
+
+## vLLM frontend sidecar (`Loopback`)
+
+`loopback/` records what the `vllm-rs` frontend of a release sends to the
+Coordinator's callback listener. It takes the listener's place, sends the Chat,
+Completions, Messages, and Responses requests of `corpus.json`, and writes one
+line for each: the `GenerateRequest`, and the tokens that the release's Python
+server renders for the same input. `TestReleaseCallbacks` in
+`pkg/common/grpc/vllm/vllmwire` reads every release directory. Each request must
+scan, and its tokens must equal the rendered ones, except for the differences
+that `knownCallbackDifferences` explains.
+
+The model in `loopback/model` has one token per byte and a small chat template,
+so the capture needs no weights and no download, and a difference can be read as
+text. With one release installed:
+
+```sh
+model=hack/engine-capture/loopback/model
+vllm-rs serve "$model" --served-model-name loopback-fixture --max-model-len 4096 --port 8000 \
+  --tool-call-parser hermes --reasoning-parser qwen3 --remote-generation-url http://127.0.0.1:8081 &
+vllm launch render "$model" --served-model-name loopback-fixture --max-model-len 4096 --port 8001 &
+dir=pkg/common/grpc/vllm/vllmwire/testdata/releases/vllm/v<version>
+mkdir -p "$dir" && go run ./hack/engine-capture/loopback > "$dir/callbacks.ndjson"
+```
+
+The recorder waits until both servers answer.
