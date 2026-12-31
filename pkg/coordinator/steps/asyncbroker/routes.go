@@ -68,7 +68,7 @@ func (s *Step) checkFetchParams(w http.ResponseWriter, tenant, id string) bool {
 	}
 	if !reqcommon.ValidRequestID(id) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", api.ErrCodeInvalidRequest,
-			"request id must be 1-128 alphanumeric or dash characters")
+			"request id must be 1-128 alphanumeric, dash or underscore characters")
 		return false
 	}
 	return true

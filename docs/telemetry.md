@@ -52,11 +52,11 @@ starts the trace, the returned `traceparent` carries that trace's ID, since the
 EPP request span joins the upstream trace. `tracestate` and `baggage` are never
 returned.
 
-A client-supplied `x-request-id` outside alphanumerics and dashes, or longer
-than 128 characters, is replaced by the EPP's own ID, which is the ID its error
-messages also quote. Both appear in the logs. A request ID the model server sets
-in its own response is dropped in favor of the returned value, so the client
-receives a single `x-request-id`.
+A client-supplied `x-request-id` with characters other than alphanumerics, dashes
+and underscores, or longer than 128 characters, is replaced by the EPP's own ID,
+which is the ID its error messages also quote. Both appear in the logs. A request
+ID the model server sets in its own response is dropped in favor of the returned
+value, so the client receives a single `x-request-id`.
 
 A routed response carries the headers, and so do the replies the EPP produces
 itself for a request it rejects, sheds under load, or answers locally. A route
