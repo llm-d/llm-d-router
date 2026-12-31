@@ -1379,6 +1379,12 @@ counts the re-runs.
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
 
+The EPP can send a re-run to the worker that just failed. In `cmd/router`,
+[`retry-avoidance-filter`](../pkg/epp/framework/plugins/scheduling/filter/retryavoidance/README.md)
+in the scheduling profile prevents that. Give it the header `x-request-id` as a source: all
+legs of a request carry the same value. A call that fails before the response headers counts
+as `503`, which is in the filter's default `failureCodes`.
+
 ### The built-in steps
 
 | `type` | Purpose | Key params |

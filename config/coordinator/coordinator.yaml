@@ -352,7 +352,8 @@ pipeline:
   # the peer leg and runs prefill and decode again with a new bootstrap_room.
   # In cmd/router, a vLLM HTTP prefill or decode call that fails before its
   # response headers, such as a refused connection, runs again as the vLLM gRPC
-  # legs do.
+  # legs do. The EPP can pick the failed worker again unless the scheduling
+  # profile has retry-avoidance-filter with the header x-request-id as a source.
   # After the last re-run, the client gets the error. A gateway that sheds load
   # can also return UNAVAILABLE on vLLM routes, and each re-run then adds load.
   # An aborted HTTP prefill with no re-run left answers 503.
