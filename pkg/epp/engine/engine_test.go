@@ -42,6 +42,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
@@ -291,6 +292,7 @@ func TestEngine_AdminHandlers(t *testing.T) {
 	ctx := t.Context()
 
 	assert.Empty(t, NewWithDependencies(Dependencies{}).AdminHandlers())
+	assert.Nil(t, NewWithDependencies(Dependencies{}).ConfigDebugHandler())
 
 	ds := datastore.NewDatastore(ctx, nil)
 	ready := false
@@ -298,12 +300,17 @@ func TestEngine_AdminHandlers(t *testing.T) {
 		Datastore:        ds,
 		PluginHandle:     stubHandlePlugins{plugins: map[string]fwkplugin.Plugin{}},
 		DecisionRecorder: decisionhistory.NewRecorder(2, 5),
+		CaptureRecorder:  &capture.Recorder{},
 		EndpointsReady:   func() bool { return ready },
 	})
 	handlers := eng.AdminHandlers()
 	require.Contains(t, handlers, PluginStateDebugPath)
 	require.Contains(t, handlers, EndpointsAPIPath)
 	require.Contains(t, handlers, SchedulingDecisionsDebugPath)
+	require.Contains(t, handlers, SchedulingCaptureStartPath)
+	require.Contains(t, handlers, SchedulingCaptureStatusPath)
+	require.Contains(t, handlers, SchedulingCaptureRecordsPath)
+	require.Contains(t, handlers, SchedulingCaptureStopPath)
 
 	rec := httptest.NewRecorder()
 	handlers[EndpointsAPIPath].ServeHTTP(rec, httptest.NewRequest(http.MethodGet, EndpointsAPIPath, nil))

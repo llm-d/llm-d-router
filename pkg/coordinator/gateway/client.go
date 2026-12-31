@@ -146,17 +146,35 @@ func (c *Client) IsInProcess() bool {
 	return c != nil && c.inProcess
 }
 
+// SetSegmentedBody installs segments as the body of req. An in-process client
+// uses reqcommon.SetInProcessSegmentedBody, so its RoundTripper can take a
+// single segment without copying; a remote client keeps the
+// reqcommon.SetSegmentedBody body that HTTP/1.1 writes with the headers.
+func (c *Client) SetSegmentedBody(req *http.Request, segments [][]byte) int64 {
+	if c.IsInProcess() {
+		return reqcommon.SetInProcessSegmentedBody(req, segments)
+	}
+	return reqcommon.SetSegmentedBody(req, segments)
+}
+
 // SignRequest authenticates the profile and wire body, and signs captured
 // routing metadata when present. With an in-process trust token it stamps the
 // token instead. Without either it removes both auth headers.
 func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
-	c.signRoutingHeaders(req, bodySegments...)
+	body := reqcommon.NewBodyDigest(bodySegments...)
+	c.signRoutingHeaders(req, body)
 	if c.trustToken != "" || c.trustedCallerAuth == nil {
 		c.setTrustToken(req)
 		return
 	}
 	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
-	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.SignDigest(profile, body))
+}
+
+// SignsRoutingHeaders reports whether c turns the routing metadata of a request
+// into a signed proof. Without it, metadata that a step prepares is discarded.
+func (c *Client) SignsRoutingHeaders() bool {
+	return c != nil && c.trustedCallerAuth != nil
 }
 
 // setTrustToken replaces x-llm-d-trusted-caller-auth with the in-process trust
@@ -169,14 +187,14 @@ func (c *Client) setTrustToken(req *http.Request) {
 	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustToken)
 }
 
-func (c *Client) signRoutingHeaders(req *http.Request, bodySegments ...[]byte) {
+func (c *Client) signRoutingHeaders(req *http.Request, body *reqcommon.BodyDigest) {
 	routing := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
 	req.Header.Del(reqcommon.TrustedRoutingAuthHeaderKey)
 	// url.Values.Encode escapes ';', so a ';' marks a caller-supplied proof
 	// rather than routing metadata from PhaseRequestHeaders.
 	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
 		profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
-		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeaders(profile, routing, bodySegments...))
+		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeadersDigest(profile, routing, body))
 	}
 }
 
@@ -218,7 +236,7 @@ func (c *Client) request(ctx context.Context, method, path string, segments [][]
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 	if segments != nil {
-		reqcommon.SetSegmentedBody(req, segments)
+		c.SetSegmentedBody(req, segments)
 	}
 
 	req.Header.Set(ContentTypeHeader, reqcommon.ContentTypeJSON)
@@ -309,7 +327,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 	if err != nil {
 		return nil, fmt.Errorf("creating gRPC request: %w", err)
 	}
-	bodyLen := reqcommon.SetSegmentedBody(req, segments)
+	bodyLen := c.SetSegmentedBody(req, segments)
 	req.Header.Set(ContentTypeHeader, grpcframe.MediaType)
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -318,7 +336,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 		c.SignRequest(req, segments...)
 	} else {
 		c.setTrustToken(req)
-		c.signRoutingHeaders(req, segments...)
+		c.signRoutingHeaders(req, reqcommon.NewBodyDigest(segments...))
 	}
 
 	req.Header.Set("TE", "trailers")

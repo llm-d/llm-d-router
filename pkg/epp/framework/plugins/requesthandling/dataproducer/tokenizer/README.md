@@ -155,7 +155,12 @@ projections to read content. Prompt-affecting mutations must finish before
 token production; metadata added afterward must not affect tokenization.
 
 Native Generate requests carry final tokens and bypass
-rendering. Direct requests to the three `/render` endpoints retain model
+rendering. A Generate request that carries its media as `content_parts` holds
+one token per media item instead. The Coordinator sends such requests with
+`mm_payload: none`, unless complete encoder cache metadata lets prefill send
+`features` with the expanded prompt. The plugin expands them from the
+`x-llm-d-mm-placeholder-spans` header, which the EPP keeps only from a
+trusted caller. Direct requests to the three `/render` endpoints retain model
 routing and pass through without local token
 production or response parsing.
 
@@ -386,8 +391,8 @@ render, the same way it fails at inference.
 
 The startup warmup probe has no inbound request to borrow a credential
 from. When `VLLM_API_KEY` is set on the EPP container, the probe sends
-`Authorization: Bearer $VLLM_API_KEY`; the variable is warmup-only, and
-request paths keep forwarding the client's `Authorization` header.
+`Authorization: Bearer $VLLM_API_KEY`. Request paths do not use the variable;
+they keep forwarding the client's `Authorization` header.
 
 ```yaml
 # EPP pod spec (Python renderer)

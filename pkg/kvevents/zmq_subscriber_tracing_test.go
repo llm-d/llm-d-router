@@ -20,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 )
@@ -78,4 +79,18 @@ func TestAddTask_ReceiveSpanParentsProcessSpan(t *testing.T) {
 	process := findEventSpan(t, recorder, "events_process")
 	require.Equal(t, receive.SpanContext().TraceID(), process.SpanContext().TraceID())
 	assert.Equal(t, receive.SpanContext().SpanID(), process.Parent().SpanID())
+}
+
+func TestAddTask_RefusedEventEndsItsReceiveSpanWithAnError(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	pool := newBoundedTracingPool(t, 1)
+	z := newZMQSubscriber(pool, "pod-1", "10.0.0.1:8003", "tcp://10.0.0.1:5557", "", "kv@", false)
+
+	require.True(t, z.addTask(t.Context(), "kv@10.0.0.1:8000@test-model", 1, []byte{1}))
+	require.False(t, z.addTask(t.Context(), "kv@10.0.0.1:8000@test-model", 2, []byte{1}))
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	assert.Equal(t, codes.Unset, spans[0].Status().Code)
+	assert.Equal(t, codes.Error, spans[1].Status().Code)
 }

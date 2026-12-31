@@ -26,6 +26,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
 // AnswerReasonCacheMiss is the AnswerReason of a conditional-decode request
@@ -96,6 +97,9 @@ type RequestContext struct {
 	Response               *Response
 	Parser                 fwkrh.Parser
 	SchedulingRequest      *fwksched.InferenceRequest
+	// Capture holds the records of a scheduling decision that a running
+	// scheduling capture sampled, until the response ends; nil otherwise.
+	Capture *capture.Pending
 
 	// TerminationCause is set only when the stream ends without completing; the end-of-stream
 	// response record defaults an unset cause to a natural completion.
@@ -105,8 +109,9 @@ type RequestContext struct {
 	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
 
-	// FirstTokenTimestamp is when the first response body bytes were received; zero if none were.
-	// The handler sets it.
+	// FirstTokenTimestamp is when the first response body bytes were received, past the chunks a
+	// stream opens with before any content: SSE comment lines, or the prefill progress frames of
+	// vLLM's gRPC stream. Zero if none were. The handler sets it.
 	FirstTokenTimestamp time.Time
 	// ResponseCompleteTimestamp is when the response completed; zero until it does. The handler
 	// sets it.

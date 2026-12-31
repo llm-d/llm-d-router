@@ -50,10 +50,11 @@ The handler is invoked repeatedly by the framework until all stages are complete
 ##### Parameters
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. |
-| `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. |
-| `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. |
-| `deciders.prefill` | `string` | No | — | Name of the prefill decider plugin. When set, enables P/D disaggregation. |
+| `stageOrder` | `string` | No | `"decode-first"` | Order of the stages: `decode-first` runs decode, then encode, then prefill, and the prefill decider inspects the picked decode endpoint. `prefill-first` runs prefill, then encode, then decode, runs prefill for every request on a P/D route when the prefill profile is configured (other routes run decode only), and does not accept a prefill decider. |
+| `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. An explicit name must match a configured scheduling profile. |
+| `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. An explicit name must match a configured scheduling profile. |
+| `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. An explicit name must match a configured scheduling profile. |
+| `deciders.prefill` | `string` | No | — | Name of the prefill decider plugin. When set, enables P/D disaggregation (`decode-first` only). |
 | `deciders.encode` | `string` | No | — | Name of the encode decider plugin. When set, enables E disaggregation. |
 | `reportPrefillRank` | `bool` | No | `false` | Send the prefill endpoint `RankIndex` in `x-llm-d-prefiller-data-parallel-rank` even when `RankByHeader` is false. Set to `true` for multi-port SGLang prefill pools so the sidecar sets `disagg_prefill_dp_rank` on both legs. |
 
@@ -112,6 +113,10 @@ Compares the uncached portion of the request prompt against a configurable thres
 6. Compute uncached suffix length.
 7. Return true (disaggregate) if uncached tokens ≥ `nonCachedTokens`.
 
+With `prefillBusyTokens` set, it is asked once more after the prefill profile has picked an endpoint. If that endpoint has at least `prefillBusyTokens` tokens in flight, the decode endpoint prefills the request, unless its KV cache utilization has reached `decodeKVCacheUtilThreshold` or its latest metrics scrape did not report it. Between two scrapes a burst can push the decode endpoint past the threshold.
+
+Only the endpoint the prefill profile picked is checked. Give that profile a load-aware scorer such as `token-load-scorer`; with prefix affinity alone, requests move to the decode endpoint while other prefill endpoints are idle.
+
 #### How It Works
 
 The prompt token count is `request.Body.TokenizedPrompt.TokenCount()`, populated by a `token-producer` — auto-created with the tokenizer-free `estimate` backend when none is configured. `promptTokens` gates on this count directly: prompts shorter than it never disaggregate, regardless of cache state. Prefix cache state is read from the `PrefixCacheMatchInfo` attribute on the decode endpoint, from the prefix producer selected by `prefixMatchInfoProducerName` (the approximate-prefix producer by default). If the attribute is absent or malformed, disaggregation is skipped. Setting `nonCachedTokens: 0` disables the decider entirely (always returns false).
@@ -127,6 +132,8 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 
 - `PrefixCacheMatchInfo` — endpoint attribute from the prefix producer named by `prefixMatchInfoProducerName` (approximate by default), read from the decode endpoint.
 - `request.Body.TokenizedPrompt` — token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
+- `InFlightLoad` — endpoint attribute from the producer named by `inFlightLoadProducerName`, read from the prefill endpoint when `prefillBusyTokens` is set. The default producer is created when the configuration has none.
+- KV cache utilization of the decode endpoint, from the `core-metrics-extractor`, when `decodeKVCacheUtilThreshold` is set.
 
 #### Configuration
 
@@ -136,6 +143,9 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 | `nonCachedTokens` | `int` | No | `0` | Uncached token threshold above which P/D disaggregation is triggered. `0` disables the decider. |
 | `promptTokens` | `int` | No | `0` | Minimum prompt token count required before disaggregation is considered. Prompts shorter than this never disaggregate. `0` disables this gate. |
 | `prefixMatchInfoProducerName` | `string` | No | `approx-prefix-cache-producer` | Prefix-cache producer instance whose `PrefixCacheMatchInfo` the decider reads. A named producer other than the default must be present in the configuration. |
+| `prefillBusyTokens` | `int` | No | `0` | Tokens in flight at which the picked prefill endpoint counts as busy, so that the decode endpoint prefills the request. `0` disables this check. |
+| `decodeKVCacheUtilThreshold` | `float` | No | `0` | KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays on a busy prefill endpoint. Needs `prefillBusyTokens`. `0` sets no limit. |
+| `inFlightLoadProducerName` | `string` | No | `inflight-load-producer` | In-flight load producer instance whose `InFlightLoad` is compared with `prefillBusyTokens`. |
 
 ##### Example
 ```yaml
@@ -161,6 +171,7 @@ plugins:
 - `promptTokens` gates on total prompt length, not on the uncached suffix; it only ever rules out short prompts, never overrides the `nonCachedTokens` check.
 - A `token-producer` populates `TokenizedPrompt`; when none is configured the framework auto-creates one with the `estimate` backend, so disaggregation works without extra setup.
 - Requires `PrefixCacheMatchInfo` on the decode endpoint; if absent, disaggregation is skipped with an error log.
+- `prefillBusyTokens` acts only when the plugin is a `disagg-profile-handler` decider. The answer to `Prefer: if-available` requests does not depend on it.
 
 ---
 

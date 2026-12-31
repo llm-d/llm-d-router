@@ -44,8 +44,8 @@ type Config struct {
 	// "<tenant>/<session>".
 	ComposeFairnessIDs bool
 	// RequestStreamUsage mirrors requestHandler.requestStreamUsage: when true
-	// the director asks for usage in OpenAI chat completions and completions
-	// streams whose client did not.
+	// the director asks for usage in OpenAI chat completions, completions and
+	// vLLM /inference/v1/generate streams whose client did not.
 	RequestStreamUsage bool
 	// ForwardInputControlHeaders mirrors requestHandler.forwardInputControlHeaders:
 	// when true the EPP passes the client's input-control headers to the chosen

@@ -2,7 +2,6 @@
 
 ## Unjoined timed-out DataProducer goroutines and buffer lifetimes
 When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout`: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers.
-- Open: Whether to recover plugin panics per request or terminate the process.
 
 ## Envoy ext_proc early header-skip metrics and decode-pod filtering
 When changing Envoy `ext_proc` handlers or `SkipResponseProcessing`: record latency and one outcome on early-skip exits, restrict disaggregated fallbacks to decode pods, keep `SkipResponseProcessing: false` when hooks track in-flight load, echo unmodified bodies under `FULL_DUPLEX_STREAMED`, and return typed `errcommon.Error`.

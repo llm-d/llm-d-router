@@ -30,8 +30,9 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 )
 
-// maxSalvageObjectBytes caps the usage object collected from a dropped line.
-// Every wire format reports a flat token block well below this size.
+// maxSalvageObjectBytes caps the retained bytes of a usage object collected
+// from a dropped line. Array contents inside the object are skipped, so they
+// do not count toward the cap.
 const maxSalvageObjectBytes = 64 << 10
 
 // salvageDroppedSSELine feeds the bytes of an SSE line dropped for exceeding
@@ -96,6 +97,7 @@ type usageSalvager struct {
 	objInString bool
 	objEscape   bool
 	objDepth    int
+	objArrays   int
 	last        *fwkrequest.Usage
 }
 
@@ -178,7 +180,7 @@ func (s *usageSalvager) step(c byte) {
 		case '{':
 			s.obj = s.obj[:0]
 			s.obj = append(s.obj, c)
-			s.objInString, s.objEscape, s.objDepth = false, false, 1
+			s.objInString, s.objEscape, s.objDepth, s.objArrays = false, false, 1, 0
 			s.state = scanCollect
 		case '"':
 			// Enter the string so its closing quote stays in phase.
@@ -191,9 +193,13 @@ func (s *usageSalvager) step(c byte) {
 			s.step(c)
 		}
 	case scanCollect:
-		s.obj = append(s.obj, c)
+		inArray := s.objArrays > 0
 		s.trackUsageValue(c)
+		if !inArray || s.objArrays == 0 {
+			s.obj = append(s.obj, c)
+		}
 		if s.objDepth == 0 {
+			s.objArrays = 0
 			if usage := s.decode(s.obj); usage != nil {
 				s.last = usage
 			}
@@ -208,11 +214,14 @@ func (s *usageSalvager) step(c byte) {
 		if s.objDepth == 0 {
 			s.objInString = false
 			s.objEscape = false
+			s.objArrays = 0
 			s.state = scanOutsideString
 		}
 	}
 }
 
+// trackUsageValue updates string, brace, and array-bracket depth for one byte
+// inside a usage value. The caller owns when the value ends.
 func (s *usageSalvager) trackUsageValue(c byte) {
 	switch {
 	case s.objEscape:
@@ -225,6 +234,12 @@ func (s *usageSalvager) trackUsageValue(c byte) {
 		s.objDepth++
 	case !s.objInString && c == '}':
 		s.objDepth--
+	case !s.objInString && c == '[':
+		s.objArrays++
+	case !s.objInString && c == ']':
+		if s.objArrays > 0 {
+			s.objArrays--
+		}
 	}
 }
 

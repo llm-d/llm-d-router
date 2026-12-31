@@ -46,9 +46,10 @@ const (
 
 // compile-time type validation
 var (
-	_ fwkrh.Parser            = &VllmHTTPParser{}
-	_ fwkrh.ModelNameRewriter = &VllmHTTPParser{}
-	_ fwkrh.PriorityRewriter  = &VllmHTTPParser{}
+	_ fwkrh.Parser               = &VllmHTTPParser{}
+	_ fwkrh.ModelNameRewriter    = &VllmHTTPParser{}
+	_ fwkrh.PriorityRewriter     = &VllmHTTPParser{}
+	_ fwkrh.StreamUsageRequester = &VllmHTTPParser{}
 )
 
 // VllmHTTPParser implements fwkrh.Parser for vLLM HTTP endpoints. It handles
@@ -129,25 +130,63 @@ func (p *VllmHTTPParser) RewritePriority(ctx fwkrh.PriorityRewriteContext, paylo
 	return p.openai.RewritePriority(ctx, payload, priority)
 }
 
+// RequestStreamUsage sets stream_options.include_usage on a streamed
+// /inference/v1/generate request that does not ask for usage. The director only
+// calls this when requestHandler.requestStreamUsage is enabled.
+func (p *VllmHTTPParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
+	m, ok := payload.(request.PayloadMap)
+	if !ok || !request.MatchPathSuffix(requestPath, generatePathSuffix) {
+		return payload, false
+	}
+	// An unreadable stream field fails the parse, which rejects the request itself.
+	stream, err := reqcommon.StreamRequested(m)
+	if err != nil {
+		return payload, false
+	}
+	injected, _ := reqcommon.InjectIncludeUsage(m, stream, reqcommon.APITypeVLLMGenerate)
+	return m, injected
+}
+
+// decodeGenerateRequest scans the body once and decodes the heavy fields from
+// the slices that the scan returns. A body it cannot read this way goes through
+// encoding/json, which reads the remaining forms and returns the errors.
+func decodeGenerateRequest(rawBody []byte) (*request.GenerateRequest, map[string]any, error) {
+	bodyMap, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	var generate *request.GenerateRequest
+	if ok {
+		generate, ok = request.GenerateRequestFromEnvelope(bodyMap)
+	}
+	if !ok {
+		var err error
+		if bodyMap, err = parserutil.UnmarshalEnvelope(rawBody, "token_ids"); err != nil {
+			return nil, nil, err
+		}
+		generate = &request.GenerateRequest{}
+		if err := request.UnmarshalExactCase(rawBody, generate); err != nil {
+			return nil, nil, fmt.Errorf("invalid generate request: %w", err)
+		}
+	}
+	if limits, ok := parserutil.ObjectField(bodyMap, reqcommon.FieldSamplingParams); ok {
+		bodyMap[reqcommon.FieldSamplingParams] = limits
+	}
+	return generate, bodyMap, nil
+}
+
 // parseGenerateRequest decodes a /inference/v1/generate body into an
 // InferenceRequestBody. Token IDs are required; everything else is optional.
 func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResult, error) {
-	bodyMap, err := parserutil.UnmarshalMapWithRawField(rawBody, "token_ids")
+	generate, bodyMap, err := decodeGenerateRequest(rawBody)
 	if err != nil {
 		return nil, err
-	}
-
-	var generate request.GenerateRequest
-	if err := json.Unmarshal(rawBody, &generate); err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 	if len(generate.TokenIDs) == 0 {
 		return nil, errors.New("invalid generate request: must have non-empty token_ids field")
 	}
 
 	body := &request.InferenceRequestBody{
-		Generate: &generate,
+		Generate: generate,
 		Payload:  request.PayloadMap(bodyMap),
+		RawBody:  rawBody,
 	}
 	if model, ok := bodyMap["model"].(string); ok {
 		body.Model = model
@@ -162,5 +201,5 @@ func (p *VllmHTTPParser) parseGenerateRequest(rawBody []byte) (*fwkrh.ParseResul
 		return nil, fmt.Errorf("invalid generate stream field: %w", err)
 	}
 	body.Stream = stream
-	return &fwkrh.ParseResult{Body: body, SkipResponseProcessing: false}, nil
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
 }

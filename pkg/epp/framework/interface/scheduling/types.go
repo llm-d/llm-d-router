@@ -250,6 +250,10 @@ type SchedulingResult struct {
 	// the profile handler ran one. The prefill profile name is configurable, so
 	// consumers read it here instead of looking up a fixed name.
 	PrefillProfileName string
+	// PrefillDeclined reports that the profile handler could have used a prefill
+	// endpoint for this request and chose not to, so the primary endpoint
+	// computes the prompt.
+	PrefillDeclined bool
 }
 
 // PrimaryEndpoint returns the first endpoint the primary profile picked, as

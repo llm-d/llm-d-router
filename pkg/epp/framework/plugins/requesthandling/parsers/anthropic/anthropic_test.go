@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -62,6 +63,237 @@ func TestAnthropicParser_RequestFieldErrors(t *testing.T) {
 				require.Equal(t, tt.wantField, field)
 				require.ErrorIs(t, err, fieldErr.Err)
 			}
+		})
+	}
+}
+
+// Clients and metrics see the text and field of these errors, so both are compared
+// in full.
+func TestAnthropicParser_RequestErrorText(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		body      string
+		wantField string
+		wantErr   string
+	}{
+		{
+			name: "messages_string", body: `{"messages":"x"}`, wantField: "messages",
+			wantErr: "error parsing messages request: json: cannot unmarshal string into Go struct field MessagesRequest.messages of type []request.AnthropicMessage",
+		},
+		{
+			name: "messages_object", body: `{"messages":{}}`, wantField: "messages",
+			wantErr: "error parsing messages request: json: cannot unmarshal object into Go struct field MessagesRequest.messages of type []request.AnthropicMessage",
+		},
+		{
+			name: "messages_number", body: `{"messages":1}`, wantField: "messages",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.messages of type []request.AnthropicMessage",
+		},
+		{
+			name: "messages_bool", body: `{"messages":true}`, wantField: "messages",
+			wantErr: "error parsing messages request: json: cannot unmarshal bool into Go struct field MessagesRequest.messages of type []request.AnthropicMessage",
+		},
+		{
+			name: "message_number", body: `{"messages":[1]}`, wantField: "messages.0",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into MessagesRequest.messages.0 of type request.AnthropicMessage",
+		},
+		{
+			name: "role_number", body: `{"messages":[{"role":"user"},{"role":1}]}`, wantField: "messages.1.role",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.messages.1.role of type string",
+		},
+		{
+			name: "content_number", body: `{"messages":[{"role":"user","content":1}]}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "content_object", body: `{"messages":[{"role":"user","content":{}}]}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "content_bool", body: `{"messages":[{"role":"user","content":true}]}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "block_number", body: `{"messages":[{"role":"user","content":[1]}]}`, wantField: "0",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into .0 of type request.AnthropicContentBlock",
+		},
+		{
+			name: "block_type_number", body: `{"messages":[{"role":"user","content":[{"type":1}]}]}`, wantField: "0.type",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field .0.type of type string",
+		},
+		{
+			name: "block_text_number", body: `{"messages":[{"role":"user","content":[{"type":"text","text":1}]}]}`, wantField: "0.text",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field .0.text of type string",
+		},
+		{
+			name: "block_thinking_object", body: `{"messages":[{"role":"user","content":[{"thinking":{}}]}]}`, wantField: "0.thinking",
+			wantErr: "error parsing messages request: json: cannot unmarshal object into Go struct field .0.thinking of type string",
+		},
+		{
+			name: "system_number", body: `{"messages":[{"role":"user","content":"hi"}],"system":1}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "system_object", body: `{"messages":[{"role":"user","content":"hi"}],"system":{}}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "system_bool", body: `{"messages":[{"role":"user","content":"hi"}],"system":true}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "system_block_number", body: `{"messages":[{"role":"user","content":"hi"}],"system":[1]}`, wantField: "0",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into .0 of type request.AnthropicContentBlock",
+		},
+		{
+			name: "system_block_text_number", body: `{"messages":[{"role":"user","content":"hi"}],"system":[{"text":1}]}`, wantField: "0.text",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field .0.text of type string",
+		},
+		{
+			name: "tools_object", body: `{"messages":[{"role":"user","content":"hi"}],"tools":{}}`, wantField: "tools",
+			wantErr: "error parsing messages request: json: cannot unmarshal object into Go struct field MessagesRequest.tools of type []request.AnthropicTool",
+		},
+		{
+			name: "tools_string", body: `{"messages":[{"role":"user","content":"hi"}],"tools":"x"}`, wantField: "tools",
+			wantErr: "error parsing messages request: json: cannot unmarshal string into Go struct field MessagesRequest.tools of type []request.AnthropicTool",
+		},
+		{
+			name: "tool_number", body: `{"messages":[{"role":"user","content":"hi"}],"tools":[1]}`, wantField: "tools.0",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into MessagesRequest.tools.0 of type request.AnthropicTool",
+		},
+		{
+			name: "tool_name_number", body: `{"messages":[{"role":"user","content":"hi"}],"tools":[{"name":1}]}`, wantField: "tools.0.name",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.tools.0.name of type string",
+		},
+		{
+			name: "tool_description_array", body: `{"messages":[{"role":"user","content":"hi"}],"tools":[{"description":[]}]}`, wantField: "tools.0.description",
+			wantErr: "error parsing messages request: json: cannot unmarshal array into Go struct field MessagesRequest.tools.0.description of type string",
+		},
+		{
+			name: "tool_strict_string", body: `{"messages":[{"role":"user","content":"hi"}],"tools":[{"strict":"x"}]}`, wantField: "tools.0.strict",
+			wantErr: "error parsing messages request: json: cannot unmarshal string into Go struct field MessagesRequest.tools.0.strict of type bool",
+		},
+		{
+			name: "tool_defer_loading_number", body: `{"messages":[{"role":"user","content":"hi"}],"tools":[{"defer_loading":1}]}`, wantField: "tools.0.defer_loading",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.tools.0.defer_loading of type bool",
+		},
+		{
+			name: "cache_salt_number", body: `{"messages":[{"role":"user","content":"hi"}],"cache_salt":1}`, wantField: "cache_salt",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.cache_salt of type string",
+		},
+		{
+			name: "stream_string", body: `{"messages":[{"role":"user","content":"hi"}],"stream":"x"}`,
+			wantErr: "invalid messages stream field: stream must be a boolean",
+		},
+
+		{
+			name: "messages_missing", body: `{"model":"m"}`,
+			wantErr: "invalid messages request: must have at least one message",
+		},
+		{
+			name: "messages_null", body: `{"messages":null}`,
+			wantErr: "invalid messages request: must have at least one message",
+		},
+		{
+			name: "messages_empty", body: `{"messages":[]}`,
+			wantErr: "invalid messages request: must have at least one message",
+		},
+		{
+			name: "messages_empty_with_space", body: "{\"messages\":[ \n]}",
+			wantErr: "invalid messages request: must have at least one message",
+		},
+		{
+			name: "messages_other_case", body: `{"Messages":[{"role":"user","content":"hi"}]}`,
+			wantErr: "invalid messages request: must have at least one message",
+		},
+		{
+			name: "null_body", body: `null`,
+			wantErr: "invalid messages request: must have at least one message",
+		},
+
+		{
+			name: "repeated_messages_last_null", body: `{"messages":[{"role":"user","content":"hi"}],"messages":null}`,
+			wantErr: "invalid messages request: must have at least one message",
+		},
+		{
+			name: "repeated_messages_last_number", body: `{"messages":[{"role":"user","content":"hi"}],"messages":1}`, wantField: "messages",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.messages of type []request.AnthropicMessage",
+		},
+		{
+			name: "repeated_messages_first_invalid", body: `{"messages":[1],"messages":[{"role":"user","content":"hi"}]}`, wantField: "messages.0",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into MessagesRequest.messages.0 of type request.AnthropicMessage",
+		},
+		{
+			name: "repeated_system_first_invalid", body: `{"messages":[{"role":"user","content":"hi"}],"system":1,"system":"s"}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "repeated_tools_first_invalid", body: `{"messages":[{"role":"user","content":"hi"}],"tools":1,"tools":[]}`, wantField: "tools",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.tools of type []request.AnthropicTool",
+		},
+		{
+			name: "repeated_role_first_invalid", body: `{"messages":[{"role":1,"role":"user"}]}`, wantField: "messages.0.role",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.messages.0.role of type string",
+		},
+
+		{
+			name: "empty_body", body: ``,
+			wantErr: "error unmarshaling request body: EOF",
+		},
+		{
+			name: "array_body", body: `[]`,
+			wantErr: "error unmarshaling request body: json: cannot unmarshal array into Go value of type map[string]jsontext.Value",
+		},
+		{
+			name: "truncated_body", body: `{"messages":[{"role":1}`,
+			wantErr: "error unmarshaling request body: unexpected EOF",
+		},
+		{
+			name: "trailing_comma", body: `{"messages":[{"role":"user","content":"hi"}],}`,
+			wantErr: "error unmarshaling request body: invalid character '}' looking for beginning of object key string",
+		},
+		{
+			name: "trailing_data", body: `{"messages":[{"role":"user","content":"hi"}]} x`,
+			wantErr: "error unmarshaling request body: unexpected trailing data after JSON value: invalid character 'x' looking for beginning of value",
+		},
+
+		{
+			name: "two_errors_messages_then_system", body: `{"messages":[{"role":1}],"system":1}`, wantField: "messages.0.role",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.messages.0.role of type string",
+		},
+		{
+			name: "two_errors_system_then_messages", body: `{"system":1,"messages":[{"role":1}]}`,
+			wantErr: "error parsing messages request: anthropic content: must be a string or an array of content blocks",
+		},
+		{
+			name: "two_errors_tools_then_messages", body: `{"tools":[1],"messages":"x"}`, wantField: "tools.0",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into MessagesRequest.tools.0 of type request.AnthropicTool",
+		},
+		{
+			name: "two_errors_empty_messages_then_tools", body: `{"messages":[],"tools":1}`, wantField: "tools",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.tools of type []request.AnthropicTool",
+		},
+		{
+			name: "two_errors_empty_messages_then_cache_salt", body: `{"messages":[],"cache_salt":1}`, wantField: "cache_salt",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.cache_salt of type string",
+		},
+		{
+			name: "two_errors_stream_then_tools", body: `{"messages":[{"role":"user","content":"hi"}],"stream":"x","tools":1}`, wantField: "tools",
+			wantErr: "error parsing messages request: json: cannot unmarshal number into Go struct field MessagesRequest.tools of type []request.AnthropicTool",
+		},
+		{
+			name: "two_errors_role_then_syntax", body: `{"messages":[{"role":1}],}`,
+			wantErr: "error unmarshaling request body: invalid character '}' looking for beginning of object key string",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewAnthropicParser().ParseRequest(t.Context(), []byte(tt.body), map[string]string{":path": reqcommon.PathMessages})
+			require.EqualError(t, err, tt.wantErr)
+			var fieldErr *fwkrh.RequestFieldError
+			field := ""
+			if errors.As(err, &fieldErr) {
+				field = fieldErr.Field
+			}
+			assert.Equal(t, tt.wantField, field)
 		})
 	}
 }
@@ -119,11 +351,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -150,15 +380,13 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{
-							Structured: []request.AnthropicContentBlock{
-								{Type: "text", Text: "Describe this image"},
-							},
-						}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{
+						Structured: []request.AnthropicContentBlock{
+							{Type: "text", Text: "Describe this image"},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -186,12 +414,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					System: request.AnthropicContent{Raw: "You are a helpful assistant."},
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithSystem(request.AnthropicContent{Raw: "You are a helpful assistant."}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -217,16 +442,13 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					System: request.AnthropicContent{
-						Structured: []request.AnthropicContentBlock{
-							{Type: "text", Text: "You are a helpful assistant."},
-						},
+				Messages: (&request.MessagesRequest{}).WithSystem(request.AnthropicContent{
+					Structured: []request.AnthropicContentBlock{
+						{Type: "text", Text: "You are a helpful assistant."},
 					},
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -264,20 +486,18 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{
-							Structured: []request.AnthropicContentBlock{
-								{
-									Type: "image",
-									// The test body is built from a map, so json.Marshal writes its keys sorted.
-									Source: json.RawMessage(`{"data":"iVBORw0KGgo=","media_type":"image/png","type":"base64"}`),
-								},
-								{Type: "text", Text: "What is in this image?"},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{
+						Structured: []request.AnthropicContentBlock{
+							{
+								Type: "image",
+								// The test body is built from a map, so json.Marshal writes its keys sorted.
+								Source: json.RawMessage(`{"data":"iVBORw0KGgo=","media_type":"image/png","type":"base64"}`),
 							},
-						}},
-					},
-				},
+							{Type: "text", Text: "What is in this image?"},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -318,17 +538,14 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Tools: []request.AnthropicTool{
-						{
-							Name:        "get_weather",
-							Description: "Get the weather",
-						},
+				Messages: (&request.MessagesRequest{}).WithTools([]request.AnthropicTool{
+					{
+						Name:        "get_weather",
+						Description: "Get the weather",
 					},
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "What's the weather?"}},
-					},
-				},
+				}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "What's the weather?"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -357,11 +574,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -386,12 +601,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-					CacheSalt: "test-salt-123",
-				},
+				Messages: (&request.MessagesRequest{CacheSalt: "test-salt-123"}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -414,11 +626,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -440,11 +650,9 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			},
 			want: &request.InferenceRequestBody{
 				MaxOutputTokens: ptr.To(int64(1024)),
-				Messages: &request.MessagesRequest{
-					Messages: []request.AnthropicMessage{
-						{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
-					},
-				},
+				Messages: (&request.MessagesRequest{}).WithMessages([]request.AnthropicMessage{
+					{Role: "user", Content: request.AnthropicContent{Raw: "Hello, Claude"}},
+				}),
 				Payload: request.PayloadMap{
 					"model":      "claude-sonnet-4-6",
 					"max_tokens": json.Number("1024"),
@@ -538,11 +746,30 @@ func TestAnthropicParser_ParseRequest(t *testing.T) {
 			// Model is extracted from the request body's "model" field.
 			tt.want.Model, _ = tt.body["model"].(string)
 
-			if diff := cmp.Diff(tt.want, got.Body); diff != "" {
+			if diff := cmp.Diff(tt.want, got.Body, ignoreLazyFields); diff != "" {
 				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
 			}
+			assertSameMessages(t, tt.want.Messages, got.Body.Messages)
 		})
 	}
+}
+
+// ignoreLazyFields lets cmp compare requests without their messages, system, and
+// tools, which assertSameMessages compares.
+var ignoreLazyFields = cmpopts.IgnoreUnexported(request.MessagesRequest{})
+
+func assertSameMessages(t *testing.T, want, got *request.MessagesRequest) {
+	t.Helper()
+	if diff := cmp.Diff(want.Messages(), got.Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want.System(), got.System()); diff != "" {
+		t.Errorf("System() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want.Tools(), got.Tools()); diff != "" {
+		t.Errorf("Tools() mismatch (-want +got):\n%s", diff)
+	}
+	assert.Equal(t, want.CacheSalt, got.CacheSalt)
 }
 
 func TestAnthropicParser_ParseResponse(t *testing.T) {
@@ -1269,7 +1496,7 @@ func TestParseRequest_ToolBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got.Body.Messages)
 
-	msgs := got.Body.Messages.Messages
+	msgs := got.Body.Messages.Messages()
 	require.Len(t, msgs, 3)
 
 	assistant := msgs[1].Content.Structured
@@ -1288,7 +1515,7 @@ func TestParseRequest_ToolBlocks(t *testing.T) {
 	assert.Equal(t, "toolu_01", toolResult[0].ToolUseID)
 	assert.Equal(t, "Sunny", toolResult[0].ToolResultContent().Structured[0].Text)
 
-	tools := got.Body.Messages.Tools
+	tools := got.Body.Messages.Tools()
 	require.Len(t, tools, 1)
 	assert.Equal(t, "get_weather", tools[0].Name)
 	assert.Equal(t, `{"type": "object", "properties": {"city": {"type": "string"}}}`, string(tools[0].InputSchema),
@@ -1324,7 +1551,7 @@ func TestParseRequest_SearchResultBlocks(t *testing.T) {
 	got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": "/v1/messages"})
 	require.NoError(t, err)
 	require.NotNil(t, got.Body.Messages)
-	assert.Equal(t, `"https://example.com/notes"`, string(got.Body.Messages.Messages[0].Content.Structured[0].Source))
+	assert.Equal(t, `"https://example.com/notes"`, string(got.Body.Messages.Messages()[0].Content.Structured[0].Source))
 }
 
 // Regression test for server tool result blocks rejected with a 400: their
@@ -1353,7 +1580,7 @@ func TestParseRequest_ServerToolResultObjectContent(t *testing.T) {
 	got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": "/v1/messages"})
 	require.NoError(t, err)
 	require.NotNil(t, got.Body.Messages)
-	blocks := got.Body.Messages.Messages[1].Content.Structured
+	blocks := got.Body.Messages.Messages()[1].Content.Structured
 	require.Len(t, blocks, 5)
 	assert.JSONEq(t, `{"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}`, string(blocks[1].Content))
 	assert.JSONEq(t, `{"type": "bash_code_execution_result", "stdout": "data.csv", "stderr": "", "return_code": 0, "content": []}`, string(blocks[3].Content))
@@ -1379,8 +1606,8 @@ func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
 			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), map[string]string{":path": reqcommon.PathMessages})
 			require.NoError(t, err)
 			require.NotNil(t, got.Body.Messages)
-			require.Len(t, got.Body.Messages.Messages, 1)
-			assert.Equal(t, "hi", got.Body.Messages.Messages[0].Content.Raw)
+			require.Len(t, got.Body.Messages.Messages(), 1)
+			assert.Equal(t, "hi", got.Body.Messages.Messages()[0].Content.Raw)
 		})
 	}
 }
@@ -1446,10 +1673,10 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 			got, err := parser.ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathMessages})
 			require.NoError(t, err)
 			require.NotNil(t, got.Body.Messages)
-			require.Len(t, got.Body.Messages.System.Structured, 1)
-			require.Len(t, got.Body.Messages.Messages, 1)
-			require.Len(t, got.Body.Messages.Messages[0].Content.Structured, 1)
-			block := got.Body.Messages.Messages[0].Content.Structured[0]
+			require.Len(t, got.Body.Messages.System().Structured, 1)
+			require.Len(t, got.Body.Messages.Messages(), 1)
+			require.Len(t, got.Body.Messages.Messages()[0].Content.Structured, 1)
+			block := got.Body.Messages.Messages()[0].Content.Structured[0]
 
 			var imageData string
 			if src := block.ImageSource(); src != nil {
@@ -1459,7 +1686,7 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 			if content := block.ToolResultContent().Structured; len(content) > 0 {
 				toolResultText = content[0].Text
 			}
-			assert.Equal(t, tt.wantSystemText, got.Body.Messages.System.Structured[0].Text)
+			assert.Equal(t, tt.wantSystemText, got.Body.Messages.System().Structured[0].Text)
 			assert.Equal(t, tt.wantText, block.Text)
 			assert.Equal(t, tt.wantImageData, imageData)
 			assert.Equal(t, tt.wantToolResultText, toolResultText)

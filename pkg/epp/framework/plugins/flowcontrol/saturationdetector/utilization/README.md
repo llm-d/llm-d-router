@@ -18,17 +18,17 @@ It relies on a "roofline model", evaluating both the queue depth and the KV cach
 
     EndpointScore = max(QueueDepth / QueueThreshold, KVCacheUsage / KVCacheThreshold, ProjectedKVCacheUsage)
 
-The global pool saturation is the average of the endpoint scores:
+With no pending dispatches, pool saturation is the average of the endpoint scores:
 
     PoolSaturation = Average(EndpointScore)
 
 **Which term sets the saturation:** when an evaluation of a non-empty candidate list reads 1.0 or more, the detector logs `Saturation is at or above 1.0` with these keys:
 
 - `stage`, `endpoints`, `saturation`: the stage evaluated, the number of candidate endpoints and the value returned.
-- `queueDepth`, `kvCache`, `projectedKVCache`, `staleMetrics`: the part of `saturation` each term sets. An endpoint's score counts toward the largest of its three terms in `EndpointScore`, and equal terms count toward the one that comes first there. An endpoint scored as saturated for missing or stale metrics counts toward `staleMetrics`, so the four add up to `saturation`. An endpoint whose KV cache term is the largest adds nothing to `queueDepth`, whatever its queue depth.
+- `queueDepth`, `kvCache`, `projectedKVCache`, `staleMetrics`: the part of `saturation` each term sets. An endpoint's score counts toward the largest of its three terms in `EndpointScore`, and equal terms count toward the one that comes first there. An endpoint scored as saturated for missing or stale metrics counts toward `staleMetrics`, so the four add up to `saturation`. An endpoint whose KV cache term is the largest adds nothing to `queueDepth`, whatever its queue depth. When requests waiting for placement raise the saturation, `queueDepth` is the queue estimate that includes them, and `kvCache` and `projectedKVCache` count only the endpoints the scheduling filter excludes on a KV cache term.
 - `endpointsAtQueueDepthThreshold`, `endpointsAtKVCacheThreshold`, `endpointsAtProjectedKVCacheCapacity`: the number of endpoints with fresh metrics whose queue depth is at or above `queueDepthThreshold`, the number whose KV cache usage is at or above `kvCacheUtilThreshold`, and the number whose `ProjectedKVCacheUsage` is at or above 1.0. An endpoint at several of these limits is in each of their counts.
 
-With the default thresholds (5 and 1.0), two endpoints with empty queues and 100% KV cache usage and two endpoints with a queue depth of 5 and 10% KV cache usage both read 1.0. The first pair logs `queueDepth=0 kvCache=1 endpointsAtQueueDepthThreshold=0 endpointsAtKVCacheThreshold=2` and the second logs `queueDepth=1 kvCache=0 endpointsAtQueueDepthThreshold=2 endpointsAtKVCacheThreshold=0`.
+With the default thresholds (5 and 0.95), two endpoints with empty queues and 95% KV cache usage and two endpoints with a queue depth of 5 and 10% KV cache usage both read 1.0. The first pair logs `queueDepth=0 kvCache=1 endpointsAtQueueDepthThreshold=0 endpointsAtKVCacheThreshold=2` and the second logs `queueDepth=1 kvCache=0 endpointsAtQueueDepthThreshold=2 endpointsAtKVCacheThreshold=0`.
 
 The line is logged at most once every 30 seconds for each stage. An admission plugin such as `prefix-cache-aware-admitter` evaluates the endpoints kept for one request under the same stage name, so its evaluation can log the line for that interval, with `endpoints` below the size of the stage.
 
@@ -61,7 +61,17 @@ the last known score for a bounded window) can be added later.
 
 With the `flowControl` gate on and this detector gating dispatch, directly or as a child of a `max-saturation-detector`, the EPP adds the default `inflight-load-producer` when the detector reads it and it is not configured. A configuration whose `inFlightLoadProducerName` names a producer that is not configured is then rejected.
 
-`InFlightRequests` is the producer's per-endpoint counter, incremented at dispatch and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
+`InFlightRequests` is the producer's per-endpoint counter, incremented in `PreRequest` and decremented on request completion, so the correction already accounts for requests that returned since the last scrape. Endpoints without the attribute contribute zero credit. `DeferredQueueSize` is the `core-metrics-extractor` attribute for the queued requests that wait on a KV transfer in progress; endpoints whose engine config names no `deferredRequestsSpec` carry no such attribute, and a deferred count above the waiting queue (series scraped out of step) leaves the queue term unchanged.
+
+**Requests waiting for placement.** A request released by flow control appears in no engine metric until it is placed, so the EPP replica that released it holds a reservation for it. The director releases the reservation after the `PreRequest` hooks finish. By then the configured in-flight producer has published the request to its endpoints; without a producer, the next engine scrape updates the queue. An error before placement also releases the reservation. When `flowControl.crossReplica` publishes band demand, the requests peer replicas released and have not placed yet count as reservations too, as of each peer's last publish. The in-flight producer's `syncCrossReplicaState` does not change this, because the scraped queue already covers the requests peers place. Without `flowControl.crossReplica`, each replica counts its own reservations alone.
+
+The detector adds each reservation to the queue estimate as one queued request, so a pool with empty queues has at most `queueDepthThreshold x endpoints` requests between release and `PreRequest` at a time, 20 with four endpoints and a threshold of five. That bounds the dispatch rate at `queueDepthThreshold x endpoints / window`, where the window is the time a request spends between release and `PreRequest`, which includes a `token-producer` render call. A pool whose endpoints each complete more than `queueDepthThreshold` requests within one window is held below its capacity. Set `queueDepthThreshold` above that count for such a pool. The bound of `queueDepthThreshold x endpoints` holds for each EPP replica. Replicas that release within one publication cycle of each other have not read each other's requests, so a burst that reaches N replicas at once can release up to N times as many.
+
+If a possible destination has a higher KV score, measured or projected, than queue score, its queue can grow to that score before its saturation increases. The pool score rises when the reservations exceed that difference, summed over the fresh endpoints the scheduling filter keeps. When fresh endpoints exist but the filter keeps none, it returns its original list and the detector sums the difference over all fresh endpoints.
+
+The detector reads pending dispatches before it samples the endpoints. From the in-flight producer's `PreRequest` until the director's release, a request can appear in both readings. Dispatch and in-flight eviction use the same saturation. With `enableEviction`, a gate that the queue estimate closes, reservations included, evicts a sheddable request for a waiting higher-priority one even while the engines have free slots.
+
+In a disaggregated pool, the controller evaluates prefill and decode separately and gates on the higher score. Each stage uses the same pending count and its own endpoints. Interleaved endpoints count in both stages. With `stalenessPolicy: ignore`, the denominator is the number of fresh endpoints in that stage.
 
 The correction rests on these assumptions:
 
@@ -91,6 +101,29 @@ This approach allows the Flow Controller to manage average pool load, while the 
 
 **Fail-Open Fallback:** To prevent complete routing failure, if *all* candidate endpoints are filtered out (i.e., the entire cluster is over the safety limits or stale), the filter softens and returns the original list of endpoints, allowing the scheduler's scorers to pick the least-bad option. Each such call increments the `utilization_detector_filter_fail_open_total` counter.
 
+### Engines with a bounded queue
+
+An engine with a cap on its waiting queue rejects a request that finds the queue full. `MaxQueueLimit` must not be above that cap: the filter would keep an endpoint whose engine rejects the request. SGLang with `--enable-priority-scheduling` can abort a waiting request of lower priority instead of the new one.
+
+| Engine | Flag | Highest `MaxQueueLimit` |
+|---|---|---|
+| SGLang | `--max-queued-requests`, a cap for each data-parallel rank, ignored with `--disaggregation-mode prefill` or `decode` | The value times the ranks behind the endpoint |
+| vLLM | `--max-num-queued-reqs`, a cap on the waiting and running requests of all engines behind the port | The value less `--max-num-seqs` times those engines |
+| `llm-d-inference-sim` | `--max-waiting-queue-length` | The value |
+
+With an `engine-capacity-extractor` configured under its default name, the filter compares `MaxQueueLimit` every 30 seconds with the cap on the command line of its candidate pods and logs a warning with both numbers, once for each distinct cap. The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. This configuration keeps `MaxQueueLimit` at 6 for SGLang with `--max-queued-requests 8`:
+
+```yaml
+plugins:
+- type: engine-capacity-extractor
+- type: utilization-detector
+  parameters:
+    queueDepthThreshold: 5
+    headroom: 0.2
+```
+
+A limit within the cap does not rule out every rejection: the filter returns all candidates when none passes, the queue depth can lag the engine's queue, and one data-parallel rank can fill its queue before the others.
+
 ## Inputs consumed
 
 The plugin consumes standard metrics from endpoints:
@@ -100,14 +133,14 @@ The plugin consumes standard metrics from endpoints:
 - `CacheBlockSize` and `CacheNumBlocks` (KV cache capacity, used by the projected KV cache growth).
 - `UpdateTime` (Timestamp used to calculate metric staleness).
 
-It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth.
+It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth, and the `EngineCapacity` attribute of the `engine-capacity-extractor` for the check of the queue limit.
 
 ## Configuration
 
 The plugin accepts JSON parameters decoding to the following fields:
 
 - `queueDepthThreshold` (`int`): Target waiting queue depth limit. Serves as the "ideal" queue capacity for a single endpoint. Must be > 0. (Default: `5`)
-- `kvCacheUtilThreshold` (`float64`): Target KV cache memory utilization limit, expressed as a fraction. Must be in `(0.0, 1.0]`. (Default: `1.0`)
+- `kvCacheUtilThreshold` (`float64`): Target KV cache memory utilization limit, expressed as a fraction. Must be in `(0.0, 1.0]`. (Default: `0.95`)
 - `metricsStalenessThreshold` (`string` / duration): Maximum age of metrics before an endpoint is considered stale. How stale endpoints are scored is controlled by `stalenessPolicy`. Must be > 0. (Default: `"200ms"`)
 - `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average. (Default: `"saturated"`)
 - `headroom` (`float64`): Allowed burst capacity above the ideal thresholds, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)

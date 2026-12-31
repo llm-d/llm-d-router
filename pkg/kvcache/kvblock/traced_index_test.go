@@ -95,6 +95,16 @@ func TestTracedIndexBehavior(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result[requestKey], 1)
 	require.Equal(t, "pod2", result[requestKey][0].PodIdentifier)
+
+	// Clear forwards the tiers: pod2 holds the block on cpu only.
+	require.NoError(t, tracedIdx.Clear(ctx, "pod2", "gpu"))
+	result, err = tracedIdx.Lookup(ctx, []kvblock.BlockHash{requestKey}, sets.Set[string]{})
+	require.NoError(t, err)
+	require.Len(t, result[requestKey], 1)
+	require.NoError(t, tracedIdx.Clear(ctx, "pod2", "cpu"))
+	result, err = tracedIdx.Lookup(ctx, []kvblock.BlockHash{requestKey}, sets.Set[string]{})
+	require.NoError(t, err)
+	require.Empty(t, result[requestKey])
 }
 
 func TestTracedIndexCacheHitMetrics(t *testing.T) {
@@ -324,6 +334,6 @@ func (f *failingIndex) GetRequestKeys(context.Context, []kvblock.BlockHash) ([][
 	return nil, f.err
 }
 
-func (f *failingIndex) Clear(context.Context, string) error {
+func (f *failingIndex) Clear(context.Context, string, ...string) error {
 	return f.err
 }

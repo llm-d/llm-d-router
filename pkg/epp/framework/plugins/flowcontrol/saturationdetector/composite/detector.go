@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -147,6 +148,7 @@ var (
 	_ flowcontrol.PeerDemandConsumer         = &detector{}
 	_ flowcontrol.ReservationBoundedDetector = &detector{}
 	_ flowcontrol.RequiredStagesDetector     = &detector{}
+	_ flowcontrol.MetricsStalenessReporter   = &detector{}
 )
 
 // detector combines child saturation detectors, reporting the maximum of their signals.
@@ -212,6 +214,18 @@ func (d *detector) RequiredStages() []string {
 		}
 	}
 	return stages
+}
+
+// MetricsStalenessThreshold implements flowcontrol.MetricsStalenessReporter with the largest
+// threshold of the children that report one, or zero when none does.
+func (d *detector) MetricsStalenessThreshold() time.Duration {
+	var threshold time.Duration
+	for _, child := range d.children {
+		if reporter, ok := child.(flowcontrol.MetricsStalenessReporter); ok {
+			threshold = max(threshold, reporter.MetricsStalenessThreshold())
+		}
+	}
+	return threshold
 }
 
 // Saturation returns the maximum saturation reported by the child detectors for the given

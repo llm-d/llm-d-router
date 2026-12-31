@@ -482,6 +482,9 @@ func TestHTTPRerun_FailuresThatDoNotRunAgain(t *testing.T) {
 			return errRefused
 		}},
 		{name: "header_timeout", fail: func(http.ResponseWriter, context.CancelFunc) error { return headerTimeoutErr{} }, wantAnswer: http.StatusBadGateway},
+		{name: "wrapped_header_timeout", fail: func(http.ResponseWriter, context.CancelFunc) error {
+			return fmt.Errorf("send to pod: %w", headerTimeoutErr{})
+		}, wantAnswer: http.StatusBadGateway},
 		{name: "status_503", fail: status(http.StatusServiceUnavailable), wantAnswer: http.StatusServiceUnavailable},
 		{name: "status_500", fail: status(http.StatusInternalServerError), wantAnswer: http.StatusInternalServerError},
 		{name: "status_429", fail: status(http.StatusTooManyRequests), wantAnswer: http.StatusTooManyRequests},
@@ -600,7 +603,6 @@ func TestHTTPRerun_BehindGateway(t *testing.T) {
 // Encode, conditional-decode and the SGLang pair keep their error handling. The
 // prefill leg of the pair is still open when decode fails.
 func TestHTTPRerun_OtherSteps(t *testing.T) {
-	vllm := map[string]any{ParamKVConnector: kv.NIXL}
 	sglang := map[string]any{ParamKVConnector: kv.SGLang}
 	tests := []struct {
 		name    string
@@ -610,7 +612,7 @@ func TestHTTPRerun_OtherSteps(t *testing.T) {
 		params  map[string]any
 	}{
 		{name: "encode", failing: gateway.PhaseEncode, path: reqcommon.PathChatCompletions, steps: []string{EncodeStepName, DecodeStepName}},
-		{name: "conditional_decode", failing: gateway.PhaseDecode, path: reqcommon.PathChatCompletions, steps: []string{ConditionalDecodeStepName, DecodeStepName}, params: vllm},
+		{name: "conditional_decode", failing: gateway.PhaseDecode, path: reqcommon.PathChatCompletions, steps: []string{ConditionalDecodeStepName, DecodeStepName}},
 		{name: "sglang_prefill", failing: gateway.PhasePrefill, path: reqcommon.PathSGLangGenerate, steps: []string{PrefillStepName, DecodeStepName}, params: sglang},
 		{name: "sglang_decode", failing: gateway.PhaseDecode, path: reqcommon.PathSGLangGenerate, steps: []string{PrefillStepName, DecodeStepName}, params: sglang},
 	}

@@ -164,6 +164,7 @@ type kvCompatEntry struct {
 var (
 	_ deciderPlugin           = &KVCompatPDDecider{}
 	_ prefixMatchInfoConsumer = &KVCompatPDDecider{}
+	_ prefillPickDecider      = &KVCompatPDDecider{}
 	_ plugin.ProducerPlugin   = &KVCompatPDDecider{}
 	_ fwkdl.EndpointExtractor = &KVCompatPDDecider{}
 	_ fwkdl.Registrant        = &KVCompatPDDecider{}
@@ -279,6 +280,11 @@ func (d *KVCompatPDDecider) disaggregate(ctx context.Context, request *schedulin
 		return false
 	}
 	return d.decider.disaggregate(ctx, request, endpoint)
+}
+
+// acceptPrefillPick returns the answer of the wrapped decider.
+func (d *KVCompatPDDecider) acceptPrefillPick(ctx context.Context, decodeEndpoint, prefillEndpoint scheduling.Endpoint) bool {
+	return acceptPrefillPick(ctx, d.decider, decodeEndpoint, prefillEndpoint)
 }
 
 // hasCompatiblePrefill reports whether a prefill-capable endpoint exists whose key the decode
