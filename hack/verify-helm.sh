@@ -128,6 +128,16 @@ verify_security_context_absent() {
   fi
 }
 
+verify_security_context_capability_drop_absent() {
+  local file="$1" deployment="$2" container="$3"
+  local actual
+  actual=$("${YQ}" -N "select(.kind == \"Deployment\" and .metadata.name == \"${deployment}\") | .spec.template.spec.containers[] | select(.name == \"${container}\") | .securityContext.capabilities | has(\"drop\") | tostring" "${file}")
+  if [ "${actual}" != "false" ]; then
+    echo "Validation failed: ${container} securityContext.capabilities.drop must be absent after setting it to null"
+    exit 1
+  fi
+}
+
 verify_network_policy() {
   local file="$1" name="$2" ports="$3" p2p_port="${4:-}" p2p_selector="${5:-}"
   local actual p2p_sources
@@ -146,6 +156,16 @@ verify_network_policy() {
       echo "Validation failed: NetworkPolicy ${name} allows p2p port ${p2p_port} from '${p2p_sources}', want '${p2p_selector}'"
       exit 1
     fi
+  fi
+}
+
+verify_network_policy_ports() {
+  local file="$1" name="$2" expected="$3"
+  local actual
+  actual=$("${YQ}" -N "select(.kind == \"NetworkPolicy\" and .metadata.name == \"${name}\") | .spec.ingress[0].ports | map(.protocol + \":\" + (.port | tostring)) | join(\",\")" "${file}")
+  if [ "${actual}" != "${expected}" ]; then
+    echo "Validation failed: NetworkPolicy ${name} ports are '${actual}', want '${expected}'"
+    exit 1
   fi
 }
 
@@ -616,6 +636,7 @@ declare -A test_cases_llm_d_router_standalone
 test_cases_llm_d_router_standalone["basic"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.networkPolicy.enabled=true"
 test_cases_llm_d_router_standalone["security-context-merge"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.securityContext.runAsUser=10000 --set router.proxy.securityContext.runAsUser=10001"
 test_cases_llm_d_router_standalone["security-context-null"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.securityContext.allowPrivilegeEscalation=null --set router.proxy.securityContext.readOnlyRootFilesystem=null"
+test_cases_llm_d_router_standalone["security-context-null-nested-key"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.securityContext.capabilities.drop=null --set router.proxy.securityContext.capabilities.drop=null"
 test_cases_llm_d_router_standalone["security-context-null-map"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.securityContext=null --set router.proxy.securityContext=null"
 test_cases_llm_d_router_standalone["caller-auth"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.callerAuth.secretName=caller-auth"
 test_cases_llm_d_router_standalone["pdb"]="--set router.epp.haMode=leader-elected --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1"
@@ -626,6 +647,9 @@ test_cases_llm_d_router_standalone["active-active-p2p"]="--set router.epp.haMode
 test_cases_llm_d_router_standalone["active-active-p2p-policy-off"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.networkPolicy.enabled=false --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p --set router.epp.replicas=3"
 test_cases_llm_d_router_standalone["active-active-p2p-policy-null"]="--set router.epp.haMode=all-active --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.networkPolicy.enabled=null --set router.epp.pluginsConfigFile=payload-agnostic.yaml --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=p2p --set router.epp.replicas=3"
 test_cases_llm_d_router_standalone["network-policy-service"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.networkPolicy.enabled=true --set router.proxy.mode=service"
+test_cases_llm_d_router_standalone["network-policy-proxy-ports"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.networkPolicy.enabled=true --set router.extraServicePorts=null --set router.proxy.metricsPort=19002 --set router.proxy.ports[0].containerPort=8081 --set router.proxy.ports[0].name=http-8081 --set router.proxy.ports[1].containerPort=19001 --set router.proxy.ports[1].name=readiness --set router.proxy.ports[2].containerPort=19002 --set router.proxy.ports[2].name=prometheus --set router.proxy.ports[3].containerPort=19000 --set router.proxy.ports[3].name=envoy-admin"
+test_cases_llm_d_router_standalone["network-policy-udp-service-port"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.networkPolicy.enabled=true --set router.extraServicePorts[0].name=http --set router.extraServicePorts[0].port=8081 --set router.extraServicePorts[0].targetPort=8081 --set router.extraServicePorts[1].name=metrics-udp --set router.extraServicePorts[1].port=19002 --set router.extraServicePorts[1].protocol=UDP --set router.extraServicePorts[1].targetPort=19001"
+test_cases_llm_d_router_standalone["network-policy-proxy-metrics-port-undeclared"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.epp.networkPolicy.enabled=true --set router.extraServicePorts=null --set router.proxy.metricsPort=19002 --set router.proxy.ports[0].containerPort=8081 --set router.proxy.ports[0].name=http-8081 --set router.proxy.ports[1].containerPort=19001 --set router.proxy.ports[1].name=readiness --set router.proxy.ports[2].containerPort=19000 --set router.proxy.ports[2].name=envoy-admin"
 test_cases_llm_d_router_standalone["gke-provider"]="--set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["latency-predictor"]="--set router.latencyPredictor.enabled=true --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
 test_cases_llm_d_router_standalone["latency-predictor-service"]="--set router.latencyPredictor.enabled=true --set router.latencyPredictor.mode=service --set router.latencyPredictor.predictionServers.count=3 --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false"
@@ -708,6 +732,15 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ "${key}" == "network-policy-service" ]; then
     verify_network_policy "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp 9002,9003,9090
   fi
+  if [ "${key}" == "network-policy-proxy-ports" ]; then
+    verify_network_policy "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp 9002,9003,9090,19001,19002
+  fi
+  if [ "${key}" == "network-policy-udp-service-port" ]; then
+    verify_network_policy_ports "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp "TCP:9002,TCP:9003,TCP:9090,TCP:8081,UDP:19001,TCP:19001"
+  fi
+  if [ "${key}" == "network-policy-proxy-metrics-port-undeclared" ]; then
+    verify_network_policy "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp 9002,9003,9090,19001
+  fi
   if [ "${key}" == "security-context-merge" ]; then
     verify_security_context_merge "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp epp 10000
     verify_security_context_merge "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp envoy-proxy 10001
@@ -715,6 +748,10 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   if [ "${key}" == "security-context-null" ]; then
     verify_security_context_null_key "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp epp allowPrivilegeEscalation "true ALL keys:capabilities,readOnlyRootFilesystem,runAsNonRoot"
     verify_security_context_null_key "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp envoy-proxy readOnlyRootFilesystem "true ALL keys:allowPrivilegeEscalation,capabilities,runAsNonRoot"
+  fi
+  if [ "${key}" == "security-context-null-nested-key" ]; then
+    verify_security_context_capability_drop_absent "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp epp
+    verify_security_context_capability_drop_absent "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp envoy-proxy
   fi
   if [ "${key}" == "security-context-null-map" ]; then
     verify_security_context_absent "${output_dir}/llm-d-router-standalone/templates/epp.yaml" release-name-epp epp

@@ -41,6 +41,10 @@ router:
   proxy:
     enabled: true
     proxyType: envoy
+    # Metrics port for the selected proxy preset. Null uses the preset default.
+    # Update with the matching router.proxy.ports[].containerPort when changing
+    # the metrics listener.
+    metricsPort: null
 
     # Deployment mode for the proxy:
     #   sidecar - proxy runs as a container in the EPP pod (default).
@@ -192,6 +196,7 @@ router:
     # top-level proxy.* fields below, so explicit user overrides still win.
     presets:
       envoy:
+        metricsPort: 19001
         configMap:
           # Empty means <release>-envoy. Set a name to override it.
           name: ""
@@ -919,6 +924,7 @@ router:
                 - key: envoy.yaml
                   path: envoy.yaml
       agentgateway:
+        metricsPort: 15020
         configMap:
           # Empty means <release>-agentgateway. Set a name to override it.
           name: ""

@@ -67,11 +67,7 @@ securityContext.
     "capabilities" (dict "drop" (list "ALL"))
 -}}
 {{- $securityContext = mergeOverwrite $securityContext (deepCopy (.overrides | default dict)) -}}
-{{- range $key, $value := $securityContext -}}
-  {{- if kindIs "invalid" $value -}}
-    {{- $_ := unset $securityContext $key -}}
-  {{- end -}}
-{{- end -}}
+{{- include "llm-d-router.dropNulls" $securityContext -}}
 {{- toYaml $securityContext -}}
 {{- end -}}
 {{- end -}}
@@ -92,25 +88,51 @@ Cluster RBAC unique name
 {{- end -}}
 
 {{/*
-Return the sidecar proxy ports that need ingress when an EPP NetworkPolicy is
-enabled. The Service target ports are allowed separately, so this list omits
-the proxy listener and keeps readiness and metrics ports from the resolved
-proxy preset.
+Return the sidecar proxy ports used for metrics or Kubernetes probes. Service
+target ports are allowed separately.
 */}}
 {{- define "llm-d-router.proxy.sidecarPolicyPorts" -}}
 {{- $ports := list -}}
 {{- $proxy := include "llm-d-router.proxy" . | fromYaml -}}
+{{- $proxyPorts := $proxy.ports | default list -}}
 {{- $servicePorts := .Values.router.extraServicePorts | default list -}}
-{{- range $proxy.ports | default list -}}
-  {{- $port := .containerPort -}}
+{{- $requiredPorts := dict -}}
+{{- $metricsPort := include "llm-d-router.proxy.metricsPort" . | int -}}
+{{- $_ := set $requiredPorts (toString $metricsPort) true -}}
+{{- range $probeKey := list "livenessProbe" "readinessProbe" "startupProbe" -}}
+  {{- $probe := index $proxy $probeKey | default dict -}}
+  {{- $probePort := "" -}}
+  {{- range $handlerKey := list "httpGet" "tcpSocket" "grpc" -}}
+    {{- $handler := index $probe $handlerKey | default dict -}}
+    {{- if hasKey $handler "port" -}}
+      {{- $probePort = index $handler "port" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $probePortString := trim (toString $probePort) -}}
+  {{- if regexMatch "^[0-9]+$" $probePortString -}}
+    {{- $_ := set $requiredPorts $probePortString true -}}
+  {{- else if ne $probePortString "" -}}
+    {{- range $proxyPort := $proxyPorts -}}
+      {{- if eq (toString $proxyPort.name) $probePortString -}}
+        {{- $_ := set $requiredPorts (toString $proxyPort.containerPort) true -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- range $proxyPort := $proxyPorts -}}
+  {{- $port := $proxyPort.containerPort -}}
+  {{- if hasKey $requiredPorts (toString $port) -}}
   {{- $servicePort := false -}}
   {{- range $servicePorts -}}
-    {{- if eq (int ($port | default 0)) (int (.targetPort | default .port | default 0)) -}}
+      {{- $targetPort := .targetPort | default .port -}}
+      {{- $protocol := .protocol | default "TCP" -}}
+      {{- if and (eq (toString $protocol) "TCP") (or (eq (toString $targetPort) (toString $port)) (eq (toString $targetPort) (toString $proxyPort.name))) -}}
       {{- $servicePort = true -}}
     {{- end -}}
   {{- end -}}
   {{- if not $servicePort -}}
     {{- $ports = append $ports $port -}}
+  {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- toYaml $ports -}}
@@ -655,9 +677,32 @@ reader from acting on settings its chart ignores.
     {{- $_ := set $resolved "ports" (append $ports (dict "containerPort" $gatewayPort "name" (printf "http-%d" $gatewayPort))) -}}
   {{- end -}}
 {{- end -}}
-{{- $resolved = omit $resolved "agentgateway" "presets" "proxyType" -}}
+{{- $resolved = omit $resolved "agentgateway" "metricsPort" "presets" "proxyType" -}}
 {{- toYaml $resolved -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Return the sidecar proxy metrics port override or the selected preset default.
+*/}}
+{{- define "llm-d-router.proxy.metricsPort" -}}
+{{- $proxy := .Values.router.proxy | default dict -}}
+{{- $proxyType := include "llm-d-router.proxyType" . -}}
+{{- $presets := index $proxy "presets" | default dict -}}
+{{- $preset := index $presets $proxyType | default dict -}}
+{{- $port := index $proxy "metricsPort" -}}
+{{- if or (not (hasKey $proxy "metricsPort")) (kindIs "invalid" $port) -}}
+  {{- $port = index $preset "metricsPort" -}}
+{{- end -}}
+{{- $portString := trim (toString $port) -}}
+{{- if not (regexMatch "^[0-9]+$" $portString) -}}
+  {{- fail (printf "router.proxy.metricsPort must be an integer between 1 and 65535, got %q" $portString) -}}
+{{- end -}}
+{{- $portNumber := atoi $portString -}}
+{{- if or (lt $portNumber 1) (gt $portNumber 65535) -}}
+  {{- fail (printf "router.proxy.metricsPort must be between 1 and 65535, got %d" $portNumber) -}}
+{{- end -}}
+{{- $portNumber -}}
 {{- end -}}
 
 {{/*
