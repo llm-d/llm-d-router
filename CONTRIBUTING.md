@@ -26,3 +26,10 @@ work. Comment `/unassign` to release an issue you no longer plan to work on.
 An assigned issue is expected to get a pull request. See
 [docs/issue_triage.md](docs/issue_triage.md#assigned-issues) for when an
 assignment is released.
+
+## Open pull request limit
+
+Contributors without write access can have up to eight open pull requests
+ready for review at a time. Drafts don't count toward
+[GitHub's pull request limit](https://docs.github.com/en/communities/moderating-comments-and-conversations/limiting-interactions-in-your-repository#limiting-concurrent-open-pull-requests-for-users-without-write-access).
+At the limit, you can move a pull request back to draft to make room for another.
