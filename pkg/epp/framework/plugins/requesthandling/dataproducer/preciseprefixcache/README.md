@@ -82,7 +82,10 @@ Plain-token workers use `tokenProcessorConfig.blockSizeTokens`.
 
 Set `kvEventsConfig.tracing` to `true` to emit OpenTelemetry spans for the
 KV-event pipeline (`events_receive`, `events_process`, `events_decode`) and for
-the index writes the events cause (`index_add`, `index_evict`). It defaults to
+the index writes the events cause (`index_add`, `index_evict`). The Redis index
+writes the events of a message in batches: `index_add` and `index_evict` then
+cover queueing the writes, `index_flush` each batch sent to Redis, and
+`index_resolve` each read of engine key mappings. The field defaults to
 `false`: KV events arrive at many times the inference request rate,
 so with a shared head sampler always-on event spans crowd request traces out of
 the exported volume. With `kvEventsSourceRef`, the `tracing` field of that

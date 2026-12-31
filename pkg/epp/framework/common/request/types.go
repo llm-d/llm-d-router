@@ -855,14 +855,48 @@ func (e *EmbeddingsRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*e = EmbeddingsRequest(req.embeddingsRequest)
-	if len(e.Messages) > 0 || len(req.Input) == 0 {
+	return e.setInput(req.Input)
+}
+
+// setInput decodes input unless the request has messages, which take its place.
+func (e *EmbeddingsRequest) setInput(input json.RawMessage) error {
+	if len(e.Messages) > 0 || len(input) == 0 {
 		return nil
 	}
-	if conversations, ok := conversationsInput(req.Input); ok {
+	if input[0] == '"' {
+		e.Input = EmbeddingsInput{Raw: reqcommon.DecodeValidJSONString(input, false)}
+		return nil
+	}
+	if conversations, ok := conversationsInput(input); ok {
 		e.Messages = conversations
 		return nil
 	}
-	return json.Unmarshal(req.Input, &e.Input)
+	return json.Unmarshal(input, &e.Input)
+}
+
+// EmbeddingsRequestFromEnvelope builds an EmbeddingsRequest from the top-level
+// fields of a body, in which input, objects and arrays are json.RawMessage values.
+// It returns false if a field needs UnmarshalJSON to read it or to report its error.
+func EmbeddingsRequestFromEnvelope(envelope map[string]any) (*EmbeddingsRequest, bool) {
+	r := &EmbeddingsRequest{}
+	switch salt := envelope["cache_salt"].(type) {
+	case nil:
+	case string:
+		r.CacheSalt = salt
+	default:
+		return nil, false
+	}
+	switch messages := envelope["messages"].(type) {
+	case nil:
+	case json.RawMessage:
+		if r.Messages.UnmarshalJSON(messages) != nil {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	input, _ := envelope["input"].(json.RawMessage)
+	return r, r.setInput(input) == nil
 }
 
 // IsEmpty reports whether the request carries nothing to embed.
@@ -1255,6 +1289,40 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 	r.TokenIDs = ids
 	r.setGenerateRequestFeatures(raw.Features)
 	return nil
+}
+
+// GenerateRequestFromEnvelope builds a GenerateRequest from the top-level fields
+// of a body, in which objects and arrays are json.RawMessage values. It returns
+// false if a field needs UnmarshalJSON to read it or to report its error.
+func GenerateRequestFromEnvelope(envelope map[string]any) (*GenerateRequest, bool) {
+	raw, ok := envelope["token_ids"].(json.RawMessage)
+	if !ok {
+		return nil, false
+	}
+	tokenIDs, ok, _ := parseCanonicalTokenIDs(raw, true)
+	if !ok {
+		return nil, false
+	}
+	r := &GenerateRequest{TokenIDs: tokenIDs}
+	switch salt := envelope["cache_salt"].(type) {
+	case nil:
+	case string:
+		r.CacheSalt = salt
+	default:
+		return nil, false
+	}
+	switch raw := envelope["features"].(type) {
+	case nil:
+	case json.RawMessage:
+		var features wireFeatures
+		if err := UnmarshalExactCase(raw, &features); err != nil {
+			return nil, false
+		}
+		r.setGenerateRequestFeatures(&features)
+	default:
+		return nil, false
+	}
+	return r, true
 }
 
 func (r *GenerateRequest) setGenerateRequestFeatures(features *wireFeatures) {

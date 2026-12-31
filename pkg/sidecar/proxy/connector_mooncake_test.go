@@ -543,6 +543,138 @@ func TestMooncakePrefillCachedTokens(t *testing.T) {
 	}
 }
 
+func runMooncakeUsageCase(
+	t *testing.T,
+	path string,
+	apiType reqcommon.APIType,
+	requestBody, prefillBody, decodeBody, decodeContentType string,
+	decodeFirst, streaming bool,
+) *httptest.ResponseRecorder {
+	t.Helper()
+	var rec *httptest.ResponseRecorder
+	synctest.Test(t, func(t *testing.T) {
+		const prefillHost = "prefill:8000"
+		decodeURL := &url.URL{Scheme: "http", Host: "decode:8000"}
+		s := NewProxy(Config{DecoderURL: decodeURL, KVConnector: constants.KVConnectorMooncake})
+		s.mooncakeEngineIDs.Add(prefillHost, map[string]string{"0": "engine"})
+
+		prefillReady, decodeReady := make(chan struct{}), make(chan struct{})
+		s.prefillerProxies.Add(prefillHost, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			<-prefillReady
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, prefillBody)
+		}))
+		s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			<-decodeReady
+			w.Header().Set("Content-Type", decodeContentType)
+			_, _ = io.WriteString(w, decodeBody)
+		})
+
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(requestBody))
+		rec = httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.handleMooncake(rec, withContextLogger(s, r), prefillHost, p2pRouting{}, apiType)
+		}()
+
+		first, second := prefillReady, decodeReady
+		if decodeFirst {
+			first, second = decodeReady, prefillReady
+		}
+		close(first)
+		synctest.Wait()
+		returned := false
+		select {
+		case <-done:
+			returned = true
+		default:
+		}
+		close(second)
+		<-done
+
+		require.Equal(t, decodeFirst && !streaming, returned, "unexpected completion while the second backend was blocked")
+	})
+	return rec
+}
+
+func TestMooncakePrefillCreatedCacheTokens(t *testing.T) {
+	const (
+		jsonRequest       = `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50}`
+		streamRequest     = `{"model":"Qwen/Qwen2-0.5B","messages":[{"role":"user","content":"Hello"}],"max_tokens":50,"stream":true,"stream_options":{"include_usage":true}}`
+		decodeJSON        = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":2048,"completion_tokens":17,"total_tokens":2065,"prompt_tokens_details":{"cached_tokens":2047,"created_cache_tokens":0}}}`
+		decodeJSONNonZero = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":2048,"completion_tokens":17,"total_tokens":2065,"prompt_tokens_details":{"cached_tokens":2047,"created_cache_tokens":512}}}`
+		decodeSSE         = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2048,\"completion_tokens\":17,\"total_tokens\":2065,\"prompt_tokens_details\":{\"cached_tokens\":2047,\"created_cache_tokens\":0}}}\n\n" +
+			"data: [DONE]\n"
+		prefillBoth        = `{"usage":{"prompt_tokens":2048,"completion_tokens":1,"total_tokens":2049,"prompt_tokens_details":{"cached_tokens":384,"created_cache_tokens":1664}}}`
+		prefillZeroCreated = `{"usage":{"prompt_tokens":2048,"completion_tokens":1,"total_tokens":2049,"prompt_tokens_details":{"cached_tokens":2047,"created_cache_tokens":0}}}`
+		prefillCreatedOnly = `{"usage":{"prompt_tokens":2048,"completion_tokens":1,"total_tokens":2049,"prompt_tokens_details":{"created_cache_tokens":1664}}}`
+	)
+
+	for _, tc := range []struct {
+		name        string
+		prefillBody string
+		decodeBody  string
+		decodeFirst bool
+		streaming   bool
+		wantCached  int
+		wantCreated int
+	}{
+		{name: "json_prefill_first", prefillBody: prefillBoth, decodeBody: decodeJSON, wantCached: 384, wantCreated: 1664},
+		{name: "json_zero_created", prefillBody: prefillZeroCreated, decodeBody: decodeJSONNonZero, wantCached: 2047, wantCreated: 0},
+		{name: "json_created_only", prefillBody: prefillCreatedOnly, decodeBody: decodeJSON, wantCached: 2047, wantCreated: 1664},
+		{name: "json_decode_does_not_wait", prefillBody: prefillBoth, decodeBody: decodeJSON, decodeFirst: true, wantCached: 2047, wantCreated: 0},
+		{name: "stream_prefill_first", prefillBody: prefillBoth, decodeBody: decodeSSE, streaming: true, wantCached: 384, wantCreated: 1664},
+		{name: "stream_decode_first", prefillBody: prefillBoth, decodeBody: decodeSSE, decodeFirst: true, streaming: true, wantCached: 384, wantCreated: 1664},
+		{name: "stream_created_only", prefillBody: prefillCreatedOnly, decodeBody: decodeSSE, streaming: true, wantCached: 2047, wantCreated: 1664},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqBody, contentType := jsonRequest, "application/json"
+			if tc.streaming {
+				reqBody, contentType = streamRequest, eventStreamContentType
+			}
+			rec := runMooncakeUsageCase(
+				t, reqcommon.PathChatCompletions, reqcommon.APITypeChatCompletions,
+				reqBody, tc.prefillBody, tc.decodeBody, contentType, tc.decodeFirst, tc.streaming,
+			)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), fmt.Sprintf(`"prompt_tokens_details":{"cached_tokens":%d,"created_cache_tokens":%d}`, tc.wantCached, tc.wantCreated))
+		})
+	}
+}
+
+func TestMooncakePrefillResponsesCacheWriteTokens(t *testing.T) {
+	const (
+		jsonRequest   = `{"model":"Qwen/Qwen2-0.5B","input":"Hello"}`
+		streamRequest = `{"model":"Qwen/Qwen2-0.5B","input":"Hello","stream":true}`
+		prefillResp   = `{"id":"resp-prefill","usage":{"input_tokens":1536,"output_tokens":1,"total_tokens":1537,"input_tokens_details":{"cached_tokens":256,"cache_write_tokens":1280}}}`
+		decodeJSON    = `{"id":"resp-decode","usage":{"input_tokens":1536,"output_tokens":29,"total_tokens":1565,"input_tokens_details":{"cached_tokens":1535,"cache_write_tokens":0}}}`
+		decodeSSE     = "event: response.completed\n" +
+			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-decode\",\"usage\":{\"input_tokens\":1536,\"output_tokens\":29,\"total_tokens\":1565,\"input_tokens_details\":{\"cached_tokens\":1535,\"cache_write_tokens\":0}}}}\n\n"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		requestBody string
+		decodeBody  string
+		contentType string
+		streaming   bool
+	}{
+		{name: "json", requestBody: jsonRequest, decodeBody: decodeJSON, contentType: "application/json"},
+		{name: "stream", requestBody: streamRequest, decodeBody: decodeSSE, contentType: eventStreamContentType, streaming: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := runMooncakeUsageCase(
+				t, reqcommon.PathResponses, reqcommon.APITypeResponses,
+				tc.requestBody, prefillResp, tc.decodeBody, tc.contentType, false, tc.streaming,
+			)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), `"input_tokens_details":{"cache_write_tokens":1280,"cached_tokens":256}`)
+		})
+	}
+}
+
 // A failed request must drop the cached engine map: vLLM mints a new engine_id
 // at every start, so the next request has to re-query the bootstrap server and
 // name the current engine.

@@ -1,0 +1,107 @@
+# Every key that the Coordinator config of v1.1 accepts, each with a valid value.
+# v1.1_use_openai_format.yaml has the one that can't stand next to worker_format.
+# TestReleasedConfigs loads this file, so a key can only go away with a shim. Do
+# not edit it. Delete it when v1.1 configs no longer have to load.
+log_level: 2
+tracing: false
+server:
+  listen_addr: ":8080"
+  metrics_port: 9090
+  metrics_cert_dir: ""
+  secure_serving: true
+  cert_path: ""
+  tls_min_version: VersionTLS12
+  tls_cipher_suites: [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]
+  read_timeout: 30s
+  write_timeout: 120s
+  drain_timeout: 5s
+  shutdown_timeout: 25s
+  max_request_body_size: 64
+  body_fields_sanitization_policy: strip
+gateway:
+  address: http://inference-gateway:80
+  max_idle_conns_per_host: 200
+  idle_conn_timeout: 90s
+  timeout: 60s
+pipeline:
+  kv_connector: kv-nixl
+  ec_connector: ec-nixl
+  worker_format: passthrough
+  worker_protocol: http
+  forward_response_headers: [x-llm-d-disagg-revision]
+  force_stream: true
+  force_stream_buffer_size: 1GiB
+  force_stream_max_request_size: 256KiB
+  max_step_reruns: 1
+  steps:
+    - type: async-broker
+      params:
+        redis_url: redis://redis:6379
+        mode_header: x-llm-d-async-mode
+        tenant_header: x-llm-d-tenant
+        timeout_header: x-llm-d-timeout
+        timeouts:
+          enqueue: {default_seconds: 600, max_seconds: 3600}
+          wait: {default_seconds: 60, max_seconds: 300}
+        wait_cap_seconds: 55
+        fetch_grace_seconds: 60
+        routes:
+          - {model: my-model, tenant: team-a, queue: team-a-queue, tier: interactive}
+        default_queue: default-queue
+        default_tier: interactive
+        quota:
+          prefix: quota
+          attribute: tenant
+          limits: {team-a: 8}
+          window_seconds: 60
+        forward_headers: [x-request-id]
+        wakeup_mode: poll
+        objectives:
+          interactive: {reserved: interactive-reserved, overflow: interactive-overflow}
+        objective_header: x-llm-d-inference-objective
+        fairness_header: x-llm-d-inference-fairness-id
+    - type: replace-media-urls
+      params:
+        download_timeout: 10s
+        max_concurrent_downloads: 10
+        max_multimodal_entries: 8
+        max_download_size: 10
+        max_image_download_size: 10
+        max_audio_download_size: 60
+        max_video_download_size: 200
+        allowed_image_content_types: [image/png]
+        allowed_audio_content_types: [audio/wav]
+        allowed_video_content_types: [video/mp4]
+        allow_private_networks: false
+        allowed_domains: [example.com]
+    - type: render
+      params:
+        address: http://rendering-service:8080
+        timeout: 30s
+        max_idle_conns_per_host: 100
+        idle_conn_timeout: 90s
+        max_total_tokens: 32768
+        max_total_placeholder_tokens: 4096
+        mm_payload: tensors
+    - type: conditional-decode
+      params:
+        prompt_token_parity: warn
+        forward_prompt_token_ids: true
+    - type: encode
+      params:
+        max_parallel: 8
+        # The deprecated form of worker_format. The two exclude each other.
+        use_openai_format: true
+        ec_connector: ec-nixl
+    - type: prefill
+      params:
+        worker_format: passthrough
+        kv_connector: kv-nixl
+        ec_connector: ec-nixl
+        forward_prompt_token_ids: true
+    - type: decode
+      params:
+        kv_connector: kv-nixl
+        ec_connector: ec-nixl
+        prompt_token_parity: warn
+        forward_prompt_token_ids: true
