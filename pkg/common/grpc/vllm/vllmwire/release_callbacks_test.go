@@ -19,20 +19,27 @@ package vllmwire
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// knownCallbackDifferences explains each recorded request whose tokens differ
-// from the reference.
-var knownCallbackDifferences = map[string]string{
-	"v0.36.0/chat_tools":       "writes 1e-07 in a tool schema as 1e-7, fixed after the release by vllm-project/vllm#77466",
-	"v0.36.0/chat_tool_result": "writes 1e-07 in a tool call as 1e-7 or 0.0000001, fixed after the release by vllm-project/vllm#77466",
+// knownCallbackDifferences lists the recorded requests that write some text in
+// another form than the reference, as pairs of the two forms.
+var knownCallbackDifferences = map[string][]string{
+	// vllm-project/vllm#77466 fixed the exponent after the release.
+	"v0.36.0/chat_tools":       {"1e-7", "1e-07"},
+	"v0.36.0/chat_tool_result": {"1e-7", "1e-07", "0.0000001", "1e-07"},
+}
+
+// callback is one line of a recording.
+type callback struct {
+	Name      string   `json:"name"`
+	Request   []byte   `json:"request"`
+	Reference []uint32 `json:"reference_token_ids"`
 }
 
 // TestReleaseCallbacks reads the token requests that the frontend sidecar of a
@@ -45,33 +52,46 @@ func TestReleaseCallbacks(t *testing.T) {
 	require.NotEmpty(t, dirs)
 	for _, dir := range dirs {
 		t.Run(filepath.Base(dir), func(t *testing.T) {
-			raw, err := os.ReadFile(filepath.Join(dir, "callbacks.ndjson"))
-			require.NoError(t, err)
-
-			for lines := json.NewDecoder(bytes.NewReader(raw)); ; {
-				var callback struct {
-					Name      string   `json:"name"`
-					Request   []byte   `json:"request"`
-					Reference []uint32 `json:"reference_token_ids"`
-				}
-				err := lines.Decode(&callback)
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				require.NoError(t, err)
-				t.Run(callback.Name, func(t *testing.T) {
-					req, err := ScanGenerateRequest(callback.Request)
+			for _, recorded := range readCallbacks(t, filepath.Join(dir, "callbacks.ndjson")) {
+				t.Run(recorded.Name, func(t *testing.T) {
+					req, err := ScanGenerateRequest(recorded.Request)
 					require.NoError(t, err)
-					require.Equal(t, callback.Name, req.RequestID())
+					require.Equal(t, recorded.Name, req.RequestID())
 					tokens, err := req.TokenIDs()
 					require.NoError(t, err)
-					if reason, known := knownCallbackDifferences[filepath.Base(dir)+"/"+callback.Name]; known {
-						require.NotEqual(t, callback.Reference, tokens, "no longer different, remove the entry: %s", reason)
-						return
-					}
-					require.Equal(t, callback.Reference, tokens)
+
+					got, want := tokenText(tokens), tokenText(recorded.Reference)
+					forms, known := knownCallbackDifferences[filepath.Base(dir)+"/"+recorded.Name]
+					require.Equal(t, want, strings.NewReplacer(forms...).Replace(got))
+					require.Equal(t, known, got != want, "no longer different, remove it from knownCallbackDifferences")
 				})
 			}
 		})
 	}
+}
+
+// readCallbacks reads a recording. A recorder that fails leaves an empty file.
+func readCallbacks(t *testing.T, path string) []callback {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var callbacks []callback
+	for lines := json.NewDecoder(bytes.NewReader(raw)); lines.More(); {
+		var recorded callback
+		require.NoError(t, lines.Decode(&recorded))
+		callbacks = append(callbacks, recorded)
+	}
+	require.NotEmpty(t, callbacks, "%s is empty", path)
+	return callbacks
+}
+
+// tokenText writes each token as one character. The model of the recordings has
+// one token per byte and numbers them from '!', so printable ASCII reads as
+// itself.
+func tokenText(tokens []uint32) string {
+	var text strings.Builder
+	for _, token := range tokens {
+		text.WriteRune('!' + rune(token)) //#nosec G115 -- the model has 262 tokens
+	}
+	return text.String()
 }
