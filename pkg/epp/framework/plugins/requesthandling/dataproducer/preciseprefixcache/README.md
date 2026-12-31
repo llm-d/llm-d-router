@@ -45,7 +45,8 @@ no `TokenizedPrompt` is a no-op.
 | `indexerConfig` | object | `kvcache.NewDefaultConfig()` | `kvcache.Indexer` config. |
 | `kvEventsConfig` | object | `kvevents.DefaultConfig()` | KV-events pool config. |
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
-| `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. |
+| `sharedCPUEventsSourceRef` | string | _(none)_ | Name of a [`shared-cpu-events-source`](../../../datalayer/source/kvevents/README.md#shared-cpu-event-publishers). Pool hits extend a reader's confirmed GPU prefix. Incompatible with `indexerConfig.kvBlockIndexConfig.redisConfig` because Redis retains subscription IDs after the EPP exits. The `node_cpu` tier has default weight 0.8 and stays separate from private `cpu` hits used for P2P. An explicit `indexerConfig.kvCacheBackendConfigs` list must include `node_cpu` with positive weight. |
+| `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. With `sharedCPUEventsSourceRef`, the factory rejects hints when `minLoadTokens` exceeds one router block. |
 | `speculativeTTL` | duration | `2s` | Lifetime of a hint. A request routed to the same endpoint with the same blocks renews it. |
 | `speculativeLifecycleRelease` | bool | `false` | Release a request's speculative hints immediately when the request is abandoned, returns an HTTP 4xx/5xx or non-zero gRPC error status, terminates abnormally before the first token, or is answered by the EPP without forwarding (a conditional-decode cache miss), while keeping `speculativeTTL` on successful natural completions and mid-decode aborts after the first token so engine KV-event flushes are not raced. Registers no response-body hook unless both `speculativeIndexing` and `speculativeLifecycleRelease` are `true`. |
 | `seedDecodeWhenDisaggregated` | bool | `false` | Also hint a disaggregated request's decode endpoint. By default only the prefill endpoint is hinted: the decode endpoint holds no KV until the P/D transfer lands, so a same-prefix request inside the TTL would see a full hit there, `prefix-based-pd-decider` would skip prefill, and the decode endpoint would recompute the whole prompt. Decode-side affinity for those requests comes from confirmed KV events. |
@@ -82,7 +83,10 @@ Plain-token workers use `tokenProcessorConfig.blockSizeTokens`.
 
 Set `kvEventsConfig.tracing` to `true` to emit OpenTelemetry spans for the
 KV-event pipeline (`events_receive`, `events_process`, `events_decode`) and for
-the index writes the events cause (`index_add`, `index_evict`). It defaults to
+the index writes the events cause (`index_add`, `index_evict`). The Redis index
+writes the events of a message in batches: `index_add` and `index_evict` then
+cover queueing the writes, `index_flush` each batch sent to Redis, and
+`index_resolve` each read of engine key mappings. The field defaults to
 `false`: KV events arrive at many times the inference request rate,
 so with a shared head sampler always-on event spans crowd request traces out of
 the exported volume. With `kvEventsSourceRef`, the `tracing` field of that
@@ -138,18 +142,16 @@ unavailable or comes from another publisher identity, the pod is indexed from
 live events alone and the load is retried after a 30-second cooldown. An SGLang
 publisher that reports a failed state is asked again only after it restarts
 with a new identity, and one that reports it is busy is asked again within the
-same load. A gap in the live stream clears the pod's indexed state before the
-load, so a failed load after a gap leaves the pod to rebuild from live events.
-Once an SGLang publisher has reported a failed state, no load follows a gap, and
-the pod keeps its indexed state. A snapshot that loads replaces that state.
+same load. A restart clears the pod's indexed state before the load. After a gap,
+the pod keeps its indexed state until a snapshot loads and replaces it. Once an
+SGLang publisher has reported a failed state, no load follows a gap.
 `replaySocketPort` is deprecated and ignored.
 
 An SGLang subscriber loads the snapshot as soon as it connects. Once the live
 stream has been silent for 5 seconds, the subscriber also asks the snapshot
 port every 5 seconds for the engine's last sequence number and publisher
-identity, so it sees a restart or a gap while the engine is idle. Unlike a gap
-in the live stream, a gap found this way keeps the pod's indexed state until a
-snapshot loads. A sequence number that keeps moving while no live frame arrives
+identity, so it sees a restart or a gap while the engine is idle. A sequence
+number that keeps moving while no live frame arrives
 means the connection delivers nothing, so the subscriber reconnects and loads
 the snapshot on connect. The pod keeps its indexed state through the reconnect.
 If that load fails and its reply does not show a restart, the state stays, with
@@ -160,6 +162,9 @@ Every SGLang reply names the engine's topic. When the topic does not start with
 an error with both values and does not load the snapshot. It keeps asking for
 the sequence number, and loads a snapshot once the engine restarts with a
 matching topic.
+
+`kvEventsConfig.maxQueueDepth` bounds the events queued for each worker. See
+[KV-Events](../../../../../../kvevents/README.md#how-it-works).
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait

@@ -268,7 +268,7 @@ In `Coord-Text-Tok`, workers run no chat template and no output parser, so the l
 
 - **Health gating:** Coordinator gates `/readyz` on the frontend sidecar's HTTP readiness endpoint (`/health_generate` on `vllm-rs`, `/readyz` on `sgl-router`) and handles startup ordering before traffic arrives.
 - **Crash recovery:** When the sidecar crashes, Coordinator fails `/readyz` until kubelet restarts it (see [Section 4.1.3](#413-stream-cancellation) for active streams).
-- **Admission control:** Coordinator bounds in-flight requests per sidecar and sheds excess with `503` and `Retry-After`. It also exports `render_inflight` and `render_queue_depth` metrics so long-context bursts add no TTFT tail latency.
+- **Admission control:** `server.loopback.max_inflight` bounds in-flight requests per sidecar. Coordinator sheds excess with `503` and `Retry-After` without queueing it, and exports the `render_inflight` metric. See [Loopback in-flight limit](coordinator_architecture.md#loopback-in-flight-limit).
 
 ### 5.6 Helm, Capacity, and Rollout
 

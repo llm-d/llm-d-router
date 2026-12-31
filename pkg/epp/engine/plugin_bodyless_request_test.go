@@ -79,6 +79,7 @@ var bodylessTestParameters = map[string]string{
 	"retry-avoidance-filter":            `{"sources": [{"header": "x-retry-id"}]}`,
 	"selective-kv-policy":               `{"loadPolicy": "disable"}`,
 	"session-id-producer":               `{"headerName": "x-session-id"}`,
+	"shared-cpu-events-source":          `{"podDiscoveryConfig": {"podLabelSelector": "cache=blue", "socketPort": 15557}, "modelName": "llama", "chunkSizeTokens": 256}`,
 	"utilization-filter":                `{"conditions": [{"metric": "waiting-queue", "maxValue": 10}]}`,
 }
 

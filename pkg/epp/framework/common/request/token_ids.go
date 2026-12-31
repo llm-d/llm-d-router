@@ -132,6 +132,37 @@ func ParseTokenIDList(data []byte) ([]uint32, bool) {
 	return tokenIDs, ok
 }
 
+// ScanTokenIDList is ParseTokenIDList for an array that starts at data[i], with
+// the rest of the request body after it. It also returns the index after the
+// array, so that a reqcommon.FieldScanner can read the IDs while the body is
+// validated. ok is false when the value there is not such an array.
+func ScanTokenIDList(data []byte, i int) (tokenIDs []uint32, end int, ok bool) {
+	return scanTokenIDs(data, i, true)
+}
+
+// ScanCanonicalTokenIDs is ScanTokenIDList for the IDs that
+// ParseCanonicalTokenIDs reads.
+func ScanCanonicalTokenIDs(data []byte, i int) (tokenIDs []uint32, end int, ok bool) {
+	return scanTokenIDs(data, i, false)
+}
+
+func scanTokenIDs(data []byte, i int, allowNonCanonical bool) ([]uint32, int, bool) {
+	if i >= len(data) || data[i] != '[' {
+		return nil, 0, false
+	}
+	i = skipJSONSpace(data, i+1)
+	if i >= len(data) || !isTokenIDStart(data[i], allowNonCanonical) {
+		return nil, 0, false
+	}
+	// Token IDs hold no bracket, so the array ends at the first one.
+	length := bytes.IndexByte(data[i:], ']')
+	if length < 0 {
+		return nil, 0, false
+	}
+	tokenIDs, end, ok, _ := parseCanonicalTokenIDArray(data, i, make([]uint32, 0, jsonTokenCount(data[i:i+length])), allowNonCanonical)
+	return tokenIDs, end, ok
+}
+
 // parseCanonicalTokenIDs parses one flat array. ok is false when data is not
 // one; err is non-nil only when the array opened with a number and a later
 // element is not a token ID, the error the []any fallback produces.

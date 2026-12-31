@@ -47,11 +47,11 @@ When building P/D transfer params: set required keys (vLLM NIXL: `remote_request
 
 ### ZMQ KV-events sequence gaps and worker epoch resets
 
-When consuming ZMQ KV-events: purge stale entries before snapshot load on epoch resets (`seq < lastSeq`) or active replay/snapshot recovery; keep pod state on unrecovered forward gaps (`seq > lastSeq && seq-lastSeq > 1`). Skip unknown msgpack tags per event with a signal.
+When consuming ZMQ KV-events: purge the pod at once on epoch resets (`seq < lastSeq`); on forward gaps (`seq > lastSeq && seq-lastSeq > 1`) keep pod state until a snapshot loads, then purge right before its batches. Skip unknown msgpack tags per event with a signal.
 
-- **Why it matters:** Purging on unrecovered forward PUB/SUB gaps wipes warm prefix indexes and shared consumers, lastSeq+1 overflows uint64, failing to purge before snapshot load leaves stale blocks if snapshot fails, and dropping whole batches on unknown msgpack tags breaks forward compatibility.
+- **Why it matters:** Purging on a forward PUB/SUB gap before a snapshot loads wipes warm prefix indexes and shared consumers if the load fails, keeping pod state after an epoch reset scores blocks of the old process, lastSeq+1 overflows uint64, and dropping whole batches on unknown msgpack tags breaks forward compatibility.
 - **Settled decision:** [DataLayer extractor validation and typed KV-event consumer registration](review/decisions/datalayer_validation_and_typed_kv_event_consumers.md).
-- **Examples:** Observed in 33 PRs: [#4982](https://github.com/llm-d/llm-d-router/pull/4982#discussion_r4814143159), [#4942](https://github.com/llm-d/llm-d-router/pull/4942#discussion_r4810516528), [#1887](https://github.com/llm-d/llm-d-router/pull/1887#discussion_r3684757376)
+- **Examples:** Observed in 33 PRs: [#6188](https://github.com/llm-d/llm-d-router/pull/6188#issuecomment-8149194798), [#4942](https://github.com/llm-d/llm-d-router/pull/4942#discussion_r4810516528), [#1887](https://github.com/llm-d/llm-d-router/pull/1887#discussion_r3684757376)
 
 ### vLLM and SGLang prefix-cache hit caps and hybrid residency
 
@@ -70,7 +70,7 @@ Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation
 When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout`: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers.
 
 - **Why it matters:** Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.
-- **Settled decision:** [Plugin panics recovered at the call, failing the affected request](review/decisions/plugin_panic_isolation.md).
+- **Settled decision:** [Isolate per-request plugin panics and fail-stop on shared loops](review/decisions/plugin_panic_isolation.md).
 - **Examples:** Observed in 46 PRs: [#4732](https://github.com/llm-d/llm-d-router/pull/4732#discussion_r4736740625), [#3884](https://github.com/llm-d/llm-d-router/pull/3884#discussion_r4451933613), [#822](https://github.com/llm-d/llm-d-router/pull/822#discussion_r3182740756)
 
 ### Envoy ext_proc early header-skip metrics and decode-pod filtering

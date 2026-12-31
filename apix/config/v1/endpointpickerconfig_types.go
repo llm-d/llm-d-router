@@ -662,8 +662,7 @@ type FlowControlConfig struct {
 	// MaxRequests defines the global maximum number of queued requests across all priority levels.
 	// A request that would exceed this limit is rejected even if its priority band has capacity.
 	// Accepts standard Kubernetes resource quantities (e.g., "100", "1k").
-	// If omitted or "0", the limit follows the pool's live request capacity reported by the
-	// saturation detector; no global request limit is enforced when no capacity is reported.
+	// If omitted or "0", no global request limit is enforced.
 	MaxRequests *resource.Quantity `json:"maxRequests,omitempty"`
 
 	// +optional

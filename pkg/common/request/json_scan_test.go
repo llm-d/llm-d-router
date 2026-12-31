@@ -28,16 +28,16 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-// splitJSONObject collects VisitJSONObject's top-level members into a raw map
+// splitJSONObject collects VisitJSONObjectBytes's top-level members into a raw map
 // so unit, fuzz, and boundary tests can compare the single-pass scanner
 // directly against encoding/json.
 func splitJSONObject(data []byte) (map[string]json.RawMessage, bool) {
 	var fields map[string]json.RawMessage
-	ok, _ := VisitJSONObject(data, func(key string, raw json.RawMessage, _ bool) error {
+	ok, _ := VisitJSONObjectBytes(data, func(key []byte, raw json.RawMessage) error {
 		if fields == nil {
 			fields = make(map[string]json.RawMessage, 8)
 		}
-		fields[key] = raw
+		fields[string(key)] = raw
 		return nil
 	})
 	if !ok {
@@ -117,6 +117,20 @@ func TestVisitJSONObjectNumbersFieldScanner(t *testing.T) {
 	}
 }
 
+func TestVisitJSONObjectNumbersFieldScannerOutOfRange(t *testing.T) {
+	data := []byte(`{"heavy":[1]}`)
+	for _, end := range []int{-1, 0, len(data) + 1} {
+		scan := func([]byte, int) (int, bool) { return end, true }
+		ok, _, err := VisitJSONObjectNumbers(data, scan, func(_ []byte, raw json.RawMessage, _ bool) error {
+			t.Errorf("end %d: visited value %q", end, raw)
+			return nil
+		})
+		if ok || err != nil {
+			t.Errorf("end %d: VisitJSONObjectNumbers() = (%v, _, %v), want (false, _, nil)", end, ok, err)
+		}
+	}
+}
+
 func TestVisitJSONObjectBytes(t *testing.T) {
 	data := []byte(`{"choices":[1,2],"ind\u0065x":3,"a\"b":"c"}`)
 	want, valid := splitJSONObject(data)
@@ -140,12 +154,12 @@ func TestVisitJSONObjectCallbackErrorStops(t *testing.T) {
 	t.Parallel()
 	sentinel := errors.New("stop")
 	visited := 0
-	ok, err := VisitJSONObject([]byte(`{"a":1,"b":2,"c":3}`), func(string, json.RawMessage, bool) error {
+	ok, err := VisitJSONObjectBytes([]byte(`{"a":1,"b":2,"c":3}`), func([]byte, json.RawMessage) error {
 		visited++
 		return sentinel
 	})
 	if !ok || !errors.Is(err, sentinel) || visited != 1 {
-		t.Fatalf("VisitJSONObject() = (%v, %v, visited=%d), want (true, sentinel, 1)", ok, err, visited)
+		t.Fatalf("VisitJSONObjectBytes() = (%v, %v, visited=%d), want (true, sentinel, 1)", ok, err, visited)
 	}
 }
 

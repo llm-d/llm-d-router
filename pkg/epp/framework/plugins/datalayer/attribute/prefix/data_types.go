@@ -154,6 +154,7 @@ const (
 	tierHasGPU
 	tierHasCPU
 	tierHasSpec
+	tierHasNodeCPU
 	tierOverflow
 )
 
@@ -184,6 +185,7 @@ type PrefixCacheMatchInfo struct {
 	gpuBlocks          int32
 	cpuBlocks          int32
 	specBlocks         int32
+	nodeCPUBlocks      int32
 	tierMask           uint8
 	hasMM              bool
 	hasCachedTokens    bool
@@ -292,36 +294,41 @@ func (p *PrefixCacheMatchInfo) ConfirmedCachedBlockCount() int {
 	return p.confirmedCachedBlockCount
 }
 
-// WithCachedBlocksByTier sets the per-device-tier contiguous cached-block
-// counts and returns the receiver for chaining. Takes ownership of the map;
+// WithCachedBlocksByTier sets the tier counts described by CachedBlocksByTier
+// and returns the receiver for chaining. Takes ownership of the map;
 // the caller must not mutate it after the call.
 func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[string]int) *PrefixCacheMatchInfo {
 	p.gpuBlocks = 0
 	p.cpuBlocks = 0
 	p.specBlocks = 0
+	p.nodeCPUBlocks = 0
 	p.tierMask = 0
 	p.cachedBlocksByTier = nil
 	if cachedBlocksByTier == nil {
 		return p
 	}
 	mask := tierDataPresent
-	var gpu, cpu, spec int32
+	var gpu, cpu, spec, nodeCPU int32
 	for tier, count := range cachedBlocksByTier {
 		if count < math.MinInt32 || count > math.MaxInt32 {
 			p.tierMask = tierDataPresent | tierOverflow
 			p.cachedBlocksByTier = cachedBlocksByTier
 			return p
 		}
+		n := int32(count) // #nosec G115 -- bounded by math.MinInt32 and math.MaxInt32 above.
 		switch tier {
 		case kvcache.GPUTier:
 			mask |= tierHasGPU
-			gpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+			gpu = n
 		case kvcache.CPUTier:
 			mask |= tierHasCPU
-			cpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+			cpu = n
 		case kvcache.SpeculativeTier:
 			mask |= tierHasSpec
-			spec = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+			spec = n
+		case kvcache.NodeCPUTier:
+			mask |= tierHasNodeCPU
+			nodeCPU = n
 		default:
 			p.tierMask = tierDataPresent | tierOverflow
 			p.cachedBlocksByTier = cachedBlocksByTier
@@ -332,6 +339,7 @@ func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[str
 	p.gpuBlocks = gpu
 	p.cpuBlocks = cpu
 	p.specBlocks = spec
+	p.nodeCPUBlocks = nodeCPU
 	return p
 }
 
@@ -363,9 +371,12 @@ func (p *PrefixCacheMatchInfo) RangeCachedBlocksByTier(fn func(tier string, bloc
 	if p.tierMask&tierHasSpec != 0 {
 		fn(kvcache.SpeculativeTier, int(p.specBlocks))
 	}
+	if p.tierMask&tierHasNodeCPU != 0 {
+		fn(kvcache.NodeCPUTier, int(p.nodeCPUBlocks))
+	}
 }
 
-// CachedBlocksForTier returns the contiguous cached-block count for tier and
+// CachedBlocksForTier returns the prefix length for tier and
 // reports whether the tier is present. Standard tiers are read inline without
 // allocating a map.
 func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
@@ -389,12 +400,17 @@ func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
 		if p.tierMask&tierHasSpec != 0 {
 			return int(p.specBlocks), true
 		}
+	case kvcache.NodeCPUTier:
+		if p.tierMask&tierHasNodeCPU != 0 {
+			return int(p.nodeCPUBlocks), true
+		}
 	}
 	return 0, false
 }
 
-// CachedBlocksByTier returns, per device tier, the unweighted count of
-// contiguous cached prefix blocks the endpoint holds in that tier. Nil means
+// CachedBlocksByTier returns unweighted prefix lengths by tier. For shared
+// CPU readers, node_cpu includes the GPU prefix plus the credited shared
+// suffix and is absent when private matching wins. Nil means
 // the producer supplies no tier data. Callers must not mutate the map.
 // This method allocates a map when tier counts are stored inline. Hot-path
 // callers should use CachedBlocksForTier or RangeCachedBlocksByTier.
@@ -415,6 +431,9 @@ func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
 	if p.tierMask&tierHasSpec != 0 {
 		n++
 	}
+	if p.tierMask&tierHasNodeCPU != 0 {
+		n++
+	}
 	out := make(map[string]int, n)
 	if p.tierMask&tierHasGPU != 0 {
 		out[kvcache.GPUTier] = int(p.gpuBlocks)
@@ -424,6 +443,9 @@ func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
 	}
 	if p.tierMask&tierHasSpec != 0 {
 		out[kvcache.SpeculativeTier] = int(p.specBlocks)
+	}
+	if p.tierMask&tierHasNodeCPU != 0 {
+		out[kvcache.NodeCPUTier] = int(p.nodeCPUBlocks)
 	}
 	return out
 }

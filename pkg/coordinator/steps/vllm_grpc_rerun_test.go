@@ -385,7 +385,9 @@ func TestVLLMGRPCRerun_AbortedPrefillLogsTheEndpoint(t *testing.T) {
 
 	err := newPrefillOnlyPipeline(t, gwClient, 0).Execute(ctx, reqCtx)
 
-	require.ErrorIs(t, err, pipeline.ErrServiceUnavailable)
+	var upstream *pipeline.UpstreamError
+	require.ErrorAs(t, err, &upstream)
+	require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
 	require.Contains(t, logs.String(), `"endpoint"="192.0.2.1:8000"`)
 }
 
@@ -658,7 +660,7 @@ func TestRerunOnUnavailable(t *testing.T) {
 			require.Equal(t, tc.wantFrom, rerun.From)
 			var upstream *pipeline.UpstreamError
 			require.ErrorAs(t, got, &upstream)
-			require.Equal(t, http.StatusBadGateway, upstream.StatusCode)
+			require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
 		})
 	}
 }

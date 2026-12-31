@@ -33,13 +33,14 @@ var ErrTrailingData = errors.New("unexpected trailing data after JSON value")
 
 // ParseRenderRequest reads only the envelope required for model routing.
 func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
-	payload, err := UnmarshalEnvelope(data, "prompt", "system", reqcommon.FieldInput, reqcommon.FieldInstructions)
+	payload, err := UnmarshalEnvelope(data, "prompt", reqcommon.FieldSystem, reqcommon.FieldInput, reqcommon.FieldInstructions)
 	if err != nil {
 		return nil, err
 	}
 	model, _ := payload["model"].(string)
 	return &fwkrh.ParseResult{
 		Body:                   &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadMap(payload), RawBody: data, Model: model, RenderRequest: true},
+		JSONValidated:          true,
 		SkipResponseProcessing: true,
 	}, nil
 }
@@ -102,7 +103,7 @@ func scanEnvelope(data []byte, scan reqcommon.FieldScanner, rawFields []string) 
 	keys := 0
 	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, scan, func(keyBytes []byte, raw json.RawMessage, plainASCII bool) error {
 		keys++
-		key := internKey(keyBytes)
+		key := reqcommon.InternKey(keyBytes)
 		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
 			result[key] = raw
 			return nil
@@ -160,86 +161,5 @@ func Unmarshal(data []byte, v any) error {
 		return ErrTrailingData
 	default:
 		return fmt.Errorf("%w: %v", ErrTrailingData, err)
-	}
-}
-
-// UnmarshalMapWithRawField decodes a JSON object while preserving one field's
-// original JSON representation. All other numbers are preserved as json.Number.
-func UnmarshalMapWithRawField(data []byte, rawField string) (map[string]any, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
-			return nil, fallbackErr
-		}
-	}
-
-	result := make(map[string]any, len(fields))
-	for key, raw := range fields {
-		if key == rawField {
-			result[key] = raw
-			continue
-		}
-
-		var value any
-		if err := Unmarshal(raw, &value); err != nil {
-			return nil, err
-		}
-		result[key] = value
-	}
-	return result, nil
-}
-
-// internKey returns key as a string. It does not allocate for common request
-// fields.
-func internKey(key []byte) string {
-	switch string(key) {
-	case reqcommon.FieldModel:
-		return reqcommon.FieldModel
-	case reqcommon.FieldMessages:
-		return reqcommon.FieldMessages
-	case reqcommon.FieldInput:
-		return reqcommon.FieldInput
-	case reqcommon.FieldTools:
-		return reqcommon.FieldTools
-	case reqcommon.FieldStream:
-		return reqcommon.FieldStream
-	case reqcommon.FieldStreamOptions:
-		return reqcommon.FieldStreamOptions
-	case reqcommon.FieldMaxTokens:
-		return reqcommon.FieldMaxTokens
-	case reqcommon.FieldMaxCompletionTokens:
-		return reqcommon.FieldMaxCompletionTokens
-	case reqcommon.FieldTruncatePromptTokens:
-		return reqcommon.FieldTruncatePromptTokens
-	case reqcommon.FieldPrompt:
-		return reqcommon.FieldPrompt
-	case "temperature":
-		return "temperature"
-	case "top_p":
-		return "top_p"
-	case "n":
-		return "n"
-	case "stop":
-		return "stop"
-	case "seed":
-		return "seed"
-	case "user":
-		return "user"
-	case "tool_choice":
-		return "tool_choice"
-	case "response_format":
-		return "response_format"
-	case "presence_penalty":
-		return "presence_penalty"
-	case "frequency_penalty":
-		return "frequency_penalty"
-	case "logprobs":
-		return "logprobs"
-	case "top_logprobs":
-		return "top_logprobs"
-	case "parallel_tool_calls":
-		return "parallel_tool_calls"
-	default:
-		return string(key)
 	}
 }
