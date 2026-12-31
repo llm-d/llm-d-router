@@ -178,8 +178,8 @@ type countingAdapter struct {
 
 type publisher struct{ topic, sourceEndpoint string }
 
-// sequenceBreaks counts where a live subscriber clears the pod's blocks or
-// loads a snapshot. The recording holds neither.
+// sequenceBreaks counts where a live subscriber can clear the pod's blocks,
+// which the recording does not hold.
 type sequenceBreaks struct {
 	last         uint64
 	resets, gaps int
@@ -191,7 +191,12 @@ func (a *countingAdapter) ParseMessage(msg *kvevents.RawMessage) (string, string
 	return a.EngineAdapter.ParseMessage(msg)
 }
 
+// trackSequence skips sequence 0, which the batches of a snapshot and an
+// engine's first event share. The next sequence shows whether there was a break.
 func (a *countingAdapter) trackSequence(msg *kvevents.RawMessage) {
+	if msg.Sequence == 0 {
+		return
+	}
 	key := publisher{topic: msg.Topic, sourceEndpoint: msg.SourceEndpoint}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -204,7 +209,7 @@ func (a *countingAdapter) trackSequence(msg *kvevents.RawMessage) {
 		return
 	}
 	switch {
-	case msg.Sequence < breaks.last:
+	case msg.Sequence <= breaks.last:
 		breaks.resets++
 	case msg.Sequence > breaks.last+1:
 		breaks.gaps++

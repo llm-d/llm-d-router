@@ -526,10 +526,12 @@ EPP reads. For a recording that ends in a partial record, the command prints
 the counts for the records before it and exits with an error.
 
 The command also names each publisher whose sequence went backwards or skipped
-ahead. A live subscriber clears the pod's blocks when the engine restarts and,
-with a snapshot endpoint, reloads them after a gap. The recording holds neither,
-so the replayed index keeps blocks from before the restart and misses blocks
-that the snapshot restored.
+ahead. A subscriber of a single engine clears the pod's blocks when the engine
+restarts and, with a snapshot endpoint, also after a gap before it loads the
+snapshot. The recording holds the snapshot's batches but not the clearing, so
+the replayed index also keeps the blocks from before the break. A subscriber on
+the global `zmqEndpoint` reads many engines and clears nothing, so there the
+replay matches it.
 
 **Constraints:**
 

@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -149,26 +150,42 @@ func TestRunReportsTruncatedRecording(t *testing.T) {
 }
 
 // A publisher whose sequence went backwards or skipped ahead is named, since a
-// live subscriber resets the pod or loads a snapshot there and the replay does
-// not. A recording that starts mid-stream has no break.
+// live subscriber can clear the pod there and the replay does not. A recording
+// that starts mid-stream has no break, and the batches of a snapshot, which are
+// recorded with sequence 0, are none either.
 func TestRunReportsSequenceBreaks(t *testing.T) {
-	recording := filepath.Join(t.TempDir(), "events.rec")
-	cleared := vllmBatch(t, []any{"AllBlocksCleared"})
-	msgs := make([]*kvevents.RawMessage, 0, 7)
-	for _, seq := range []uint64{5, 6, 9, 0, 1} {
-		msgs = append(msgs, &kvevents.RawMessage{Topic: "kv@pod-a@model-a", SourceEndpoint: "10.0.0.1:8000",
-			Sequence: seq, Payload: cleared})
+	tests := []struct {
+		name      string
+		sequences []uint64
+		want      string
+	}{
+		{name: "gap_and_restart", sequences: []uint64{5, 6, 9, 0, 1}, want: "resets=1 gaps=1"},
+		{name: "restart_after_one_event", sequences: []uint64{0, 1, 0, 1}, want: "resets=1 gaps=0"},
+		{name: "snapshot_after_a_gap", sequences: []uint64{3, 0, 0, 6, 7}, want: "resets=0 gaps=1"},
+		{name: "snapshot_on_join", sequences: []uint64{0, 0, 7, 8}},
+		{name: "starts_mid_stream", sequences: []uint64{7, 8}},
 	}
-	for _, seq := range []uint64{7, 8} {
-		msgs = append(msgs, &kvevents.RawMessage{Topic: "kv@pod-b@model-a", Sequence: seq, Payload: cleared})
-	}
-	writeRecording(t, recording, msgs...)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recording := filepath.Join(t.TempDir(), "events.rec")
+			cleared := vllmBatch(t, []any{"AllBlocksCleared"})
+			msgs := make([]*kvevents.RawMessage, len(tt.sequences))
+			for i, seq := range tt.sequences {
+				msgs[i] = &kvevents.RawMessage{Topic: "kv@pod-a@model-a", SourceEndpoint: "10.0.0.1:8000", Sequence: seq, Payload: cleared}
+			}
+			writeRecording(t, recording, msgs...)
 
-	var out bytes.Buffer
-	require.NoError(t, run(t.Context(), []string{recording}, &out))
-	assert.Contains(t, out.String(),
-		`sequence breaks{topic="kv@pod-a@model-a",source="10.0.0.1:8000"} resets=1 gaps=1`+"\n")
-	assert.NotContains(t, out.String(), "pod-b@model-a")
+			var out bytes.Buffer
+			require.NoError(t, run(t.Context(), []string{recording}, &out))
+			var got string
+			for line := range strings.Lines(out.String()) {
+				if rest, ok := strings.CutPrefix(line, `sequence breaks{topic="kv@pod-a@model-a",source="10.0.0.1:8000"} `); ok {
+					got = strings.TrimSpace(rest)
+				}
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 type failingWriter struct{}
