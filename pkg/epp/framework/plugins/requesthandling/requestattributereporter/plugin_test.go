@@ -19,6 +19,7 @@ package requestattributereporter
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -459,6 +460,53 @@ func TestValueReporting(t *testing.T) {
 
 			if diff := cmp.Diff(tt.wantResult, currentResponse.DynamicMetadata, protocmp.Transform()); diff != "" {
 				t.Errorf("ResponseComplete() DynamicMetadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValueReportingInt64Range(t *testing.T) {
+	const ratio = "usage.completion_tokens / usage.prompt_tokens"
+	tests := []struct {
+		name       string
+		expression string
+		usage      fwkrequest.Usage
+		want       float64
+	}{
+		{name: "no_usage", expression: ratio},
+		{name: "positive_infinity", expression: ratio, usage: fwkrequest.Usage{CompletionTokens: 1}},
+		{name: "negative_infinity", expression: "-(" + ratio + ")", usage: fwkrequest.Usage{CompletionTokens: 1}},
+		{name: "above_maximum", expression: "9223372036854775808.0"},
+		{name: "below_minimum", expression: "-9223372036854777856.0"},
+		{name: "minimum_double", expression: "-9223372036854775808.0", want: -9223372036854775808},
+		{name: "largest_double_in_range", expression: "9223372036854774784.0", want: 9223372036854774784},
+		{name: "maximum_integer", expression: "9223372036854775807", want: float64(math.MaxInt64)}, // protobuf doubles round it to 2^63
+		{name: "fractional_ratio", expression: ratio, usage: fwkrequest.Usage{CompletionTokens: 5, PromptTokens: 2}, want: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			reporter, err := New(ctx, Config{Attributes: []Attribute{{
+				Key:        AttributeKey{Name: "ratio"},
+				Expression: tt.expression,
+			}}})
+			if err != nil {
+				t.Fatalf("Failed to create plugin: %v", err)
+			}
+
+			response := &fwkrh.Response{EndOfStream: true, Usage: tt.usage}
+			reporter.ResponseBody(ctx, &scheduling.InferenceRequest{}, response, &datalayer.EndpointMetadata{})
+
+			got := response.DynamicMetadata.GetFields()[defaultNamespace].GetStructValue().GetFields()["ratio"]
+			if tt.want == 0 {
+				if got != nil {
+					t.Fatalf("invalid expression result was reported as ratio metadata: %g", got.GetNumberValue())
+				}
+				return
+			}
+			if got == nil || got.GetNumberValue() != tt.want {
+				t.Errorf("ratio metadata = %v, want number %g", got, tt.want)
 			}
 		})
 	}
