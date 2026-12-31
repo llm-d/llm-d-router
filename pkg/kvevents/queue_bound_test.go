@@ -744,6 +744,25 @@ func TestQueueBound_ResyncWaitsForTheQueueToDrain(t *testing.T) {
 	requireOneRequest(t, server)
 }
 
+// b publishes nothing after the resync request.
+func TestQueueBound_ResyncOfAnIdlePodWaitsForTheQueueToDrain(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), roomToConnect, fastCursorPoll)
+	a, _ := p.addSGLangPod(t, "10.0.0.1")
+	b, server := p.addSGLangPod(t, "10.0.0.2")
+	b.storeApplied(t, 0)
+
+	release := a.fillQueue(t, 0, roomToConnect)
+	server.setBlock(t, 0, 200)
+	p.manager.RequestResync(b.endpoint)
+	server.requirePolls(t, 4)
+	assert.Equal(t, int32(1), server.requests.Load(), "the queue is full")
+
+	release()
+	b.requireHeld(t, 200)
+	server.requirePolls(t, 4)
+	assert.Equal(t, int32(2), server.requests.Load(), "one snapshot must cover the resync")
+}
+
 func TestQueueBound_SnapshotAfterALossCoversTheResync(t *testing.T) {
 	for name, base := range map[string][]uint64{"with_a_base": {0}, "without_a_base": nil} {
 		t.Run(name, func(t *testing.T) {

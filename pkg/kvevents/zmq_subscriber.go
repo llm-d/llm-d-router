@@ -715,8 +715,9 @@ func (z *zmqSubscriber) setLiveOnly(liveOnly bool) {
 // went idle, and a new snapshot fills them. If it moved and no live frame has
 // reached it, pollCursor returns true for the subscriber to reconnect. A
 // publisher that cannot serve a snapshot is still polled, and its gaps are
-// counted without one. A poll decides nothing while a received frame waits,
-// since the cursor can be ahead by that frame's batch alone.
+// counted without one. If the stream is current, a pending resync loads. A
+// poll decides nothing while a received frame waits, since the cursor can be
+// ahead by that frame's batch alone.
 func (z *zmqSubscriber) pollCursor(
 	ctx context.Context, decoder ChunkedSnapshotDecoder, frameWaiting *atomic.Bool,
 ) bool {
@@ -784,6 +785,9 @@ func (z *zmqSubscriber) pollCursor(
 	}
 	if !known || state.Cut < 0 || uint64(state.Cut) <= seen {
 		z.cursorAhead = -1
+		if !failed && z.resync.Load() {
+			z.rebuild(ctx, topic, rebuildResync)
+		}
 		return false
 	}
 	if z.cursorAhead < 0 || uint64(z.cursorAhead) <= seen {
