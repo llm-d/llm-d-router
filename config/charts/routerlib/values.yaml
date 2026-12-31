@@ -639,6 +639,10 @@ coordinator:
         - type: prefill
         - type: decode
 
+  # Run the coordinator with --watch-config-file: a helm upgrade that changes only the params of
+  # epp-split steps reloads them in place instead of restarting the coordinator.
+  watchConfigFile: false
+
   # The coordinator does not call the Kubernetes API: empty runs it as the namespace's default
   # ServiceAccount without a mounted token.
   serviceAccountName: ""

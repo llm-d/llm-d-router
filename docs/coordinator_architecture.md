@@ -1457,8 +1457,13 @@ Sessions keep their version while the split is unchanged, so one EPP keeps their
 - Not supported with `server.loopback`: the callback lacks the client headers.
 - Not for looser shared limits or pool-wide effects such as KV balance. For new vLLM versions, use the
   rollout screener.
-- Change the split by editing `coordinator.yaml` and restarting the Coordinator. Rollback: set its percent to 0
-  and remove the routes that name it.
+
+Live changes:
+
+- With `--watch-config-file` (chart: `router.coordinator.watchConfigFile`), `epp-split` param changes apply
+  live. Any other change from the startup config is logged as an error and blocks live changes until a
+  restart, as in the EPP. Without the flag, a change needs a restart.
+- Rollback: set the version's percent to 0 and remove the routes that name it.
 
 Gateway and canary EPPs:
 

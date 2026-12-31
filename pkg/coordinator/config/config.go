@@ -330,13 +330,20 @@ func CheckKeys(data []byte, result any, known ...string) error {
 // notice. callerKeys names the sections ("backend") and keys
 // ("server.enable_pprof") of the file that the caller reads itself.
 func Load(path string, callerKeys ...string) (*Config, error) {
-	// writeTimeoutKey is a server key that no longer has an effect.
-	const writeTimeoutKey = "server.write_timeout"
-
 	data, err := os.ReadFile(path) //#nosec G304 -- operator-configured path
 	if err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
+	return LoadBytes(path, data, callerKeys...)
+}
+
+// LoadBytes is Load on data, the content read from the file at path, whose
+// extension names the format. The config reload parses the exact bytes it
+// read, so a file that changes between reads cannot mix two versions.
+func LoadBytes(path string, data []byte, callerKeys ...string) (*Config, error) {
+	// writeTimeoutKey is a server key that no longer has an effect.
+	const writeTimeoutKey = "server.write_timeout"
+
 	v := viper.New()
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")

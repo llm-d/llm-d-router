@@ -1013,6 +1013,22 @@ verify_caller_auth_validation_failure "a Secret name that is not a string" --set
 verify_caller_auth_validation_failure "a callerAuth value that is not a map" --set router.callerAuth=caller-auth
 echo "Caller-auth validation checks passed."
 
+echo "Verifying coordinator config reload across chart upgrades..."
+for variant in base:10:300s split:50:300s gateway:10:600s; do
+  IFS=: read -r name percent timeout <<< "${variant}"
+  # shellcheck disable=SC2086
+  "${HELM}" template creload "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" ${coordinator_base_flags} \
+    --set router.callerAuth.secretName=caller-auth --set router.coordinator.watchConfigFile=true \
+    --set-json "router.coordinator.config={\"pipeline\": {\"steps\": [{\"type\": \"epp-split\", \"params\": {\"percent\": {\"canary\": ${percent}}}}, {\"type\": \"prefill\"}, {\"type\": \"decode\"}]}, \"gateway\": {\"timeout\": \"${timeout}\"}}" |
+    "${YQ}" -e 'select(.kind == "Deployment" and .metadata.name == "creload-coordinator") | .spec.template' > "${TEMP_DIR}/coord-reload-${name}.yaml" || exit 1
+done
+if ! cmp -s "${TEMP_DIR}/coord-reload-base.yaml" "${TEMP_DIR}/coord-reload-split.yaml" ||
+   cmp -s "${TEMP_DIR}/coord-reload-base.yaml" "${TEMP_DIR}/coord-reload-gateway.yaml" ||
+   ! grep -q -- '--watch-config-file' "${TEMP_DIR}/coord-reload-base.yaml"; then
+  echo "coordinator watchConfigFile: an epp-split edit must keep the pod template and any other edit must roll it"
+  exit 1
+fi
+
 echo "Verifying coordinator validations..."
 coordinator_args=(${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth)
 render_coordinator() {

@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -57,7 +58,7 @@ func init() {
 	pipeline.Register(StepName, New)
 }
 
-// state is the step's configuration.
+// state is one configuration of the step, replaced whole on reconfigure.
 type state struct {
 	sessionHeaders []string
 	split          *Split
@@ -65,7 +66,7 @@ type state struct {
 
 // Step picks the EPP version of each request.
 type Step struct {
-	state *state
+	state atomic.Pointer[state]
 }
 
 // New builds the step from its params.
@@ -74,7 +75,9 @@ func New(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Step{state: st}, nil
+	s := &Step{}
+	s.state.Store(st)
+	return s, nil
 }
 
 func newState(params map[string]any) (*state, error) {
@@ -86,6 +89,16 @@ func newState(params map[string]any) (*state, error) {
 	return &state{sessionHeaders: cfg.SessionHeaders, split: &split}, nil
 }
 
+// PrepareReconfigure validates new params and returns a function that
+// switches the step to them, for the coordinator's config reload.
+func (s *Step) PrepareReconfigure(params map[string]any) (func(), error) {
+	st, err := newState(params)
+	if err != nil {
+		return nil, err
+	}
+	return func() { s.state.Store(st) }, nil
+}
+
 // Name returns the step name.
 func (s *Step) Name() string { return StepName }
 
@@ -93,7 +106,7 @@ func (s *Step) Name() string { return StepName }
 // client-sent version header on every path, so only this pick reaches the
 // gateway.
 func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
-	version, source := s.state.pick(reqCtx)
+	version, source := s.state.Load().pick(reqCtx)
 	if source == sourceRandom {
 		log.FromContext(ctx).WithName(StepName).V(logutil.DEBUG).Info(
 			"no session header or conversation prefix, drew the EPP version at random", "version", version)

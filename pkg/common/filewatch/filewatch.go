@@ -14,7 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package config
+// Package filewatch watches a config file and reports each changed content,
+// for the EPP and coordinator config reloads.
+package filewatch
 
 import (
 	"context"
@@ -175,7 +177,7 @@ func (w *FileWatcher) read(logger logr.Logger) {
 
 // ReadWatchedConfigFile reads a config file subject to the watch size limit.
 func ReadWatchedConfigFile(path string) ([]byte, error) {
-	file, err := os.Open(path) //#nosec G304 -- The operator supplies this path through --config-file.
+	file, err := os.Open(path) //#nosec G304 -- The operator supplies this path through a config flag.
 	if err != nil {
 		return nil, err
 	}
