@@ -3487,6 +3487,14 @@ func TestNewPool_RejectsNonPositiveConcurrency(t *testing.T) {
 	}
 }
 
+func TestNewPool_RejectsNegativeMaxQueueDepth(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxQueueDepth = -1
+
+	_, err := NewPool(cfg, nil, nil, nil)
+	require.ErrorContains(t, err, "maxQueueDepth")
+}
+
 func TestNewPool_RejectsNegativeGRPCBasePort(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.PodDiscoveryConfig.GrpcBasePort = -1

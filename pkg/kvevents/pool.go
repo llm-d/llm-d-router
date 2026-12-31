@@ -34,7 +34,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/semaphore"
-	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -50,6 +49,7 @@ const (
 	defaultEventSourceDeviceTier = kvcache.GPUTier
 	defaultPodSelector           = ""
 	defaultMaxConcurrentReplays  = 8
+	defaultMaxQueueDepth         = 16384
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -240,6 +240,9 @@ type Config struct {
 	TopicFilter string `json:"topicFilter"`
 	// Concurrency is the number of parallel workers to run.
 	Concurrency int `json:"concurrency"`
+	// MaxQueueDepth is the queue length at which a worker's queue refuses live
+	// events. README.md describes how the pod recovers. Default: 16384.
+	MaxQueueDepth int `json:"maxQueueDepth,omitempty"`
 	// EngineType selects the inference engine adapter ("vllm" or "sglang").
 	// Default: "vllm".
 	EngineType string `json:"engineType,omitempty"`
@@ -262,11 +265,11 @@ type Config struct {
 	// Kubernetes pods and creates/removes ZMQ subscribers dynamically.
 	DiscoverPods bool `json:"discoverPods"`
 	// EventRecordingPath enables wire-event recording when set: every event
-	// message the subscribers hand to the pool is appended to this file as a
-	// length-delimited record, capturing the stream Pool.ReplayFile feeds
-	// back. Records buffer and flush in batches; the final buffered bytes
-	// reach the file when the pool shuts down, so a pool whose owner never
-	// calls Shutdown loses the tail of its recording. Leave it unset outside
+	// message the pool queues is appended to this file as a length-delimited
+	// record, capturing the stream Pool.ReplayFile feeds back. Events refused at
+	// MaxQueueDepth are not recorded. Records buffer and flush in batches; the final
+	// buffered bytes reach the file when the pool shuts down, so a pool whose owner
+	// never calls Shutdown loses the tail of its recording. Leave it unset outside
 	// a capture or replay session.
 	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
 	// PodDiscoveryConfig holds the configuration for pod discovery.
@@ -352,7 +355,7 @@ func isLocalZMQEndpoint(endpoint string) bool {
 // Pool keeps transient event-stream state while durable key mappings are
 // delegated to the Index.
 type Pool struct {
-	queues         []workqueue.TypedRateLimitingInterface[*RawMessage]
+	queues         []*shardQueue
 	concurrency    int // can replace use with len(queues)
 	index          kvblock.Index
 	tokenProcessor kvblock.TokenProcessor
@@ -386,8 +389,7 @@ type Pool struct {
 	// joining pods does not load all of their snapshots at once.
 	replayLimiter   *semaphore.Weighted
 	snapshotTimeout time.Duration
-	// recorder appends every received wire event to a file sink when event
-	// recording is configured; nil otherwise.
+	// recorder is the sink of Config.EventRecordingPath, nil without one.
 	recorder *eventRecorder
 	wg       sync.WaitGroup
 	// queueDepth mirrors the number of tasks queued across all shards. It is
@@ -426,6 +428,13 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 			"which the EPP subscribes to by default, or set kvEventsConfig.allowUntrustedPublishers", cfg.ZMQEndpoint)
 	}
 
+	if cfg.MaxQueueDepth < 0 {
+		return nil, fmt.Errorf("kvEventsConfig.maxQueueDepth must not be negative, got %d", cfg.MaxQueueDepth)
+	}
+	maxQueueDepth := cfg.MaxQueueDepth
+	if maxQueueDepth == 0 {
+		maxQueueDepth = defaultMaxQueueDepth
+	}
 	maxConcurrentReplays := defaultMaxConcurrentReplays
 	if pd := cfg.PodDiscoveryConfig; pd != nil {
 		if pd.GrpcBasePort < 0 {
@@ -443,7 +452,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	}
 
 	p := &Pool{
-		queues:          make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
+		queues:          make([]*shardQueue, cfg.Concurrency),
 		concurrency:     cfg.Concurrency,
 		index:           index,
 		engineType:      engineTypeOrDefault(cfg.EngineType),
@@ -476,7 +485,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	}
 
 	for i := 0; i < p.concurrency; i++ {
-		p.queues[i] = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*RawMessage]())
+		p.queues[i] = newShardQueue(maxQueueDepth)
 	}
 
 	metrics.Register()
@@ -649,7 +658,7 @@ func (p *Pool) Shutdown(ctx context.Context) {
 
 // AddTask is called by the subscriber to add a message to the processing queue.
 // It records the message when event recording is configured, then dispatches
-// it to a queue.
+// it to a queue. Config.MaxQueueDepth does not apply to it.
 func (p *Pool) AddTask(task *RawMessage) {
 	if p.recorder != nil {
 		p.recorder.record(task)
@@ -657,23 +666,33 @@ func (p *Pool) AddTask(task *RawMessage) {
 	p.dispatch(task)
 }
 
-// dispatch hashes the sharding key to select a queue, ensuring messages for
-// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) offerLive(task *RawMessage) bool {
+	if !p.queueFor(task).offer(task) {
+		return false
+	}
+	if p.recorder != nil {
+		p.recorder.record(task)
+	}
+	p.addQueueDepth(1)
+	return true
+}
+
 func (p *Pool) dispatch(task *RawMessage) {
+	p.queueFor(task).Add(task)
+	p.addQueueDepth(1)
+}
+
+// queueFor hashes the sharding key to select a queue, ensuring messages for
+// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) queueFor(task *RawMessage) *shardQueue {
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
 	}
 	// Use an FNV-1a hash to deterministically select a queue.
 	h := fnv.New32a()
-	_, err := h.Write([]byte(key))
-	if err != nil {
-		return
-	}
-
-	queueIndex := int64(h.Sum32()) % int64(p.concurrency)
-	p.queues[queueIndex].Add(task)
-	p.addQueueDepth(1)
+	_, _ = h.Write([]byte(key)) // never fails
+	return p.queues[int64(h.Sum32())%int64(p.concurrency)]
 }
 
 // worker is the main processing loop for a single worker goroutine.
