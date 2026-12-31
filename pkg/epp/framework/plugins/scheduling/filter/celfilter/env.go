@@ -206,16 +206,19 @@ func (e *environment) rewrite(root celast.Expr) error {
 		if operand.Kind() != celast.IdentKind {
 			return
 		}
-		namespace := operand.AsIdent()
-		if namespace != namespaceRequest && namespace != namespaceEndpoint {
-			return
-		}
-		name := namespace + "." + selection.FieldName()
+		operandName := operand.AsIdent()
 		if selection.IsTestOnly() {
-			rewriteErr = errors.New("has() tests the presence of a field, not a map key: " +
-				"test a key with the 'in' operator, as in 'x-team' in request.headers")
+			// The operand of a presence test is the namespace or the map variable the
+			// inner selection was rewritten into, so the test is for a map key the
+			// has() macro cannot express.
+			rewriteErr = e.presenceTestError(operandName)
 			return
 		}
+		if operandName != namespaceRequest && operandName != namespaceEndpoint {
+			return
+		}
+		namespace := operandName
+		name := namespace + "." + selection.FieldName()
 		if namespace == namespaceEndpoint && !e.endpointScoped {
 			rewriteErr = fmt.Errorf("the request-scope guard may not read endpoint variables (%q)", name)
 			return
@@ -231,6 +234,20 @@ func (e *environment) rewrite(root celast.Expr) error {
 		return rewriteErr
 	}
 	return e.indexErr
+}
+
+// presenceTestError returns the error for a presence test on a namespace or on a map variable.
+// The has() macro takes a field selection, so it cannot test for a map key, and the map reports
+// a key it does not carry as the empty string, so such a test is always true.
+func (e *environment) presenceTestError(operandName string) error {
+	if operandName != namespaceRequest && operandName != namespaceEndpoint && !isMapVariable(operandName) {
+		// The operand is a variable the environment does not declare, so the checker
+		// reports it.
+		return nil
+	}
+	return errors.New("has() tests the presence of a field, not a map key: compare the value, " +
+		"as in request.targetModel != '', or test for a key with the 'in' operator, " +
+		"as in 'x-team' in request.headers")
 }
 
 // checkIndexKey refuses a literal header key that carries a capital letter. The request headers

@@ -39,7 +39,7 @@ The variable set is closed: a version adds variables and never removes or change
 
 ### Reading a header or a label
 
-A CEL identifier cannot contain a hyphen, so a header and a label are read through the map index: `request.headers['x-team']` and `endpoint.labels['track']`. A key the request or the endpoint does not carry reads as the empty string, so the comparison is false rather than an error. The `in` operator tests for the presence of a key: `'x-team' in request.headers`. The `has()` macro tests the presence of a field and not of a map key, so it does not apply to a header or a label.
+A CEL identifier cannot contain a hyphen, so a header and a label are read through the map index: `request.headers['x-team']` and `endpoint.labels['track']`. A key the request or the endpoint does not carry reads as the empty string, so the comparison is false rather than an error. The `in` operator tests for the presence of a key: `'x-team' in request.headers`. The `has()` macro tests the presence of a field and not of a map key, so it does not apply to a header or a label: the plugin refuses such an expression when the configuration loads.
 
 The header keys are lowercased, so a literal key with a capital letter never matches. The plugin refuses such a key when the configuration loads and names the lowercased key to use. The endpoint labels keep the case they carry.
 

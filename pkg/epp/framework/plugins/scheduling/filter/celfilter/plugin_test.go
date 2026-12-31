@@ -110,6 +110,9 @@ func TestFactory_InvalidConfig(t *testing.T) {
 		"guard reads an endpoint":          {raw: `{"when":"endpoint.kvCacheUsage < 0.5","select":"true"}`, wantErr: "may not read endpoint variables"},
 		"timestamp function":               {raw: `{"select":"timestamp('2020-01-01T00:00:00Z') > timestamp('2019-01-01T00:00:00Z')"}`, wantErr: "undeclared reference to 'timestamp'"},
 		"has on a namespace":               {raw: `{"select":"has(request.headers)"}`, wantErr: "has() tests the presence of a field"},
+		"has on a map key":                 {raw: `{"select":"has(endpoint.labels.track)"}`, wantErr: "has() tests the presence of a field"},
+		"has on a header key":              {raw: `{"select":"has(request.headers.canary)"}`, wantErr: "has() tests the presence of a field"},
+		"has on an undeclared variable":    {raw: `{"select":"has(nothing.here)"}`, wantErr: "undeclared reference to 'nothing'"},
 		"the old expression field":         {raw: `{"expression":"true"}`, wantErr: `unknown field "expression"`},
 		"capital letter in a header key":   {raw: `{"select":"request.headers['X-Team'] == 'a'"}`, wantErr: "the request header keys are lowercased"},
 	}

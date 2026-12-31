@@ -47,6 +47,19 @@ var (
 	varEndpointMetricsAge       = internalName(namespaceEndpoint, "metricsAgeSeconds")
 )
 
+// mapVariables are the rewritten variables that hold a map, so a presence test on one of them
+// is a test for a map key.
+var mapVariables = map[string]struct{}{
+	varRequestHeaders: {},
+	varEndpointLabels: {},
+}
+
+// isMapVariable reports whether a rewritten variable holds a map.
+func isMapVariable(name string) bool {
+	_, ok := mapVariables[name]
+	return ok
+}
+
 // stringMap is a CEL map of strings that reads a missing key as the empty string, so an
 // expression that tests a header or a label the endpoint does not carry reads a value instead of
 // failing.
