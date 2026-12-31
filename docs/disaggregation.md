@@ -627,7 +627,7 @@ The `disagg-profile-handler` plugin is the entry point for all disaggregation to
 
 - `stageOrder` (optional, default: `decode-first`): order of execution for disaggregation stages.
   - `decode-first`: Decode runs first, followed by Prefill (optional) and Encode (optional). The PD decider inspects the chosen decode pod's cache state to determine whether prefill should be disaggregated.
-  - `prefill-first`: Prefill runs first, followed by Decode and Encode (optional). When the prefill profile is configured, prefill always runs, and the chosen prefill pod is published so the decode stage can apply topology affinity constraints (e.g., co-locating decode on the same rack).
+  - `prefill-first`: Prefill runs first, followed by Decode and Encode (optional). When the prefill profile is configured, prefill runs for every request on a P/D route, except prompt lists with `decodeOnlyPromptLists`, and the chosen prefill pod is published so the decode stage can apply topology affinity constraints (e.g., co-locating decode on the same rack).
 - `profiles` (optional): names of the scheduling profiles to use.
   - `decode` (default: `decode`)
   - `prefill` (default: `prefill`)
@@ -635,6 +635,7 @@ The `disagg-profile-handler` plugin is the entry point for all disaggregation to
 - `deciders` (optional): decider plugins that control whether each stage runs.
   - `prefill`: enables P/D disaggregation when set (used in `decode-first` mode).
   - `encode`: enables E disaggregation when set.
+- `decodeOnlyPromptLists` (optional, default: `false`): when `true`, skips prefill for `/v1/completions` requests with several prompts. See [KV Connector](#kv-connector---kv-connector).
 
 ### Examples
 
@@ -716,6 +717,8 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 
 With `nixlv2` and `mooncake`, `kv_transfer_params` name the KV of one prompt, so the
 sidecar sends a `/v1/completions` request with several prompts to the decoder only.
+Set `decodeOnlyPromptLists: true` on `disagg-profile-handler` so the EPP does not pick a
+prefill endpoint for these requests.
 
 With `offloading`, the sidecar dispatches prefill and decode concurrently. It
 injects role-keyed `kv_transfer_params`, each key named for the remote party it
