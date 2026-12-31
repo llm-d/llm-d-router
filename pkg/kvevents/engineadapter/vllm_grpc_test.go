@@ -161,10 +161,10 @@ func TestVLLMGRPCPreservesSparseStore(t *testing.T) {
 	}, batch.Events)
 }
 
-// vLLM sends a window or Mamba store even when it kept none of the blocks. The
+// vLLM sends a sparse-kind store even when it kept none of the blocks. The
 // batch must decode as it does over ZMQ, with the other stores in it.
 func TestVLLMGRPCKeepsBatchWithEmptyWindowStore(t *testing.T) {
-	for _, kind := range []string{"sliding_window", "mamba"} {
+	for _, kind := range []string{"sliding_window", "sliding_window_mla", "mamba", "chunked_local_attention"} {
 		t.Run(kind, func(t *testing.T) {
 			payload, err := msgpack.Marshal([]any{10.25, []any{
 				[]any{"BlockStored", []uint64{9}, nil, []uint32{1, 2}, 2, nil, "GPU", nil, nil, 0, "full_attention"},
@@ -237,6 +237,26 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 		{"missing_extra_key_value", func(s *vllmpb.BlockStored) {
 			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{Keys: []*vllmpb.ExtraKeyValue{{}}}}
 		}, "extra_keys[0]"},
+		{"wrong_wire_type_extra_keys", func(s *vllmpb.BlockStored) {
+			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{}}
+			setVarintField(s.ExtraKeys[0], 1)
+		}, "BlockExtraKeys field 1"},
+		{"wrong_wire_type_lookahead_ids", func(s *vllmpb.BlockStored) {
+			s.LookaheadTokenIds = []*vllmpb.TokenIds{{}}
+			setVarintField(s.LookaheadTokenIds[0], 1)
+		}, "TokenIds field 1"},
+		{"wrong_wire_type_extra_key_value", func(s *vllmpb.BlockStored) {
+			value := grpcExtraText("image")
+			setVarintField(value, 2)
+			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{Keys: []*vllmpb.ExtraKeyValue{value}}}
+		}, "ExtraKeyValue field 2"},
+		{"wrong_wire_type_extra_key_tuple", func(s *vllmpb.BlockStored) {
+			tuple := &vllmpb.ExtraKeyTuple{}
+			setVarintField(tuple, 1)
+			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{Keys: []*vllmpb.ExtraKeyValue{
+				{Value: &vllmpb.ExtraKeyValue_Tuple{Tuple: tuple}},
+			}}}
+		}, "ExtraKeyTuple field 1"},
 		{"deep_extra_key", func(s *vllmpb.BlockStored) {
 			value := grpcExtraText("image")
 			for range maxDecodeDepth {

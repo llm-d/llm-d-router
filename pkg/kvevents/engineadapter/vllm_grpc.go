@@ -137,15 +137,13 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		return nil, err
 	}
 	specKind := kvevents.KVCacheSpecKind(store.GetKvCacheSpecKind())
-	// Window-indexed groups can include tokens for null pages without
+	// Sparse groups can include tokens for null pages without
 	// hashes. Dense stores must identify every token block. A group store
 	// may omit its kind; the stream checks it against the learned layout.
-	sparse := store.GroupIdx != nil && (specKind == "" ||
-		specKind == kvevents.KVCacheSpecKindSlidingWindow ||
-		specKind == kvevents.KVCacheSpecKindMamba)
+	sparse := store.GroupIdx != nil && (specKind == "" || specKind.MayOmitBlockHashes())
 	hashes := []uint64{}
 	var err error
-	// vLLM sends a window-indexed store even when all of its pages are null.
+	// vLLM sends a sparse-kind store even when all of its pages are null.
 	if len(store.BlockHashes) > 0 || len(store.TokenIds) == 0 || !sparse {
 		if hashes, err = grpcBlockHashes(store.BlockHashes); err != nil {
 			return nil, err
@@ -195,12 +193,21 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		return nil, err
 	}
 
+	for _, block := range store.LookaheadTokenIds {
+		if _, err := grpcUnknownFields(block); err != nil {
+			return nil, err
+		}
+	}
+
 	if n := len(store.ExtraKeys); n > 0 {
 		if n != len(hashes) {
 			return nil, errors.New("extra_keys count does not match block_hashes")
 		}
 		fields.extraKeys = make([][]any, n)
 		for i, block := range store.ExtraKeys {
+			if _, err := grpcUnknownFields(block); err != nil {
+				return nil, fmt.Errorf("extra_keys[%d]: %w", i, err)
+			}
 			fields.extraKeys[i], err = grpcExtraKeys(block.GetKeys(), 0)
 			if err != nil {
 				return nil, fmt.Errorf("extra_keys[%d]: %w", i, err)
@@ -294,6 +301,9 @@ func grpcExtraKeys(keys []*vllmpb.ExtraKeyValue, depth int) ([]any, error) {
 }
 
 func grpcExtraKey(key *vllmpb.ExtraKeyValue, depth int) (any, error) {
+	if _, err := grpcUnknownFields(key); err != nil {
+		return nil, err
+	}
 	switch value := key.GetValue().(type) {
 	case *vllmpb.ExtraKeyValue_Text:
 		if value != nil {
@@ -309,6 +319,9 @@ func grpcExtraKey(key *vllmpb.ExtraKeyValue, depth int) (any, error) {
 		}
 	case *vllmpb.ExtraKeyValue_Tuple:
 		if value != nil && value.Tuple != nil {
+			if _, err := grpcUnknownFields(value.Tuple); err != nil {
+				return nil, err
+			}
 			return grpcExtraKeys(value.Tuple.Items, depth+1)
 		}
 	}

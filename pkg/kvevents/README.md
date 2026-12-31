@@ -36,7 +36,8 @@ engines.
 - **Queue bound.** A worker whose queue holds `maxQueueDepth` messages (default
   16384) refuses live events and counts them as `queue_full` drops. Resets,
   removals and snapshots always go in, so a queue can exceed the bound by the
-  snapshots it holds.
+  snapshots it holds. gRPC batches are not checked against the bound; each gRPC
+  subscriber has at most one batch in flight.
   - A pod with a snapshot endpoint keeps its indexed state and its queued events, and
     loads a snapshot once the queue is below a quarter of the bound. Until then, its
     further events are dropped as `queue_full`. A snapshot waits in the same way

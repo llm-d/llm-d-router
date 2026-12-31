@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 func TestGRPCSubscriberCancellationFencesQueuedBatch(t *testing.T) {
@@ -307,6 +309,8 @@ func TestGRPCSubscriberLogsFirstRejectedBatchOfEachStream(t *testing.T) {
 	discover := func(context.Context, grpc.ClientConnInterface) (uint32, string, error) {
 		return 0, "model", nil
 	}
+	rejected := metrics.EventsDropped.WithLabelValues("pod", "decode_error")
+	before := testutil.ToFloat64(rejected)
 	require.NoError(t, manager.EnsureGRPCSubscriber(ctx, "pod", endpoint, endpoint, discover))
 
 	select {
@@ -315,4 +319,5 @@ func TestGRPCSubscriberLogsFirstRejectedBatchOfEachStream(t *testing.T) {
 		t.Fatal("subscriber did not reconnect twice")
 	}
 	require.EqualValues(t, 2, logged.Load())
+	require.InDelta(t, 4, testutil.ToFloat64(rejected)-before, 0)
 }

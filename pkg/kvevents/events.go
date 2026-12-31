@@ -59,6 +59,17 @@ const (
 	KVCacheSpecKindUnknown          KVCacheSpecKind = "unknown"
 )
 
+// MayOmitBlockHashes reports whether vLLM can store a group of this kind with
+// fewer block hashes than its token_ids cover.
+func (k KVCacheSpecKind) MayOmitBlockHashes() bool {
+	switch k {
+	case KVCacheSpecKindSlidingWindow, KVCacheSpecKindSlidingWindowMla,
+		KVCacheSpecKindMamba, KVCacheSpecKindChunkedLocal:
+		return true
+	}
+	return false
+}
+
 // GenericEvent represents a KV-cache event containing already-parsed data.
 type GenericEvent interface {
 	// Type returns the event type.
