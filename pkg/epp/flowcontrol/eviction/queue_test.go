@@ -19,15 +19,19 @@ package eviction
 import (
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // --- Test policy implementations ---
@@ -320,6 +324,156 @@ func TestEvictionQueue_PopIfBelow(t *testing.T) {
 	assert.Equal(t, 1, q.EvictableLen())
 }
 
+type panicFilter struct{ acceptAllFilter }
+
+func (*panicFilter) Accept(*flowcontrol.EvictionItem) bool { panic("no priority") }
+
+// panicOrdering panics on the requests in bad and records the ones it was comparing.
+type panicOrdering struct {
+	testOrdering
+	bad      map[string]bool
+	panicked []string
+}
+
+func (p *panicOrdering) Less(a, b *flowcontrol.EvictionItem) bool {
+	if p.bad[a.RequestID] || p.bad[b.RequestID] {
+		p.panicked = append(p.panicked, a.RequestID, b.RequestID)
+		panic("no priority")
+	}
+	return p.testOrdering.Less(a, b)
+}
+
+// TestEvictionQueue_OrderingPanic lets the ordering policy start to panic on every subset of the evictable requests,
+// then reorders the heap with each operation. Exactly the requests of the comparisons it panicked in stay in flight
+// without being evictable. The others are evicted in order.
+func TestEvictionQueue_OrderingPanic(t *testing.T) {
+	t.Parallel()
+	ids := []string{"1", "2", "3", "4", "5", "6", "7"}
+	for _, op := range []string{"track", "untrack", "pop"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			for subset := range 1 << len(ids) {
+				ordering := &panicOrdering{bad: map[string]bool{}}
+				q := NewEvictionQueue(ordering, &acceptAllFilter{})
+				for i, id := range ids {
+					q.Track(newItem(id, i, 0))
+				}
+				for i, id := range ids {
+					ordering.bad[id] = subset>>i&1 == 1
+				}
+
+				want := ids[1:]
+				switch op {
+				case "track":
+					q.Track(newItem("0", -1, 0))
+					want = append([]string{"0"}, ids...)
+				case "untrack":
+					q.Untrack("1")
+				case "pop":
+					require.Equal(t, "1", q.PopIfBelow(1).RequestID)
+				}
+
+				var evicted []string
+				for item := q.Peek(); item != nil; item = q.Peek() {
+					require.Equal(t, item, q.PopIfBelow(math.MaxInt))
+					evicted = append(evicted, item.RequestID)
+				}
+				require.Nil(t, q.PopIfBelow(math.MaxInt))
+				require.Zero(t, q.EvictableLen(), "subset %b", subset)
+				require.IsIncreasing(t, evicted, "subset %b", subset)
+				require.ElementsMatch(t, want, append(evicted, ordering.panicked...), "subset %b", subset)
+				require.Equal(t, len(ordering.panicked), q.InFlightLen(), "subset %b", subset)
+			}
+		})
+	}
+}
+
+// TestEvictionQueue_UntrackAfterOrderingPanic completes the requests the policy panicked on. The heap holds them no
+// longer, so the evictable ones stay.
+func TestEvictionQueue_UntrackAfterOrderingPanic(t *testing.T) {
+	t.Parallel()
+	ordering := &panicOrdering{bad: map[string]bool{}}
+	q := NewEvictionQueue(ordering, &acceptAllFilter{})
+	for i, id := range []string{"1", "2", "3"} {
+		q.Track(newItem(id, i, 0))
+	}
+	ordering.bad["1"] = true
+	q.Track(newItem("0", -1, 0))
+	assert.Equal(t, 2, q.EvictableLen())
+	assert.Equal(t, 4, q.InFlightLen())
+
+	q.Untrack("0")
+	q.Untrack("1")
+	assert.Equal(t, 2, q.EvictableLen())
+	assert.Equal(t, 2, q.InFlightLen())
+	assert.Equal(t, "2", q.PopIfBelow(math.MaxInt).RequestID)
+	assert.Equal(t, "3", q.PopIfBelow(math.MaxInt).RequestID)
+}
+
+type pairPanicOrdering struct {
+	testOrdering
+	a, b string
+}
+
+func (p *pairPanicOrdering) Less(x, y *flowcontrol.EvictionItem) bool {
+	if (x.RequestID == p.a && y.RequestID == p.b) || (x.RequestID == p.b && y.RequestID == p.a) {
+		panic("pair panic")
+	}
+	return p.testOrdering.Less(x, y)
+}
+
+func TestEvictionQueue_PairOnlyPanicRestoresOrder(t *testing.T) {
+	t.Parallel()
+	// c1 and c2 sit below r, so inserts never compare them. Removing r moves x(9)
+	// to the root and compares c1 with c2; settle must drop (c1, c2) and place y(7)
+	// ahead of x(9) so PopIfBelow(9) does not stay blocked behind x(9).
+	q := NewEvictionQueue(&pairPanicOrdering{a: "c1", b: "c2"}, &acceptAllFilter{})
+	q.Track(newItem("r", 1, 0))
+	q.Track(newItem("c1", 5, 0))
+	q.Track(newItem("c2", 6, 0))
+	q.Track(newItem("y", 7, 0))
+	q.Track(newItem("x", 9, 0))
+
+	q.Untrack("r")
+
+	assert.Equal(t, 2, q.EvictableLen())
+	assert.Equal(t, 4, q.InFlightLen())
+	require.NotNil(t, q.Peek())
+	assert.Equal(t, "y", q.Peek().RequestID)
+	require.Equal(t, "y", q.PopIfBelow(9).RequestID)
+	require.Equal(t, "x", q.PopIfBelow(math.MaxInt).RequestID)
+	assert.Zero(t, q.EvictableLen())
+	assert.Equal(t, 2, q.InFlightLen())
+
+	q.Untrack("c1")
+	q.Untrack("c2")
+	assert.Zero(t, q.InFlightLen())
+}
+
+// TestEvictionQueue_PanicsAreCounted covers a panic in each policy, and a request the filter policy panics on: it is in
+// flight and not evictable.
+func TestEvictionQueue_PanicsAreCounted(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+
+	q := NewEvictionQueue(&testOrdering{}, &panicFilter{})
+	q.Track(newItem("req-1", -1, 0))
+	assert.Equal(t, 1, q.InFlightLen())
+	assert.Zero(t, q.EvictableLen())
+
+	q = NewEvictionQueue(&panicOrdering{bad: map[string]bool{"req-1": true}}, &acceptAllFilter{})
+	q.Track(newItem("req-1", -1, 0))
+	q.Track(newItem("req-2", -1, 0))
+
+	require.NoError(t, testutil.GatherAndCompare(ctrlmetrics.Registry, strings.NewReader(`
+# HELP llm_d_epp_plugin_panics_total [ALPHA] Total number of plugin panics recovered, by extension point, plugin type and plugin name.
+# TYPE llm_d_epp_plugin_panics_total counter
+llm_d_epp_plugin_panics_total{extension_point="EvictionFilterPolicy",plugin_name="test",plugin_type="accept-all"} 1
+llm_d_epp_plugin_panics_total{extension_point="EvictionOrderingPolicy",plugin_name="test",plugin_type="test-ordering"} 1
+`), "llm_d_epp_plugin_panics_total"))
+}
+
 func TestEvictionQueue_Concurrency(t *testing.T) {
 	t.Parallel()
 	q := NewEvictionQueue(&testOrdering{}, &acceptAllFilter{})
@@ -373,248 +527,4 @@ func TestEvictionQueue_Concurrency(t *testing.T) {
 			"Remaining items should pop in priority order")
 	}
 	assert.Equal(t, 0, q.EvictableLen(), "Queue should be empty after draining")
-}
-
-type panicOnIDOrdering struct {
-	testOrdering
-	panicID       string
-	panicWhenWith string // optional partner ID; empty matches any comparison with panicID
-}
-
-func (p *panicOnIDOrdering) Less(a, b *flowcontrol.EvictionItem) bool {
-	match := (a.RequestID == p.panicID && (p.panicWhenWith == "" || b.RequestID == p.panicWhenWith)) ||
-		(b.RequestID == p.panicID && (p.panicWhenWith == "" || a.RequestID == p.panicWhenWith))
-	if match {
-		panic("ordering boom")
-	}
-	return p.testOrdering.Less(a, b)
-}
-
-type panicAfterNOrdering struct {
-	testOrdering
-	limit int
-	calls int
-}
-
-func (p *panicAfterNOrdering) Less(a, b *flowcontrol.EvictionItem) bool {
-	p.calls++
-	if p.calls >= p.limit {
-		panic("ordering stuck")
-	}
-	return p.testOrdering.Less(a, b)
-}
-
-type panicOnIDFilter struct {
-	panicID string
-}
-
-func (p *panicOnIDFilter) TypedName() plugin.TypedName {
-	return plugin.TypedName{Type: "panic-filter", Name: "test"}
-}
-
-func (p *panicOnIDFilter) Accept(item *flowcontrol.EvictionItem) bool {
-	if item.RequestID == p.panicID {
-		panic("filter boom")
-	}
-	return true
-}
-
-func assertHeapConsistent(t *testing.T, q *EvictionQueue) {
-	t.Helper()
-	require.Len(t, q.handles, len(q.h.entries))
-	for i, e := range q.h.entries {
-		assert.Equal(t, i, e.index, "entry %s index", e.item.RequestID)
-		assert.Same(t, e, q.handles[e.item.RequestID], "entry %s handle", e.item.RequestID)
-		assert.Contains(t, q.allInFlight, e.item.RequestID)
-		if i > 0 {
-			parent := (i - 1) / 2
-			assert.False(t, q.h.Less(i, parent), "heap invariant violated at %d < %d", i, parent)
-		}
-	}
-}
-
-func TestEvictionQueue_TrackRollbackOnPolicyPanic(t *testing.T) {
-	t.Parallel()
-
-	// Seed 14 items so index 2 holds p10, index 5 holds p12, and index 6 holds p50.
-	// Inserting priority 2 at index 14 swaps past 50 and 10 before comparing with 1;
-	// rollback must sift 50 back down past 10 to restore the heap property.
-	threeLevelSeed := []*flowcontrol.EvictionItem{
-		newItem("p1", 1, 0),
-		newItem("p5", 5, 0),
-		newItem("p10", 10, 0),
-		newItem("p20", 20, 0),
-		newItem("p30", 30, 0),
-		newItem("p12", 12, 0),
-		newItem("p50", 50, 0),
-		newItem("p70", 70, 0),
-		newItem("p71", 71, 0),
-		newItem("p72", 72, 0),
-		newItem("p73", 73, 0),
-		newItem("p74", 74, 0),
-		newItem("p75", 75, 0),
-		newItem("p60", 60, 0),
-	}
-
-	tests := []struct {
-		name     string
-		ordering flowcontrol.EvictionOrderingPolicy
-		filter   flowcontrol.EvictionFilterPolicy
-		seed     []*flowcontrol.EvictionItem
-		poison   *flowcontrol.EvictionItem
-		wantIDs  []string
-	}{
-		{
-			name:     "ordering_panics_at_leaf",
-			ordering: &panicOnIDOrdering{panicID: "poison"},
-			filter:   &acceptAllFilter{},
-			seed:     []*flowcontrol.EvictionItem{newItem("a", -2, 0), newItem("b", -1, 0)},
-			poison:   newItem("poison", -3, 0),
-			wantIDs:  []string{"a", "b"},
-		},
-		{
-			name:     "ordering_panics_after_swaps",
-			ordering: &panicOnIDOrdering{panicID: "poison", panicWhenWith: "p1"},
-			filter:   &acceptAllFilter{},
-			seed:     threeLevelSeed,
-			poison:   newItem("poison", 2, 0),
-			wantIDs:  []string{"p1", "p5", "p10", "p12", "p20", "p30", "p50", "p60", "p70", "p71", "p72", "p73", "p74", "p75"},
-		},
-		{
-			name:     "filter_panics_on_new_item",
-			ordering: &testOrdering{},
-			filter:   &panicOnIDFilter{panicID: "poison"},
-			seed:     []*flowcontrol.EvictionItem{newItem("a", -2, 0)},
-			poison:   newItem("poison", -1, 0),
-			wantIDs:  []string{"a"},
-		},
-		{
-			name:     "retrack_panics_in_filter",
-			ordering: &testOrdering{},
-			filter:   &panicOnIDFilter{panicID: "poison"},
-			seed:     []*flowcontrol.EvictionItem{newItem("a", -2, 0), newItem("poison", -5, 0)},
-			poison:   newItem("poison", -1, 0),
-			wantIDs:  []string{"a"},
-		},
-		{
-			name:     "retrack_panics_in_ordering",
-			ordering: &panicOnIDOrdering{panicID: "a"},
-			filter:   &acceptAllFilter{},
-			seed:     []*flowcontrol.EvictionItem{newItem("a", -2, 0), newItem("b", -1, 0)},
-			poison:   newItem("a", -3, 0),
-			wantIDs:  []string{"b"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			// Seed with non-panicking policies so re-track cases start populated.
-			q := NewEvictionQueue(&testOrdering{}, &acceptAllFilter{})
-			for _, item := range tt.seed {
-				q.Track(item)
-			}
-			q.h.less = tt.ordering.Less
-			q.filter = tt.filter
-
-			require.Panics(t, func() { q.Track(tt.poison) })
-
-			// Even without calling Untrack, the panicked item is absent and the heap is intact.
-			assert.NotContains(t, q.handles, tt.poison.RequestID)
-			assert.NotContains(t, q.allInFlight, tt.poison.RequestID)
-			assert.Equal(t, len(tt.wantIDs), q.InFlightLen())
-			assert.Equal(t, len(tt.wantIDs), q.EvictableLen())
-			assertHeapConsistent(t, q)
-
-			// Calling Untrack on the panicked ID stays a harmless no-op.
-			q.Untrack(tt.poison.RequestID)
-
-			// Later requests do not get compared against the rolled-back item.
-			for i := range 18 {
-				q.Track(newItem(fmt.Sprintf("later-%d", i), 100+i, 0))
-			}
-			assert.Equal(t, len(tt.wantIDs)+18, q.InFlightLen())
-			assert.Equal(t, len(tt.wantIDs)+18, q.EvictableLen())
-
-			got := drain(q)
-			require.Len(t, got, len(tt.wantIDs)+18)
-			for i, wantID := range tt.wantIDs {
-				assert.Equal(t, wantID, got[i].RequestID)
-			}
-			for i := range 18 {
-				assert.Equal(t, fmt.Sprintf("later-%d", i), got[len(tt.wantIDs)+i].RequestID)
-			}
-		})
-	}
-}
-
-func TestEvictionQueue_TrackPopsEntryBeforeHeapFixPanics(t *testing.T) {
-	t.Parallel()
-	q := NewEvictionQueue(&testOrdering{}, &acceptAllFilter{})
-	for _, p := range []int{1, 5, 10, 20, 30, 40} {
-		q.Track(newItem(fmt.Sprintf("p%d", p), p, 0))
-	}
-	// First comparison succeeds (poison(2) swaps past p10); the second panics
-	// during push and every subsequent comparison panics during heap.Fix.
-	ordering := &panicAfterNOrdering{limit: 2}
-	q.h.less = ordering.Less
-
-	require.Panics(t, func() { q.Track(newItem("poison", 2, 0)) })
-	assert.Equal(t, 3, ordering.calls, "expected one swap, one push panic, and one heap.Fix panic")
-
-	assert.Equal(t, 6, q.InFlightLen())
-	assert.Equal(t, 6, q.EvictableLen())
-	assert.NotContains(t, q.handles, "poison")
-	assert.NotContains(t, q.allInFlight, "poison")
-	for _, e := range q.h.entries {
-		assert.NotEqual(t, "poison", e.item.RequestID)
-	}
-}
-
-func TestEvictionQueue_RemovesEntryBeforeHeapFixPanics(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		retrack bool
-	}{
-		{name: "untrack"},
-		{name: "retrack", retrack: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			// a and b sit below first, so inserting them never compares a with b.
-			// Removing first moves b to the root and heap.Fix compares a with b.
-			q := NewEvictionQueue(&panicOnIDOrdering{panicID: "a", panicWhenWith: "b"}, &acceptAllFilter{})
-			q.Track(newItem("first", 1, 0))
-			q.Track(newItem("a", 2, 0))
-			q.Track(newItem("b", 3, 0))
-
-			require.Panics(t, func() {
-				if tt.retrack {
-					q.Track(newItem("first", 10, 0))
-				} else {
-					q.Untrack("first")
-				}
-			})
-
-			assert.Equal(t, 2, q.InFlightLen())
-			assert.Equal(t, 2, q.EvictableLen())
-			assert.NotContains(t, q.handles, "first")
-			assert.NotContains(t, q.allInFlight, "first")
-			for i, e := range q.h.entries {
-				assert.NotEqual(t, "first", e.item.RequestID)
-				assert.Equal(t, i, e.index)
-				assert.Same(t, e, q.handles[e.item.RequestID])
-			}
-
-			// Untracking the remaining entries still succeeds cleanly.
-			q.Untrack("b")
-			q.Untrack("a")
-			assert.Equal(t, 0, q.InFlightLen())
-			assert.Equal(t, 0, q.EvictableLen())
-		})
-	}
 }

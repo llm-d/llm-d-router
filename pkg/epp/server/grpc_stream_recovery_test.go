@@ -23,41 +23,13 @@ import (
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
-
-	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
-
-func gatherMetricValue(t *testing.T, name, labelName, labelValue string) float64 {
-	t.Helper()
-	families, err := ctrlmetrics.Registry.Gather()
-	require.NoError(t, err)
-	for _, f := range families {
-		if f.GetName() != name {
-			continue
-		}
-		for _, m := range f.GetMetric() {
-			if labelName == "" {
-				if m.GetGauge() != nil {
-					return m.GetGauge().GetValue()
-				}
-				return m.GetCounter().GetValue()
-			}
-			for _, l := range m.GetLabel() {
-				if l.GetName() == labelName && l.GetValue() == labelValue {
-					return m.GetCounter().GetValue()
-				}
-			}
-		}
-	}
-	return 0
-}
 
 func TestStreamRecoveryInterceptor_Passthrough(t *testing.T) {
 	t.Parallel()
@@ -85,7 +57,12 @@ func TestStreamRecoveryInterceptor_Passthrough(t *testing.T) {
 func TestStreamRecoveryInterceptor_RecoversPanicAndLogsStack(t *testing.T) {
 	t.Parallel()
 	logs := &strings.Builder{}
-	interceptor := streamRecoveryInterceptor(logutil.NewTestLoggerWithWriter(logs))
+	logger := funcr.New(func(prefix, args string) {
+		logs.WriteString(prefix)
+		logs.WriteString(args)
+		logs.WriteByte('\n')
+	}, funcr.Options{})
+	interceptor := streamRecoveryInterceptor(logger)
 	info := &grpc.StreamServerInfo{FullMethod: extProcPb.ExternalProcessor_Process_FullMethodName}
 
 	err := interceptor(nil, &fakeServerStream{ctx: t.Context()}, info, func(any, grpc.ServerStream) error {
@@ -96,6 +73,7 @@ func TestStreamRecoveryInterceptor_RecoversPanicAndLogsStack(t *testing.T) {
 	assert.NotContains(t, err.Error(), "secret-boom")
 	assert.Contains(t, logs.String(), "ext_proc stream panicked")
 	assert.Contains(t, logs.String(), "secret-boom")
+	assert.Contains(t, logs.String(), `"stack"=`)
 	assert.Contains(t, logs.String(), "TestStreamRecoveryInterceptor_RecoversPanicAndLogsStack")
 }
 
@@ -109,28 +87,4 @@ func TestStreamRecoveryInterceptor_NonExtProcPanicPropagates(t *testing.T) {
 			panic("health-boom")
 		})
 	})
-}
-
-func TestStreamRecoveryInterceptor_RecordsInternalInMetricsInterceptor(t *testing.T) {
-	metrics.RegisterGRPCStreamMetrics()
-	const (
-		totalName    = "llm_d_epp_extproc_streams_total"
-		inflightName = "llm_d_epp_extproc_streams_inflight"
-	)
-	beforeTotal := gatherMetricValue(t, totalName, "code", codes.Internal.String())
-	beforeInflight := gatherMetricValue(t, inflightName, "", "")
-
-	recovery := streamRecoveryInterceptor(logr.Discard())
-	info := &grpc.StreamServerInfo{FullMethod: extProcPb.ExternalProcessor_Process_FullMethodName}
-	ss := &fakeServerStream{ctx: t.Context()}
-
-	err := streamMetricsInterceptor(nil, ss, info, func(srv any, stream grpc.ServerStream) error {
-		return recovery(srv, stream, info, func(any, grpc.ServerStream) error {
-			panic("boom")
-		})
-	})
-
-	require.Equal(t, codes.Internal, status.Code(err))
-	assert.Equal(t, beforeTotal+1, gatherMetricValue(t, totalName, "code", codes.Internal.String()))
-	assert.Equal(t, beforeInflight, gatherMetricValue(t, inflightName, "", ""))
 }

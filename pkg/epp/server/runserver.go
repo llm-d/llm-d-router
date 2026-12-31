@@ -229,7 +229,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamMetricsInterceptor))
 		}
 		// Register inside streamMetricsInterceptor so recovered panics record as Internal
-		// while StreamingServer.Process defers unwind before recovery.
+		// and Process's deferred cleanup runs before the recover.
 		grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamRecoveryInterceptor(logger)))
 		grpcOpts = append(grpcOpts, keepaliveServerOptions(r.keepaliveTime, r.keepaliveTimeout)...)
 		if bodyLimit := eng.RequestBodyMemoryLimit(); bodyLimit > 0 {

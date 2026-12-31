@@ -42,6 +42,7 @@ import (
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -365,7 +366,14 @@ func TestExtProcServerRunnerRecoversStreamPanic(t *testing.T) {
 	}
 
 	metrics.RegisterGRPCStreamMetrics()
-	internalStreamsBefore := countExtProcInternalStreams(t)
+	const (
+		totalMetric    = "llm_d_epp_extproc_streams_total"
+		inflightMetric = "llm_d_epp_extproc_streams_inflight"
+	)
+	internalStreamsBefore, err := gatherExtProcStreamMetric(totalMetric, "code", codes.Internal.String())
+	require.NoError(t, err)
+	inflightBefore, err := gatherExtProcStreamMetric(inflightMetric, "", "")
+	require.NoError(t, err)
 
 	s1Ctx, cancelS1 := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelS1()
@@ -377,9 +385,19 @@ func TestExtProcServerRunnerRecoversStreamPanic(t *testing.T) {
 	require.NotContains(t, err.Error(), "secret-boom")
 	require.Contains(t, logs.String(), "ext_proc stream panicked")
 	require.Contains(t, logs.String(), "secret-boom")
-	// Pins interceptor order: streamMetricsInterceptor wraps streamRecoveryInterceptor so it sees Internal.
-	require.Eventually(t, func() bool {
-		return countExtProcInternalStreams(t) == internalStreamsBefore+1
+	// Pins interceptor order: streamMetricsInterceptor wraps streamRecoveryInterceptor so it sees Internal
+	// and returns the inflight gauge to baseline.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		gotTotal, gErr := gatherExtProcStreamMetric(totalMetric, "code", codes.Internal.String())
+		if !assert.NoError(c, gErr) {
+			return
+		}
+		gotInflight, gErr := gatherExtProcStreamMetric(inflightMetric, "", "")
+		if !assert.NoError(c, gErr) {
+			return
+		}
+		assert.Equal(c, internalStreamsBefore+1, gotTotal)
+		assert.Equal(c, inflightBefore, gotInflight)
 	}, 2*time.Second, 5*time.Millisecond)
 
 	// A second stream succeeds after the panicking stream is terminated.
@@ -398,21 +416,28 @@ func TestExtProcServerRunnerRecoversStreamPanic(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
-func countExtProcInternalStreams(t *testing.T) float64 {
-	t.Helper()
+func gatherExtProcStreamMetric(name, labelName, labelValue string) (float64, error) {
 	families, err := ctrlmetrics.Registry.Gather()
-	require.NoError(t, err)
+	if err != nil {
+		return 0, err
+	}
 	for _, f := range families {
-		if f.GetName() != "llm_d_epp_extproc_streams_total" {
+		if f.GetName() != name {
 			continue
 		}
 		for _, m := range f.GetMetric() {
+			if labelName == "" {
+				if m.GetGauge() != nil {
+					return m.GetGauge().GetValue(), nil
+				}
+				return m.GetCounter().GetValue(), nil
+			}
 			for _, l := range m.GetLabel() {
-				if l.GetName() == "code" && l.GetValue() == codes.Internal.String() {
-					return m.GetCounter().GetValue()
+				if l.GetName() == labelName && l.GetValue() == labelValue {
+					return m.GetCounter().GetValue(), nil
 				}
 			}
 		}
 	}
-	return 0
+	return 0, nil
 }

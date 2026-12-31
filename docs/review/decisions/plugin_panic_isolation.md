@@ -1,11 +1,12 @@
 ---
 type: Decision
 title: "Isolate per-request plugin panics and fail-stop on shared loops"
-description: "Named wrappers isolate panics on core scheduling, request-control, and data-layer hooks, and an ext_proc stream recovery interceptor catches other synchronous stream panics. Processor-loop flow-control, health-probe, and startup hooks fail-stop so the process exits and restarts cleanly."
+description: "Named wrappers isolate panics on core scheduling, request-control, eviction-queue, and data-layer hooks, and an ext_proc stream recovery interceptor catches other synchronous stream panics. Processor-loop flow-control, health-probe, and startup hooks fail-stop so the process exits and restarts cleanly."
 tags: ["error-handling-and-boundaries", "unr-06"]
 status: stable
-verified: { by: "human:ahg-g", at: "2026-12-28T11:45:59Z" }
+verified: { by: "human:ahg-g", at: "2026-12-31T06:35:55Z" }
 sources:
+  - { id: "pr-6302", resource: "https://github.com/llm-d/llm-d-router/pull/6302", author: "human:ahg-g", last_modified: "2026-12-31T06:35:55Z" }
   - { id: "issue-5567-ic-7881559724", resource: "https://github.com/llm-d/llm-d-router/issues/5567#issuecomment-7881559724", author: "human:ahg-g", last_modified: "2026-12-20T06:01:04Z" }
   - { id: "issue-2105", resource: "https://github.com/llm-d/llm-d-router/issues/2105", author: "human:LukeAVanDrie", last_modified: "2026-07-21T00:25:41Z" }
   - { id: "issue-2098-ic-5032265086", resource: "https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5032265086", author: "human:shmuelk", last_modified: "2026-07-21T09:21:03Z" }
@@ -26,11 +27,15 @@ Related rule: [Unjoined timed-out DataProducer goroutines and buffer lifetimes](
 
 # Outcome
 
-Position C.[^issue-5567-ic-7881559724] Named wrappers guard core scheduling, `DataProducer`, request-control, and data-layer extractor hooks. Each wrapper logs the stack trace, records `llm_d_epp_plugin_panics_total` (or the data-layer extract-error counter), and fails the affected request with an internal error. Response observation and cleanup hooks keep the request running. Never skip a deciding plugin, because skipping a filter, screener, or admitter fails open.
+Position C.[^pr-6302] Named wrappers guard core scheduling, `DataProducer`, request-control, and data-layer extractor hooks. Each wrapper logs the stack trace, records `llm_d_epp_plugin_panics_total` (or the data-layer extract-error counter), and fails the affected request with an internal error. Response observation and cleanup hooks keep the request running. Never skip a deciding plugin, because skipping a filter, screener, or admitter fails open.[^issue-5567-ic-7881559724]
 
-On the `ext_proc` gRPC server, `streamRecoveryInterceptor` catches all other synchronous stream panics. That includes unguarded flow-control calls on the stream goroutine: eviction policies in `RequestEvictor.PreRequest` and `RequestEvictor.ResponseBody`, and `DispatchReservationTracker.ReleaseDispatch`. The interceptor logs the stack trace and returns `codes.Internal` on that stream alone. `EvictionQueue` pops and drops an entry's handle before it calls `heap.Fix` during rollback, replacement, and removal. `RequestEvictor`'s `context.AfterFunc` cleanup callback recovers and logs panics on its spawned goroutine to match stream recovery. Any goroutine spawned to call a plugin must recover its own panics.
+`EvictionQueue` isolates `EvictionFilterPolicy` and `EvictionOrderingPolicy` panics because `RequestEvictor` calls it on the request stream and in `context.AfterFunc`. It logs the stack trace, increments `llm_d_epp_plugin_panics_total`, removes the affected entries from the eviction heap, and restores heap order. Those requests stay in flight and are no longer evictable.
 
-Flow-control hooks on the processor loop (including `RequestEvictor.EvictN`), `FairnessPolicy.NewState`, health-probe hooks (`Claims`, `CheckReady`, and `EndpointsAPIReady`), and startup hooks stay unguarded and fail-stop. A panic in those hooks exits the process so Kubernetes restarts the replica or fails over the leader lease. That avoids silent stalled dispatch, half-applied state, or a held lease while not ready.
+On the `ext_proc` gRPC server, `streamRecoveryInterceptor` catches all other synchronous stream panics, including unguarded stream-goroutine calls such as `WithConnection` and `DispatchReservationTracker.ReleaseDispatch`. The interceptor logs the stack trace and returns `codes.Internal` on that stream alone. `StreamingServer.Process` records an internal error before `Session.Close` runs so metrics and spans report failure. Any goroutine spawned to call a plugin must recover its own panics.
+
+Flow-control hooks on the processor loop stay unguarded and fail-stop. Those hooks include `OrderingPolicy`, `FairnessPolicy`, `SaturationDetector`, `UsageLimitPolicy`, and `BandSelectionPolicy`. `FairnessPolicy.NewState`, health-probe hooks (`Claims`, `CheckReady`, `EndpointsAPIReady`), and startup hooks also stay unguarded and fail-stop. A panic in those hooks exits the process so Kubernetes restarts the replica or fails over the leader lease. That avoids silent stalled dispatch, half-applied state, or a held lease while not ready.
+
+[^pr-6302]: [#6302](https://github.com/llm-d/llm-d-router/pull/6302) (human:ahg-g)
 
 [^issue-5567-ic-7881559724]: [#5567](https://github.com/llm-d/llm-d-router/issues/5567#issuecomment-7881559724) (human:ahg-g)
 [^issue-2105]: [#2105](https://github.com/llm-d/llm-d-router/issues/2105) (human:LukeAVanDrie)

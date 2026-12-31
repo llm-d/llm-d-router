@@ -19,9 +19,7 @@ package eviction
 
 import (
 	"context"
-	"fmt"
 	"net"
-	"runtime/debug"
 	"sync"
 	"time"
 
@@ -133,29 +131,12 @@ func (p *RequestEvictor) PreRequest(
 	// Register first: the request is evictable once the queue tracks it, and the
 	// evictor stores the eviction reason on the registry entry.
 	p.evictionRegistry.Register(requestID, evictCh)
-	tracked := false
-	defer func() {
-		if !tracked {
-			p.evictionRegistry.Deregister(requestID)
-		}
-	}()
 	p.queue.Track(item)
-	tracked = true
 
 	// Bind untrack to the request context's lifetime as a safety net. If the client disconnects and
 	// ResponseBody(EndOfStream) never fires, the callback still cleans up the request. It also runs
 	// after a normal completion, which is safe because cleanupRequest is idempotent.
-	// context.AfterFunc runs on its own goroutine outside stream recovery, so recover panics here
-	// to match ResponseBody and Session.Close.
-	context.AfterFunc(ctx, func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.FromContext(ctx).Error(fmt.Errorf("%v", r), "Eviction cleanup panicked",
-					"requestID", requestID, "stack", string(debug.Stack()))
-			}
-		}()
-		p.cleanupRequest(requestID)
-	})
+	context.AfterFunc(ctx, func() { p.cleanupRequest(requestID) })
 
 	log.FromContext(ctx).V(logutil.DEBUG).Info("Tracked in-flight request",
 		"requestID", requestID,
@@ -241,16 +222,14 @@ func (p *RequestEvictor) Stats() (inFlight int, evictable int) {
 // cleans up evictor-internal state to prevent unbounded map growth.
 // If the request had been evicted, the eviction-terminated listener is notified exactly once.
 func (p *RequestEvictor) cleanupRequest(requestID string) {
-	defer func() {
-		p.evictionRegistry.Deregister(requestID)
-		if c, ok := p.evictor.(EvictorWithCleanup); ok {
-			c.Cleanup(requestID)
-		}
-		if listener := p.consumePendingEviction(requestID); listener != nil {
-			listener(requestID)
-		}
-	}()
 	p.queue.Untrack(requestID)
+	p.evictionRegistry.Deregister(requestID)
+	if c, ok := p.evictor.(EvictorWithCleanup); ok {
+		c.Cleanup(requestID)
+	}
+	if listener := p.consumePendingEviction(requestID); listener != nil {
+		listener(requestID)
+	}
 }
 
 // markPendingEviction records that an eviction has been issued for the request.
