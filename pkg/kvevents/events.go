@@ -15,6 +15,8 @@
 package kvevents
 
 import (
+	"sync/atomic"
+
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
@@ -90,6 +92,9 @@ type RawMessage struct {
 	PodIdentifier string
 	// subscriberMetrics guards decode-error writes after the receiver exits.
 	subscriberMetrics *metrics.SubscriberMetrics
+	// Non-nil for subscribers that reset on loss. The worker signals the
+	// subscriber when a decode error invalidates its sequence cursor.
+	decodeFailure *atomic.Bool
 	// reset clears the message's pod before later messages on the same queue.
 	reset bool
 	// retire marks a final reset: the source endpoint has no subscribers left.

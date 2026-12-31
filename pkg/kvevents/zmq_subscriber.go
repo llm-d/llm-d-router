@@ -87,6 +87,8 @@ type zmqSubscriber struct {
 	replayTimers      replayTimers
 	queueMu           sync.Mutex
 	retired           bool
+	resetOnLoss       bool
+	decodeFailure     atomic.Bool
 	subscriberMetrics *metrics.SubscriberMetrics
 
 	// Stream state persists across reconnections within subscriber lifetime.
@@ -206,6 +208,11 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
 			// We run the subscriber in a separate function to handle socket
 			// setup/teardown and connection retries cleanly.
 			z.runSubscriber(ctx)
+			if z.resetOnLoss && z.hasLastLiveSeq && ctx.Err() == nil {
+				// A replacement publisher can resume at the expected sequence.
+				z.invalidate("")
+				z.hasLastLiveSeq = false
+			}
 			// wait before retrying, unless the context has been canceled.
 			select {
 			case <-time.After(z.replayTimers.RetryInterval):
@@ -264,6 +271,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		z.rebuild(ctx, "", rebuildConnected)
 	}
 
+	var clearedOnRefusal bool
 	frames := make(chan zmq4.Msg)
 	// frameWaiting is set while a received frame waits to be taken from frames.
 	// It stays unset when the cursor is not polled.
@@ -323,19 +331,32 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		z.lastFrameAt = time.Now()
 		metrics.MessagesReceived.WithLabelValues(z.podIdentifier).Inc()
 		topic, seq, payload, ok := parseEventFrame(msg.Frames)
-		if !ok {
+		if !ok || (z.resetOnLoss && z.snapshotEndpoint != "" && batchPublisherID(payload) == nil) {
 			metrics.EventsDropped.WithLabelValues(z.podIdentifier, "malformed_frame").Inc()
+			if z.resetOnLoss {
+				z.invalidate("")
+				z.hasLastLiveSeq = false
+			}
 			debugLogger.Error(nil, "Malformed event frame",
 				"frameCount", len(msg.Frames), "endpoint", z.endpoint)
 			continue
 		}
 
 		if z.snapshotEndpoint == "" {
-			// A per-endpoint subscriber reads a single publisher, so a backwards
-			// sequence means the engine restarted with an empty cache. The bound
-			// global socket interleaves many publishers, so its sequences move
-			// backwards without a restart.
-			if z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq {
+			// A backwards sequence signals a restart on a single publisher.
+			// Contiguous streams also reset on gaps and repeats. Reapplying a
+			// store twice would suppress its next removal in the dedup filter.
+			// A global socket interleaves independent publishers.
+			switch {
+			case z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq && seq-z.lastLiveSeq > 1:
+				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
+				z.resetForSource(topic)
+			case z.resetOnLoss && z.hasLastLiveSeq && seq == z.lastLiveSeq:
+				metrics.EventsSequenceRepeats.WithLabelValues(z.podIdentifier).Inc()
+				debugLogger.Info("Repeated event sequence, clearing pod state", "seq", seq, "endpoint", z.endpoint)
+				z.resetForSource(topic)
+			case z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq:
 				logger.Info("Detected event sequence reset, clearing pod state",
 					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 					"endpoint", z.endpoint)
@@ -343,10 +364,22 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			}
 			z.lastLiveSeq = seq
 			z.hasLastLiveSeq = true
-			z.addTask(ctx, topic, seq, payload)
+			if z.addTask(ctx, topic, seq, payload) {
+				clearedOnRefusal = false
+			} else if z.resetOnLoss && !clearedOnRefusal && !emptyBatch(payload) {
+				// The last event can be an eviction. One reset covers all
+				// refusals until another batch enters the queue.
+				z.resetForSource(topic)
+				clearedOnRefusal = true
+			}
 			continue
 		}
 
+		if z.resetOnLoss && z.decodeFailure.Swap(false) {
+			// The worker cleared the source at the corrupt batch. Clear again
+			// after any stores already queued behind that batch.
+			z.invalidate(topic)
+		}
 		restarted := z.hasLastLiveSeq && seq < z.lastLiveSeq
 		if id := batchPublisherID(payload); id != nil && !bytes.Equal(id, z.publisherID) {
 			restarted = restarted || z.publisherID != nil
@@ -358,10 +391,9 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			logger.Info("Detected publisher restart, rebuilding index",
 				"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 				"endpoint", z.endpoint)
-			z.resetForSource(topic)
+			z.invalidate(topic)
 			z.lastSeq = 0
-			z.hasLastSeq = false
-			z.hasLastLiveSeq = false
+			z.lastLiveSeq, z.hasLastLiveSeq = seq, false
 			z.lastReplayFailure = time.Time{}
 			snapshotAttempted = true
 			z.rebuild(ctx, topic, rebuildRestarted)
@@ -398,7 +430,9 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
 				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - countedThrough - 1))
 			}
-			if z.snapshotsFailed() {
+			if z.resetOnLoss {
+				z.invalidate(topic)
+			} else if z.snapshotsFailed() {
 				// No snapshot can fill the gap, so the pod follows live events alone.
 				z.hasLastSeq = false
 				z.setLiveOnly(true)
@@ -406,13 +440,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				continue
 			}
 			if requested, _ := z.rebuild(ctx, topic, rebuildGap); !requested {
-				if !emptyBatch(payload) {
-					reason := dropReasonQueueFull
-					if z.coolingDown() {
-						reason = dropReasonReplayCooldown
-					}
-					metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
-				}
+				z.recordSnapshotDrop(payload)
 				debugLogger.Info("Dropping event until a snapshot can load",
 					"lastSeq", z.lastSeq, "currentSeq", seq, "missed", missed,
 					"endpoint", z.endpoint)
@@ -427,6 +455,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				_, rebuilt = z.rebuild(ctx, topic, rebuildJoined)
 			}
 			if !rebuilt {
+				if z.resetOnLoss {
+					// A missed eviction cannot be reconstructed from later stores.
+					z.recordSnapshotDrop(payload)
+					continue
+				}
 				// Without a base the pod is indexed from live events alone,
 				// as it is without a snapshot endpoint.
 				if !snapshotAttempted && z.snapshotsFailed() && known && seq > seen+1 {
@@ -447,9 +480,12 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		logger.V(logging.TRACE).Info("Received message from zmq subscriber",
 			"topic", topic, "seq", seq, "payloadSize", len(payload))
-		// A refused event leaves lastSeq behind, so the next frame or cursor poll shows
-		// a gap. A refused empty batch loses nothing.
+		// A pool must clear even if no later frame exposes the gap.
+		// Engines keep their cursor until the next frame or cursor poll.
 		if !z.addTask(ctx, topic, seq, payload) && !emptyBatch(payload) {
+			if z.resetOnLoss {
+				z.invalidate(topic)
+			}
 			continue
 		}
 		z.lastSeq = seq
@@ -458,6 +494,18 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		// sequence 0 whose rebuild failed.
 		z.setLiveOnly(false)
 	}
+}
+
+// recordSnapshotDrop excludes heartbeats while the subscriber waits for a snapshot.
+func (z *zmqSubscriber) recordSnapshotDrop(payload []byte) {
+	if emptyBatch(payload) {
+		return
+	}
+	reason := dropReasonQueueFull
+	if z.coolingDown() || z.snapshotsFailed() {
+		reason = dropReasonReplayCooldown
+	}
+	metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
 }
 
 // rebuildReason is why a subscriber loads a snapshot.
@@ -545,6 +593,9 @@ func (z *zmqSubscriber) newTask(
 		resync:         z.resyncing,
 		replayed:       replayed,
 	}
+	if z.resetOnLoss {
+		msg.decodeFailure = &z.decodeFailure
+	}
 	// carried is bound inside the branch on purpose. Taking &sc directly makes
 	// sc escape, so it heap-allocates on every message including the ones the
 	// disabled path never traces.
@@ -580,8 +631,14 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 	z.pool.AddTask(msg)
 }
 
-// resetForSource resets every consumer of the endpoint after a restart. A pending
-// resync is dropped: the reset consumers rebuild with the others.
+// invalidate discards the cursor and the inventory it describes together.
+func (z *zmqSubscriber) invalidate(topic string) {
+	z.resetForSource(topic)
+	z.hasLastSeq = false
+}
+
+// resetForSource resets every consumer of the endpoint. A pending resync is
+// dropped: the reset consumers rebuild with the others.
 func (z *zmqSubscriber) resetForSource(topic string) {
 	z.resync.Store(false)
 	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true})
@@ -824,6 +881,20 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 	}
 	if err == nil && z.resyncing && cut < int64(z.resyncThrough) { //nolint:gosec // wire sequences fit int64
 		err = fmt.Errorf("snapshot cut %d is behind the stream at %d", cut, z.resyncThrough)
+	}
+	if err == nil && z.resetOnLoss {
+		// vLLM records a batch before publishing it. A snapshot taken in
+		// response to a live batch must already include that sequence.
+		if cut < 0 || uint64(cut) < z.lastLiveSeq {
+			err = fmt.Errorf("snapshot cut %d is behind live sequence %d", cut, z.lastLiveSeq)
+		} else {
+			// Validate the whole reply before queuing any part of a rebuild.
+			for _, batch := range batches {
+				if _, _, _, err = z.pool.adapter.ParseMessage(&RawMessage{Topic: topic, Payload: batch}); err != nil {
+					break
+				}
+			}
+		}
 	}
 	if errors.Is(err, errSnapshotFailed) && len(publisherID) > 0 &&
 		(z.publisherID == nil || bytes.Equal(publisherID, z.publisherID)) {

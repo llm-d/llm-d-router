@@ -293,9 +293,9 @@ type PodDiscoveryConfig struct {
 	// Deprecated: ReplaySocketPort is ignored. Subscribers recover from the
 	// snapshot served at SnapshotSocketPort.
 	ReplaySocketPort int `json:"replaySocketPort,omitempty"`
-	// SnapshotSocketPort is the port where vLLM or SGLang pods serve KV cache
-	// snapshots, offset by rank like SocketPort. Disabled when not set (0 or
-	// negative).
+	// SnapshotSocketPort serves KV cache snapshots. Engine subscribers
+	// offset both ports by rank. Shared CPU subscribers use the node ports
+	// directly. Zero disables snapshots.
 	SnapshotSocketPort int `json:"snapshotSocketPort,omitempty"`
 	// GrpcBasePort is the base port of the engine's per-rank GetServerInfo
 	// gRPC servers, offset by rank index like SocketPort. When set, the
@@ -761,31 +761,35 @@ func (p *Pool) worker(ctx context.Context, workerIndex int) {
 	}
 }
 
+func (p *Pool) resetSource(ctx context.Context, msg *RawMessage) {
+	podID := msg.SourceEndpoint
+	if podID == "" {
+		podID = p.adapter.ShardingKey(msg)
+	}
+	if msg.retire {
+		// An endpoint that comes back at this address is a different pod and
+		// reports its own clock. Dropping the entry also keeps the map from
+		// holding every address that has ever been retired.
+		p.loggedSkewedPods.Delete(podID)
+	}
+	if p.consumer != nil {
+		source := EventSource{
+			Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
+			Resync: msg.resync,
+		}
+		if err := p.consumer.Reset(ctx, source); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podID)
+		}
+		return
+	}
+	p.clearPod(ctx, podID, msg.retire)
+}
+
 // processRawMessage decodes the raw message payload using the adapter and processes the resulting event batch.
 func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 	logger := log.FromContext(ctx)
 	if msg.reset {
-		podID := msg.SourceEndpoint
-		if podID == "" {
-			podID = p.adapter.ShardingKey(msg)
-		}
-		if msg.retire {
-			// An endpoint that comes back at this address is a different pod and
-			// reports its own clock. Dropping the entry also keeps the map from
-			// holding every address that has ever been retired.
-			p.loggedSkewedPods.Delete(podID)
-		}
-		if p.consumer != nil {
-			source := EventSource{
-				Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
-				Resync: msg.resync,
-			}
-			if err := p.consumer.Reset(ctx, source); err != nil {
-				logger.Error(err, "Failed to reset KV event consumer", "endpoint", podID)
-			}
-			return
-		}
-		p.clearPod(ctx, podID, msg.retire)
+		p.resetSource(ctx, msg)
 		return
 	}
 
@@ -821,6 +825,10 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 			span.SetStatus(codes.Error, err.Error())
 		}
 		logger.Error(err, "Failed to parse message")
+		if msg.decodeFailure != nil {
+			msg.decodeFailure.Store(true)
+			p.resetSource(ctx, msg)
+		}
 		return
 	}
 

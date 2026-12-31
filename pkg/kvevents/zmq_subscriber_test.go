@@ -28,6 +28,7 @@ import (
 
 	zmq4 "github.com/go-zeromq/zmq4"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -130,10 +131,12 @@ func seqFrame(seq uint64) []byte {
 
 func newTestPool(t *testing.T, ctx context.Context) (kvblock.Index, kvblock.TokenProcessor, *kvevents.Pool) {
 	t.Helper()
-	return newTestPoolWithTimeout(t, ctx, 0)
+	index, processor, pool := newUnstartedTestPool(t, ctx, 0)
+	pool.Start(ctx)
+	return index, processor, pool
 }
 
-func newTestPoolWithTimeout(
+func newUnstartedTestPool(
 	t *testing.T, ctx context.Context, snapshotTimeout time.Duration,
 ) (kvblock.Index, kvblock.TokenProcessor, *kvevents.Pool) {
 	t.Helper()
@@ -145,7 +148,6 @@ func newTestPoolWithTimeout(
 	pool, err := kvevents.NewPoolWithSnapshotTimeoutForTest(
 		kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter(), snapshotTimeout)
 	require.NoError(t, err)
-	pool.Start(ctx)
 	t.Cleanup(func() {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -380,6 +382,67 @@ func TestZMQSubscriber_SnapshotRebuildsServingEndpoint(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond)
 }
 
+func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
+	shared := []kvevents.SubscriberOption{kvevents.WithResetOnLoss()}
+	topic := []byte("kv@10.0.0.1:8000@TestModel")
+	malformed := []zmq4.Msg{zmq4.NewMsgFrom(topic, []byte{2}, []byte{1})}
+	undecodable := []zmq4.Msg{zmq4.NewMsgFrom(topic, seqFrame(2), []byte{0xc1})}
+	for _, tt := range []struct {
+		name        string
+		options     []kvevents.SubscriberOption
+		before      []zmq4.Msg
+		seq         uint64
+		wantOldHits int
+		wantGaps    float64
+		wantRepeats float64
+	}{
+		{name: "engine", seq: 7, wantOldHits: 1},
+		{name: "engine_repeat", seq: 1, wantOldHits: 1},
+		{name: "engine_malformed", before: malformed, seq: 3, wantOldHits: 1},
+		{name: "engine_undecodable", before: undecodable, seq: 3, wantOldHits: 1},
+		{name: "shared_pool", options: shared, seq: 7, wantGaps: 1},
+		{name: "shared_repeat", options: shared, seq: 1, wantRepeats: 1},
+		{name: "shared_restart", options: shared, seq: 0},
+		{name: "shared_malformed", options: shared, before: malformed, seq: 3},
+		{name: "shared_undecodable", options: shared, before: undecodable, seq: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			index, _, pool := newTestPool(t, ctx)
+			pub := zmq4.NewPub(ctx)
+			endpoint := listenEphemeral(t, pub)
+			manager := kvevents.NewSubscriberManager(pool, tt.options...)
+			defer shutdownSubscriberManager(ctx, manager)
+			defer pub.Close()
+			require.NoError(t, manager.EnsureSubscriber(ctx, t.Name(), "10.0.0.1:8000", endpoint, "", "kv@", true))
+			require.Eventually(t, func() bool {
+				return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
+			}, 5*time.Second, 10*time.Millisecond)
+
+			h := subscriberHarness{ctx: ctx, index: index, pub: pub, topic: topic}
+			h.send(t, 1, buildDistinctBlockStoredPayload(t, 100))
+			require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 10*time.Millisecond)
+			key, err := index.GetRequestKey(ctx, kvevents.ModelEngineKey("TestModel", 100))
+			require.NoError(t, err)
+			gaps := readCounterVec(t, metrics.EventsSequenceGaps, t.Name())
+			repeats := readCounterVec(t, metrics.EventsSequenceRepeats, t.Name())
+			missed := readCounterVec(t, metrics.EventsMissed, t.Name())
+
+			for _, msg := range tt.before {
+				require.NoError(t, pub.Send(msg))
+			}
+			h.send(t, tt.seq, buildDistinctBlockStoredPayload(t, 200))
+			require.Eventually(t, func() bool { return h.indexed(200) }, 5*time.Second, 10*time.Millisecond)
+			hits, err := index.Lookup(ctx, []kvblock.BlockHash{key}, nil)
+			require.NoError(t, err)
+			require.Len(t, hits[key], tt.wantOldHits)
+			require.Equal(t, gaps+tt.wantGaps, readCounterVec(t, metrics.EventsSequenceGaps, t.Name()))
+			require.Equal(t, repeats+tt.wantRepeats, readCounterVec(t, metrics.EventsSequenceRepeats, t.Name()))
+			require.Equal(t, missed+5*tt.wantGaps, readCounterVec(t, metrics.EventsMissed, t.Name()))
+		})
+	}
+}
+
 func TestZMQSubscriber_SequenceResetWithoutSnapshotClearsPod(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
@@ -514,17 +577,27 @@ func newSnapshotHarnessWithTimeout(
 	t *testing.T, timers kvevents.ReplayTimersForTest, snapshotTimeout time.Duration, cut int64, batches ...[]byte,
 ) (*subscriberHarness, *snapshotServer) {
 	t.Helper()
+	h, server, pool := newSnapshotSubscriber(t, timers, snapshotTimeout)
+	server.set(cut, batches...)
+	pool.Start(h.ctx)
+	return h, server
+}
+
+// The caller starts the workers so a test can queue frames before decoding.
+func newSnapshotSubscriber(
+	t *testing.T, timers kvevents.ReplayTimersForTest, snapshotTimeout time.Duration, options ...kvevents.SubscriberOption,
+) (*subscriberHarness, *snapshotServer, *kvevents.Pool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 
-	index, _, pool := newTestPoolWithTimeout(t, ctx, snapshotTimeout)
+	index, _, pool := newUnstartedTestPool(t, ctx, snapshotTimeout)
 
 	pub := zmq4.NewPub(ctx)
 	pubEndpoint := listenEphemeral(t, pub)
 	server, snapshotEndpoint := startSnapshotServer(t, ctx)
-	server.set(cut, batches...)
 
-	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
+	subManager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers, options...)
 	t.Cleanup(func() {
 		_ = pub.Close()
 		shutdownSubscriberManager(ctx, subManager)
@@ -541,12 +614,115 @@ func newSnapshotHarnessWithTimeout(
 	return &subscriberHarness{
 		ctx: ctx, index: index, pub: pub, subManager: subManager,
 		topic: []byte("kv@10.0.0.1:8000@TestModel"),
-	}, server
+	}, server, pool
 }
 
 func (h *subscriberHarness) indexed(hash uint64) bool {
 	_, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", hash))
 	return err == nil
+}
+
+// A request key can outlive the last placement. Check actual residency.
+func (h *subscriberHarness) resident(hash uint64) bool {
+	key, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("TestModel", hash))
+	if err != nil {
+		return false
+	}
+	hits, err := h.index.Lookup(h.ctx, []kvblock.BlockHash{key}, nil)
+	return err == nil && len(hits[key]) != 0
+}
+
+func TestZMQSubscriber_DecodeFailureClearsQueuedStores(t *testing.T) {
+	timers := kvevents.ReplayTimersForTest{Cooldown: 200 * time.Millisecond}
+	h, server, pool := newSnapshotSubscriber(t, timers, 0, kvevents.WithResetOnLoss())
+	server.set(-2)
+	heartbeat := identified(t, buildEventPayload(t), 0)
+	bad := slices.Clone(heartbeat)
+	bad[1] = 0xc1 // invalid timestamp, valid publisher ID
+	h.send(t, 0, bad)
+	h.send(t, 1, identified(t, buildDistinctBlockStoredPayload(t, 100), 0))
+	// Hold the worker until the store is queued behind the corrupt batch.
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(metrics.PoolQueueDepth) == 2
+	}, 5*time.Second, 10*time.Millisecond)
+	pool.Start(h.ctx)
+	require.Eventually(t, func() bool { return h.resident(100) }, 5*time.Second, 10*time.Millisecond)
+
+	// The subscriber discovers the decode failure on the eviction. The
+	// failed snapshot cannot remove the queued store on its behalf.
+	h.send(t, 2, identified(t, buildBlockRemovedPayload(t, 100), 0))
+	require.Eventually(t, func() bool { return server.requests.Load() == 1 && !h.resident(100) },
+		3*time.Second, 10*time.Millisecond, "an evicted block survived a failed rebuild")
+
+	// Heartbeats from the same publisher retry after cooldown.
+	server.set(1000, buildDistinctBlockStoredPayload(t, 200))
+	seq := uint64(3)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(seq), heartbeat)))
+		seq++
+		assert.True(c, h.resident(200))
+	}, 3*time.Second, 30*time.Millisecond)
+	assert.False(t, h.resident(100))
+}
+
+func TestZMQSubscriber_SharedGapDuringCooldown(t *testing.T) {
+	h, server, pool := newSnapshotSubscriber(t, kvevents.ReplayTimersForTest{}, 0, kvevents.WithResetOnLoss())
+	pool.Start(h.ctx)
+	server.set(5, buildDistinctBlockStoredPayload(t, 100))
+	h.send(t, 5, identified(t, buildEventPayload(t), 0))
+	require.Eventually(t, func() bool { return h.resident(100) }, 5*time.Second, 10*time.Millisecond)
+
+	// A restarted publisher can supply a complete live stream from zero
+	// even if the snapshot request fails and starts the cooldown.
+	server.set(-2)
+	h.send(t, 0, identified(t, buildDistinctBlockStoredPayload(t, 200), 1))
+	require.Eventually(t, func() bool { return h.resident(200) && !h.resident(100) }, 5*time.Second, 10*time.Millisecond)
+	// The missing batch may have evicted 200. Withhold later stores too.
+	before := readCounterVec(t, metrics.EventsDropped, t.Name(), "replay_cooldown")
+	h.send(t, 2, identified(t, buildEventPayload(t), 1))
+	require.Eventually(t, func() bool { return !h.resident(200) }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, before, readCounterVec(t, metrics.EventsDropped, t.Name(), "replay_cooldown"))
+	h.send(t, 3, identified(t, buildDistinctBlockStoredPayload(t, 300), 1))
+	require.Eventually(t, func() bool {
+		return readCounterVec(t, metrics.EventsDropped, t.Name(), "replay_cooldown") == before+1 && !h.resident(200)
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.False(t, h.resident(300))
+	assert.Equal(t, int32(2), server.requests.Load())
+}
+
+func TestZMQSubscriber_SharedContiguousResume(t *testing.T) {
+	for _, loss := range []string{"missing_publisher", "malformed_frame", "disconnect"} {
+		t.Run(loss, func(t *testing.T) {
+			timers := kvevents.ReplayTimersForTest{RetryInterval: 100 * time.Millisecond}
+			h, server, pool := newSnapshotSubscriber(t, timers, 0, kvevents.WithResetOnLoss())
+			pool.Start(h.ctx)
+			server.set(5, buildDistinctBlockStoredPayload(t, 100))
+			heartbeat := identified(t, buildEventPayload(t), 0)
+			h.send(t, 5, heartbeat)
+			require.Eventually(t, func() bool { return h.resident(100) }, 5*time.Second, 10*time.Millisecond)
+			switch loss {
+			case "missing_publisher":
+				h.send(t, 6, buildEventPayload(t))
+			case "malformed_frame":
+				require.NoError(t, h.pub.Send(zmq4.NewMsgFrom(h.topic, seqFrame(6))))
+			case "disconnect":
+				endpoint := "tcp://" + h.pub.Addr().String()
+				require.NoError(t, h.pub.Close())
+				h.pub = zmq4.NewPub(h.ctx)
+				t.Cleanup(func() { _ = h.pub.Close() })
+				require.NoError(t, h.pub.Listen(endpoint))
+				require.Eventually(t, func() bool {
+					return slices.Contains(h.pub.(zmq4.Topics).Topics(), "kv@")
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+			require.Eventually(t, func() bool { return !h.resident(100) }, 5*time.Second, 10*time.Millisecond)
+			// No gap forces a rebuild. Losing the cursor must do it.
+			server.set(6, buildDistinctBlockStoredPayload(t, 200))
+			h.send(t, 6, heartbeat)
+			require.Eventually(t, func() bool { return h.resident(200) }, 5*time.Second, 10*time.Millisecond)
+			assert.Equal(t, int32(2), server.requests.Load())
+		})
+	}
 }
 
 func TestZMQSubscriber_SnapshotLoadsStateAndResumesAfterCut(t *testing.T) {
