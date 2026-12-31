@@ -567,10 +567,10 @@ func (r *ChatCompletionsRequest) String() string {
 // The OpenAI parser fills it from the request envelope, so a new field needs a
 // case in parseResponsesEnvelope.
 type ResponsesRequest struct {
-	// input backs Input. json.Marshal omits it.
-	input Lazy[any]
-	// Instructions provides optional system-level guidance
-	Instructions any `json:"instructions,omitempty"`
+	// input and instructions back the methods of the same name. json.Marshal
+	// omits them.
+	input        Lazy[any]
+	instructions Lazy[any]
 	// Tools holds the function calling tools as the raw JSON the client sent,
 	// so their nested JSON Schema is not decoded on every request. It may hold
 	// any JSON value, including a literal null; use HasTools to test for a
@@ -602,27 +602,52 @@ func (r *ResponsesRequest) WithInput(input any) *ResponsesRequest {
 // WithRawInput makes the first call to Input decode raw. raw must be valid JSON
 // with every number in the float64 range, and must not change afterwards.
 func (r *ResponsesRequest) WithRawInput(raw json.RawMessage) *ResponsesRequest {
-	r.input = NewLazyFunc(func() any {
-		var input any
-		_ = json.Unmarshal(raw, &input)
-		return input
-	})
+	r.input = lazyJSON(raw)
 	return r
 }
 
-// UnmarshalJSON decodes every field, including input, with the key matching of
-// UnmarshalExactCase.
+// Instructions returns the optional system-level guidance, usually a string, or
+// nil if it is not set. It is safe for concurrent use. All calls share one value,
+// so callers must not modify it.
+func (r *ResponsesRequest) Instructions() any {
+	return r.instructions.Get()
+}
+
+// WithInstructions sets the value that Instructions returns.
+func (r *ResponsesRequest) WithInstructions(instructions any) *ResponsesRequest {
+	r.instructions = NewLazy(instructions)
+	return r
+}
+
+// WithRawInstructions is WithRawInput for Instructions.
+func (r *ResponsesRequest) WithRawInstructions(raw json.RawMessage) *ResponsesRequest {
+	r.instructions = lazyJSON(raw)
+	return r
+}
+
+// lazyJSON returns a Lazy whose first Get decodes raw with encoding/json.
+func lazyJSON(raw json.RawMessage) Lazy[any] {
+	return NewLazyFunc(func() any {
+		var value any
+		_ = json.Unmarshal(raw, &value)
+		return value
+	})
+}
+
+// UnmarshalJSON decodes every field, including input and instructions, with the
+// key matching of UnmarshalExactCase.
 func (r *ResponsesRequest) UnmarshalJSON(data []byte) error {
 	type fields ResponsesRequest
 	var decoded struct {
 		fields
-		Input any `json:"input"`
+		Input        any `json:"input"`
+		Instructions any `json:"instructions"`
 	}
 	if err := UnmarshalExactCase(data, &decoded); err != nil {
 		return err
 	}
 	*r = ResponsesRequest(decoded.fields)
-	r.WithInput(decoded.Input)
+	r.WithInput(decoded.Input).WithInstructions(decoded.Instructions)
 	return nil
 }
 
@@ -647,7 +672,7 @@ func (r *ResponsesRequest) String() string {
 	if r == nil {
 		return nilStr
 	}
-	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input(), r.Instructions)
+	return fmt.Sprintf("{InputType: %T, InstructionsType: %T}", r.Input(), r.Instructions())
 }
 
 // TextToSpeechRequest represents the fields parsed from an OpenAI /v1/audio/speech request.

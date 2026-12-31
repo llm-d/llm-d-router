@@ -844,8 +844,9 @@ func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesReques
 	}
 	trimmed := bytes.TrimSpace(r.Tools)
 	hasTools := len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
-	sys, hasSys := r.Instructions.(string)
-	if r.Instructions != nil && !hasSys {
+	instructions := r.Instructions()
+	sys, hasSys := instructions.(string)
+	if instructions != nil && !hasSys {
 		p.nonCalibratable = true
 	}
 	input := r.Input()

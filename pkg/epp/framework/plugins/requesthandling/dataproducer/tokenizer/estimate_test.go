@@ -1436,9 +1436,8 @@ func TestEstimateBackend_ResponsesTools(t *testing.T) {
 	produceWithInstr := func(tools string) []uint32 {
 		tp, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
 			Responses: (&fwkrequest.ResponsesRequest{
-				Tools:        json.RawMessage(tools),
-				Instructions: "system prompt",
-			}).WithInput("hello world"),
+				Tools: json.RawMessage(tools),
+			}).WithInstructions("system prompt").WithInput("hello world"),
 		})
 		require.NoError(t, err)
 		require.Len(t, tp.Prompts, 1)
@@ -2642,7 +2641,7 @@ func TestResponses_OneAllocation(t *testing.T) {
 				Tools: prettyResp.Bytes(),
 			}).WithInput(input)
 			if tc.instructions != "" {
-				resp.Instructions = tc.instructions
+				resp.WithInstructions(tc.instructions)
 			}
 			allocs := testing.AllocsPerRun(50, func() {
 				var p tokenPacker

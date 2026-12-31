@@ -1014,9 +1014,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"instructions": "You are a coding assistant that talks like a pirate.",
 			},
 			want: &request.InferenceRequestBody{
-				Responses: (&request.ResponsesRequest{
-					Instructions: "You are a coding assistant that talks like a pirate.",
-				}).WithInput("How do I check if a Python object is an instance of a class?"),
+				Responses: (&request.ResponsesRequest{}).
+					WithInstructions("You are a coding assistant that talks like a pirate.").
+					WithInput("How do I check if a Python object is an instance of a class?"),
 				Payload: request.PayloadMap{
 					"model":        "gpt-4o",
 					"input":        "How do I check if a Python object is an instance of a class?",
@@ -1762,6 +1762,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				}
 			}
 			if tt.want.Responses != nil {
+				if diff := cmp.Diff(tt.want.Responses.Instructions(), got.Body.Responses.Instructions()); diff != "" {
+					t.Errorf("ParseRequest() instructions mismatch (-want +got):\n%s", diff)
+				}
 				if diff := cmp.Diff(tt.want.Responses.Input(), got.Body.Responses.Input()); diff != "" {
 					t.Errorf("ParseRequest() input mismatch (-want +got):\n%s", diff)
 				}
@@ -2610,10 +2613,11 @@ func TestOpenAIParser_RepackagePreservesLargeJSONInteger(t *testing.T) {
 // which differs from the exact-case, last-key-wins payload map for some bodies.
 func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		body      string
-		wantInput any
-		want      request.ResponsesRequest
+		name             string
+		body             string
+		wantInput        any
+		wantInstructions any
+		want             request.ResponsesRequest
 	}{
 		{name: "string", body: `{"input":"h\u00e9\n"}`, wantInput: "h\u00e9\n"},
 		{name: "empty_string", body: `{"input":""}`, wantInput: ""},
@@ -2631,9 +2635,9 @@ func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 		{
 			name:      "all_fields",
 			body:      `{"input":"a","instructions":"i","tools":[ {"z":1e400} ],"cache_salt":"s","previous_response_id":"p","conversation":{"id":1}}`,
-			wantInput: "a",
+			wantInput: "a", wantInstructions: "i",
 			want: request.ResponsesRequest{
-				Instructions: "i", Tools: json.RawMessage(`[ {"z":1e400} ]`), CacheSalt: "s",
+				Tools: json.RawMessage(`[ {"z":1e400} ]`), CacheSalt: "s",
 				PreviousResponseID: "p", Conversation: map[string]any{"id": 1.0},
 			},
 		},
@@ -2645,7 +2649,7 @@ func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 		{
 			name:      "scalar_instructions_and_tools",
 			body:      `{"input":"a","instructions":5,"tools":"t"}`,
-			wantInput: "a", want: request.ResponsesRequest{Instructions: 5.0, Tools: json.RawMessage(`"t"`)},
+			wantInput: "a", wantInstructions: 5.0, want: request.ResponsesRequest{Tools: json.RawMessage(`"t"`)},
 		},
 		{name: "number_conversation", body: `{"input":"a","conversation":5}`, wantInput: "a", want: request.ResponsesRequest{Conversation: 5.0}},
 		{name: "string_conversation", body: `{"input":"a","conversation":"c"}`, wantInput: "a", want: request.ResponsesRequest{Conversation: "c"}},
@@ -2658,6 +2662,9 @@ func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 			if diff := cmp.Diff(tt.wantInput, got.Body.Responses.Input()); diff != "" {
 				t.Errorf("input mismatch (-want +got):\n%s", diff)
 			}
+			if diff := cmp.Diff(tt.wantInstructions, got.Body.Responses.Instructions()); diff != "" {
+				t.Errorf("instructions mismatch (-want +got):\n%s", diff)
+			}
 			if diff := cmp.Diff(&tt.want, got.Body.Responses, ignoreLazyFields); diff != "" {
 				t.Errorf("fields mismatch (-want +got):\n%s", diff)
 			}
@@ -2668,33 +2675,43 @@ func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
 	}
 }
 
-// Parsing must not decode input: its allocations do not depend on the number of
-// input items, unlike those of the first Input call. Later calls reuse the value.
-func TestOpenAIParser_ResponsesInputDecodedOnFirstRead(t *testing.T) {
-	allocations := func(items, reads int) float64 {
-		item := `{"type":"message","role":"user","content":"say \"hi\""}`
-		body := []byte(`{"model":"m","tools":null,"temperature":1e-5,"input":[` + strings.Repeat(item+",", items-1) + item + `]}`)
-		return testing.AllocsPerRun(20, func() {
-			result, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathResponses})
-			if err != nil {
-				t.Fatal(err)
+// Parsing must not decode input or instructions: its allocations do not depend on
+// the number of items, unlike those of the first read. Later reads reuse the value.
+func TestOpenAIParser_ResponsesFieldsDecodedOnFirstRead(t *testing.T) {
+	for _, tt := range []struct {
+		name, before string
+		read         func(*request.ResponsesRequest) any
+	}{
+		{name: "input", before: `{"model":"m","tools":null,"temperature":1e-5,"input":`, read: (*request.ResponsesRequest).Input},
+		{name: "instructions", before: `{"input":"a","instructions":`, read: (*request.ResponsesRequest).Instructions},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			allocations := func(items, reads int) float64 {
+				item := `{"type":"message","role":"user","content":"say \"hi\""}`
+				body := []byte(tt.before + `[` + strings.Repeat(item+",", items-1) + item + `]}`)
+				return testing.AllocsPerRun(20, func() {
+					result, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathResponses})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for range reads {
+						if len(tt.read(result.Body.Responses).([]any)) != items {
+							t.Fatal("wrong item count")
+						}
+					}
+				})
 			}
-			for range reads {
-				if len(result.Body.Responses.Input().([]any)) != items {
-					t.Fatal("wrong item count")
-				}
+			if one, many := allocations(1, 0), allocations(1000, 0); many > one+5 {
+				t.Errorf("ParseRequest allocations = %v for 1000 items, %v for one", many, one)
+			}
+			unread, once, twice := allocations(1000, 0), allocations(1000, 1), allocations(1000, 2)
+			if once < unread+1000 {
+				t.Errorf("allocations with a read = %v, without = %v; want the field decoded by the read", once, unread)
+			}
+			if twice > once+5 {
+				t.Errorf("allocations with two reads = %v, with one = %v; want the field decoded once", twice, once)
 			}
 		})
-	}
-	if one, many := allocations(1, 0), allocations(1000, 0); many > one+5 {
-		t.Errorf("ParseRequest allocations = %v for 1000 items, %v for one", many, one)
-	}
-	unread, once, twice := allocations(1000, 0), allocations(1000, 1), allocations(1000, 2)
-	if once < unread+1000 {
-		t.Errorf("allocations with a read = %v, without = %v; want input decoded by the read", once, unread)
-	}
-	if twice > once+5 {
-		t.Errorf("allocations with two reads = %v, with one = %v; want input decoded once", twice, once)
 	}
 }
 
