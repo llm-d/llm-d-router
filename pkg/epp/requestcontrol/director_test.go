@@ -72,11 +72,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fccontractmocks "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -3875,6 +3878,51 @@ func newSinglePodDirectorWith(t *testing.T, scheduler Scheduler, cfg *Config) (*
 	return dir, ctx
 }
 
+func TestDirector_ReleasesScoredCandidatesAfterPreRequest(t *testing.T) {
+	result := makeBenchmarkSchedulingResult(3)
+	primary := result.ProfileResults[result.PrimaryProfileName]
+	result.PrefillProfileName = "prompt"
+	result.ProfileResults[result.PrefillProfileName] = &fwksched.ProfileRunResult{
+		TargetEndpoints:  []fwksched.Endpoint{primary.ScoredCandidates[1].Endpoint},
+		ScoredCandidates: primary.ScoredCandidates,
+	}
+	result.ProfileResults["skipped"] = nil
+	dir, ctx := newSinglePodDirector(t, result)
+	var observed int
+	var retained *fwksched.ProfileRunResult
+	dir.requestControlPlugins.WithPreRequestPlugins(&mockPreRequestPlugin{
+		name: "observe-candidates",
+		modifyFn: func(req *fwksched.InferenceRequest) {
+			retained = req.SchedulingResult.PrefillProfile()
+			observed = len(retained.ScoredCandidates)
+		},
+	})
+
+	reqCtx := &RequestContext{
+		Request: &Request{
+			ID:      t.Name(),
+			Headers: map[string]string{":path": reqcommon.PathCompletions},
+			RawBody: []byte(`{"model":"m","prompt":"hi","stream":true}`),
+		},
+		Parser:             openai.NewOpenAIParser(),
+		EmitEndpointScores: true,
+	}
+	parsed, err := reqCtx.Parser.ParseRequest(ctx, reqCtx.Request.RawBody, reqCtx.Request.Headers)
+	require.NoError(t, err)
+	got, err := dir.HandleRequest(ctx, reqCtx, parsed.Body)
+	require.NoError(t, err)
+	require.Equal(t, 3, observed)
+	assert.Len(t, retained.ScoredCandidates, 3, "a plugin retaining the profile must still see its scores")
+	assert.Len(t, got.TargetEndpointScores, 3)
+	response := got.SchedulingRequest.SchedulingResult
+	assert.Nil(t, response.ProfileResults[response.PrimaryProfileName].ScoredCandidates)
+	assert.Nil(t, response.PrefillProfile().ScoredCandidates)
+	assert.Contains(t, response.ProfileResults, "skipped")
+	assert.Nil(t, response.ProfileResults["skipped"])
+	assert.Equal(t, "pod0", response.PrimaryEndpoint().GetMetadata().ID.Name)
+	assert.Equal(t, "pod1", response.PrefillProfile().FirstEndpoint().GetMetadata().ID.Name)
+}
+
 func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
 		Address: "192.168.1.100",
@@ -3889,10 +3937,19 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	}
 	dir, ctx := newSinglePodDirector(t, result)
 
+	evictor := eviction.NewRequestEvictor(
+		&ordering.PriorityThenTimeOrdering{},
+		&filtering.SheddableFilter{},
+		eviction.NewImmediateResponseEvictor(),
+	)
+	dir.SetRequestEvictor(evictor)
+
 	released := false
 	dir.admissionController = &mockAdmissionController{releaseDispatch: func(requestID string) {
 		require.Equal(t, "test-reservation", requestID)
 		require.False(t, released, "reservation must be released exactly once")
+		inFlight, _ := evictor.Stats()
+		require.Equal(t, 1, inFlight, "eviction tracking must start before reservation release")
 		released = true
 	}}
 	dir.requestControlPlugins = *NewConfig().WithPreRequestPlugins(&mockPreRequestPlugin{
@@ -5482,9 +5539,16 @@ func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
 				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "req", Headers: headers},
 			}
 
+			original := tt.result.ProfileResults["decode"].TargetEndpoints
 			got, err := dir.prepareRequest(ctx, reqCtx, tt.result)
 
 			require.NoError(t, err)
+			kept := tt.result.ProfileResults["decode"].TargetEndpoints
+			require.Len(t, kept, len(tt.wantTargets))
+			assert.NotSame(t, original[0], kept[0])
+			assert.Same(t, original[0].GetMetadata(), kept[0].GetMetadata())
+			assert.NotSame(t, &original[0], &kept[0],
+				"discarded rank targets must not be retained through the original slice")
 			assert.Equal(t, tt.wantEndpoint, got.TargetEndpoint)
 			assert.Equal(t, tt.wantRank, got.SchedulingRequest.Headers[routing.DataParallelRankHeader])
 			assert.Equal(t, tt.wantOverride, got.SchedulingRequest.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey])

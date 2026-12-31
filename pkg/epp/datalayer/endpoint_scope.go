@@ -457,8 +457,24 @@ func wrapEndpoints(scope *invocationScope, endpoints []fwksched.Endpoint) []fwks
 // Unscope restores the underlying endpoints of a plugin's result.
 func Unscope(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	unscoped := make([]fwksched.Endpoint, len(endpoints))
+	// Keep picked scores in a single allocation independent of the candidates.
+	var scores []fwksched.ScoredEndpoint
 	for i, endpoint := range endpoints {
-		unscoped[i] = UnscopeEndpoint(endpoint)
+		scored, ok := endpoint.(*fwksched.ScoredEndpoint)
+		if !ok {
+			unscoped[i] = UnscopeEndpoint(endpoint)
+			continue
+		}
+		scoped, ok := scored.Endpoint.(*ScopedEndpoint)
+		if !ok {
+			unscoped[i] = endpoint
+			continue
+		}
+		if scores == nil {
+			scores = make([]fwksched.ScoredEndpoint, len(endpoints))
+		}
+		scores[i] = fwksched.ScoredEndpoint{Endpoint: scoped.inner, Score: scored.Score}
+		unscoped[i] = &scores[i]
 	}
 	return unscoped
 }

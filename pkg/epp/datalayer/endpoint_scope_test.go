@@ -278,6 +278,29 @@ func TestUnscope_RestoresEndpointInsideScoredEndpoint(t *testing.T) {
 	assert.Equal(t, 0.5, scored.Score)
 }
 
+func TestUnscope_ScoredTargetAllocations(t *testing.T) {
+	endpoints := make([]fwksched.Endpoint, 32)
+	for i := range endpoints {
+		endpoints[i] = newEndpoint(t)
+	}
+	scoped, _ := Scope(testLogger(), "test-extension-point", &producerPlugin{}, endpoints)
+	for i := range scoped {
+		scoped[i] = &fwksched.ScoredEndpoint{Endpoint: scoped[i], Score: float64(i)}
+	}
+	var targets []fwksched.Endpoint
+	allocs := testing.AllocsPerRun(10, func() {
+		targets = Unscope(scoped)
+	})
+	require.Len(t, targets, len(endpoints))
+	assert.LessOrEqual(t, allocs, 2.0, "one target slice and one score array")
+	for i, target := range targets {
+		scored, ok := target.(*fwksched.ScoredEndpoint)
+		require.True(t, ok)
+		assert.Same(t, endpoints[i], scored.Endpoint)
+		assert.Equal(t, float64(i), scored.Score)
+	}
+}
+
 // A plugin that startup registration missed is still confined to its own
 // declarations rather than to nothing: the spec is derived from the plugin on
 // first use. Missing the registration is a wiring bug, not grounds for cutting

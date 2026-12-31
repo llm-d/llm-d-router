@@ -19,6 +19,7 @@ package requestcontrol
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 
 	uberzap "go.uber.org/zap"
@@ -223,6 +224,46 @@ func makeBenchmarkSchedulingResult(scoredCandidates int) *fwksched.SchedulingRes
 				ScoredCandidates: scored,
 			},
 		},
+	}
+}
+
+func TestResponseResultWithoutScores(t *testing.T) {
+	result := makeBenchmarkSchedulingResult(1)
+	result.ProfileResults[result.PrimaryProfileName].ScoredCandidates = nil
+	result.ProfileResults["skipped"] = nil
+
+	if got := responseResult(result); got != result {
+		t.Fatal("a result without candidate scores can be reused")
+	}
+
+	profile := result.ProfileResults[result.PrimaryProfileName]
+	scores := make([]fwksched.ScoredEndpoint, 1)
+	profile.ScoredCandidates = scores[:0:0]
+	got := responseResult(result)
+	if got.ProfileResults[result.PrimaryProfileName].ScoredCandidates != nil || profile.ScoredCandidates == nil {
+		t.Fatal("a clipped slice must be detached without modifying the source")
+	}
+}
+
+// Keep the result live as it would be on the request during a response.
+var benchmarkResponseResult *fwksched.SchedulingResult
+
+func BenchmarkResponseResult(b *testing.B) {
+	for n := 0; n <= 3; n++ {
+		result := makeBenchmarkSchedulingResult(128)
+		if n == 0 {
+			result.ProfileResults[result.PrimaryProfileName].ScoredCandidates = nil
+		}
+		for i := 1; i < n; i++ {
+			result.ProfileResults[strconv.Itoa(i)] = makeBenchmarkSchedulingResult(128).ProfileResults["default"]
+		}
+		b.Run(fmt.Sprintf("scored_profiles=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				benchmarkResponseResult = responseResult(result)
+			}
+			benchmarkResponseResult = nil
+		})
 	}
 }
 
