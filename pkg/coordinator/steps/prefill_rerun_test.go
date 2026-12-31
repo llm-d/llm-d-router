@@ -17,6 +17,7 @@ limitations under the License.
 package steps
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -277,4 +278,178 @@ func TestPrefillStep_InternalServerErrorIsNotRerun(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, upstream.StatusCode)
 	require.NotErrorIs(t, err, pipeline.ErrServiceUnavailable)
 	require.EqualValues(t, 1, attempts.Load())
+}
+
+type rerunStubStep struct {
+	name string
+	fn   func(reqCtx *pipeline.RequestContext) error
+}
+
+func (s *rerunStubStep) Name() string { return s.name }
+func (s *rerunStubStep) Execute(_ context.Context, reqCtx *pipeline.RequestContext) error {
+	return s.fn(reqCtx)
+}
+
+func TestPrefillStep_RerunFromEncodeClearsCapturedRevisionHeader(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+	var mu sync.Mutex
+	attempts := map[string]int{}
+	headers := map[string][]http.Header{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		attempts[phase]++
+		headers[phase] = append(headers[phase], r.Header.Clone())
+		attempt := attempts[phase]
+		host := attemptHost(phase, attempt)
+		switch {
+		case phase == gateway.PhaseEncode && attempt == 1:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-draining")
+			w.Header().Set(rerunCustomRouteHeader, "enc-old")
+			_, _ = fmt.Fprintf(w, `{"ec_transfer_params":{"img-hash":{"peer_host":%q}}}`, host)
+		case phase == gateway.PhaseEncode:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-healthy")
+			_, _ = fmt.Fprintf(w, `{"ec_transfer_params":{"img-hash":{"peer_host":%q}}}`, host)
+		case phase == gateway.PhasePrefill && attempt == 1:
+			_, _ = w.Write([]byte(`{"choices":[{"index":0,"token_ids":[],"finish_reason":"abort"}]}`))
+		default:
+			_, _ = fmt.Fprintf(w, `{"kv_transfer_params":{"remote_block_ids":[1],"remote_host":%q}}`, host)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL}, gateway.WithTrustedCallerAuth(auth))
+	encode, err := NewEncodeStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL,
+	})
+	require.NoError(t, err)
+	prefill, err := NewPrefillStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL, ParamKVConnector: kv.NIXL,
+	})
+	require.NoError(t, err)
+	p, err := pipeline.NewWithForwardResponseHeaders(
+		[]pipeline.Step{encode, prefill},
+		[]string{reqcommon.DisaggregatedRevisionHeaderKey, rerunCustomRouteHeader},
+	)
+	require.NoError(t, err)
+	p.SetMaxStepReruns(1)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID: "req-prefill",
+		Model:     "m",
+		TokenIDs:  []uint32{1, 32000, 2},
+		MultimodalEntries: []pipeline.MultimodalEntry{{
+			Modality: reqcommon.ModalityImage, Hash: "img-hash", KwargsData: "dDE=",
+			Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1},
+		}},
+		KVTransferParams: map[string]any{},
+	}
+	require.NoError(t, p.Execute(rerunTestContext(t), reqCtx))
+
+	require.Equal(t, map[string]int{gateway.PhaseEncode: 2, gateway.PhasePrefill: 2}, attempts)
+	decisionID := headers[gateway.PhaseEncode][0].Get(reqcommon.RevisionDecisionIDHeaderKey)
+	require.NotEmpty(t, decisionID)
+	require.Equal(t, decisionID, reqCtx.RevisionDecisionID)
+
+	require.Empty(t, headers[gateway.PhaseEncode][1].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, headers[gateway.PhaseEncode][1].Get(rerunCustomRouteHeader))
+	require.Empty(t, headers[gateway.PhaseEncode][1].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	require.Equal(t, decisionID, headers[gateway.PhaseEncode][1].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Equal(t, "rev-draining", headers[gateway.PhasePrefill][0].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Equal(t, "enc-old", headers[gateway.PhasePrefill][0].Get(rerunCustomRouteHeader))
+	require.Equal(t, decisionID, headers[gateway.PhasePrefill][0].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Equal(t, "rev-healthy", headers[gateway.PhasePrefill][1].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, headers[gateway.PhasePrefill][1].Get(rerunCustomRouteHeader))
+	require.Equal(t, decisionID, headers[gateway.PhasePrefill][1].Get(reqcommon.RevisionDecisionIDHeaderKey))
+	require.Equal(t, attemptHost(gateway.PhasePrefill, 2), reqCtx.KVTransferParams["remote_host"])
+}
+
+func TestPrefillStep_RerunFromPrefillPreservesEncodeRevisionHeader(t *testing.T) {
+	var mu sync.Mutex
+	attempts := map[string]int{}
+	headers := map[string][]http.Header{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		attempts[phase]++
+		headers[phase] = append(headers[phase], r.Header.Clone())
+		attempt := attempts[phase]
+		host := attemptHost(phase, attempt)
+		switch {
+		case phase == gateway.PhaseEncode:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-from-encode")
+			_, _ = fmt.Fprintf(w, `{"ec_transfer_params":{"img-hash":{"peer_host":%q}}}`, host)
+		case phase == gateway.PhasePrefill && attempt == 1:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-from-prefill-1")
+			w.Header().Set(rerunCustomRouteHeader, "shard-old")
+			_, _ = fmt.Fprintf(w, `{"kv_transfer_params":{"remote_block_ids":[1],"remote_host":%q}}`, host)
+		default:
+			_, _ = fmt.Fprintf(w, `{"kv_transfer_params":{"remote_block_ids":[1],"remote_host":%q}}`, host)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	gwClient := gateway.New(config.GatewayConfig{Address: srv.URL})
+	encode, err := NewEncodeStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL,
+	})
+	require.NoError(t, err)
+	prefill, err := NewPrefillStep(gwClient, map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens, ParamECConnector: ec.NIXL, ParamKVConnector: kv.NIXL,
+	})
+	require.NoError(t, err)
+	decodeAttempts := 0
+	var decodeForwarded map[string]string
+	var decodeDecisionID string
+	decode := &rerunStubStep{name: DecodeStepName, fn: func(reqCtx *pipeline.RequestContext) error {
+		decodeAttempts++
+		if decodeAttempts == 1 {
+			return &pipeline.StepRerunError{
+				Step:  DecodeStepName,
+				From:  PrefillStepName,
+				Cause: &pipeline.UpstreamError{Step: DecodeStepName, StatusCode: http.StatusBadGateway},
+			}
+		}
+		decodeForwarded = reqCtx.ForwardedHeaders()
+		decodeDecisionID = reqCtx.RevisionDecisionID
+		return nil
+	}}
+	p, err := pipeline.NewWithForwardResponseHeaders(
+		[]pipeline.Step{encode, prefill, decode},
+		[]string{reqcommon.DisaggregatedRevisionHeaderKey, rerunCustomRouteHeader},
+	)
+	require.NoError(t, err)
+	p.SetMaxStepReruns(1)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID: "req-prefill",
+		Model:     "m",
+		TokenIDs:  []uint32{1, 32000, 2},
+		MultimodalEntries: []pipeline.MultimodalEntry{{
+			Modality: reqcommon.ModalityImage, Hash: "img-hash", KwargsData: "dDE=",
+			Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1},
+		}},
+		KVTransferParams: map[string]any{},
+	}
+	require.NoError(t, p.Execute(rerunTestContext(t), reqCtx))
+
+	require.Equal(t, map[string]int{gateway.PhaseEncode: 1, gateway.PhasePrefill: 2}, attempts)
+	decisionID := headers[gateway.PhaseEncode][0].Get(reqcommon.RevisionDecisionIDHeaderKey)
+	require.NotEmpty(t, decisionID)
+	require.Equal(t, decisionID, headers[gateway.PhasePrefill][0].Get(reqcommon.RevisionDecisionIDHeaderKey))
+	require.Equal(t, decisionID, headers[gateway.PhasePrefill][1].Get(reqcommon.RevisionDecisionIDHeaderKey))
+	require.Equal(t, decisionID, decodeDecisionID)
+
+	require.Equal(t, "rev-from-encode", headers[gateway.PhasePrefill][0].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, headers[gateway.PhasePrefill][0].Get(rerunCustomRouteHeader))
+
+	require.Equal(t, "rev-from-encode", headers[gateway.PhasePrefill][1].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, headers[gateway.PhasePrefill][1].Get(rerunCustomRouteHeader))
+
+	require.Equal(t, "rev-from-encode", decodeForwarded[reqcommon.DisaggregatedRevisionHeaderKey])
+	require.Empty(t, decodeForwarded[rerunCustomRouteHeader])
+	require.Equal(t, attemptHost(gateway.PhasePrefill, 2), reqCtx.KVTransferParams["remote_host"])
 }

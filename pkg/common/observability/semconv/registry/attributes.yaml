@@ -472,6 +472,18 @@ groups:
         stability: development
         annotations:
           go.name: LLMDKVCacheIndexEvictPodEntryCount
+      - id: llm_d.kv_cache.index.flush.command_count
+        type: int
+        brief: "KV cache index flush commands count."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheIndexFlushCommandCount
+      - id: llm_d.kv_cache.index.flush.failed_command_count
+        type: int
+        brief: "KV cache index flush failed commands count."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheIndexFlushFailedCommandCount
       - id: llm_d.kv_cache.index.freshness.max_age_seconds
         type: double
         brief: "Age in seconds of the newest applied KV event for the least recently updated candidate pod."
@@ -490,6 +502,12 @@ groups:
         stability: development
         annotations:
           go.name: LLMDKVCacheIndexLookupBlockCount
+      - id: llm_d.kv_cache.index.resolve.engine_key_count
+        type: int
+        brief: "KV cache index resolve engine keys count."
+        stability: development
+        annotations:
+          go.name: LLMDKVCacheIndexResolveEngineKeyCount
       - id: llm_d.kv_cache.index.walk.key_count
         type: int
         brief: "KV cache index walk key count."

@@ -55,6 +55,11 @@ func recordingPath(t *testing.T) string {
 // recordingPool builds a pool that records its received wire events to path.
 func recordingPool(t *testing.T, path string, adapter EngineAdapter) *Pool {
 	t.Helper()
+	return boundedRecordingPool(t, path, adapter, 0)
+}
+
+func boundedRecordingPool(t *testing.T, path string, adapter EngineAdapter, maxQueueDepth int) *Pool {
+	t.Helper()
 	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
 	require.NoError(t, err)
 	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
@@ -63,6 +68,7 @@ func recordingPool(t *testing.T, path string, adapter EngineAdapter) *Pool {
 	require.NoError(t, err)
 	cfg := DefaultConfig()
 	cfg.EventRecordingPath = path
+	cfg.MaxQueueDepth = maxQueueDepth
 	pool, err := NewPool(cfg, idx, tp, adapter)
 	require.NoError(t, err)
 	return pool
@@ -96,6 +102,22 @@ func TestEventRecorderRoundTrip(t *testing.T) {
 		assert.Equal(t, want.Payload, got[i].Payload)
 		assert.Equal(t, want.SourceEndpoint, got[i].SourceEndpoint)
 	}
+}
+
+// The pool has not started, so its queue stays full after two events.
+func TestEventRecorderSkipsRefusedEvents(t *testing.T) {
+	path := recordingPath(t)
+	pool := boundedRecordingPool(t, path, stubAdapter{}, 2)
+	z := newZMQSubscriber(pool, t.Name(), "10.0.0.1:8000", "", "", "kv@", true)
+	for seq := range uint64(4) {
+		assert.Equal(t, seq < 2, z.addTask(t.Context(), "kv@pod-1@model-1", seq, []byte{1}))
+	}
+	pool.Shutdown(context.Background())
+
+	got := recordedMessages(t, path)
+	require.Len(t, got, 2, "only queued events are recorded")
+	assert.Equal(t, uint64(0), got[0].Sequence)
+	assert.Equal(t, uint64(1), got[1].Sequence)
 }
 
 // A message appended after reopening the same sink extends the recording.

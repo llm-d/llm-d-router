@@ -289,7 +289,7 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 		features := b.messages(&p, body.Messages)
 		tokens := p.Finish()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
-			"messageCount", len(body.Messages.Messages),
+			"messageCount", len(body.Messages.Messages()),
 			"tokenCount", len(tokens),
 			"mmFeatureCount", len(features),
 			"mmFeatures", features,
@@ -742,21 +742,21 @@ func writeValidJSONString(p *tokenPacker, quoted []byte) {
 // allocation.
 func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesRequest) []fwkrequest.MultiModalFeature {
 	var tools []byte
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
+	if len(req.Tools()) > 0 {
+		if raw, err := json.Marshal(req.Tools()); err == nil {
 			tools = raw
 		} else {
 			p.nonCalibratable = true
 		}
 	}
-	sys, sysTextOnly := anthropicSystemTextChecked(req.System)
+	sys, sysTextOnly := anthropicSystemTextChecked(req.System())
 	if !sysTextOnly {
 		p.nonCalibratable = true
 	}
-	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages))
+	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages()))
 	p.WriteBytes(tools)
 	p.WriteString(sys)
-	return b.appendMessages(p, nil, req.Messages)
+	return b.appendMessages(p, nil, req.Messages())
 }
 
 // messagesTextBytes sums the plain-text bytes appendMessages writes. Like

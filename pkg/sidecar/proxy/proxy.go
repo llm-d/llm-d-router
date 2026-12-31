@@ -48,6 +48,11 @@ const (
 
 	defaultMaxIdleConnsPerHost = 1024
 
+	// proxyIdleConnTimeout is below vLLM's default HTTP keep-alive timeout
+	// (VLLM_HTTP_TIMEOUT_KEEP_ALIVE, 5s), so the sidecar closes an idle
+	// connection before the server closes it under a request.
+	proxyIdleConnTimeout = 4 * time.Second
+
 	// tracerScope is the OTel instrumentation scope for the sidecar proxy.
 	tracerScope = "llm-d-router/pkg/sidecar/proxy"
 )
@@ -514,7 +519,7 @@ func (s *Server) newProxyTransport(scheme string, insecureSkipVerify bool) http.
 	t.MaxIdleConns = 0 // unlimited
 	t.MaxIdleConnsPerHost = maxIdle
 	t.MaxConnsPerHost = 0 // unlimited
-	t.IdleConnTimeout = 90 * time.Second
+	t.IdleConnTimeout = proxyIdleConnTimeout
 	if scheme == schemeHTTPS {
 		t.TLSClientConfig = &tls.Config{
 			InsecureSkipVerify: insecureSkipVerify, //#nosec

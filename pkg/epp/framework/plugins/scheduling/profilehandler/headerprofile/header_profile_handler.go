@@ -62,16 +62,16 @@ type parameters struct {
 	// carry the header at all - pass-through calls (e.g. /models) or a deployment that
 	// doesn't disaggregate.
 	DefaultProfile string `json:"defaultProfile"`
-	// PrefillProfile names the scheduling profile whose endpoint ResponseHeader
-	// reports on the response as x-llm-d-prefiller-host-port. Empty, the default,
-	// reports nothing.
-	PrefillProfile string `json:"prefillProfile"`
 	// PrefillProfileName names the scheduling profile that runs the prefill stage. The
 	// handler reports it in the SchedulingResult so prefill-aware plugins honor a
-	// prefill profile that is not named "prefill". Empty follows PrefillProfile, which a
-	// coordinator deployment sets to the same profile; both empty leave the
-	// SchedulingResult field unset for the scheduler to default.
+	// prefill profile that is not named "prefill". Empty is "prefill" when
+	// ReportPrefillEndpoint is set, and otherwise leaves the SchedulingResult field unset
+	// for the scheduler to default.
 	PrefillProfileName string `json:"prefillProfileName"`
+	// ReportPrefillEndpoint adds the endpoint of a request that ran the prefill profile to
+	// the response as x-llm-d-prefiller-host-port. The header names a pod address and
+	// reaches whoever receives the response, so only an EPP behind a coordinator sets it.
+	ReportPrefillEndpoint bool `json:"reportPrefillEndpoint,omitempty"`
 	// ReportPrefillRank reports the selected prefill endpoint's RankIndex in
 	// x-llm-d-prefiller-data-parallel-rank even when RankByHeader is false.
 	// Enable this for multi-port prefill pools (such as SGLang Rust server) when
@@ -87,21 +87,20 @@ func HeaderProfileHandlerFactory(name string, rawParameters *json.Decoder, handl
 			return nil, fmt.Errorf("failed to parse the parameters of the '%s' profile handler - %w", HeaderProfileHandlerType, err)
 		}
 	}
+	handler := NewHeaderProfileHandler(params.HeaderName, params.DefaultProfile).
+		WithPrefillProfileName(params.PrefillProfileName).
+		WithReportPrefillEndpoint(params.ReportPrefillEndpoint).
+		WithReportPrefillRank(params.ReportPrefillRank).
+		WithName(name)
 	for _, p := range []struct{ param, profile string }{
-		{"defaultProfile", params.DefaultProfile},
-		{"prefillProfile", params.PrefillProfile},
-		{"prefillProfileName", params.PrefillProfileName},
+		{"defaultProfile", strings.TrimSpace(params.DefaultProfile)},
+		{"prefillProfileName", handler.prefillProfile()},
 	} {
-		if err := fwkplugin.ValidateProfileName(handle, strings.TrimSpace(p.profile)); err != nil {
+		if err := fwkplugin.ValidateProfileName(handle, p.profile); err != nil {
 			return nil, fmt.Errorf("invalid %s of the '%s' profile handler - %w", p.param, HeaderProfileHandlerType, err)
 		}
 	}
-
-	return NewHeaderProfileHandler(params.HeaderName, params.DefaultProfile).
-		WithPrefillProfile(params.PrefillProfile).
-		WithPrefillProfileName(params.PrefillProfileName).
-		WithReportPrefillRank(params.ReportPrefillRank).
-		WithName(name), nil
+	return handler, nil
 }
 
 // NewHeaderProfileHandler trims and defaults both arguments, additionally
@@ -133,12 +132,12 @@ func NewHeaderProfileHandler(headerName, defaultProfile string) *HeaderProfileHa
 // there's nothing to choose or the header is missing/blank; an unrecognized header value
 // is still an error.
 type HeaderProfileHandler struct {
-	typedName          fwkplugin.TypedName
-	headerName         string
-	defaultProfile     string
-	prefillProfile     string
-	prefillProfileName string
-	reportPrefillRank  bool
+	typedName             fwkplugin.TypedName
+	headerName            string
+	defaultProfile        string
+	prefillProfileName    string
+	reportPrefillEndpoint bool
+	reportPrefillRank     bool
 }
 
 // TypedName returns the type and name tuple of this plugin instance.
@@ -152,13 +151,6 @@ func (h *HeaderProfileHandler) WithName(name string) *HeaderProfileHandler {
 	return h
 }
 
-// WithPrefillProfile sets the profile whose endpoint ResponseHeader reports on the
-// response. An empty or blank name disables the report.
-func (h *HeaderProfileHandler) WithPrefillProfile(name string) *HeaderProfileHandler {
-	h.prefillProfile = strings.TrimSpace(name)
-	return h
-}
-
 // WithPrefillProfileName sets the profile this handler reports in the SchedulingResult
 // as the request's prefill stage.
 func (h *HeaderProfileHandler) WithPrefillProfileName(name string) *HeaderProfileHandler {
@@ -166,15 +158,20 @@ func (h *HeaderProfileHandler) WithPrefillProfileName(name string) *HeaderProfil
 	return h
 }
 
-// resultPrefillProfileName is the prefill profile name ProcessResults reports:
-// prefillProfileName when configured, else prefillProfile, which a coordinator
-// deployment sets to the profile that runs prefill. Empty leaves the field unset and the
-// scheduler fills in the default.
-func (h *HeaderProfileHandler) resultPrefillProfileName() string {
-	if h.prefillProfileName != "" {
-		return h.prefillProfileName
+// WithReportPrefillEndpoint controls whether ResponseHeader reports the prefill pod in
+// x-llm-d-prefiller-host-port.
+func (h *HeaderProfileHandler) WithReportPrefillEndpoint(enabled bool) *HeaderProfileHandler {
+	h.reportPrefillEndpoint = enabled
+	return h
+}
+
+// prefillProfile returns the name of the profile that runs the prefill stage. Empty
+// leaves the SchedulingResult field unset and the scheduler fills in the default.
+func (h *HeaderProfileHandler) prefillProfile() string {
+	if h.prefillProfileName == "" && h.reportPrefillEndpoint {
+		return fwksched.DefaultPrefillProfile
 	}
-	return h.prefillProfile
+	return h.prefillProfileName
 }
 
 // WithReportPrefillRank controls whether ResponseHeader reports RankIndex in
@@ -277,21 +274,21 @@ func (h *HeaderProfileHandler) ProcessResults(_ context.Context, request *fwksch
 	return &fwksched.SchedulingResult{
 		ProfileResults:     profileResults,
 		PrimaryProfileName: profileName,
-		PrefillProfileName: h.resultPrefillProfileName(),
+		PrefillProfileName: h.prefillProfile(),
 	}, nil
 }
 
 // ResponseHeader reports the prefill pod on the response as
-// x-llm-d-prefiller-host-port when prefillProfile is configured and is the
-// profile that ran. The value is the endpoint the proxy reports it served, or
+// x-llm-d-prefiller-host-port when reportPrefillEndpoint is set and the prefill
+// profile ran. The value is the endpoint the proxy reports it served, or
 // the endpoint the EPP picked when the proxy reports none. Nothing is added to
 // the request, so the pod never sees the header. See README.md for why the
 // coordinator reads it.
 func (h *HeaderProfileHandler) ResponseHeader(_ context.Context, request *fwksched.InferenceRequest, response *fwkrh.Response, targetEndpoint *fwkdl.EndpointMetadata) {
-	if h.prefillProfile == "" || request == nil || request.SchedulingResult == nil || response == nil || response.Headers == nil {
+	if !h.reportPrefillEndpoint || request == nil || request.SchedulingResult == nil || response == nil || response.Headers == nil {
 		return
 	}
-	if request.SchedulingResult.PrimaryProfileName != h.prefillProfile {
+	if request.SchedulingResult.PrimaryProfileName != h.prefillProfile() {
 		return
 	}
 	served, _ := metadata.ServedEndpoint(response.ReqMetadata)
