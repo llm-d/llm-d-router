@@ -76,10 +76,9 @@ func decodeMediaString(quoted []byte, plainASCII bool) string {
 }
 
 type chatScanner struct {
-	data    []byte
-	pos     int
-	bodyMap request.PayloadMap
-	chat    *request.ChatCompletionsRequest
+	data []byte
+	pos  int
+	chat *request.ChatCompletionsRequest
 	// messages becomes the value of chat.Messages.
 	messages []request.Message
 	// texts records message and content-part strings that still point into
@@ -115,48 +114,64 @@ type pendingText struct {
 
 // parseChatCompletionsFast performs a single-pass, exact-case streaming parse
 // of a /v1/chat/completions JSON object. It returns ok=false on any syntax
-// error, type mismatch, or ambiguous duplicate+null case so the caller can fall
+// error, type mismatch, or duplicate top-level key so the caller can fall
 // back to encoding/json for identical error messages and edge-case semantics.
 // A valid body without messages returns a nil request and ok=true.
 func parseChatCompletionsFast(body []byte) (*request.ChatCompletionsRequest, request.PayloadMap, bool) {
-	s := chatScanner{data: body, pos: reqcommon.SkipJSONSpace(body, 0)}
-	if s.pos >= len(body) || body[s.pos] != '{' {
-		return nil, nil, false
-	}
 	// A body that does not end with '}' cannot be a valid object; leave it to
 	// the reference decoders instead of scanning it twice.
-	if trimmed := bytes.TrimRight(body, " \t\n\r"); trimmed[len(trimmed)-1] != '}' {
+	if !bytes.HasSuffix(bytes.TrimRight(body, " \t\n\r"), []byte("}")) {
 		return nil, nil, false
 	}
-	s.chat = new(request.ChatCompletionsRequest)
-	s.bodyMap = make(request.PayloadMap, 8)
-
-	done, ok := s.openContainer('}')
-	for ok && !done {
-		var key []byte
-		if key, ok = s.objectKey(); ok && s.parseTopLevelField(key) {
-			done, ok = s.nextItem('}')
-		} else {
-			ok = false
-		}
-	}
-	if !ok || reqcommon.SkipJSONSpace(body, s.pos) != len(body) {
+	chat := new(request.ChatCompletionsRequest)
+	s := chatScanner{data: body, chat: chat}
+	payload, ok := parserutil.UnmarshalStrictEnvelopeFunc(body, s.scanField, envelopeRawFields[chatCompletionsAPI]...)
+	if !ok || !decodeChatFields(chat, payload) {
 		return nil, nil, false
 	}
 	if validateChatCompletionsMessages(s.messages) != nil {
 		return nil, nil, true
 	}
 	if s.texts.n == 0 {
-		s.chat.WithMessages(s.messages)
-		return s.chat, s.bodyMap, true
+		chat.WithMessages(s.messages)
+		return chat, payload, true
 	}
 	messages, texts := s.messages, s.texts
-	s.chat.WithLazyMessages(func() []request.Message {
+	chat.WithLazyMessages(func() []request.Message {
 		finishTexts(messages, body, texts.inline[:texts.n])
 		finishTexts(messages, body, texts.more)
 		return messages
 	})
-	return s.chat, s.bodyMap, true
+	return chat, payload, true
+}
+
+// decodeChatFields sets the fields of chat that scanField does not read. It
+// returns false if a value has the wrong type.
+func decodeChatFields(chat *request.ChatCompletionsRequest, payload map[string]any) bool {
+	return scalarField(payload, "chat_template", &chat.ChatTemplate) &&
+		scalarField(payload, reqcommon.FieldCacheSalt, &chat.CacheSalt) &&
+		scalarField(payload, "return_assistant_tokens_mask", &chat.ReturnAssistantTokensMask) &&
+		scalarField(payload, reqcommon.FieldContinueFinalMessage, &chat.ContinueFinalMessage) &&
+		scalarField(payload, reqcommon.FieldAddGenerationPrompt, &chat.AddGenerationPrompt) &&
+		rawField(payload, "modalities", &chat.Modalities) &&
+		rawField(payload, reqcommon.FieldChatTemplateKwargs, &chat.ChatTemplateKWArgs)
+}
+
+// scalarField sets dst to payload[key], or to its zero value if that is missing
+// or null. It returns false for a value of another type.
+func scalarField[T string | bool](payload map[string]any, key string, dst *T) bool {
+	value := payload[key]
+	scalar, ok := value.(T)
+	*dst = scalar
+	return ok || value == nil
+}
+
+// rawField decodes the array or object payload[key] into dst, unless it is
+// missing or null. It returns false for a value that does not fit dst.
+func rawField(payload map[string]any, key string, dst any) bool {
+	value := payload[key]
+	raw, ok := value.(json.RawMessage)
+	return value == nil || ok && json.Unmarshal(raw, dst) == nil
 }
 
 // openContainer consumes the '{' or '[' at s.pos and the space after it, and
@@ -267,192 +282,20 @@ func viewString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-func (s *chatScanner) parseTopLevelField(key []byte) bool {
-	body := s.data
+// scanField is the reqcommon.FieldScanner for the heavy fields of a chat
+// request.
+func (s *chatScanner) scanField(key []byte, i int) (int, bool) {
+	s.pos = i
+	ok := true
 	switch string(key) {
 	case reqcommon.FieldMessages:
-		if s.messages != nil {
-			// Duplicate "messages" keys can reuse slice backing elements in
-			// encoding/json v1; fall back for exact UnmarshalExactCase parity.
-			return false
-		}
-		valStart := s.pos
-		if body[s.pos] == '[' {
-			if !s.scanMessages() {
-				return false
-			}
-			s.bodyMap[reqcommon.FieldMessages] = json.RawMessage(body[valStart:s.pos:s.pos])
-			return true
-		}
-		if s.consumeNull() {
-			s.messages = nil
-			s.bodyMap[reqcommon.FieldMessages] = nil
-			return true
-		}
-		return false
-
+		ok = s.consumeNull() || s.data[i] == '[' && s.scanMessages()
 	case reqcommon.FieldTools:
-		raws, ok := s.scanRawArrayField(reqcommon.FieldTools)
-		if ok {
-			s.chat.Tools = raws
-		}
-		return ok
-
+		s.chat.Tools, ok = s.scanRawArray(2)
 	case "documents":
-		raws, ok := s.scanRawArrayField("documents")
-		if ok {
-			s.chat.Documents = raws
-		}
-		return ok
-
-	case "modalities":
-		if s.chat.Modalities != nil {
-			// Duplicate "modalities" keys reuse the earlier elements in
-			// encoding/json v1, so a later null element keeps the earlier
-			// string; fall back for parity.
-			return false
-		}
-		valStart := s.pos
-		if body[s.pos] == '[' {
-			strs, ok := s.scanStringArray()
-			if !ok {
-				return false
-			}
-			s.chat.Modalities = strs
-			s.bodyMap["modalities"] = json.RawMessage(body[valStart:s.pos:s.pos])
-			return true
-		}
-		if s.consumeNull() {
-			s.bodyMap["modalities"] = nil
-			return true
-		}
-		return false
-
-	case "chat_template":
-		if body[s.pos] == '"' {
-			str, ok := s.scanCopiedString()
-			if !ok {
-				return false
-			}
-			s.chat.ChatTemplate = str
-			s.bodyMap["chat_template"] = str
-			return true
-		}
-		if s.consumeNull() {
-			if s.chat.ChatTemplate != "" {
-				return false
-			}
-			s.bodyMap["chat_template"] = nil
-			return true
-		}
-		return false
-
-	case reqcommon.FieldCacheSalt:
-		if body[s.pos] == '"' {
-			str, ok := s.scanCopiedString()
-			if !ok {
-				return false
-			}
-			s.chat.CacheSalt = str
-			s.bodyMap[reqcommon.FieldCacheSalt] = str
-			return true
-		}
-		if s.consumeNull() {
-			if s.chat.CacheSalt != "" {
-				return false
-			}
-			s.bodyMap[reqcommon.FieldCacheSalt] = nil
-			return true
-		}
-		return false
-
-	case "return_assistant_tokens_mask":
-		return s.scanBoolField("return_assistant_tokens_mask", &s.chat.ReturnAssistantTokensMask)
-
-	case reqcommon.FieldContinueFinalMessage:
-		return s.scanBoolField(reqcommon.FieldContinueFinalMessage, &s.chat.ContinueFinalMessage)
-
-	case reqcommon.FieldAddGenerationPrompt:
-		return s.scanBoolField(reqcommon.FieldAddGenerationPrompt, &s.chat.AddGenerationPrompt)
-
-	case reqcommon.FieldChatTemplateKwargs:
-		if s.chat.ChatTemplateKWArgs != nil {
-			// Duplicate map keys merge in encoding/json v1; fall back for parity.
-			return false
-		}
-		valStart := s.pos
-		if body[s.pos] == '{' {
-			valEnd, _, ok := reqcommon.ScanJSONValue(body, s.pos, 1)
-			if !ok {
-				return false
-			}
-			raw := json.RawMessage(body[valStart:valEnd:valEnd])
-			s.pos = valEnd
-			var kwargs map[string]any
-			if err := json.Unmarshal(raw, &kwargs); err != nil {
-				return false
-			}
-			s.chat.ChatTemplateKWArgs = kwargs
-			s.bodyMap[reqcommon.FieldChatTemplateKwargs] = raw
-			return true
-		}
-		if s.consumeNull() {
-			s.chat.ChatTemplateKWArgs = nil
-			s.bodyMap[reqcommon.FieldChatTemplateKwargs] = nil
-			return true
-		}
-		return false
-
-	default:
-		valStart := s.pos
-		valEnd, valPlain, ok := reqcommon.ScanJSONValue(body, valStart, 1)
-		if !ok {
-			return false
-		}
-		s.pos = valEnd
-		k := internEnvelopeKey(key)
-		raw := json.RawMessage(body[valStart:valEnd:valEnd])
-		if raw[0] == '{' || raw[0] == '[' || k == reqcommon.FieldPrompt {
-			s.bodyMap[k] = raw
-		} else {
-			s.bodyMap[k] = parserutil.DecodeValidScalar(raw, valPlain)
-		}
-		return true
+		s.chat.Documents, ok = s.scanRawArray(2)
 	}
-}
-
-// scanBoolField decodes a top-level boolean field into *dst and the envelope.
-// A null after a true value falls back, because encoding/json v1 leaves the
-// earlier value in place.
-func (s *chatScanner) scanBoolField(name string, dst *bool) bool {
-	b, isNull, ok := s.scanBoolOrNull()
-	if !ok || (isNull && *dst) {
-		return false
-	}
-	if isNull {
-		s.bodyMap[name] = nil
-		return true
-	}
-	*dst = b
-	s.bodyMap[name] = b
-	return true
-}
-
-// scanRawArrayField decodes a top-level array of raw JSON values, such as
-// tools or documents, into elements that point into data, and records the
-// whole array in the envelope.
-func (s *chatScanner) scanRawArrayField(name string) ([]json.RawMessage, bool) {
-	valStart := s.pos
-	raws, ok := s.scanRawArray(2)
-	if !ok {
-		return nil, false
-	}
-	if raws == nil {
-		s.bodyMap[name] = nil
-	} else {
-		s.bodyMap[name] = json.RawMessage(s.data[valStart:s.pos:s.pos])
-	}
-	return raws, true
+	return s.pos, ok
 }
 
 // scanRawArray decodes null or a JSON array into zero-copy element slices with
@@ -843,35 +686,6 @@ func (s *chatScanner) scanInputAudioField(audio *request.AudioBlock) bool {
 	return ok
 }
 
-func (s *chatScanner) scanStringArray() ([]string, bool) {
-	done, ok := s.openContainer(']')
-	if !ok {
-		return nil, false
-	}
-	if done {
-		return []string{}, true
-	}
-	strs := make([]string, 0, 2)
-	for !done {
-		switch {
-		case s.data[s.pos] == '"':
-			str, ok := s.scanCopiedString()
-			if !ok {
-				return nil, false
-			}
-			strs = append(strs, str)
-		case s.consumeNull():
-			strs = append(strs, "")
-		default:
-			return nil, false
-		}
-		if done, ok = s.nextItem(']'); !ok {
-			return nil, false
-		}
-	}
-	return strs, true
-}
-
 // scanMediaString decodes the string at s.pos with decodeMediaString.
 func (s *chatScanner) scanMediaString() (string, bool) {
 	end, plain, ok := reqcommon.ScanJSONString(s.data, s.pos)
@@ -941,79 +755,10 @@ func (s *chatScanner) scanPartTypeString() (string, bool) {
 	return reqcommon.DecodeValidJSONString(quoted, plain), true
 }
 
-func (s *chatScanner) scanBoolOrNull() (val bool, isNull bool, ok bool) {
-	body := s.data
-	switch body[s.pos] {
-	case 't':
-		if s.pos+4 <= len(body) && string(body[s.pos:s.pos+4]) == "true" {
-			s.pos += 4
-			return true, false, true
-		}
-	case 'f':
-		if s.pos+5 <= len(body) && string(body[s.pos:s.pos+5]) == "false" {
-			s.pos += 5
-			return false, false, true
-		}
-	case 'n':
-		if s.pos+4 <= len(body) && string(body[s.pos:s.pos+4]) == "null" {
-			s.pos += 4
-			return false, true, true
-		}
-	}
-	return false, false, false
-}
-
 func (s *chatScanner) consumeNull() bool {
 	if s.pos+4 <= len(s.data) && string(s.data[s.pos:s.pos+4]) == "null" {
 		s.pos += 4
 		return true
 	}
 	return false
-}
-
-func internEnvelopeKey(key []byte) string {
-	switch string(key) {
-	case reqcommon.FieldModel:
-		return reqcommon.FieldModel
-	case reqcommon.FieldStream:
-		return reqcommon.FieldStream
-	case reqcommon.FieldStreamOptions:
-		return reqcommon.FieldStreamOptions
-	case reqcommon.FieldMaxTokens:
-		return reqcommon.FieldMaxTokens
-	case reqcommon.FieldMaxCompletionTokens:
-		return reqcommon.FieldMaxCompletionTokens
-	case reqcommon.FieldTruncatePromptTokens:
-		return reqcommon.FieldTruncatePromptTokens
-	case reqcommon.FieldPrompt:
-		return reqcommon.FieldPrompt
-	case "temperature":
-		return "temperature"
-	case "top_p":
-		return "top_p"
-	case "n":
-		return "n"
-	case "stop":
-		return "stop"
-	case "seed":
-		return "seed"
-	case "user":
-		return "user"
-	case "tool_choice":
-		return "tool_choice"
-	case "response_format":
-		return "response_format"
-	case "presence_penalty":
-		return "presence_penalty"
-	case "frequency_penalty":
-		return "frequency_penalty"
-	case "logprobs":
-		return "logprobs"
-	case "top_logprobs":
-		return "top_logprobs"
-	case "parallel_tool_calls":
-		return "parallel_tool_calls"
-	default:
-		return string(key)
-	}
 }

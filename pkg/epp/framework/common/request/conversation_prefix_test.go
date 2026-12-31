@@ -44,7 +44,7 @@ func anthropicText(role, text string) AnthropicMessage {
 }
 
 func anthropicBody(system string, messages ...AnthropicMessage) *InferenceRequestBody {
-	return &InferenceRequestBody{Messages: &MessagesRequest{System: AnthropicContent{Raw: system}, Messages: messages}}
+	return &InferenceRequestBody{Messages: (&MessagesRequest{}).WithSystem(AnthropicContent{Raw: system}).WithMessages(messages)}
 }
 
 // responsesBody decodes a Responses request body the way the OpenAI parser does.
@@ -79,11 +79,9 @@ func TestWriteConversationPrefixBytes(t *testing.T) {
 		},
 		{
 			name: "anthropic messages",
-			body: &InferenceRequestBody{Messages: &MessagesRequest{
-				CacheSalt: "salt",
-				System:    AnthropicContent{Raw: "sys"},
-				Messages:  []AnthropicMessage{anthropicText("user", "hi"), anthropicText("assistant", "ignored")},
-			}},
+			body: &InferenceRequestBody{Messages: (&MessagesRequest{CacheSalt: "salt"}).
+				WithSystem(AnthropicContent{Raw: "sys"}).
+				WithMessages([]AnthropicMessage{anthropicText("user", "hi"), anthropicText("assistant", "ignored")})},
 			want: "salt\x00sys\x00user\x00hi\x00",
 		},
 		{
@@ -229,16 +227,14 @@ func TestWriteConversationPrefixUnkeyed(t *testing.T) {
 			chatText("user", "next"),
 		)},
 		{"anthropic no messages", anthropicBody("sys")},
-		{"anthropic text and image", &InferenceRequestBody{Messages: &MessagesRequest{
-			Messages: []AnthropicMessage{{Role: "user", Content: AnthropicContent{Structured: []AnthropicContentBlock{
+		{"anthropic text and image", &InferenceRequestBody{Messages: (&MessagesRequest{}).
+			WithMessages([]AnthropicMessage{{Role: "user", Content: AnthropicContent{Structured: []AnthropicContentBlock{
 				{Type: "text", Text: "What is in this image?"},
 				{Type: "image", Source: image},
-			}}}},
-		}}},
-		{"anthropic non-text system block", &InferenceRequestBody{Messages: &MessagesRequest{
-			System:   AnthropicContent{Structured: []AnthropicContentBlock{{Type: "image", Source: image}}},
-			Messages: []AnthropicMessage{{Role: "user", Content: AnthropicContent{Raw: "hi"}}},
-		}}},
+			}}}})}},
+		{"anthropic non-text system block", &InferenceRequestBody{Messages: (&MessagesRequest{}).
+			WithSystem(AnthropicContent{Structured: []AnthropicContentBlock{{Type: "image", Source: image}}}).
+			WithMessages([]AnthropicMessage{{Role: "user", Content: AnthropicContent{Raw: "hi"}}})}},
 		{"responses previous_response_id", responsesBody(t, `{"previous_response_id":"resp_1","input":"hi"}`)},
 		{"responses conversation", responsesBody(t, `{"conversation":"conv_1","input":"hi"}`)},
 		{"responses empty string input", responsesBody(t, `{"input":""}`)},

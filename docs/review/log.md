@@ -3,6 +3,7 @@
 ## 2026-12-28
 
 * **Update**: Recorded in [settled_architectural_boundaries.md](rules/settled_architectural_boundaries.md) that the sidecar drops all of `kv_transfer_params` for `use_beam_search` requests, and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#6307`).
+* **Update**: Changed the ZMQ KV-events rule in [external_wire_and_engine_contracts.md](rules/external_wire_and_engine_contracts.md) to keep pod state on a forward gap until a snapshot loads, updated its consequence and first example in [`provenance.json`](provenance.json), and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#6188`).
 
 ## 2026-12-24
 

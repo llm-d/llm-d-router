@@ -132,6 +132,7 @@ func TestSetupPeerDiscovery(t *testing.T) {
 		require.NotNil(t, syncer.source)
 		assert.Empty(t, syncer.source.Peers())
 		assert.Zero(t, syncer.source.SelfID(), "the stub discovery reports no ID")
+		assert.Equal(t, disc.Ready(), syncer.source.Ready())
 
 		ctx, cancel := context.WithCancel(t.Context())
 		errCh := make(chan error, 1)

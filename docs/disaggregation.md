@@ -132,6 +132,28 @@ upgraded EPP writes both with the same value, so the order changes nothing once
 EPP is upgraded, and the `x-llm-d-` name is read on its own once the old names
 are removed.
 
+#### Prefill usage response headers
+
+The HTTP `nixlv2` sidecar reports prefill usage in the initial headers of
+successful `text/event-stream` responses to `/v1/chat/completions` and
+`/v1/responses`.
+
+- `x-llm-d-usage-input-tokens` reports the input token count.
+- `x-llm-d-usage-cached-tokens` reports the number of input tokens served from cache.
+- `x-llm-d-usage-cache-write-tokens` reports the number of tokens written to cache.
+
+The sidecar emits a header only when the prefiller reports its count, including
+an explicit zero. Serial dispatch requires a non-empty `kv_transfer_params`
+object in the prefill response. If it is missing or empty, the sidecar omits all
+three headers and relays the decoder's usage in the stream.
+
+Parallel dispatch constructs the KV handoff before sending either request. It
+uses each available prefill cache count for both the header and SSE usage,
+regardless of whether the prefiller echoes `kv_transfer_params`. SSE usage
+keeps the decoder's count for any cache field the prefiller omits.
+
+The chunked decode path enabled by `--decode-chunk-size` omits these headers.
+
 #### Upgrade order
 
 **Upgrade EPP before rolling the decode and sidecar pods.** Until EPP is
@@ -522,6 +544,8 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 - `nonCachedTokens`: Non-cached suffix length in tokens at which the plugin's gate fires: it triggers disaggregation for normal requests, or answers HTTP 204 No Content for `Prefer: if-available` requests. `0` disables both.
 - `promptTokens`: Minimum prompt length in tokens before the plugin's routing and gating logic applies. Prompts shorter than this run locally on the decode worker without remote prefill; the conditional-decode gate honors the same shortcut. `0` disables it.
 - `prefixMatchInfoProducerName`: Name of the prefix-cache producer whose cache state the decider reads for both the disaggregation decision and the conditional-decode gate. If unspecified, the `approx-prefix-cache-producer` is used.
+- `prefillBusyTokens`: Tokens in flight at which a prefill endpoint counts as busy. When the picked prefill endpoint is busy, the decode worker prefills the request locally. Use it with a load-aware scorer in the prefill profile, because other prefill endpoints are not considered. `0` (default) disables it. The conditional-decode gate ignores it.
+- `decodeKVCacheUtilThreshold`: KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays remote although the prefill endpoint is busy. It also stays remote while the utilization is unknown. The value comes from the latest metrics scrape, so it is not a hard limit. `0` (default) sets no limit.
 
 **Conditional-decode gate**
 

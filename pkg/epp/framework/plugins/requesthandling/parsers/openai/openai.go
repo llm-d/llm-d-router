@@ -437,22 +437,8 @@ func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse,
 	usage := extractUsageStreaming(chunk)
 	return &fwkrh.ParsedResponse{
 		Usage:          usage,
-		StreamedEvents: countStreamEvents(chunk),
+		StreamedEvents: reqcommon.CountSSEDataEvents(chunk),
 	}, nil
-}
-
-// countStreamEvents counts the SSE data events in a chunk, excluding the terminator. An event
-// split across two chunks is counted with the half that carries the prefix; a split inside the
-// prefix drops the event and a split inside the terminator counts it, both a one-event error.
-func countStreamEvents(chunk []byte) int {
-	count := 0
-	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
-		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
-		if ok && !reqcommon.SSEIsDone(payload) {
-			count++
-		}
-	}
-	return count
 }
 
 func responseMediaType(headers map[string]string) string {
@@ -1166,42 +1152,15 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	if fields == nil {
 		return nil
 	}
-
-	usage := request.Usage{}
-
-	// Chat/Completions APIs use prompt_tokens. Responses/Conversations APIs use input_tokens.
-	for _, inputTokens := range []string{reqcommon.FieldPromptTokens, reqcommon.FieldInputTokens} {
-		if v, ok := fields[inputTokens]; ok && v != nil {
-			usage.PromptTokens, _ = usagecommon.Count(v)
-			break
-		}
+	tokens := usagecommon.OpenAITokens(fields)
+	usage := request.Usage{
+		PromptTokens:     tokens.PromptTokens,
+		CompletionTokens: tokens.CompletionTokens,
+		TotalTokens:      tokens.TotalTokens,
 	}
-
-	// Chat/Completions APIs use completion_tokens. Responses/Conversations APIs use output_tokens.
-	for _, outputTokens := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
-		if v, ok := fields[outputTokens]; ok && v != nil {
-			usage.CompletionTokens, _ = usagecommon.Count(v)
-			break
-		}
+	if tokens.HasCachedTokens {
+		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: tokens.CachedTokens}
 	}
-
-	// Chat/Completions APIs use prompt_tokens_details. Responses/Conversations APIs use input_tokens_details.
-	for _, details := range []string{reqcommon.FieldPromptTokensDetails, reqcommon.FieldInputTokensDetails} {
-		if detailsMap, ok := fields[details].(map[string]any); ok {
-			if cachedTokens, ok := detailsMap[reqcommon.FieldCachedTokens]; ok {
-				cached, _ := usagecommon.Count(cachedTokens)
-				usage.PromptTokenDetails = &request.PromptTokenDetails{
-					CachedTokens: cached,
-				}
-			}
-		}
-	}
-
-	// total_tokens field name is consistent across all API types.
-	if v, ok := fields[reqcommon.FieldTotalTokens]; ok && v != nil {
-		usage.TotalTokens, _ = usagecommon.Count(v)
-	}
-
 	return &usage
 }
 
@@ -1290,8 +1249,8 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 		}
 		// Standard ChatCompletion / vLLM usage format
 		if len(streamResponse.Usage) > 0 {
-			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
-				if streamResponse.Type == "speech.audio.done" {
+			if strings.HasPrefix(streamResponse.Type, reqcommon.SpeechAudioEventPrefix) {
+				if streamResponse.Type == reqcommon.SpeechAudioEventDone {
 					if bytes.Equal(streamResponse.Usage, jsonNull) {
 						return nil
 					}
@@ -1306,25 +1265,13 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			}
 		}
 		// Responses API streaming format
-		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
+		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && reqcommon.IsResponsesTerminalEvent(streamResponse.Type) {
 			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
 				result = usage
 			}
 		}
 	}
 	return result
-}
-
-// isResponsesTerminalEvent reports whether a Responses API stream event ends
-// the stream and carries the final response. The in-progress snapshots carry a
-// usage field too, with no final counts.
-func isResponsesTerminalEvent(eventType string) bool {
-	switch eventType {
-	case "response.completed", "response.incomplete", "response.failed":
-		return true
-	default:
-		return false
-	}
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {

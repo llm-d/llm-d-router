@@ -262,20 +262,21 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 		"a text-only chat packs in one allocation")
 	require.Positive(t, packed)
 
-	msgs := &fwkrequest.MessagesRequest{Messages: make([]fwkrequest.AnthropicMessage, messages)}
-	for i := range msgs.Messages {
-		msgs.Messages[i] = fwkrequest.AnthropicMessage{
+	anthropicMessages := make([]fwkrequest.AnthropicMessage, messages)
+	for i := range anthropicMessages {
+		anthropicMessages[i] = fwkrequest.AnthropicMessage{
 			Role:    "user",
 			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
 		}
 	}
+	msgs := (&fwkrequest.MessagesRequest{}).WithMessages(anthropicMessages)
 	allocs = testing.AllocsPerRun(3, func() {
 		var p tokenPacker
 		_ = b.messages(&p, msgs)
 		packedSink = p.Finish()
 	})
 	packed = len(packedSink)
-	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages)), allocs,
+	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages())), allocs,
 		"a text-only messages request packs in one allocation")
 	require.Positive(t, packed)
 
@@ -2232,17 +2233,15 @@ func TestEstimateBackend_ChatAudioWeightingDistinct(t *testing.T) {
 // span inside the token stream. The base64 source must hash by its raw payload.
 func TestEstimateBackend_MessagesImageFeature(t *testing.T) {
 	body := &fwkrequest.InferenceRequestBody{
-		Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{
-				Role: "user",
-				Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "text", Text: "describe this"},
-					{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{
-						Type: "base64", MediaType: "image/png", Data: pngBase64Raw,
-					})},
-				}},
+		Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{
+			Role: "user",
+			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "text", Text: "describe this"},
+				{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{
+					Type: "base64", MediaType: "image/png", Data: pngBase64Raw,
+				})},
 			}},
-		},
+		}}),
 	}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
@@ -2261,14 +2260,12 @@ func TestEstimateBackend_MessagesImageFeature(t *testing.T) {
 func TestEstimateBackend_MessagesURLImageKey(t *testing.T) {
 	const url = "https://example.com/a.png"
 	body := &fwkrequest.InferenceRequestBody{
-		Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{
-				Role: "user",
-				Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{Type: "url", URL: url})},
-				}},
+		Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{
+			Role: "user",
+			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{Type: "url", URL: url})},
 			}},
-		},
+		}}),
 	}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
@@ -2283,12 +2280,11 @@ func TestEstimateBackend_MessagesURLImageKey(t *testing.T) {
 // into the seed, not this estimator.
 func TestEstimateBackend_MessagesDeterministic(t *testing.T) {
 	build := func(system, userText string) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			System: fwkrequest.AnthropicContent{Raw: system},
-			Messages: []fwkrequest.AnthropicMessage{
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).
+			WithSystem(fwkrequest.AnthropicContent{Raw: system}).
+			WithMessages([]fwkrequest.AnthropicMessage{
 				{Role: "user", Content: fwkrequest.AnthropicContent{Raw: userText}},
-			},
-		}}
+			})}
 	}
 	a, err := estimateBackend{}.produce(context.Background(), build("you are helpful", "hello world"))
 	require.NoError(t, err)
@@ -2340,13 +2336,12 @@ func TestEstimateBackend_MessagesToolsBeforeSystem(t *testing.T) {
 	// -1 skips the token straddling the tools/system byte boundary.
 	sharedTokens := len(toolsJSON)/fwkrequest.BytesPerToken - 1
 	build := func(systemContent string) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			System: fwkrequest.AnthropicContent{Raw: systemContent},
-			Messages: []fwkrequest.AnthropicMessage{
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).
+			WithSystem(fwkrequest.AnthropicContent{Raw: systemContent}).
+			WithTools(tools).
+			WithMessages([]fwkrequest.AnthropicMessage{
 				{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}},
-			},
-			Tools: tools,
-		}}
+			})}
 	}
 	a, err := estimateBackend{}.produce(context.Background(), build("you are a helpful assistant"))
 	require.NoError(t, err)
@@ -2568,12 +2563,9 @@ func TestResponses_OneAllocation(t *testing.T) {
 // TestEstimateBackend_ChatToolsAffectPrefix.
 func TestEstimateBackend_MessagesToolsAffectPrefix(t *testing.T) {
 	build := func(tools []fwkrequest.AnthropicTool) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{
-				{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hello world"}},
-			},
-			Tools: tools,
-		}}
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithTools(tools).WithMessages([]fwkrequest.AnthropicMessage{
+			{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hello world"}},
+		})}
 	}
 	noTools, err := estimateBackend{}.produce(context.Background(), build(nil))
 	require.NoError(t, err)
@@ -2643,11 +2635,9 @@ func TestEstimateBackend_SingleStringCompletionsSetsPrompts(t *testing.T) {
 // conversations differing only in tool traffic do not collide on one key.
 func TestEstimateBackend_MessagesToolBlocksAffectPrefix(t *testing.T) {
 	build := func(blocks []fwkrequest.AnthropicContentBlock) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{
-				{Role: "assistant", Content: fwkrequest.AnthropicContent{Structured: blocks}},
-			},
-		}}
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{
+			{Role: "assistant", Content: fwkrequest.AnthropicContent{Structured: blocks}},
+		})}
 	}
 	base := build([]fwkrequest.AnthropicContentBlock{})
 	baseOut, err := estimateBackend{}.produce(context.Background(), base)

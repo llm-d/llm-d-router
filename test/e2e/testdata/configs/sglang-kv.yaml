@@ -1,0 +1,36 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    backend: passthrough # the prompts are token IDs, so nothing renders them
+- type: endpoint-notification-source
+- type: precise-prefix-cache-producer
+  parameters:
+    tokenProcessorConfig:
+      blockSizeTokens: 16
+    kvEventsConfig:
+      engineType: sglang
+      podDiscoveryConfig:
+        socketPort: 5557 # each simulator pod binds it (--kv-events-config)
+    indexerConfig:
+      kvBlockIndexConfig:
+        enableMetrics: true # the test waits for the index to admit a prompt's blocks
+- type: prefix-cache-scorer
+  parameters:
+    prefixMatchInfoProducerName: precise-prefix-cache-producer
+- type: decode-filter
+- type: max-score-picker
+- type: single-profile-handler
+dataLayer:
+  sources:
+  - pluginRef: endpoint-notification-source
+    extractors:
+    - pluginRef: precise-prefix-cache-producer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: max-score-picker
+  - pluginRef: prefix-cache-scorer
+    weight: 10

@@ -141,10 +141,10 @@ verify_coordinator_frontend() {
       expected_loopback='null' ;;
     coordinator-loopback)
       expected_summary='["Always",null,null,null]'
-      expected_loopback='{"callback_addr":"127.0.0.1:8001","engine":"vllm","frontend_addr":"127.0.0.1:8000"}' ;;
+      expected_loopback='{"callback_addr":"127.0.0.1:8001","engine":"vllm","frontend_addr":"127.0.0.1:8000","max_inflight":0}' ;;
     coordinator-loopback-sglang)
       expected_summary='["Always",null,"/probe","/probe"]'
-      expected_loopback='{"callback_addr":"127.0.0.1:8101","engine":"sglang","frontend_addr":"127.0.0.1:8100"}' ;;
+      expected_loopback='{"callback_addr":"127.0.0.1:8101","engine":"sglang","frontend_addr":"127.0.0.1:8100","max_inflight":16}' ;;
   esac
   if [ "${frontend_summary}" != "${expected_summary}" ] || [ "${loopback_config}" != "${expected_loopback}" ]; then
     echo "Validation failed: expected frontend sidecar ${expected_summary} with server.loopback ${expected_loopback}, got ${frontend_summary} with ${loopback_config} for test: ${key}"
@@ -228,7 +228,7 @@ for key in "${!test_cases_llm_d_router_gateway[@]}"; do
       user_header="x-my-route=blue"
     fi
     route_backends=$("${YQ}" -N 'select(.kind == "HTTPRoute") | .metadata.name + " " + .spec.rules[0].backendRefs[0].kind + "/" + .spec.rules[0].backendRefs[0].name + ":" + (.spec.rules[0].backendRefs[0].port // "" | tostring) + " " + ([.spec.rules[0].matches[] | (.headers // []) | map(.name + "=" + .value) | join("&")] | unique | join(","))' "${route_yaml}" | LC_ALL=C sort)
-    if [ "${route_backends}" != "release-name Service/release-name-coordinator:8081 ${user_header}
+    if [ "${route_backends}" != "release-name Service/release-name-coordinator:8080 ${user_header}
 release-name-decode InferencePool/release-name: x-llm-d-epp-profile=decode${user_header:+&${user_header}}
 release-name-encode InferencePool/release-name: x-llm-d-epp-profile=encode${user_header:+&${user_header}}
 release-name-prefill InferencePool/release-name: x-llm-d-epp-profile=prefill${user_header:+&${user_header}}" ] \
@@ -547,7 +547,7 @@ test_cases_llm_d_router_standalone["coordinator-per-role"]="${coordinator_base_f
 test_cases_llm_d_router_standalone["coordinator-per-role-pool"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.inferencePool.create=true --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_standalone["coordinator-render-service"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.renderService.enabled=true --set router.coordinator.config.pipeline.steps[0].type=render --set router.coordinator.config.pipeline.steps[1].type=prefill --set router.coordinator.config.pipeline.steps[2].type=decode"
 test_cases_llm_d_router_standalone["coordinator-loopback"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
-test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.config.pipeline.kv_connector=kv-sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
+test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.config.pipeline.kv_connector=kv-sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.maxInflight=16 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
 
@@ -583,6 +583,20 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "" "${key}"
   fi
 
+  # The built-in profiles run the health filter first. The model servers behind payload-agnostic.yaml may not serve the
+  # metrics that its poll health reads.
+  if [ "${key}" == "basic" ] || [ "${key}" == "latency-predictor" ]; then
+    epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
+    epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}")"
+    payload_agnostic_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["payload-agnostic.yaml"]' "${epp_yaml}")"
+    if [ "$("${YQ}" '[.plugins[] | select(.type == "endpoint-health-filter")] | length' <<<"${epp_config}")" != "1" ] \
+      || [ "$("${YQ}" '.schedulingProfiles | map(.name + ":" + .plugins[0].pluginRef) | join(",")' <<<"${epp_config}")" != "default:endpoint-health-filter" ] \
+      || [ "$("${YQ}" '[.plugins[] | select(.type == "endpoint-health-filter")] | length' <<<"${payload_agnostic_config}")" != "0" ]; then
+      echo "Validation failed: expected endpoint-health-filter first in the default profile and not in payload-agnostic.yaml for test: ${key}"
+      exit 1
+    fi
+  fi
+
   if [ "${key}" == "coordinator" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
     for resource in Deployment/release-name-coordinator Service/release-name-coordinator \
@@ -613,7 +627,7 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     # One EPP with a scheduling profile for each enabled role, selected by the profile header.
     epp_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-epp") | .data["default-plugins.yaml"]' "${epp_yaml}")"
     if [ "$("${YQ}" '[.schedulingProfiles[].name] | join(",")' <<<"${epp_config}")" != "prefill,decode" ] \
-      || [ "$("${YQ}" '.schedulingProfiles[] | select(.name == "decode") | [.plugins[].pluginRef] | join(",")' <<<"${epp_config}")" != "decode-filter,queue-scorer" ] \
+      || [ "$("${YQ}" '.schedulingProfiles[] | select(.name == "decode") | [.plugins[].pluginRef] | join(",")' <<<"${epp_config}")" != "decode-filter,endpoint-health-filter,queue-scorer" ] \
       || [ "$("${YQ}" '[.plugins[] | select(.type == "header-profile-handler")] | length' <<<"${epp_config}")" != "1" ] \
       || [ "$("${YQ}" -o=json -I=0 '.plugins[] | select(.type == "header-profile-handler") | .parameters' <<<"${epp_config}")" != '{"prefillProfile":"prefill"}' ] \
       || [ "$("${YQ}" -N 'select(.kind == "Deployment") | .metadata.name' "${epp_yaml}" | sort | tr '\n' ' ')" != "release-name-coordinator release-name-epp release-name-proxy " ]; then
@@ -901,6 +915,32 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
   echo "Test case ${key} passed validation."
 done
 
+echo "Verifying EPP workload annotations..."
+verify_epp_annotations() {
+  local chart="$1" kind="$2" output
+  shift 2
+  output=$("${HELM}" template release-name "${SCRIPT_ROOT}/config/charts/${chart}" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set-string 'router.epp.annotations.example\.com/enabled=true' "$@") || exit 1
+  if ! EPP_WORKLOAD_KIND="${kind}" "${YQ}" -e 'select(.kind == strenv(EPP_WORKLOAD_KIND) and .metadata.name == "release-name-epp") |
+    (.metadata.annotations["example.com/enabled"] == "true") and
+    ((.metadata.annotations["example.com/enabled"] | tag) == "!!str") and
+    (.spec.template.metadata.annotations | has("example.com/enabled") | not)' <<<"${output}" >/dev/null; then
+    echo "${chart}: expected the configured annotation on the EPP ${kind} metadata"
+    exit 1
+  fi
+}
+
+verify_epp_annotations llm-d-router-gateway Deployment \
+  --set router.epp.replicas=2 --set router.epp.haMode=leader-elected
+verify_epp_annotations llm-d-router-standalone Deployment \
+  --set router.epp.replicas=2 --set router.epp.haMode=leader-elected
+verify_epp_annotations llm-d-router-gateway StatefulSet \
+  --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
+verify_epp_annotations llm-d-router-standalone StatefulSet \
+  --set router.inferencePool.create=false --set router.proxy.mode=service \
+  --set router.epp.haMode=priority-routing
+
 echo "Verifying PodDisruptionBudget validations..."
 verify_pdb_validation_failure() {
   local description="$1"
@@ -1038,6 +1078,11 @@ done
 output=$(render_coordinator --set router.coordinator.gatewayPort=null) || exit 1
 if ! grep -q "address: http://.*:8082" <<<"${output}"; then
   echo "router.coordinator.gatewayPort=null did not render the default port 8082"
+  exit 1
+fi
+output=$(render_coordinator --set router.coordinator.port=null) || exit 1
+if ! grep -q "listen_addr: :8080" <<<"${output}"; then
+  echo "router.coordinator.port=null did not render the default port 8080"
   exit 1
 fi
 expect_reject llm-d-router-standalone 'router.coordinator.gatewayPort must be from 1 to 65535' "${coordinator_args[@]}" \
@@ -1219,12 +1264,16 @@ for port_key in port callbackPort; do
       --set "router.coordinator.frontend.${port_key}=${bad_port}"
   done
   expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.port must differ" "${frontend_args[@]}" \
-    --set "router.coordinator.frontend.${port_key}=8081"
+    --set "router.coordinator.frontend.${port_key}=8080"
   expect_reject llm-d-router-standalone "router.coordinator.frontend.${port_key} and .Values.router.coordinator.metricsPort must differ" "${frontend_args[@]}" \
     --set "router.coordinator.frontend.${port_key}=9090"
 done
 expect_reject llm-d-router-standalone 'router.coordinator.frontend.port and callbackPort must differ' "${frontend_args[@]}" \
   --set router.coordinator.frontend.callbackPort=8000
+for bad_limit in -1 1.5 many; do
+  expect_reject llm-d-router-standalone "router.coordinator.frontend.maxInflight must be a non-negative integer, got \"${bad_limit}\"" \
+    "${frontend_args[@]}" --set "router.coordinator.frontend.maxInflight=${bad_limit}"
+done
 expect_reject llm-d-router-standalone 'router.coordinator.config.server.loopback is set by the chart' "${frontend_args[@]}" \
   --set router.coordinator.config.server.loopback.engine=vllm
 expect_reject llm-d-router-standalone 'router.coordinator.terminationGracePeriodSeconds (30) must exceed' "${frontend_args[@]}" \
@@ -3891,6 +3940,7 @@ router.epp.terminationGracePeriodSeconds router.epp.terminationGracePeriodSecond
 router.epp.volumes router.epp.volumes[0].name=a use router.linked.volumes
 router.epp.volumeMounts router.epp.volumeMounts[0].name=a use router.linked.volumeMounts
 router.epp.extraContainerPorts router.epp.extraContainerPorts[0].name=a the router Deployment has no such value
+router.epp.annotations router.epp.annotations.foo=bar the router Deployment has no such value
 router.epp.deploymentStrategy router.epp.deploymentStrategy.type=Recreate the router Deployment has no such value
 router.epp.minReadySeconds router.epp.minReadySeconds=5 the router Deployment has no such value
 EOF_LINKED_UNSUPPORTED
