@@ -1450,8 +1450,9 @@ These metrics are owned by the EPP Flow Control layer.
     `capacity_source` label. `override` is a matched `endpointOverrides` entry, `engine` is the
     serving engine's own limit (`--max-num-seqs`), `config` is the detector's explicitly
     configured pool-level value, and `default` is the detector's built-in default. An empty
-    pool reports zero for every source. Emitted only when the active saturation detector
-    reports endpoint capacity, which the concurrency detector does.
+    pool reports zero for every source, and so does a pool whose concurrency detector runs in
+    `tokens` mode, which evaluates no request limit. Emitted only when the active saturation
+    detector reports endpoint capacity, which the concurrency detector does.
 *   **Usage:** The denominator behind `llm_d_epp_flow_control_pool_saturation`, readable without
     mirroring the configuration. It tracks replica scaling: the series moves when endpoints are
     added or removed, with no EPP restart. A nonzero `config` or `default` series means some
