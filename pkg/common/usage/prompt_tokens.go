@@ -46,8 +46,15 @@ var WrapperFields = []string{reqcommon.FieldResponse, reqcommon.FieldMessage}
 // message_start event. A null usage, which Responses sends on its early
 // events, reports false.
 func UsageBlock(response map[string]any) (map[string]any, bool) {
+	block, _, ok := UsageBlockWithWrapper(response)
+	return block, ok
+}
+
+// UsageBlockWithWrapper returns the usage object UsageBlock finds and the
+// WrapperFields entry that holds it, or "" for a top-level usage object.
+func UsageBlockWithWrapper(response map[string]any) (block map[string]any, wrapper string, ok bool) {
 	if block, ok := response[reqcommon.FieldUsage].(map[string]any); ok {
-		return block, true
+		return block, "", true
 	}
 	for _, wrapper := range WrapperFields {
 		inner, ok := response[wrapper].(map[string]any)
@@ -55,10 +62,10 @@ func UsageBlock(response map[string]any) (map[string]any, bool) {
 			continue
 		}
 		if block, ok := inner[reqcommon.FieldUsage].(map[string]any); ok {
-			return block, true
+			return block, wrapper, true
 		}
 	}
-	return nil, false
+	return nil, "", false
 }
 
 // PromptTokens reads the whole prompt's token count out of a usage block:

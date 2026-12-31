@@ -18,14 +18,18 @@ package proxy
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 // newProxyTransport must inject W3C trace context into outbound requests so that
@@ -75,4 +79,50 @@ func TestNewProxyTransportInjectsTraceContext(t *testing.T) {
 	if !strings.Contains(gotTraceparent, traceID.String()) {
 		t.Fatalf("expected outbound traceparent to carry trace ID %s, got %q", traceID, gotTraceparent)
 	}
+}
+
+// A POST sent on a connection as the server closes it fails with a 502, so the
+// sidecar must close an idle connection before vLLM does.
+func TestNewProxyTransportClosesIdleConnectionBeforeVLLM(t *testing.T) {
+	const vllmKeepAlive = 5 * time.Second
+
+	synctest.Test(t, func(t *testing.T) {
+		listener := bufconn.Listen(4096)
+		closed := make(chan struct{})
+		server := &http.Server{
+			Handler:     http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+			IdleTimeout: vllmKeepAlive,
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					close(closed)
+				}
+			},
+		}
+		go func() { _ = server.Serve(listener) }()
+		defer func() { _ = server.Close() }()
+
+		// synctest needs an in-memory network. newProxyTransport clones
+		// http.DefaultTransport, so swap the dialer in for that call only.
+		s := NewProxy(Config{})
+		defaultTransport := http.DefaultTransport
+		http.DefaultTransport = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return listener.DialContext(ctx) },
+		}
+		client := &http.Client{Transport: s.newProxyTransport("http", false)}
+		http.DefaultTransport = defaultTransport
+
+		resp, err := client.Post("http://vllm/v1/completions", "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		// The deadline is short of the server's own timeout, so only the
+		// sidecar can close the connection in time.
+		select {
+		case <-closed:
+		case <-time.After(vllmKeepAlive - time.Millisecond):
+			t.Fatal("sidecar left the idle connection open")
+		}
+	})
 }

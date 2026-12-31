@@ -65,6 +65,11 @@ func findEventSpan(t *testing.T, recorder *tracetest.SpanRecorder, name string) 
 // every test in this file exercises. Config.Tracing is off by default.
 func newTracingPool(t *testing.T) *Pool {
 	t.Helper()
+	return newBoundedTracingPool(t, 0)
+}
+
+func newBoundedTracingPool(t *testing.T, maxQueueDepth int) *Pool {
+	t.Helper()
 
 	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
 	require.NoError(t, err)
@@ -76,6 +81,7 @@ func newTracingPool(t *testing.T) *Pool {
 
 	cfg := DefaultConfig()
 	cfg.Tracing = true
+	cfg.MaxQueueDepth = maxQueueDepth
 	pool, err := NewPool(cfg, idx, tp, nil)
 	require.NoError(t, err)
 	return pool

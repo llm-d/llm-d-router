@@ -19,6 +19,7 @@ package asyncbroker
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -127,7 +128,7 @@ return 1
 // classified reserved with no release, so a Redis outage never blocks live
 // traffic (quota briefly unenforced).
 func (q *asyncQuotaClassifier) classify(ctx context.Context, tenant string) (asyncClassification, func(), error) {
-	limit, ok := q.cfg.Limits[tenant]
+	limit, ok := q.cfg.Limits[strings.ToLower(tenant)]
 	if !ok || limit <= 0 {
 		return asyncClassificationReserved, nil, nil
 	}

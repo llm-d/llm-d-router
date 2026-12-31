@@ -34,6 +34,8 @@ type EntryRef struct {
 	PodEntry
 	PodOrdinal  uint32
 	TierOrdinal uint32
+	// mapping is the engine mapping the entry is stored under, or nil.
+	mapping *engineMapping
 }
 
 // KeyWalker is an optional Index capability: visit requestKeys in input

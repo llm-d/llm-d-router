@@ -223,7 +223,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
 		syncDK:                    syncDK,
-		syncStateKey:              datalayer.StateKey("inflight:" + name),
+		syncStateKey:              datalayer.StateKey(inflightloadconstants.InFlightLoadStateKeyPrefix + name),
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		uncachedRequestTokensDk:   attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name),
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
@@ -510,7 +510,7 @@ func (p *InFlightLoadProducer) stateKey() datalayer.StateKey {
 	if p.syncStateKey != "" {
 		return p.syncStateKey
 	}
-	return datalayer.StateKey("inflight:" + p.typedName.Name)
+	return datalayer.StateKey(inflightloadconstants.InFlightLoadStateKeyPrefix + p.typedName.Name)
 }
 
 func (p *InFlightLoadProducer) peerReadSpec() datalayer.CrossReplicaSpec {
@@ -655,7 +655,7 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 			continue
 		}
 		if request != nil {
-			tokens := p.estimateRequestTokens(e, request, inputTokens, skipsCache)
+			tokens := p.estimateRequestTokens(e, request, inputTokens, skipsCache, false)
 			p.uncachedRequestTokensSlot.Put(e, &attrconcurrency.UncachedRequestTokens{
 				Tokens: tokens,
 			})
@@ -753,7 +753,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		// match-length and the input length are in the same units; fall back to
 		// the (estimated) input tokens otherwise.
 		// Only the primary profile's endpoint receives the client's request.
-		tokens := p.estimateRequestTokens(endpoint, request, inputTokens, skipsCache && profileName == result.PrimaryProfileName)
+		tokens := p.estimateRequestTokens(endpoint, request, inputTokens, skipsCache && profileName == result.PrimaryProfileName, result.PrefillDeclined)
 
 		tokenCounter, localPreAdd := p.tokenTracker.add(eid, tokens)
 		pendingCounter := p.pendingTracker.inc(eid)
@@ -843,8 +843,9 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 
 // estimateRequestTokens returns the tokens the request adds to endpoint.
 // Encode and prefill-only workers keep the prefix cache discount even when
-// the client's request skips cache reads.
-func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache bool) int64 {
+// the client's request skips cache reads. prefillDeclined means that no prefill
+// worker computes the prompt.
+func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache, prefillDeclined bool) int64 {
 	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
 	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
 	var adjustedInput int64
@@ -863,7 +864,8 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 	//   prefill-only endpoint -> input tokens (it processes the prompt, not the output)
 	//   decode-only endpoint  -> estimated output tokens (it generates the output; the
 	//                            input was already handled by the prefill worker, unless
-	//                            the endpoint recomputes the prompt)
+	//                            the prefill was declined or the endpoint recomputes the
+	//                            prompt)
 	//   monolithic / combined -> input + estimated output (existing behavior, no P/D split)
 	// The split is derived from the pod-role label and only activates with known roles.
 	if prefillOnly {
@@ -875,7 +877,7 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 		// plugin published; an absent bucket is estimated as UNKNOWN (see PreRequest,
 		// which warns once when that happens with this option enabled).
 		output := p.tokenEstimator.EstimateOutputFromRequest(request)
-		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt {
+		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt && !prefillDeclined {
 			return output
 		}
 		return adjustedInput + output
