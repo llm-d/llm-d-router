@@ -65,6 +65,8 @@ type AttributeMap interface {
 // Attributes provides a goroutine-safe implementation of AttributeMap.
 // Put is the only writer, so every key in the map is a DataKey.
 type Attributes struct {
+	// sync.Map: neither godoc case applies. Metric scrapes store new values under the same keys
+	// again and again, while scheduling reads them without a lock.
 	data sync.Map // key: DataKey, value: attribute value (opaque, Cloneable)
 }
 

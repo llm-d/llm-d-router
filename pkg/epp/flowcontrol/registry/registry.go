@@ -98,10 +98,12 @@ type FlowRegistry struct {
 
 	// flowStates tracks all active flow instances, keyed by FlowKey.
 	// Access to this map is lock-free; lifecycle management is handled via fine-grained per-flow mutexes.
+	// sync.Map: a flow's state is stored by its first request and loaded by every later one until
+	// GC deletes it or provisioning fails (godoc case 1).
 	flowStates sync.Map // FlowKey -> *flowState
 
 	// priorityBandStates tracks dynamically provisioned bands, keyed by priority (int)
-	// sync.Map: one entry per priority, loaded by every new flow's band pin. GC or
+	// sync.Map: one entry per priority, loaded by every new flow's band pin (godoc case 1). GC or
 	// ApplyDesiredPriorities can delete an entry, and a later pin stores it again. The pin itself never
 	// takes fr.mu.
 	priorityBandStates sync.Map // stores `int` -> *priorityBandState
@@ -110,9 +112,9 @@ type FlowRegistry struct {
 	totals occupancyStats
 
 	// priorityBands is the primary container for all managed queues.
-	// We use sync.Map to allow lock-free lookups on the hot path (CapacitySnapshot) while enabling safe dynamic
-	// addition of new priority bands.
 	// Key: int (priority), Value: *priorityBand
+	// sync.Map: a band is stored when it is provisioned and then only loaded until it is removed
+	// (godoc case 1). CapacitySnapshot loads it without fr.mu.
 	priorityBands sync.Map
 
 	// liveRequestCapacity holds the latest sample published through contracts.DynamicCapacityReceiver.

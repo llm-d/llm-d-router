@@ -197,8 +197,8 @@ func newEndpointManager() *endpointManager {
 
 // collectorManager tracks per-endpoint Collectors keyed by namespaced name.
 type collectorManager struct {
-	// sync.Map: per-pod reconcilers concurrently add and remove
-	// collectors on disjoint keys.
+	// sync.Map: collectors of different endpoints are added and removed
+	// under different keys (godoc case 2).
 	m sync.Map
 }
 

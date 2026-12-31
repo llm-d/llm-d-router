@@ -400,10 +400,13 @@ type Pool struct {
 
 	// loggedUnknownTags holds the tag label values already logged, so each
 	// is logged once per pool.
+	// sync.Map: a label is stored at its first skipped tag and only read after that (godoc case 1).
 	loggedUnknownTags sync.Map
 
 	// loggedSkewedPods holds the pods whose batches arrived stamped ahead of
 	// this host's clock, so that is logged once per pod rather than per batch.
+	// sync.Map: all messages of a pod run on one worker, which stores and deletes only that pod's
+	// key (godoc case 2).
 	loggedSkewedPods sync.Map
 }
 

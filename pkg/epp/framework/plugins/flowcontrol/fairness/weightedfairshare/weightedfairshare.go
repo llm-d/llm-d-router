@@ -117,11 +117,15 @@ type weightedFairShare struct {
 	sweep   time.Duration
 
 	// Keyed by FlowKey, so a tenant's flows at different priorities are accounted separately.
+	// sync.Map: a flow's state is stored once and loaded by every later Pick and charge until the
+	// idle sweep deletes it (godoc case 1).
 	state sync.Map // flowcontrol.FlowKey -> *flowState
 
 	// Keyed by band priority and kept here rather than in the band's PolicyState, so the floor
 	// lives as long as the flow state it is compared with. A band that is removed and provisioned
 	// again gets a new PolicyState, while its flows keep their virtual service until the idle TTL.
+	// sync.Map: one entry per priority, stored at first use, never deleted and only loaded after
+	// that (godoc case 1).
 	floors sync.Map // int -> *minVirtualService
 
 	// Unix-nano time of the last idle sweep, run from Pick.

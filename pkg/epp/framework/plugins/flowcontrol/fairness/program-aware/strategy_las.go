@@ -103,6 +103,8 @@ type LASStrategy struct {
 	halfLifeSeconds       float64
 	attainedServiceTokens *prometheus.GaugeVec
 
+	// sync.Map: a program's state is stored once and loaded by every later Pick and completion
+	// until EvictProgram deletes it (godoc case 1).
 	state sync.Map // key: program ID (string), value: *lasState
 }
 

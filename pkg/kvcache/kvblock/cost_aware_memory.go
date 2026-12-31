@@ -166,6 +166,8 @@ func (m *CostAwareMemoryIndex) MaxCost() int64 {
 
 // CostPodCache wraps a sync.Map of PodEntry and provides cost calculation for memory usage estimation.
 type CostPodCache struct {
+	// sync.Map: neither godoc case applies. CostAwareMemoryIndex calls Add and Delete only under
+	// its write lock and ranges under mu, so the index does not rely on the map's own safety.
 	cache sync.Map // map[PodEntry]struct{}
 	// size tracks the number of entries in cache for O(1) Len().
 	size atomic.Int64

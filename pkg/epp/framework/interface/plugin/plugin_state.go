@@ -95,10 +95,17 @@ func NewPluginState(ctx context.Context, opts ...PluginStateOption) *PluginState
 // It's aimed to optimize for the "write once and read many times" scenarios.
 type PluginState struct {
 	// key: RequestID, value: sync.Map[StateKey]StateData
+	// sync.Map: a key's inner map is stored once, by its first write, and then only loaded until
+	// Delete removes it (godoc case 1). The janitor also deletes stale ones.
 	storage sync.Map
 	// key: RequestID, value: time.Time
+	// sync.Map: Read (when state exists), ReadOrWrite, Write and Touch overwrite the time under
+	// their request ID, so different requests write disjoint keys (godoc case 2). The janitor
+	// refreshes or deletes stale entries as it ranges over them.
 	requestToLastAccessTime sync.Map
 	// key: RequestID, value: context.Context bound via BindLiveness
+	// sync.Map: BindLiveness, UnbindLiveness and Delete each touch only their own request's key
+	// (godoc case 2). Only the janitor loads it.
 	requestLiveness sync.Map
 
 	stalenessThreshold time.Duration

@@ -120,6 +120,7 @@ type Detector struct {
 
 	// loggedQueueCaps holds the engine queue caps logged by warnQueueCap. It has one entry for each
 	// distinct cap, so endpoint churn does not grow it.
+	// sync.Map: a cap is stored once and only read after that (godoc case 1).
 	loggedQueueCaps sync.Map
 
 	// dispatchReservations holds the requests flow control released that PreRequest has not
