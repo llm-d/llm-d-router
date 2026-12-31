@@ -263,7 +263,7 @@ func rejectStatefulResponses(responses *fwkrequest.ResponsesRequest, payload fwk
 	if hasField(payload, commonrequest.FieldBackground) {
 		return true
 	}
-	return commonrequest.ReferencesFile(responses.Input)
+	return commonrequest.ReferencesFile(responses.Input())
 }
 
 // isChatShaped reports whether vLLM renders the request through its chat path, the only path

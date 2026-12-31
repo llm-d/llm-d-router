@@ -120,7 +120,7 @@ func (m *legacyResponsesMode) useLegacy(ctx context.Context, tk tokenizer, model
 			// The legacy path renders through the chat-completions endpoint, whose
 			// payload shape differs from the native probe above (messages, not input).
 			mode = responsesRenderModeLegacy
-			legacyProbe, perr := responsesPayload(&fwkrequest.ResponsesRequest{Input: "warmup"})
+			legacyProbe, perr := responsesPayload((&fwkrequest.ResponsesRequest{}).WithInput("warmup"))
 			if perr != nil {
 				return false, fmt.Errorf("discover legacy Responses rendering: %w", perr)
 			}
@@ -250,7 +250,7 @@ func responsesToConversation(r *fwkrequest.ResponsesRequest) ([]tokenizerTypes.C
 			Content: &tokenizerTypes.Content{Raw: sys},
 		})
 	}
-	input, err := responsesInputToConversation(r.Input)
+	input, err := responsesInputToConversation(r.Input())
 	if err != nil {
 		return nil, err
 	}

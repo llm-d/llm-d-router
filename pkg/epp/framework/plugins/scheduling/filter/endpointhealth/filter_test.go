@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -207,6 +208,33 @@ func TestEncodeFailureChargesNoEndpoint(t *testing.T) {
 		pdRespond(f, request, decode, "503", routing.StageEncode)
 	}
 	assert.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
+}
+
+// TestUnattributedResponseLeavesFailureRuns covers a response that says nothing
+// about the endpoints the EPP picked: a failure is charged to neither, and a
+// success does not reset their failure runs.
+func TestUnattributedResponseLeavesFailureRuns(t *testing.T) {
+	for charged, stage := range map[string]string{"prefill": routing.StagePrefill, "decode": routing.StageNone} {
+		t.Run(charged, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(3), MaxEjectionPercent: uncapped})
+			decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+			prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+			request := pdRequest(decode, prefill)
+			candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+
+			for range 2 {
+				pdRespond(f, request, decode, "503", stage)
+			}
+			for range 10 {
+				pdRespond(f, request, decode, "502", routing.StageUnattributed)
+			}
+			require.Equal(t, []string{"decode", "prefill"}, names(f.Filter(context.Background(), nil, candidates)))
+
+			pdRespond(f, request, decode, "200", routing.StageUnattributed)
+			pdRespond(f, request, decode, "503", stage)
+			assert.NotContains(t, names(f.Filter(context.Background(), nil, candidates)), charged)
+		})
+	}
 }
 
 // TestDisaggregatedSuccessChargesDecodeEndpoint covers a successful response
@@ -760,6 +788,56 @@ func TestResponseEjection(t *testing.T) {
 	require.Equal(t, []string{"a", "b"}, filter(), "the ejection ends after ejectionDuration")
 }
 
+// TestUnavailableCountsByOrigin covers which endpoint five failed responses
+// eject. Envoy's own 503 names an endpoint it could not reach. A 503 it received
+// from the endpoint, or that the P/D sidecar relays, is an engine that answered.
+func TestUnavailableCountsByOrigin(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      string
+		stage       string
+		contentType string
+		envoyHeader bool
+		want        []string
+	}{
+		{name: "envoy_503_or_gateway_without_header", status: "503", want: []string{"prefill"}},
+		{name: "engine_503", status: "503", envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "engine_503_in_event_stream", status: "503", contentType: reqcommon.MediaTypeEventStream, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "sidecar_502_for_refused_decoder", status: "502", stage: routing.StageNonePrefilled, envoyHeader: true, want: []string{"prefill"}},
+		{name: "decode_engine_503", status: "503", stage: routing.StageNonePrefilled, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "decode_engine_503_without_header", status: "503", stage: routing.StageNonePrefilled, want: []string{"prefill"}},
+		{name: "sidecar_502_for_unreachable_prefill", status: "502", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode"}},
+		{name: "prefill_engine_503", status: "503", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "grpc_unavailable", status: "200", contentType: grpcframe.MediaType, envoyHeader: true, want: []string{"prefill"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newTestFilter(t, parameters{MaxEjectionPercent: uncapped})
+			decode := &fwkdl.EndpointMetadata{ID: id("decode"), Address: "10.0.0.1", Port: "8000"}
+			prefill := &fwkdl.EndpointMetadata{ID: id("prefill"), Address: "10.0.0.2", Port: "8000"}
+			request := &fwksched.InferenceRequest{Headers: map[string]string{}}
+			headers := map[string]string{reqcommon.PseudoHeaderStatus: tt.status, reqcommon.HeaderContentType: tt.contentType}
+			if tt.stage != "" {
+				request = pdRequest(decode, prefill)
+				headers[routing.FailedStageHeader] = tt.stage
+			}
+			if tt.envoyHeader {
+				headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = "3"
+			}
+			if tt.contentType == grpcframe.MediaType {
+				headers[grpcframe.HeaderStatus] = "14"
+			}
+			for range 5 {
+				f.ResponseHeader(t.Context(), request, &fwkrh.Response{Headers: headers}, decode)
+				f.ResponseBody(t.Context(), request, &fwkrh.Response{Headers: headers, EndOfStream: true}, decode)
+			}
+
+			candidates := []fwksched.Endpoint{endpointAt("decode", "10.0.0.1"), endpointAt("prefill", "10.0.0.2")}
+			assert.Equal(t, tt.want, names(f.Filter(t.Context(), nil, candidates)))
+		})
+	}
+}
+
 func TestResponseEjectionCountsOnlyConsecutiveFailures(t *testing.T) {
 	f, _ := newTestFilter(t, parameters{})
 	candidates := []fwksched.Endpoint{endpoint("a", nil), endpoint("b", nil)}
@@ -1129,6 +1207,48 @@ func TestRecreatedEndpointStartsHealthy(t *testing.T) {
 	}
 	assert.Equal(t, []string{"a", "b"}, names(f.Filter(context.Background(), nil, recreated)),
 		"failed responses of the previous instance do not count toward the new one")
+}
+
+// An endpoint that was healthy at its old address is tracked at the new one
+// from the first scheduling cycle, so its failures count.
+func TestRecreatedHealthyEndpointIsTrackedAtItsNewAddress(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	f.Filter(t.Context(), nil, []fwksched.Endpoint{endpointAt("a", "10.0.0.1"), endpointAt("b", "10.0.0.2")})
+	recreated := []fwksched.Endpoint{endpointAt("a", "10.0.0.1"), endpointAt("b", "10.0.0.3")}
+	require.Equal(t, []string{"a", "b"}, names(f.Filter(t.Context(), nil, recreated)))
+
+	for range 5 {
+		failFrom(f, "b", "10.0.0.3", "")
+	}
+
+	assert.Equal(t, []string{"a"}, names(f.Filter(t.Context(), nil, recreated)))
+}
+
+// With the default parameters, a scheduling cycle over a healthy pool and a
+// successful response only read the state.
+func TestHealthyPoolAllocations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		endpoints int
+		want      float64
+	}{
+		{name: "within_the_stack_buffer", endpoints: 64, want: 0},
+		{name: "beyond_the_stack_buffer", endpoints: 65, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, candidates, targets := healthyPool(t, tc.endpoints, parameters{})
+			ctx := log.IntoContext(t.Context(), logr.Discard())
+			response := &fwkrh.Response{Headers: httpHeaders("200")}
+			f.Filter(ctx, nil, candidates)
+
+			got := testing.AllocsPerRun(100, func() {
+				f.Filter(ctx, nil, candidates)
+				f.ResponseHeader(ctx, nil, response, targets[0])
+			})
+
+			assert.InDelta(t, tc.want, got, 0)
+		})
+	}
 }
 
 func TestResponseStatusHeader(t *testing.T) {

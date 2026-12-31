@@ -151,12 +151,12 @@ func TestInFlightLoadProducer_PrefixMatchInfoProducerName(t *testing.T) {
 	// (indexed 2*4=8, matched 1*4=4 -> uncached 4).
 	hit := newStubSchedulingEndpoint("ep-hit")
 	hit.Put(preciseKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 4))
-	require.Equal(t, int64(4), producer.estimateRequestTokens(hit, nil, 5, false))
+	require.Equal(t, int64(4), producer.estimateRequestTokens(hit, nil, 5, false, false))
 
 	// Data under the approx (default) key is ignored, so it falls back to inputTokens.
 	miss := newStubSchedulingEndpoint("ep-miss")
 	miss.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 4))
-	require.Equal(t, int64(5), producer.estimateRequestTokens(miss, nil, 5, false))
+	require.Equal(t, int64(5), producer.estimateRequestTokens(miss, nil, 5, false, false))
 
 	// Exercise the real dependency sorter and current-request projection. The
 	// selected owner has 41,280 of 43,992 input tokens cached; charging the full
@@ -1084,6 +1084,45 @@ func TestInFlightLoadProducer_PrefixCacheDiscount(t *testing.T) {
 		"release should subtract the same discounted amount that was added")
 }
 
+func TestInFlightLoadProducer_CachedTokenEstimate(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		prompts [][]uint32
+		cached  int
+		want    int64
+	}{
+		{"partial_final_block", [][]uint32{seq(0, 65)}, 64, 1},
+		// Each prompt is indexed up to 64 tokens. Only the first prompt hits.
+		{"capped_batch", [][]uint32{{7}, seq(100, 128)}, 1, 128},
+		{"explicit_zero", [][]uint32{seq(0, 65)}, 0, 65},
+		{"negative_estimate", [][]uint32{seq(0, 65)}, -1, 65},
+		{"estimate_exceeds_input", [][]uint32{seq(0, 65)}, 70, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			p := newEngineLoadTestProducer(ctx, t, Config{})
+			req := newStampedRequest(tt.name, tt.prompts...)
+			req.SchedulingResult = makeSchedulingResult("cached")
+			ep := req.SchedulingResult.PrimaryEndpoint()
+			ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(1, 2, 64).WithCachedTokens(tt.cached))
+
+			require.NoError(t, p.Produce(ctx, req, []fwksched.Endpoint{ep}))
+			value, ok := ep.Get(attrconcurrency.UncachedRequestTokensDataKey)
+			require.True(t, ok)
+			require.Equal(t, tt.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+
+			require.NoError(t, p.PreRequest(ctx, req, req.SchedulingResult))
+			id := ep.GetMetadata().ID.String()
+			require.Equal(t, tt.want, p.GetTokens(id))
+			p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
+			require.Zero(t, p.GetTokens(id))
+			require.Zero(t, p.GetRequests(id))
+		})
+	}
+}
+
 // TestInFlightLoadProducer_PrefixCacheDiscount_PerEndpoint verifies that two profiles
 // targeting different endpoints with different prefix-cache match levels each get their
 // own discounted token amount, and that both counters return to zero after release.
@@ -1494,8 +1533,7 @@ func TestUncachedInputTokens_UsesCachedBlockCount(t *testing.T) {
 	})
 
 	t.Run("match without a separate cached count", func(t *testing.T) {
-		// Approximate and burst prefix producers set only MatchBlocks, which
-		// CachedBlockCount defaults to, so their discount is unchanged.
+		// CachedBlockCount defaults to MatchBlocks for a block-only match.
 		endpoint := newStubSchedulingEndpoint("test-ep")
 		endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(2, 8, 4))
 
@@ -1806,7 +1844,8 @@ func TestInFlightLoadProducer_EmbeddingLoad(t *testing.T) {
 // TestInFlightLoadProducer_PDRoleAwareLoad verifies that estimateRequestTokens
 // applies a role-based load split in P/D deployments:
 //   - prefill-only endpoint: input tokens only   (output is the decode pod's cost)
-//   - decode-only endpoint:  estimated output tokens only (input was handled by the prefill pod)
+//   - decode-only endpoint:  estimated output tokens only (input was handled by the prefill pod),
+//     plus the input when the prefill was declined
 //   - no-role / combined:    input + estimated output tokens  (existing monolithic behavior)
 func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 	t.Parallel()
@@ -1825,7 +1864,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("prefill-pod", bylabel.RolePrefill)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false, false)
 		require.Equal(t, int64(inputTok), got)
 	})
 
@@ -1833,7 +1872,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("enc-prefill-pod", bylabel.RoleEncodePrefill)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false, false)
 		require.Equal(t, int64(inputTok), got)
 	})
 
@@ -1841,8 +1880,16 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RoleDecode)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false, false)
 		require.Equal(t, int64(outputTok), got)
+	})
+
+	t.Run("decode-only role -> input + estimated output tokens when the prefill was declined", func(t *testing.T) {
+		t.Parallel()
+		producer := newTestProducer(t)
+		ep := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RoleDecode)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false, true)
+		require.Equal(t, int64(inputTok+outputTok), got)
 	})
 
 	t.Run("decode-only role -> input tokens only when addEstimatedOutputTokens=false", func(t *testing.T) {
@@ -1850,7 +1897,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		producer := newTestProducer(t)
 		producer.addEstimatedOutputTokens = false
 		ep := newStubSchedulingEndpointWithRole("decode-pod", bylabel.RoleDecode)
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false, false)
 		require.Equal(t, int64(inputTok), got, "without output estimation there is no output-length signal; input tokens are the only proxy")
 	})
 
@@ -1858,7 +1905,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpoint("mono-pod") // no role label
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false, false)
 		require.Equal(t, int64(inputTok+outputTok), got)
 	})
 
@@ -1866,7 +1913,7 @@ func TestInFlightLoadProducer_PDRoleAwareLoad(t *testing.T) {
 		t.Parallel()
 		producer := newTestProducer(t)
 		ep := newStubSchedulingEndpointWithRole("combined-pod", "prefill-decode")
-		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false)
+		got := producer.estimateRequestTokens(ep, makeReq(), inputTok, false, false)
 		require.Equal(t, int64(inputTok+outputTok), got)
 	})
 }

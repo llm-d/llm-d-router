@@ -1,0 +1,60 @@
+{
+  "description": "Dense SGLang GPU store of two blocks; the pool indexes both canonical blocks.",
+  "engine": "sglang",
+  "pin": {
+    "repo": "https://github.com/sgl-project/sglang",
+    "commit": "786703226704d58d5df8bbe64bd1f5a160d0f263",
+    "emitters": [
+      "python/sglang/srt/disaggregation/kv_events.py:234 EventBatch encodes the batch as a positional array [ts, events, attn_dp_rank]",
+      "python/sglang/srt/disaggregation/kv_events.py:244 KVCacheEvent encodes each event as a tagged msgpack map and omits optional fields left at their defaults",
+      "python/sglang/srt/disaggregation/kv_events.py:271 BlockStored field declaration order",
+      "python/sglang/srt/disaggregation/kv_events.py:339-340 the published union holds exactly BlockStored, BlockRemoved and AllBlocksCleared"
+    ]
+  },
+  "provenance": "synthesized",
+  "topic": "kv@pod-a@test-model",
+  "model": "test-model",
+  "canonical_block_size": 16,
+  "expect": [
+    {
+      "pod": "pod-a",
+      "tokens": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32
+      ],
+      "blocks_by_tier": {
+        "gpu": 2
+      }
+    }
+  ]
+}

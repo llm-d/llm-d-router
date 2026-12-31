@@ -56,6 +56,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -251,6 +252,7 @@ type ResponseHeaderAction struct {
 	Mutations       HeaderMutations
 	BodyMode        BodyMode
 	LengthChanges   bool // the engine rewrites the body, so Content-Length is stale
+	FinishOnClose   bool // defer end-of-stream completion until caller closes the response body
 	DynamicMetadata *structpb.Struct
 }
 
@@ -277,7 +279,6 @@ type Session struct {
 	xRequestID string
 	lastErr    error
 
-	apiSurface                 reqcommon.APISurface
 	lastChunkReceivedTimestamp time.Time
 	responseStatusCode         string
 	requestDroppedReason       errcommon.RequestDroppedReason
@@ -289,6 +290,7 @@ type Session struct {
 	sseSalvage               *usageSalvager
 	salvagedUsage            *fwkrequest.Usage
 	salvagedCompletionTokens int
+	sseObserver              *usage.SSEResponseObserver
 
 	usageFrames            usageFrameFilter
 	modelRewriter          *modelNameRewriter
@@ -312,7 +314,8 @@ type Session struct {
 	synthesizedReqMethod string
 	synthesizedReqPath   string
 
-	// Pack 1-byte fields together to keep Session compact.
+	// Pack fields smaller than a word together to keep Session compact.
+	apiSurface                     reqcommon.APISurface
 	headersReceived                bool
 	omitRoutingTargets             bool
 	bodyReceived                   bool
@@ -326,6 +329,7 @@ type Session struct {
 	closed                         bool
 	evictionBound                  bool
 	sseLineDiscarding              bool
+	sseOpening                     reqcommon.SSEOpening
 	grpcStreamCorrupted            bool
 	toolCallingRequest             bool
 	toolCallingResponseEventStream bool
@@ -1310,6 +1314,9 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 	action.LengthChanges = action.BodyMode != BodyModeOpaque &&
 		(s.canRewriteResponseModelName() || (s.StreamUsageRequested && isEventStream))
 
+	s.sseObserver = s.selectSSEResponseObserver(ctx, in, isEventStream, action)
+	action.FinishOnClose = s.sseObserver != nil
+
 	if in.EndOfStream && s.opaqueResponse {
 		s.responseComplete = true
 		s.ResponseCompleteTimestamp = respHeadersReceivedAt
@@ -1321,7 +1328,9 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 }
 
 // buildResponseHeaderMutations computes response header additions and removals
-// relative to the given inbound response header snapshot.
+// relative to the given inbound response header snapshot, which holds the last
+// value of a name that arrived more than once. A name that no plugin changed
+// gets no mutation, so all of its values reach the client.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
 	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
@@ -1333,7 +1342,7 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 		respHeaders = s.Response.Headers
 	}
 	for key, value := range respHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
+		if origVal, ok := inbound[key]; ok && origVal == value {
 			continue
 		}
 		if key == reqcommon.PseudoHeaderStatus && synthesizedStatus != "" && value == synthesizedStatus && !duplicates.Has(key) {
@@ -1366,17 +1375,8 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 
 	switch {
 	case s.ModelServerStreaming:
-		upstreamChunk := chunk
 		respBodyStart := time.Now()
-		if endOfStream {
-			s.responseComplete = true
-			s.ResponseCompleteTimestamp = respBodyStart
-		}
-		s.observeToolCallingResponse(upstreamChunk, endOfStream, false)
-		s.handleResponseBodyAt(ctx, chunk, endOfStream, respBodyStart)
-		out := s.dropRequestedUsageFrame(upstreamChunk, endOfStream)
-		out = s.rewriteStreamedModelName(out, endOfStream)
-		s.responseProcessingDuration += time.Since(respBodyStart)
+		out := s.handleStreamingChunkAt(ctx, chunk, endOfStream, respBodyStart, respBodyStart)
 		return out, s.Response.DynamicMetadata
 	case s.opaqueResponse:
 		respBodyStart := time.Now()
@@ -1418,6 +1418,41 @@ func (s *Session) OnResponseBodyChunk(ctx context.Context, chunk []byte, endOfSt
 	}
 }
 
+// OnResponseBodyCompleteAt finalizes a streaming response using a caller-captured
+// EOF timestamp. Used when FinishOnClose defers end-of-stream completion until
+// the caller has processed the final chunk and closed the response body.
+func (s *Session) OnResponseBodyCompleteAt(ctx context.Context, completedAt time.Time) ([]byte, *structpb.Struct) {
+	if s.responseComplete {
+		return nil, nil
+	}
+	if !s.ModelServerStreaming {
+		return s.OnResponseBodyChunk(ctx, nil, true)
+	}
+	ctx = s.activeContext(ctx)
+	start := time.Now()
+	if completedAt.IsZero() {
+		completedAt = start
+	}
+	out := s.handleStreamingChunkAt(ctx, nil, true, completedAt, start)
+	return out, s.Response.DynamicMetadata
+}
+
+// handleStreamingChunkAt processes one chunk of a streaming response received
+// at at, and returns the bytes to forward. An end-of-stream chunk completes the
+// response at at. start is when the session began processing the chunk.
+func (s *Session) handleStreamingChunkAt(ctx context.Context, chunk []byte, endOfStream bool, at, start time.Time) []byte {
+	if endOfStream {
+		s.responseComplete = true
+		s.ResponseCompleteTimestamp = at
+	}
+	s.observeToolCallingResponse(chunk, endOfStream, false)
+	s.handleResponseBodyAt(ctx, chunk, endOfStream, at)
+	out := s.dropRequestedUsageFrame(chunk, endOfStream)
+	out = s.rewriteStreamedModelName(out, endOfStream)
+	s.responseProcessingDuration += time.Since(start)
+	return out
+}
+
 // OnResponseTrailers records upstream response trailers without ending the response.
 func (s *Session) OnResponseTrailers(_ context.Context, trailers map[string]string) {
 	if grpcStatus := trailers[grpcframe.HeaderStatus]; grpcStatus != "" {
@@ -1450,11 +1485,17 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 
 	s.ResponseSize += len(responseBytes)
-	if s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+	contentType := s.Response.Headers[reqcommon.HeaderContentType]
+	// openingComments reports a chunk that holds only the SSE comment lines a
+	// stream opens with, such as the keepalives the P/D sidecar sends while
+	// prefill runs. Such a chunk carries no response content, so it is not the
+	// first response byte.
+	openingComments := reqcommon.IsEventStream(contentType) && s.sseOpening.OnlyComments(responseBytes)
+	if !openingComments && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
 		s.FirstTokenTimestamp = now
 	}
 
-	if s.ModelServerStreaming && len(responseBytes) > 0 {
+	if !openingComments && s.ModelServerStreaming && len(responseBytes) > 0 {
 		if !s.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
 			if itl >= 0 && s.itlObserver == nil {
@@ -1466,80 +1507,83 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		s.lastChunkReceivedTimestamp = now
 	}
 
-	parser, err := s.getOrResolveParser()
-	var parsedResp *fwkrh.ParsedResponse
-	parseBytes := responseBytes
-	contentType := s.Response.Headers[reqcommon.HeaderContentType]
-	if reqcommon.IsEventStream(contentType) {
-		parseBytes = completeSSELines(ctx, s, responseBytes, endOfStream)
-		if len(parseBytes) > 0 && !endOfStream {
-			s.AdvanceBatchPrefill(parseBytes)
-		}
-		if s.responseStatusCode == "" {
-			status := reqcommon.SSEChunkErrorStatus(parseBytes)
-			if status == 0 && s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() {
-				status = reqcommon.SGLangGenerateAbortStatus(parseBytes)
+	if s.sseObserver != nil {
+		s.syncSSEResponseObserver(endOfStream)
+	} else {
+		parser, err := s.getOrResolveParser()
+		var parsedResp *fwkrh.ParsedResponse
+		parseBytes := responseBytes
+		if reqcommon.IsEventStream(contentType) {
+			parseBytes = completeSSELines(ctx, s, responseBytes, endOfStream)
+			if len(parseBytes) > 0 && !endOfStream {
+				s.AdvanceBatchPrefill(parseBytes)
 			}
-			if status != 0 {
-				s.ResponseStreamErrorStatus = status
-				s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+			if s.responseStatusCode == "" {
+				status := reqcommon.SSEChunkErrorStatus(parseBytes)
+				if status == 0 && s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() {
+					status = reqcommon.SGLangGenerateAbortStatus(parseBytes)
+				}
+				if status != 0 {
+					s.ResponseStreamErrorStatus = status
+					s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+				}
+			}
+		} else if grpcframe.IsContentType(contentType) {
+			parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
+			// SGLang's gRPC stream reports a failure after its headers in a
+			// GenerateStreamItem error item, and its grpc-status can stay OK.
+			// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
+			// streams are scanned. A buffered body is parsed after the trailers, so
+			// the item's status replaces the one a grpc-status trailer set.
+			if s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() && len(parseBytes) > 0 &&
+				(s.responseStatusCode == "" || (s.responseStatusFromTrailer && !s.evicted)) {
+				if status := sglangwire.StreamErrorStatus(parseBytes); status != 0 {
+					s.ResponseStreamErrorStatus = status
+					s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
+					s.responseStatusFromTrailer = false
+				}
 			}
 		}
-	} else if grpcframe.IsContentType(contentType) {
-		parseBytes = completeGRPCFrames(ctx, s, responseBytes, endOfStream)
-		// SGLang's gRPC stream reports a failure after its headers in a
-		// GenerateStreamItem error item, and its grpc-status can stay OK.
-		// vLLM's gRPC messages reuse the item's field numbers, so only SGLang
-		// streams are scanned. A buffered body is parsed after the trailers, so
-		// the item's status replaces the one a grpc-status trailer set.
-		if s.apiSurface == reqcommon.APITypeSGLangGenerate.Surface() && len(parseBytes) > 0 &&
-			(s.responseStatusCode == "" || (s.responseStatusFromTrailer && !s.evicted)) {
-			if status := sglangwire.StreamErrorStatus(parseBytes); status != 0 {
-				s.ResponseStreamErrorStatus = status
-				s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(status))
-				s.responseStatusFromTrailer = false
-			}
-		}
-	}
 
-	if err != nil {
-		logger.Error(err, "parsing response: failed to resolve parser")
-	} else if len(parseBytes) > 0 || endOfStream {
-		before := time.Now()
-		parsedResp, err = parser.ParseResponse(ctx, parseBytes, s.Response.Headers, endOfStream)
-		elapsed := time.Since(before).Seconds()
-		if s.responseParserLatencyObserver == nil {
-			name := parser.TypedName()
-			s.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
-		}
-		s.responseParserLatencyObserver.Observe(elapsed)
 		if err != nil {
-			logger.Error(err, "parsing response")
+			logger.Error(err, "parsing response: failed to resolve parser")
+		} else if len(parseBytes) > 0 || endOfStream {
+			before := time.Now()
+			parsedResp, err = parser.ParseResponse(ctx, parseBytes, s.Response.Headers, endOfStream)
+			elapsed := time.Since(before).Seconds()
+			if s.responseParserLatencyObserver == nil {
+				name := parser.TypedName()
+				s.responseParserLatencyObserver = metrics.PluginProcessingLatencyObserver(fwkrh.ResponseParsingExtensionPoint, name.Type, name.Name)
+			}
+			s.responseParserLatencyObserver.Observe(elapsed)
+			if err != nil {
+				logger.Error(err, "parsing response")
+			}
 		}
-	}
-	if parsedResp != nil {
-		s.StreamedEvents += parsedResp.StreamedEvents
-	}
-	if parsedResp != nil && parsedResp.Usage != nil {
-		mergeUsage(&s.Usage, *parsedResp.Usage)
-		if parsedResp.DisjointInputTokens != nil {
-			mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
+		if parsedResp != nil {
+			s.StreamedEvents += parsedResp.StreamedEvents
 		}
-	}
-	// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
-	if s.salvagedUsage != nil {
-		mergeUsage(&s.Usage, *s.salvagedUsage)
-		s.salvagedUsage = nil
-	}
-	var samples map[int]int
-	if parsedResp != nil {
-		samples = parsedResp.SampleCompletionTokens
-	}
-	if len(samples) > 0 || s.sampleCompletionTokens != nil {
-		mergeSampleCompletionTokens(&s.Usage, &s.sampleCompletionTokens, samples, s.salvagedCompletionTokens)
-	}
-	if endOfStream && parsedResp != nil && s.responseStatusCode == "" {
-		s.Completion = parsedResp.Completion
+		if parsedResp != nil && parsedResp.Usage != nil {
+			mergeUsage(&s.Usage, *parsedResp.Usage)
+			if parsedResp.DisjointInputTokens != nil {
+				mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
+			}
+		}
+		// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
+		if s.salvagedUsage != nil {
+			mergeUsage(&s.Usage, *s.salvagedUsage)
+			s.salvagedUsage = nil
+		}
+		var samples map[int]int
+		if parsedResp != nil {
+			samples = parsedResp.SampleCompletionTokens
+		}
+		if len(samples) > 0 || s.sampleCompletionTokens != nil {
+			mergeSampleCompletionTokens(&s.Usage, &s.sampleCompletionTokens, samples, s.salvagedCompletionTokens)
+		}
+		if endOfStream && parsedResp != nil && s.responseStatusCode == "" {
+			s.Completion = parsedResp.Completion
+		}
 	}
 	if endOfStream {
 		fairnessID, priority := s.extractFairnessAndPriority()
@@ -1555,7 +1599,10 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		metrics.RecordRequestTPOT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp, s.ResponseCompleteTimestamp, s.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), s, ttftRecorded)
 	}
-	if !endOfStream && len(responseBytes) == 0 {
+	// Plugins treat their first body call as the first response byte, so a frame
+	// with only the comments a stream opens with reaches them only when it ends
+	// the stream.
+	if !endOfStream && (len(responseBytes) == 0 || openingComments) {
 		return
 	}
 	s.apply(s.deps.Director.HandleResponseBody(ctx, &s.RequestContext, endOfStream))
@@ -1687,6 +1734,10 @@ func (s *Session) Close(ctx context.Context) {
 	}
 	if metricCtx == nil {
 		metricCtx = context.Background()
+	}
+
+	if s.sseObserver != nil && !s.responseComplete {
+		s.syncSSEResponseObserver(true)
 	}
 
 	fairnessID, priority := s.extractFairnessAndPriority()

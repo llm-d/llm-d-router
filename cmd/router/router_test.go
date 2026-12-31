@@ -50,6 +50,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
 // workerCall is what the fake worker pod received.
@@ -535,6 +536,12 @@ func TestRunRouter_StartupErrors(t *testing.T) {
 			want:     "epp.scheduling_decisions_history",
 		},
 		{
+			name:     "scheduling_capture_with_file_discovery",
+			pipeline: decodePipeline,
+			epp:      "  enable_scheduling_capture: true\n",
+			want:     "epp.enable_scheduling_capture",
+		},
+		{
 			name:     "metrics_cert_dir_with_file_discovery",
 			server:   "  metrics_cert_dir: /etc/router/metrics\n",
 			pipeline: decodePipeline,
@@ -567,8 +574,9 @@ epp:
 
 // buildManager runs newManager for a router with Kubernetes discovery and
 // returns the metrics server options it built. A static REST mapper stands in
-// for the API server. server adds keys to the server block.
-func buildManager(t *testing.T, server string) (metricsserver.Options, error) {
+// for the API server. server adds keys to the server block, and engineOpts
+// adds options to the engine.
+func buildManager(t *testing.T, server string, engineOpts ...engine.Option) (metricsserver.Options, error) {
 	t.Helper()
 	cfg, err := loadConfig(writeConfig(t, "server:\n  metrics_port: 9090\n"+server+`epp:
   pool_name: pool
@@ -590,7 +598,8 @@ func buildManager(t *testing.T, server string) (metricsserver.Options, error) {
 	require.NoError(t, err)
 	disc, err := engine.NewKubernetesDiscovery(&cfg.engine)
 	require.NoError(t, err)
-	eng, err := engine.New(t.Context(), cfg.engine, engine.WithRawConfig(loaded), engine.WithEndpointDiscovery(disc))
+	eng, err := engine.New(t.Context(), cfg.engine,
+		append([]engine.Option{engine.WithRawConfig(loaded), engine.WithEndpointDiscovery(disc)}, engineOpts...)...)
 	require.NoError(t, err)
 
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{corev1.SchemeGroupVersion})
@@ -640,10 +649,10 @@ func TestNewManager_MetricsAuth(t *testing.T) {
 		{name: "auth_off", server: "  metrics_endpoint_auth: false\n", want: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opts, err := buildManager(t, tc.server)
+			opts, err := buildManager(t, tc.server, engine.WithCaptureRecorder(&capture.Recorder{}))
 			require.NoError(t, err)
 			addr := startMetricsServer(t, opts)
-			for _, path := range []string{"/metrics", engine.PluginStateDebugPath} {
+			for _, path := range []string{"/metrics", engine.PluginStateDebugPath, engine.SchedulingCaptureStatusPath} {
 				resp, err := noKeepAlive.Get("http://" + addr + path)
 				require.NoError(t, err)
 				_ = resp.Body.Close()

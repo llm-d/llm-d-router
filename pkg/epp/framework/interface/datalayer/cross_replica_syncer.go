@@ -162,6 +162,10 @@ const MaxSequencedElementBytes = 1 << 20
 // MaxSequencedElementBytes is a retraction of that generation. A syncer can
 // replicate such a value by sending only the elements it has not sent before.
 //
+// In NewSequence and Advance, each encoded element consumes one generation,
+// even if its payload is empty. An empty list adds no generations. Both
+// methods return an error if the exclusive tip would overflow uint64.
+//
 // A syncer can count all payload bytes in a suffix before it applies
 // retractions. If a later element in the same suffix retracts an earlier
 // one, the producer keeps the earlier slot but clears its payload before
@@ -187,11 +191,12 @@ type SequencedValue interface {
 	// must pass SequenceBase() <= gen < SequenceTip().
 	AppendElement(dst []byte, gen uint64) []byte
 	// Advance returns a value holding the receiver's elements at or above base
-	// followed by elems, the encoded elements starting at the larger of base and
-	// SequenceTip.
+	// followed by elems. The encoded elements start at max(base, SequenceTip()).
+	// The exclusive tip is max(base, SequenceTip()) + uint64(len(elems)).
 	Advance(base uint64, elems [][]byte) (SequencedValue, error)
 	// NewSequence returns a value of the receiver's type holding elems, the
-	// encoded elements starting at generation base.
+	// encoded elements starting at generation base. Its exclusive tip is
+	// base + uint64(len(elems)).
 	NewSequence(base uint64, elems [][]byte) (SequencedValue, error)
 }
 

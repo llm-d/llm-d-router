@@ -187,6 +187,7 @@ func TestConcurrentPDStreamingOutcomes(t *testing.T) {
 				}
 			}))
 			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				markDecoderCalled(r.Context())
 				wait(r.Context(), prefillStarted)
 				if tc.name == "decode fails immediately" {
 					http.Error(w, "decode failed", http.StatusBadGateway)
