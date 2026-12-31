@@ -35,6 +35,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -58,6 +59,10 @@ type EncodeStep struct {
 func NewEncodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
 	if gwClient == nil {
 		return nil, errors.New("encode: gateway client is required")
+	}
+	if err := rejectUnknownParams(EncodeStepName, params, "max_parallel", ParamECConnector,
+		config.ParamWorkerFormat, config.ParamUseOpenAIFormat); err != nil {
+		return nil, err
 	}
 	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
@@ -297,7 +302,7 @@ func (s *EncodeStep) buildEncodeBody(reqCtx *pipeline.RequestContext, entry pipe
 			"token_ids": tokenIDs,
 			"features": map[string]any{
 				"mm_hashes":       map[reqcommon.Modality][]string{mod: {entry.Hash}},
-				"mm_placeholders": map[reqcommon.Modality][]any{mod: {map[string]any{"offset": 1, "length": entry.Placeholder.Length}}},
+				"mm_placeholders": map[reqcommon.Modality][]any{mod: {placeholderWire(1, entry.Placeholder)}},
 				"kwargs_data":     singleEntryKwargs(mod, entry.KwargsData),
 			},
 		}
@@ -329,7 +334,7 @@ func (s *EncodeStep) buildEncodeContentPartsBody(reqCtx *pipeline.RequestContext
 		return nil, err
 	}
 	collapsed := entry
-	collapsed.Placeholder.Length = 1
+	collapsed.Placeholder = pipeline.PlaceholderRange{Offset: entry.Placeholder.Offset, Length: 1}
 	tokenIDs, err := s.buildEncodeTokenIDs(reqCtx.TokenIDs, collapsed)
 	if err != nil {
 		return nil, err

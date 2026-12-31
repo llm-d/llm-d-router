@@ -117,6 +117,7 @@ var (
 	_ plugin.ConsumerPlugin   = &NixlHealthPDDecider{}
 	_ plugin.ProducerPlugin   = &NixlHealthPDDecider{}
 	_ prefixMatchInfoConsumer = &NixlHealthPDDecider{}
+	_ prefillPickDecider      = &NixlHealthPDDecider{}
 )
 
 // NixlHealthPDDecider declines remote prefill for a decode endpoint whose
@@ -278,6 +279,11 @@ func (d *NixlHealthPDDecider) disaggregate(ctx context.Context, request *schedul
 		return false
 	}
 	return d.decider.disaggregate(ctx, request, endpoint)
+}
+
+// acceptPrefillPick returns the answer of the wrapped decider.
+func (d *NixlHealthPDDecider) acceptPrefillPick(ctx context.Context, decodeEndpoint, prefillEndpoint scheduling.Endpoint) bool {
+	return acceptPrefillPick(ctx, d.decider, decodeEndpoint, prefillEndpoint)
 }
 
 // declining reports whether remote prefill is declined for the endpoint.

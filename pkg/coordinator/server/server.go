@@ -252,6 +252,7 @@ type Server struct {
 	frontendTransport            http.RoundTripper
 	loopback                     config.FrontendLoopbackConfig
 	forwarded                    forwardedRequests
+	renderSlots                  renderSlots
 	asyncModeHeaders             []string
 	httpServer                   *http.Server
 	callbackServer               *http.Server
@@ -336,6 +337,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			return nil, errors.New("server: server.loopback requires at least one pipeline step")
 		}
 		s.loopback = cfg.Loopback
+		s.renderSlots = newRenderSlots(cfg.Loopback.MaxInflight)
 		s.callbackServer = &http.Server{Addr: cfg.Loopback.CallbackAddr, ReadTimeout: cfg.ReadTimeout}
 		if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
 			protocols := new(http.Protocols)

@@ -229,14 +229,18 @@ func TestParseChatCompletionsFast_ParityWithReference(t *testing.T) {
 			name:     "duplicate_inner_keys_last_wins",
 			wantFast: true,
 			body: []byte(`{
-				"model": "m1",
-				"model": "m2",
+				"model": "m",
 				"messages": [{"role": "user", "content": [
 					{"type": "image_url", "image_url": {"url": "https://a", "url": "https://b"}},
 					{"type": "image_url", "image_url": {"url": "https://a"}, "image_url": {"detail": "low"}},
 					{"type": "text", "text": "a", "text": null}
 				]}]
 			}`),
+		},
+		{
+			name:     "duplicate_model_falls_back_cleanly",
+			wantFast: false,
+			body:     []byte(`{"model":"m1","model":"m2","messages":[{"role":"user","content":"hi"}]}`),
 		},
 		{
 			name:     "duplicate_messages_falls_back_cleanly",

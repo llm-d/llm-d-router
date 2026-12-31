@@ -600,7 +600,7 @@ func TestSGLangGRPC_JSONOnlyStepsNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewReplaceMediaURLsStep: %v", err)
 	}
-	renderStep, err := steps.NewRenderStep(coordGW, map[string]any{"service_address": "http://127.0.0.1:1"})
+	renderStep, err := steps.NewRenderStep(coordGW, map[string]any{"address": "http://127.0.0.1:1"})
 	if err != nil {
 		t.Fatalf("NewRenderStep: %v", err)
 	}

@@ -107,8 +107,9 @@ var (
 	featLength     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "length")
 	featMMHash     = protoscan.FieldNum(&vllmpb.PreprocessedMediaFeatures{}, "mm_hash")
 
-	respPromptInfo = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "prompt_info")
-	respOutputs    = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "outputs")
+	respPromptInfo      = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "prompt_info")
+	respOutputs         = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "outputs")
+	respPrefillProgress = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "prefill_progress")
 
 	promptNumTokens = protoscan.FieldNum(&vllmpb.PromptInfo{}, "num_prompt_tokens")
 	promptTokenIDs  = protoscan.FieldNum(&vllmpb.PromptInfo{}, "token_ids")
