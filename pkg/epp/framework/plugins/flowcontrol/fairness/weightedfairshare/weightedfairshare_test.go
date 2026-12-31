@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -424,6 +426,100 @@ func TestPick_ConvergesToWeightRatio(t *testing.T) {
 	assert.InDelta(t, 400, served["big"], 2)
 	assert.InDelta(t, 200, served["mid"], 2)
 	assert.InDelta(t, 100, served["small"], 2)
+}
+
+func TestReconfigure_FlowWeights(t *testing.T) {
+	const equal = `{"flowWeights":{"alpha":1,"beta":1}}`
+	p := newPolicy(t, equal)
+	now := time.Now()
+	b := band(queue("alpha", 0, now, nil), queue("beta", 0, now, nil))
+	complete(p, "alpha", 10, 300, 0)
+
+	apply, err := p.PrepareReconfigure(fwkplugin.StrictDecoder([]byte(`{"flowWeights":{"alpha":3,"beta":1}}`)))
+	require.NoError(t, err)
+	require.NotNil(t, apply)
+	assert.Equal(t, map[string]int{"alpha": 2, "beta": 2}, pickAndComplete(t, p, b, 4))
+	assert.Equal(t, 1.0, testutil.ToFloat64(p.weightGauge.WithLabelValues("alpha", "10")))
+
+	apply()
+	assert.Equal(t, 100.0, p.floorFor(0).virtualService)
+	assert.Equal(t, 200.0, virtualService(p, "alpha"))
+	assert.Equal(t, 3.0, testutil.ToFloat64(p.weightGauge.WithLabelValues("alpha", "0")))
+	assert.Equal(t, 3.0, testutil.ToFloat64(p.weightGauge.WithLabelValues("alpha", "10")))
+	assert.Equal(t, map[string]int{"alpha": 3, "beta": 1}, pickAndComplete(t, p, b, 4))
+	complete(p, "alpha", 10, 300, 0)
+	assert.Equal(t, 400.0, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("alpha", "10")))
+
+	restore, err := p.PrepareReconfigure(fwkplugin.StrictDecoder([]byte(equal)))
+	require.NoError(t, err)
+	require.NotNil(t, restore)
+	restore()
+	assert.InDelta(t, 300, virtualService(p, "alpha"), 1e-9)
+	assert.Equal(t, map[string]int{"alpha": 2, "beta": 2}, pickAndComplete(t, p, b, 4))
+}
+
+func TestReconfigure_RejectsStartupOnlyChanges(t *testing.T) {
+	for name, params := range map[string]string{
+		"add_id":           `{"flowWeights":{"alpha":3,"beta":1}}`,
+		"remove_id":        `{}`,
+		"replace_id":       `{"flowWeights":{"beta":3}}`,
+		"default_weight":   `{"flowWeights":{"alpha":3},"defaultFlowWeight":2}`,
+		"cost_per_request": `{"flowWeights":{"alpha":3},"costPerRequest":1}`,
+		"input_cost":       `{"flowWeights":{"alpha":3},"costPerInputToken":2}`,
+		"output_cost":      `{"flowWeights":{"alpha":3},"costPerOutputToken":1}`,
+		"idle_ttl":         `{"flowWeights":{"alpha":3},"idleTtlSeconds":0}`,
+		"sweep":            `{"flowWeights":{"alpha":3},"sweepSeconds":10}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPolicy(t, `{"flowWeights":{"alpha":1}}`)
+			apply, err := p.PrepareReconfigure(fwkplugin.StrictDecoder([]byte(params)))
+			require.ErrorIs(t, err, fwkplugin.ErrStartupOnlyParameter)
+			assert.Nil(t, apply)
+			complete(p, "alpha", 0, 300, 0)
+			assert.Equal(t, 300.0, virtualService(p, "alpha"))
+		})
+	}
+}
+
+func TestReconfigure_RejectsInvalidParameters(t *testing.T) {
+	for name, params := range map[string]string{
+		"zero_weight":     `{"flowWeights":{"alpha":0}}`,
+		"negative_weight": `{"flowWeights":{"alpha":-1}}`,
+		"invalid_sweep":   `{"flowWeights":{"alpha":3},"sweepSeconds":0}`,
+		"unknown_field":   `{"flowWeights":{"alpha":3},"typo":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPolicy(t, `{"flowWeights":{"alpha":1}}`)
+			apply, err := p.PrepareReconfigure(fwkplugin.StrictDecoder([]byte(params)))
+			require.Error(t, err)
+			require.NotErrorIs(t, err, fwkplugin.ErrStartupOnlyParameter)
+			assert.Nil(t, apply)
+			complete(p, "alpha", 0, 300, 0)
+			assert.Equal(t, 300.0, virtualService(p, "alpha"))
+		})
+	}
+}
+
+func TestReconfigure_ConcurrentCharges(t *testing.T) {
+	p := newPolicy(t, `{"flowWeights":{"alpha":1}}`)
+	apply, err := p.PrepareReconfigure(fwkplugin.StrictDecoder([]byte(`{"flowWeights":{"alpha":3}}`)))
+	require.NoError(t, err)
+	require.NotNil(t, apply)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for priority := range 32 {
+			complete(p, "alpha", priority, 300, 0)
+		}
+	})
+	apply()
+	wg.Wait()
+
+	for priority := range 32 {
+		label := strconv.Itoa(priority)
+		assert.Equal(t, 3.0, testutil.ToFloat64(p.weightGauge.WithLabelValues("alpha", label)))
+		assert.Contains(t, []float64{100, 300}, testutil.ToFloat64(p.vserviceGauge.WithLabelValues("alpha", label)))
+	}
 }
 
 // A flow whose responses carry no parsed usage, as on a passthrough route, shares the band evenly
