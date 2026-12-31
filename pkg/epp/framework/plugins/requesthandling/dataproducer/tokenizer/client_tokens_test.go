@@ -173,19 +173,16 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 	tests := map[string]*fwkrequest.InferenceRequestBody{
 		"chat image part":          {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{image}}}})},
 		"chat part without a type": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{untypedImage}}}})},
-		"messages image block": {Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.BlockTypeImage}},
-			}}},
-		}},
-		"messages image in tool result": {Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+		"messages image block": {Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.BlockTypeImage}},
+		}}})},
+		"messages image in tool result": {Messages: (&fwkrequest.MessagesRequest{}).
+			WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{
 					Type:    reqcommon.BlockTypeToolResult,
 					Content: json.RawMessage(`[{"type":"image","source":{"type":"url","url":"http://img"}}]`),
 				}},
-			}}},
-		}},
+			}}})},
 		"responses input image": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
 			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
 		}}})},
@@ -238,11 +235,9 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 			{Type: reqcommon.PartTypeOutputText, Text: "a"},
 			{Type: blockTypeThinking},
 		}}}})},
-		"messages text block": {Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
-			}}},
-		}},
+		"messages text block": {Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
+		}}})},
 		"responses input text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
 			map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
 		}}})},

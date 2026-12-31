@@ -47,6 +47,8 @@ func (p fixedPeers) Peers() []fwkdl.PeerMetadata { return p }
 
 func (fixedPeers) SelfID() fwkdl.ID { return fwkdl.ID{} }
 
+func (fixedPeers) Ready() <-chan struct{} { return nil }
+
 // identifiedPeers is the peer set of a replica that knows its own ID.
 type identifiedPeers struct {
 	fixedPeers

@@ -117,6 +117,11 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			wantErr: "redis_url is required",
 		},
 		{
+			name:    "setting that only other steps read",
+			mutate:  func(p map[string]any) { p[steps.ParamKVConnector] = "kv-nixl" },
+			wantErr: `unknown field "kv_connector"`,
+		},
+		{
 			name:    "bad wakeup_mode",
 			mutate:  func(p map[string]any) { p["wakeup_mode"] = "sometimes" },
 			wantErr: "wakeup_mode",
@@ -196,17 +201,6 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
-
-	// The injected connector and format params must not trip unknown-key
-	// rejection.
-	params := base()
-	params[steps.ParamKVConnector] = "kv-shared-storage"
-	params[steps.ParamKVConnectorParams] = map[string]any{"bootstrap_port": 9100}
-	params[steps.ParamECConnector] = "ec-shared-storage"
-	params[config.ParamWorkerFormat] = config.WorkerFormatPassthrough
-	params[config.ParamUseOpenAIFormat] = true
-	_, err := New(nil, params)
-	require.NoError(t, err)
 }
 
 func TestAsyncBrokerNoModeHeaderIsNoOp(t *testing.T) {

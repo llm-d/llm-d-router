@@ -29,6 +29,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/asyncbroker"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/eppsplit"
 )
 
 // validatePipeline rejects configurations that cannot work before any step runs.
@@ -67,12 +68,17 @@ func validatePipeline(p config.PipelineConfig) error {
 		if s.Type == asyncbroker.StepName && i > 0 {
 			return fmt.Errorf("the %q step must be the first pipeline step, found it at position %d", asyncbroker.StepName, i+1)
 		}
+		// Every gateway hop must carry the version, so no earlier step may
+		// call the gateway; async-broker, which must be first, does not.
+		if s.Type == eppsplit.StepName && i > 0 && (i > 1 || p.Steps[0].Type != asyncbroker.StepName) {
+			return fmt.Errorf("the %q step must be the first pipeline step, or follow %q, found it at position %d", eppsplit.StepName, asyncbroker.StepName, i+1)
+		}
 		switch s.Type {
 		case steps.RenderStepName:
 			hasRender = true
 		case steps.PrefillStepName, steps.DecodeStepName:
 			hasPrefill = hasPrefill || s.Type == steps.PrefillStepName
-			if name, _ := mergePipelineDefaults(s.Params, p)[steps.ParamKVConnector].(string); name == kv.None && kvNoneStep == "" {
+			if name, _ := mergePipelineDefaults(s.Type, s.Params, p)[steps.ParamKVConnector].(string); name == kv.None && kvNoneStep == "" {
 				kvNoneStep = s.Type
 			}
 		}
@@ -115,21 +121,27 @@ func usesWorkerFormatParam(stepType string) bool {
 	return stepType == steps.EncodeStepName || stepType == steps.PrefillStepName
 }
 
-func mergePipelineDefaults(params map[string]any, cfg config.PipelineConfig) map[string]any {
+// mergePipelineDefaults returns a copy of params with the pipeline's connectors
+// added where stepType reads them and does not override them.
+func mergePipelineDefaults(stepType string, params map[string]any, cfg config.PipelineConfig) map[string]any {
 	out := make(map[string]any, len(params))
 	for k, v := range params {
 		out[k] = v
 	}
-	if _, ok := out[steps.ParamKVConnector]; !ok && cfg.KVConnector != "" {
-		out[steps.ParamKVConnector] = cfg.KVConnector
+	if stepType == steps.PrefillStepName || stepType == steps.DecodeStepName {
+		if _, ok := out[steps.ParamKVConnector]; !ok && cfg.KVConnector != "" {
+			out[steps.ParamKVConnector] = cfg.KVConnector
+		}
+		// The params belong to the pipeline's connector; a step that overrides
+		// kv_connector builds its own connector without them.
+		if len(cfg.KVConnectorParams) > 0 && out[steps.ParamKVConnector] == any(cfg.KVConnector) {
+			out[steps.ParamKVConnectorParams] = cfg.KVConnectorParams
+		}
 	}
-	// The params belong to the pipeline's connector; a step that overrides
-	// kv_connector builds its own connector without them.
-	if len(cfg.KVConnectorParams) > 0 && out[steps.ParamKVConnector] == any(cfg.KVConnector) {
-		out[steps.ParamKVConnectorParams] = cfg.KVConnectorParams
-	}
-	if _, ok := out[steps.ParamECConnector]; !ok && cfg.ECConnector != "" {
-		out[steps.ParamECConnector] = cfg.ECConnector
+	if stepType == steps.EncodeStepName || stepType == steps.PrefillStepName || stepType == steps.DecodeStepName {
+		if _, ok := out[steps.ParamECConnector]; !ok && cfg.ECConnector != "" {
+			out[steps.ParamECConnector] = cfg.ECConnector
+		}
 	}
 	return out
 }
@@ -149,7 +161,11 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	var brokerParams map[string]any
 	loopback := cfg.Server.Loopback.Engine == config.LoopbackEngineSGLang
 	for i, stepCfg := range cfg.Pipeline.Steps {
-		params := mergePipelineDefaults(stepCfg.Params, cfg.Pipeline)
+		params := mergePipelineDefaults(stepCfg.Type, stepCfg.Params, cfg.Pipeline)
+		// Loopback callbacks lack the client headers epp-split keys on.
+		if stepCfg.Type == eppsplit.StepName && cfg.Server.Loopback.Engine != "" {
+			return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
+		}
 		if loopback {
 			switch stepCfg.Type {
 			case steps.PrefillStepName, steps.DecodeStepName:
