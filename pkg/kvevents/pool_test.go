@@ -3286,6 +3286,86 @@ func TestPool_DeviceTierUpdateWriteFailureIsNotUnresolved(t *testing.T) {
 	assert.Zero(t, counterValue(t, skipped)-before)
 }
 
+// A store whose parent or blocks cannot be looked up because Redis fails is counted
+// apart from one that names blocks the index does not map.
+func TestPool_IndexReadFailureIsNotUnresolved(t *testing.T) {
+	groupIdx, windowSize := 0, 128
+	cfg := DefaultConfig()
+	cfg.IndexSlidingWindowGroups = true
+	for _, tc := range []struct {
+		name       string
+		kind       KVCacheSpecKind
+		stored     *BlockStoredEvent
+		event      *BlockStoredEvent
+		unresolved string
+	}{
+		{
+			name:       "child_block",
+			event:      &BlockStoredEvent{BlockHashes: []uint64{102}, ParentHash: 101, Tokens: makeTokens(64), BlockSize: 64},
+			unresolved: "unresolved_parent",
+		},
+		{
+			name:       "child_of_a_block_that_divides_the_canonical_one",
+			event:      &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), ParentHash: 101, Tokens: makeTokens(64), BlockSize: 16},
+			unresolved: "unresolved_sub_canonical_parent",
+		},
+		{
+			name:       "child_of_a_block_that_does_not_divide_the_canonical_one",
+			event:      &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), ParentHash: 101, Tokens: makeTokens(96), BlockSize: 24},
+			unresolved: "unresolved_sub_canonical_parent",
+		},
+		{
+			name:       "offload_without_tokens",
+			event:      &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), DeviceTier: "CPU"},
+			unresolved: "unresolved_blocks",
+		},
+		{
+			// 102 to 104 are anchored inside the canonical block, 105 maps to it.
+			name:       "offload_without_tokens_of_a_known_block",
+			stored:     &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), Tokens: makeTokens(64), BlockSize: 16},
+			event:      &BlockStoredEvent{BlockHashes: makeEngineKeys(4, 102), DeviceTier: "CPU"},
+			unresolved: "unresolved_blocks",
+		},
+		{
+			name: "sliding_window",
+			kind: KVCacheSpecKindSlidingWindow,
+			event: &BlockStoredEvent{
+				BlockHashes: []uint64{102}, Tokens: makeTokens(64), BlockSize: 64,
+				GroupIdx: &groupIdx, KVCacheSpecKind: KVCacheSpecKindSlidingWindow, KVCacheSpecSlidingWindowSize: &windowSize,
+			},
+			unresolved: "unresolved_window_blocks",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(t.Context())
+			server := miniredis.RunT(t)
+			idx, err := kvblock.NewRedisIndex(&kvblock.RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			_, _, tp := newTestPool(t, 64)
+			pool, err := NewPool(cfg, idx, tp, nil)
+			require.NoError(t, err)
+			unresolved := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(tc.kind), tc.unresolved)
+			readFailed := metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(tc.kind), "index_read_failed")
+			unresolvedBefore, readFailedBefore := counterValue(t, unresolved), counterValue(t, readFailed)
+			source, batch := EventSource{Endpoint: "pod-a", ModelName: "test-model"}, EventBatch{Events: []GenericEvent{tc.event}}
+
+			wantUnresolved := 1.0
+			if tc.stored != nil {
+				require.NoError(t, pool.ProcessEvents(ctx, source, EventBatch{Events: []GenericEvent{tc.stored}}))
+				wantUnresolved = 0
+			}
+			require.NoError(t, pool.ProcessEvents(ctx, source, batch))
+			assert.Equal(t, wantUnresolved, counterValue(t, unresolved)-unresolvedBefore)
+			assert.Zero(t, counterValue(t, readFailed)-readFailedBefore)
+
+			server.SetError("ERR unavailable")
+			require.NoError(t, pool.ProcessEvents(ctx, source, batch))
+			assert.Equal(t, wantUnresolved, counterValue(t, unresolved)-unresolvedBefore)
+			assert.Equal(t, 1.0, counterValue(t, readFailed)-readFailedBefore)
+		})
+	}
+}
+
 // TestPool_DedupMetricsCountBlockHashes verifies the dedup counters record the
 // number of constituent block hashes (not BlockRemoved events): two stores
 // establish refcount 2 over 4 hashes, so the first remove suppresses all 4 and
