@@ -161,7 +161,7 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			wantErr: "timeouts.wait",
 		},
 		{
-			name: "route with unknown mode",
+			name: "route_with_unknown_mode",
 			mutate: func(p map[string]any) {
 				p["routes"] = []any{map[string]any{"queue": "q"}, map[string]any{"mode": "async", "queue": "q"}}
 			},

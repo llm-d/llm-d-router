@@ -257,7 +257,7 @@ pipeline:
 			wantErr:   "timeout_seconds",
 		},
 		{
-			name: "route with unknown mode",
+			name: "route_with_unknown_mode",
 			mirrorCfg: []any{map[string]any{
 				"redis_url": "redis://" + shadowMR.Addr(),
 				"routes":    []any{map[string]any{"mode": "Enqueue"}},
