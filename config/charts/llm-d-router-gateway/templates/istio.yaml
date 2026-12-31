@@ -23,4 +23,35 @@ spec:
 {{- end -}}
 {{- if eq .Values.provider.name "istio" }}
 {{ include "llm-d-router.forEachEPP" (dict "root" . "template" "llm-d-router-gateway.istio") }}
+{{- if .Values.httpRoute.create }}
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: {{ .Release.Name }}.{{ .Release.Namespace }}.preserve-request-id
+  namespace: {{ .Values.httpRoute.inferenceGatewayNamespace | default .Release.Namespace | quote }}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: {{ include "llm-d-router-gateway.fullname" $ | quote }}
+  configPatches:
+    - applyTo: NETWORK_FILTER
+      match:
+        context: GATEWAY
+        listener:
+          filterChain:
+            filter:
+              name: envoy.filters.network.http_connection_manager
+      patch:
+        operation: MERGE
+        value:
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+            preserve_external_request_id: true
+            request_id_extension:
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig
+                pack_trace_reason: false
+{{- end }}
 {{- end }}

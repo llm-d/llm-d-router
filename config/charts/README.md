@@ -1318,6 +1318,11 @@ Configures routing policies, target Gateway interfaces, and priority objectives 
 | `httpRoute.inferenceGatewayNamespace` | Target Gateway namespace for the `HTTPRoute`. | `""` |
 | `httpRoute.requestTimeout` | Request timeout for the `HTTPRoute` (Istio/non-GKE only). | `300s` |
 
+With `provider.name: istio` and `httpRoute.create: true`, the chart creates an `EnvoyFilter` in
+the target Gateway's namespace and attaches it to that Gateway using `targetRefs`. The filter
+preserves client-provided `x-request-id` values for log correlation across all HTTP routes on that
+Gateway, including routes shared with other releases.
+
 #### Complete Gateway Example
 
 ```yaml
