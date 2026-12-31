@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"runtime/debug"
 	"sync/atomic"
 	"time"
 
@@ -32,11 +33,13 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	_ "google.golang.org/grpc/encoding/gzip" // Register gzip compressor for gRPC.
 	"google.golang.org/grpc/health"
 	healthgrpc "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
@@ -225,6 +228,9 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
 			metrics.RegisterGRPCStreamMetrics()
 			grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamMetricsInterceptor))
 		}
+		// Register inside streamMetricsInterceptor so recovered panics record as Internal
+		// and Process's deferred cleanup runs before the recover.
+		grpcOpts = append(grpcOpts, grpc.ChainStreamInterceptor(streamRecoveryInterceptor(logger)))
 		grpcOpts = append(grpcOpts, keepaliveServerOptions(r.keepaliveTime, r.keepaliveTimeout)...)
 		if bodyLimit := eng.RequestBodyMemoryLimit(); bodyLimit > 0 {
 			streamWin, connWin := grpcReceiveWindows(bodyLimit)
@@ -312,5 +318,24 @@ func (r *ExtProcServerRunner) applyTLSOverrides(cfg *tls.Config) {
 	if r.ClientCAs != nil {
 		cfg.ClientCAs = r.ClientCAs
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+}
+
+// streamRecoveryInterceptor recovers synchronous panics on ext_proc streams so
+// one failing request returns Internal instead of exiting the EPP process.
+// Co-registered streams (such as health Watch) pass through and stay fail-stop.
+func streamRecoveryInterceptor(logger logr.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		if info.FullMethod != extProcPb.ExternalProcessor_Process_FullMethodName {
+			return handler(srv, ss)
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error(fmt.Errorf("%v", r), "ext_proc stream panicked",
+					"method", info.FullMethod, "stack", string(debug.Stack()))
+				err = status.Error(codes.Internal, "internal error")
+			}
+		}()
+		return handler(srv, ss)
 	}
 }
