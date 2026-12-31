@@ -857,7 +857,7 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 		p.accumulateResult(state, md.ID, &scratch, capacityHint,
 			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
 	}
-	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {
+	if v := logging.FromContext(ctx).V(logging.TRACE); v.Enabled() {
 		v.WithName(p.typedName.String()).Info("Produce completed", "blockKeys", agg.totalBlocks/agg.scale, "matches", agg.matches)
 	}
 	return state, totalBlocks, maxMatch, maxMMMatch, mmTracked, nil
@@ -888,7 +888,7 @@ func (p *Producer) matchEndpointBlockKeys(ctx context.Context, span trace.Span,
 		populateMatchInfo(info, candidate.podID, &agg)
 		results = append(results, endpointResult{endpoint: ep, info: info})
 	}
-	if v := log.FromContext(ctx).V(logging.TRACE); v.Enabled() {
+	if v := logging.FromContext(ctx).V(logging.TRACE); v.Enabled() {
 		v.WithName(p.typedName.String()).Info("Produce completed", "blockKeys", agg.totalBlocks/agg.scale, "matches", agg.matches)
 	}
 	return results, nil

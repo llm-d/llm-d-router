@@ -27,7 +27,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"go.opentelemetry.io/otel/trace"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -292,12 +291,12 @@ func (p *Producer) PreRequest(ctx context.Context,
 		return nil
 	}
 
-	logger := log.FromContext(ctx).WithName(p.typedName.String())
+	traceLogger := logging.FromContext(ctx).V(logging.TRACE)
 
 	state, err := plugin.ReadPluginStateKey[*blockKeysState](
 		p.pluginState, request.RequestID, blockKeysStateKey)
 	if err != nil {
-		logger.V(logging.TRACE).Info("No plugin state for PreRequest, skipping speculative indexing",
+		traceLogger.WithName(p.typedName.String()).Info("No plugin state for PreRequest, skipping speculative indexing",
 			"requestID", request.RequestID)
 		return nil
 	}
@@ -343,13 +342,15 @@ func (p *Producer) PreRequest(ctx context.Context,
 				p.speculative.Add(promptKeys[:n], podID)
 			}
 		}
-		logger.V(logging.TRACE).Info("Speculative keys within whole engine blocks",
-			"requestID", request.RequestID,
-			"pod", podID,
-			"blockSize", format.BlockSize,
-			"engineBlockSize", engineBlockSize,
-			"keptKeys", kept,
-			"droppedKeys", dropped)
+		if traceLogger.Enabled() {
+			traceLogger.WithName(p.typedName.String()).Info("Speculative keys within whole engine blocks",
+				"requestID", request.RequestID,
+				"pod", podID,
+				"blockSize", format.BlockSize,
+				"engineBlockSize", engineBlockSize,
+				"keptKeys", kept,
+				"droppedKeys", dropped)
+		}
 	}
 	return nil
 }
