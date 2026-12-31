@@ -29,7 +29,7 @@ def references(repo, body):
     body = re.sub(r"<!--.*?(?:-->|\Z)", "", body or "", flags=re.S)
     local = re.escape(repo)
     link = re.compile(
-        rf"^ {{0,3}}(?:[-*] )?(?:fix(?:es|ed)?|clos(?:e|es|ed)|resolve[sd]?|part of):?[ \t]+"
+        rf"^ {{0,3}}(?:[-*] )?(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|part of):?[ \t]+"
         rf"(?:(?:{local})?#|https://github\.com/{local}/issues/)([1-9][0-9]{{0,9}})(?=$|[.\s,])",
         re.I)
     ids = {}
