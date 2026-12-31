@@ -31,9 +31,11 @@ import (
 )
 
 // TestWindowModelCapture replays the events recorded from vLLM releases with a
-// model that has sliding-window groups. Of the tokens it generates, vLLM keeps
-// the blocks of the full-attention group only. A later request can therefore
-// hit the prompt, but nothing after it, and the two indexes have to say so.
+// model that has sliding-window groups. With vLLM's default
+// prefix_cache_retention_interval of 0, only the full-attention group keeps the
+// blocks of generated tokens. A later request can then hit the prompt, but
+// nothing after it. The two indexes must hold each block for the groups that
+// stored it.
 func TestWindowModelCapture(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join("engineadapter", "testdata", "releases", "vllm", "*-window", "capture.json"))
 	require.NoError(t, err)
@@ -58,14 +60,12 @@ func TestWindowModelCapture(t *testing.T) {
 				require.NoError(t, err)
 				messages = append(messages, &kvevents.RawMessage{Topic: capture.Topic, Payload: payload})
 			}
-			// The first message stores the prompt, the second the block after it.
-			prompt, size, full, windows := storesOf(t, adapter, messages[0])
-			generated, _, _, _ := storesOf(t, adapter, messages[1])
+			prompt, windows := storesOf(t, adapter, messages[0])
 			require.NotEmpty(t, windows, "the capture must hold a window group")
 
 			index, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
 			require.NoError(t, err)
-			tokens, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: size, HashSeed: "test"})
+			tokens, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: prompt.BlockSize, HashSeed: "test"})
 			require.NoError(t, err)
 			cfg := kvevents.DefaultConfig()
 			cfg.IndexSlidingWindowGroups = true
@@ -75,9 +75,6 @@ func TestWindowModelCapture(t *testing.T) {
 				pool.ProcessRawMessageForTest(ctx, message)
 			}
 
-			keys, err := tokens.TokensToKVBlockKeys(kvblock.EmptyBlockHash, append(prompt, generated...), capture.Model, nil)
-			require.NoError(t, err)
-			require.Len(t, keys, (len(prompt)+len(generated))/size)
 			groupsOf := func(index kvblock.Index, key kvblock.BlockHash) []int {
 				found, err := index.Lookup(ctx, []kvblock.BlockHash{key}, nil)
 				require.NoError(t, err)
@@ -87,36 +84,45 @@ func TestWindowModelCapture(t *testing.T) {
 				}
 				return groups
 			}
-			for i, key := range keys {
-				require.Equal(t, []int{full}, groupsOf(index, key), "block %d", i)
-				want := windows
-				if i >= len(prompt)/size {
-					want = nil
+			keys := map[uint64]kvblock.BlockHash{prompt.ParentHash: kvblock.EmptyBlockHash}
+			for i, message := range messages {
+				store, windows := storesOf(t, adapter, message)
+				require.Contains(t, keys, store.ParentHash, "message %d", i)
+				stored, err := tokens.TokensToKVBlockKeys(keys[store.ParentHash], store.Tokens, capture.Model, nil)
+				require.NoError(t, err)
+				require.Len(t, stored, len(store.BlockHashes), "message %d", i)
+				for j, key := range stored {
+					block := store.BlockHashes[j]
+					keys[block] = key
+					require.Equal(t, []int{*store.GroupIdx}, groupsOf(index, key), "message %d, block %d", i, j)
+					require.ElementsMatch(t, windows[block], groupsOf(pool.WindowIndex(), key), "message %d, block %d", i, j)
 				}
-				require.ElementsMatch(t, want, groupsOf(pool.WindowIndex(), key), "block %d", i)
 			}
 		})
 	}
 }
 
-// storesOf returns the tokens and the block size of the stores in message, its
-// full-attention group and its sliding-window groups.
-func storesOf(t *testing.T, adapter kvevents.EngineAdapter, message *kvevents.RawMessage) (tokens []uint32, blockSize, full int, windows []int) {
+// storesOf returns the full-attention store in message and, for each block, the
+// sliding-window groups that stored it too.
+func storesOf(t *testing.T, adapter kvevents.EngineAdapter, message *kvevents.RawMessage) (full *kvevents.BlockStoredEvent, windows map[uint64][]int) {
 	t.Helper()
 	_, _, batch, err := adapter.ParseMessage(message)
 	require.NoError(t, err)
+	windows = map[uint64][]int{}
 	for _, event := range batch.Events {
 		store, ok := event.(*kvevents.BlockStoredEvent)
 		if !ok {
 			continue
 		}
 		require.NotNil(t, store.GroupIdx)
-		if store.KVCacheSpecKind == kvevents.KVCacheSpecKindSlidingWindow {
-			windows = append(windows, *store.GroupIdx)
-		} else {
-			tokens, blockSize, full = store.Tokens, store.BlockSize, *store.GroupIdx
+		if store.KVCacheSpecKind != kvevents.KVCacheSpecKindSlidingWindow {
+			full = store
+			continue
+		}
+		for _, block := range store.BlockHashes {
+			windows[block] = append(windows[block], *store.GroupIdx)
 		}
 	}
-	require.NotEmpty(t, tokens)
-	return tokens, blockSize, full, windows
+	require.NotNil(t, full)
+	return full, windows
 }
