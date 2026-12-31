@@ -452,9 +452,7 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "responses_plain_string_input",
 			body: fwkrequest.InferenceRequestBody{
-				Responses: (&fwkrequest.ResponsesRequest{
-					Instructions: "sys",
-				}).WithInput(longText),
+				Responses: (&fwkrequest.ResponsesRequest{}).WithInstructions("sys").WithInput(longText),
 			},
 		},
 		{

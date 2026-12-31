@@ -270,6 +270,10 @@ var envelopeRawFields = map[string][]string{
 	// can be a large inline data URI, and the object and array conditioning
 	// fields stay raw on their own shape.
 	audioSpeechAPI: {reqcommon.FieldInput, reqcommon.FieldInstructions, "ref_audio", "ref_audio_2"},
+
+	audioGenerateAPI:     nil,
+	conversationsAPI:     nil,
+	imagesGenerationsAPI: nil,
 }
 
 // hasResponsesTruncation reports whether a Responses payload sets "truncation"
@@ -549,6 +553,9 @@ func determineAPITypeFromPath(path string) string {
 func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceRequestBody, error) {
 	switch apiType {
 	case conversationsAPI:
+		if body, ok := parseConversationsEnvelope(rawBody); ok {
+			return body, nil
+		}
 		validationErr := errors.New("invalid conversations request: must have items field")
 		var conversations request.ConversationsRequest
 		if err := request.UnmarshalExactCase(rawBody, &conversations); err != nil {
@@ -574,6 +581,9 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		return &request.InferenceRequestBody{Responses: &responses}, nil
 
 	case audioSpeechAPI:
+		if body, ok := parseSpeechEnvelope(rawBody); ok {
+			return body, nil
+		}
 		var speechRequest struct {
 			Input            *string         `json:"input"`
 			Instructions     string          `json:"instructions,omitempty"`
@@ -637,6 +647,9 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		}, nil
 
 	case audioGenerateAPI:
+		if body, ok := parseAudioGenerateEnvelope(rawBody); ok {
+			return body, nil
+		}
 		var generateRequest struct {
 			Input          *string `json:"input"`
 			NegativePrompt string  `json:"negative_prompt,omitempty"`
@@ -681,6 +694,9 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		return &request.InferenceRequestBody{Embeddings: &embeddings}, nil
 
 	case imagesGenerationsAPI:
+		if body, ok := parseImagesGenerationsEnvelope(rawBody); ok {
+			return body, nil
+		}
 		validationErr := errors.New("invalid images generations request: must have prompt field")
 		var images request.ImagesGenerationsRequest
 		if err := request.UnmarshalExactCase(rawBody, &images); err != nil {
@@ -715,7 +731,8 @@ func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool
 			ok = raw[0] != 'n'
 			responses.WithRawInput(raw)
 		case reqcommon.FieldInstructions:
-			ok = json.Unmarshal(raw, &responses.Instructions) == nil
+			responses.WithRawInstructions(raw)
+			ok = true
 		case reqcommon.FieldTools:
 			if value == nil {
 				raw, isRaw = jsonNullBytes, true
@@ -748,6 +765,171 @@ func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool
 func stringOrNull(value any) (string, bool) {
 	s, ok := value.(string)
 	return s, ok || value == nil
+}
+
+// parseConversationsEnvelope builds a /v1/conversations body and its payload from
+// the request envelope. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseConversationsEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	if !ok {
+		return nil, false
+	}
+	conversations := &request.ConversationsRequest{}
+	if conversations.CacheSalt, ok = stringOrNull(payload[reqcommon.FieldCacheSalt]); !ok {
+		return nil, false
+	}
+	items, _ := payload["items"].(json.RawMessage)
+	if request.UnmarshalExactCase(items, &conversations.Items) != nil || len(conversations.Items) == 0 {
+		return nil, false
+	}
+	if metadata := payload["metadata"]; metadata != nil {
+		raw, _ := metadata.(json.RawMessage)
+		if request.UnmarshalExactCase(raw, &conversations.Metadata) != nil {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{Conversations: conversations, Payload: request.PayloadMap(payload)}, true
+}
+
+// parseSpeechEnvelope builds a /v1/audio/speech body and its payload from the
+// request envelope. The reference audio and the other conditioning fields share
+// memory with rawBody. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseSpeechEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[audioSpeechAPI]...)
+	if !ok || payload[reqcommon.FieldInput] == nil {
+		return nil, false
+	}
+	speech := &request.TextToSpeechRequest{}
+	for key, value := range payload {
+		var ok bool
+		switch key {
+		case reqcommon.FieldInput:
+			raw, _ := value.(json.RawMessage)
+			ok = raw[0] == '"'
+			speech.Input = reqcommon.DecodeValidJSONString(raw, false)
+		case reqcommon.FieldInstructions:
+			raw, _ := value.(json.RawMessage)
+			ok = raw[0] == '"' || raw[0] == 'n'
+			speech.Instructions = reqcommon.DecodeValidJSONString(raw, false)
+		case "ref_text":
+			speech.RefText, ok = stringOrNull(value)
+		case reqcommon.FieldCacheSalt:
+			speech.CacheSalt, ok = stringOrNull(value)
+		case "language":
+			speech.Language, ok = stringOrNull(value)
+		case "task_type":
+			speech.TaskType, ok = stringOrNull(value)
+		case "voice", "speaker":
+			// speaker counts only without a voice, as in the typed decode.
+			if _, hasVoice := payload["voice"]; key == "speaker" && hasVoice {
+				ok = true
+				break
+			}
+			if raw, isRaw := value.(json.RawMessage); isRaw {
+				var err error
+				speech.Voice, err = voiceField(raw)
+				ok = err == nil
+				break
+			}
+			speech.Voice, ok = stringOrNull(value)
+		case "ref_audio":
+			speech.RefAudio, ok = rawOrNull(value)
+		case "ref_audio_2":
+			speech.RefAudio2, ok = rawOrNull(value)
+		case "references":
+			speech.References, ok = rawOrNull(value)
+		case "ref_audio_codes":
+			speech.RefAudioCodes, ok = rawOrNull(value)
+		case "extra_params":
+			speech.ExtraParams, ok = rawOrNull(value)
+		case "speaker_embedding":
+			speech.SpeakerEmbedding, ok = rawOrNull(value)
+		case "x_vector_only_mode":
+			var only bool
+			if only, ok = value.(bool); ok {
+				speech.XVectorOnlyMode = &only
+			}
+			ok = ok || value == nil
+		default:
+			ok = true
+		}
+		if !ok {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{TextToSpeech: speech, Payload: request.PayloadMap(payload)}, true
+}
+
+// parseAudioGenerateEnvelope builds a /v1/audio/generate body and its payload from
+// the request envelope. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseAudioGenerateEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	if !ok {
+		return nil, false
+	}
+	input, isString := payload[reqcommon.FieldInput].(string)
+	negativePrompt, ok := stringOrNull(payload["negative_prompt"])
+	if !isString || !ok {
+		return nil, false
+	}
+	return &request.InferenceRequestBody{
+		AudioGenerate: &request.AudioGenerateRequest{Input: input, NegativePrompt: negativePrompt},
+		Payload:       request.PayloadMap(payload),
+	}, true
+}
+
+// parseImagesGenerationsEnvelope builds a /v1/images/generations body and its
+// payload from the request envelope. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseImagesGenerationsEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	if !ok || payload[reqcommon.FieldPrompt] == nil || payload[reqcommon.FieldPrompt] == "" {
+		return nil, false
+	}
+	images := &request.ImagesGenerationsRequest{}
+	for key, value := range payload {
+		var ok bool
+		switch key {
+		case reqcommon.FieldPrompt:
+			images.Prompt, ok = value.(string)
+		case "size":
+			images.Size, ok = stringOrNull(value)
+		case "negative_prompt":
+			images.NegativePrompt, ok = stringOrNull(value)
+		case reqcommon.FieldN:
+			images.N, ok = int64OrNull(value)
+		case "num_inference_steps":
+			images.NumInferenceSteps, ok = int64OrNull(value)
+		case "layers":
+			images.Layers, ok = int64OrNull(value)
+		case "resolution":
+			images.Resolution, ok = int64OrNull(value)
+		default:
+			ok = true
+		}
+		if !ok {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{Images: images, Payload: request.PayloadMap(payload)}, true
+}
+
+func int64OrNull(value any) (*int64, bool) {
+	if value == nil {
+		return nil, true
+	}
+	number, _ := value.(json.Number)
+	n, err := number.Int64()
+	return &n, err == nil
+}
+
+// rawOrNull returns a value that the envelope keeps as raw JSON.
+func rawOrNull(value any) (json.RawMessage, bool) {
+	raw, ok := value.(json.RawMessage)
+	return rawFieldOrNull(raw), ok || value == nil
 }
 
 // parseDecisionsRequest reads the routing envelope of a /v1/decisions request.
