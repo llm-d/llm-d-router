@@ -1623,6 +1623,7 @@ load reported for a replacement endpoint with the same labels.
 |---|---|---|---|
 | `llm_d_epp_inflight_requests` | Gauge | `endpoint_name`, `namespace`, `producer_name`, `fairness_id`, `priority` | Current requests in flight on each endpoint. |
 | `llm_d_epp_inflight_tokens` | Gauge | `endpoint_name`, `namespace`, `producer_name`, `fairness_id`, `priority` | Current tokens in flight on each endpoint. |
+| `llm_d_epp_inflight_kv_blocks` | Gauge | `endpoint_name`, `namespace`, `producer_name`, `source` | KV cache blocks in use on each endpoint, as the producer counts them and as the engine reports them. Only with `kvBlocks: true`. |
 
 #### `llm_d_epp_inflight_requests`
 
@@ -1649,6 +1650,27 @@ load reported for a replacement endpoint with the same labels.
 *   **Release Stage:** ALPHA
 *   **Description:** Tokens currently in flight on each endpoint — uncached prompt tokens, optionally plus estimated output tokens when the producer's `addEstimatedOutputTokens` is set.
 *   **Usage:** Per-replica token pressure, a finer load signal than request count when request sizes vary widely.
+
+#### `llm_d_epp_inflight_kv_blocks`
+
+*   **Type:** Gauge
+*   **Labels:**
+    *   `endpoint_name`: string — the target endpoint (pod) name.
+    *   `namespace`: string — the endpoint's namespace.
+    *   `producer_name`: string — the configured `InFlightLoadProducer` instance name.
+    *   `source`: string — `router` or `engine`.
+*   **Release Stage:** ALPHA
+*   **Description:** KV cache blocks in use on each endpoint whose engine reports a block size.
+    `source="router"` is the blocks the requests this replica has in flight hold, as the producer
+    counts them: whole prompts and the tokens generated so far, with a block several requests share
+    counted once (see the
+    [producer README](../pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/README.md)).
+    `source="engine"` is the engine's scraped KV cache usage times its number of blocks, reported
+    when the latest scrape carried the usage and the engine reports that number. Both values are
+    read at scrape time. Registered only when the producer sets `kvBlocks: true`.
+*   **Usage:** The difference between the two sources is how far the producer's count is from the
+    engine's. The router's count is higher while the engine has requests queued or computes their
+    prompts, and lower when requests reach the engine without passing this replica.
 
 #### TTFT prediction
 
