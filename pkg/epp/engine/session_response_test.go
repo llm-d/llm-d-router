@@ -789,6 +789,71 @@ func TestSessionHandleResponseBody_TimesFirstTokenPastOpeningComments(t *testing
 	})
 }
 
+// vLLM with --enable-prefill-progress sends frames before the first output that hold only the number of prompt tokens
+// left to compute, in GenerateResponse.prefill_progress.
+func TestSessionHandleResponseBody_PrefillProgress(t *testing.T) {
+	t.Parallel()
+	frame := func(message *vllmpb.GenerateResponse) []byte {
+		framed, err := grpcframe.MarshalProto(message)
+		require.NoError(t, err)
+		return framed
+	}
+	progress := frame(&vllmpb.GenerateResponse{PrefillProgress: &vllmpb.PrefillProgress{RemainingPrefillTokens: 4096}})
+	output := frame(&vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 8192},
+		Outputs:    &vllmpb.SequenceOutput{Text: "hi", NumTokens: 1},
+	})
+	newSession := func(t *testing.T, path string) (*Session, *recordingSessionDirector) {
+		director := &recordingSessionDirector{}
+		sess := NewSession(t.Context(), SessionDeps{
+			Director:       director,
+			ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard()),
+		})
+		sess.Request.Headers = map[string]string{":path": path}
+		sess.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: reqcommon.DefaultFairnessID}
+		sess.ModelServerStreaming = true
+		sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{Headers: map[string]string{
+			reqcommon.PseudoHeaderStatus: "200",
+			reqcommon.HeaderContentType:  grpcframe.MediaType,
+		}})
+		return sess, director
+	}
+
+	t.Run("before_the_output", func(t *testing.T) {
+		t.Parallel()
+		sess, director := newSession(t, vllmpb.Inference_GenerateStream_FullMethodName)
+		for range 2 {
+			out, _ := sess.OnResponseBodyChunk(t.Context(), progress, false)
+			assert.Equal(t, progress, out, "the client still gets the frame")
+		}
+		assert.Empty(t, director.bodyCalls)
+		assert.True(t, sess.FirstTokenTimestamp.IsZero(), "no token yet")
+		assert.True(t, sess.lastChunkReceivedTimestamp.IsZero(), "no inter-token latency yet")
+
+		sess.OnResponseBodyChunk(t.Context(), output, false)
+		sess.OnResponseBodyChunk(t.Context(), nil, true)
+		assert.False(t, sess.FirstTokenTimestamp.IsZero())
+		assert.Equal(t, []bool{false, true}, director.bodyCalls)
+		assert.Equal(t, 8192, sess.Usage.PromptTokens)
+	})
+
+	t.Run("at_the_end_of_the_stream", func(t *testing.T) {
+		t.Parallel()
+		sess, director := newSession(t, vllmpb.Inference_GenerateStream_FullMethodName)
+		sess.OnResponseBodyChunk(t.Context(), progress, false)
+		sess.OnResponseBodyChunk(t.Context(), progress, true)
+		assert.Equal(t, []bool{true}, director.bodyCalls)
+		assert.True(t, sess.FirstTokenTimestamp.IsZero())
+	})
+
+	t.Run("on_another_api", func(t *testing.T) {
+		t.Parallel()
+		sess, _ := newSession(t, sglangapiv1.SglangService_Generate_FullMethodName)
+		sess.OnResponseBodyChunk(t.Context(), progress, false)
+		assert.False(t, sess.FirstTokenTimestamp.IsZero())
+	})
+}
+
 func TestSessionHandleResponseBody_AnthropicCacheReadAcrossChunks(t *testing.T) {
 	t.Parallel()
 
