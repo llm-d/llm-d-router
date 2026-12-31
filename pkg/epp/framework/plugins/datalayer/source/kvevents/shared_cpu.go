@@ -80,6 +80,8 @@ func SharedCPUFactory(name string, parameters *json.Decoder, handle plugin.Handl
 		events.Config
 		sharedCPUConfig
 	}{Config: *events.DefaultConfig()}
+	// The engine port can expose a private CPU stream on the node IP.
+	params.PodDiscoveryConfig.SocketPort = 0
 	if parameters != nil {
 		if err := parameters.Decode(&params); err != nil {
 			return nil, fmt.Errorf("parse %s config: %w", SharedCPUPluginType, err)
@@ -91,7 +93,13 @@ func SharedCPUFactory(name string, parameters *json.Decoder, handle plugin.Handl
 		return nil, errors.New(SharedCPUPluginType + " requires a podLabelSelector for attached readers")
 	}
 	if pd.SocketPort < 1 || pd.SocketPort > 65535 || pd.SnapshotSocketPort != 0 {
-		return nil, errors.New(SharedCPUPluginType + " requires a valid socketPort and live events only")
+		return nil, errors.New(SharedCPUPluginType + " requires an explicit socketPort in [1, 65535] and live events only")
+	}
+	if transport.TopicFilter != "kv@" {
+		return nil, errors.New(SharedCPUPluginType + " requires topicFilter kv@ to receive every sequence number")
+	}
+	if pd.GrpcBasePort != 0 {
+		return nil, errors.New(SharedCPUPluginType + " does not support grpcBasePort on a node-local pool")
 	}
 	if transport.EngineType != "" && transport.EngineType != events.EngineTypeVLLM {
 		return nil, errors.New(SharedCPUPluginType + " requires vLLM events")
@@ -249,6 +257,7 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 		switch e := event.(type) {
 		case *events.BlockStoredEvent:
 			if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) {
+				d.recordDrop(source.Endpoint, "pool_store_medium_mismatch")
 				continue
 			}
 			if (e.GroupIdx != nil && *e.GroupIdx != 0) ||
@@ -268,6 +277,7 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 			event = &store
 		case *events.BlockRemovedEvent:
 			if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) {
+				d.recordDrop(source.Endpoint, "pool_removal_medium_mismatch")
 				continue
 			}
 			if e.GroupIdx != nil && *e.GroupIdx != 0 {
@@ -279,6 +289,7 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 		case *events.AllBlocksClearedEvent:
 			if e.DeviceTier != "" {
 				if !strings.EqualFold(e.DeviceTier, kvcache.CPUTier) {
+					d.recordDrop(source.Endpoint, "pool_clear_medium_mismatch")
 					continue
 				}
 				clearEvent := *e
@@ -297,6 +308,15 @@ func (d *SharedCPU) ProcessEvents(ctx context.Context, source events.EventSource
 	}
 	batch.Events = kept
 	return d.stream.ProcessEvents(ctx, source, batch)
+}
+
+// A detached generation must not recreate its location's metric series.
+func (d *SharedCPU) recordDrop(generation, reason string) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if pool := d.byGeneration[generation]; pool != nil {
+		metrics.EventsDropped.WithLabelValues(pool.location, reason).Inc()
+	}
 }
 
 func (d *SharedCPU) skipReason(e *events.BlockStoredEvent) string {

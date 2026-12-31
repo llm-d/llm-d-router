@@ -55,10 +55,10 @@ own.
 `ProcessEvents` receives the serving endpoint, model, wire sequence, and decoded
 batch. Wire `AllBlocksCleared` events remain in the batch. `Reset` invalidates
 observations after an engine restart, a rebuild from a snapshot, subscriber
-attachment, or endpoint removal. A socket
-reconnect keeps consumer state, and the first frame after it recovers missed
-events from a snapshot. Without `snapshotSocketPort`, a dropped frame or an
-undecodable message keeps consumer state and the missed events stay missed.
+attachment, or endpoint removal. For `kv-events-source`, a socket reconnect
+keeps consumer state. With `snapshotSocketPort`, the subscriber can recover
+missed events from a snapshot. Without it, a dropped frame or an undecodable
+message leaves consumer state intact and the missed events stay missed.
 `EventSource.Retired` identifies endpoint removal. Consumers that retain logical
 lineage should mark it incomplete on reset and resolve current residency
 separately.
@@ -84,10 +84,15 @@ per scoring profile. Combining two scorers can count private GPU hits twice.
 The `podLabelSelector` selects **engine pods** whose deployment declares
 that they read the same pool on their node. Kubernetes pod discovery supplies
 `NodeAddress` from the host IP. All selected ranks on that node share one
-subscriber at `NodeAddress:socketPort`. The pool socket has no rank offset.
-The subscriber name identifies the source and node. A subscription gets its
-own index key so events queued before the last reader detaches cannot grant
-hits to a later subscription. Stores and removals use the `node_cpu` tier.
+subscriber at `NodeAddress:socketPort`. Set `podDiscoveryConfig.socketPort`
+explicitly to the pool publisher's port. Pointing it at a private engine
+stream can give every reader credit for that engine's CPU blocks. The pool
+socket has no rank offset. The source rejects a nonzero `grpcBasePort`.
+
+The pool location, `shared-cpu/<source name>/<node IP>`, is the
+`pod_identifier` in subscriber metrics. Each subscription gets a distinct
+index key so queued events cannot grant hits to a later subscription.
+Stores and removals use the `node_cpu` tier.
 
 Use one model, one full-attention group and one compatible KV layout per
 stream. The operator must verify that selected engines attach to that pool,
@@ -184,19 +189,24 @@ the connector's minimum load.
 The matcher compares the confirmed private prefix with the confirmed GPU
 prefix followed by a legal pool load. It keeps private scoring on a tie.
 A pool load cannot bridge a gap to a later private CPU or GPU suffix.
+Use [threshold loading](../../../requesthandling/selectivekv/README.md#request-handling-limitations)
+only for single-prompt requests. Combining a GPU-only prompt with a pool
+hit can hide the reusable pool suffix from the load policy.
 When configuring `indexerConfig.kvCacheBackendConfigs`, include a positive
 `node_cpu` weight. The configured list replaces the defaults.
 
-Use one publisher per socket with contiguous sequence numbers. Keep the
-default `kv@` topic filter so every numbered batch reaches the subscriber.
+Use one publisher per socket with contiguous sequence numbers. The source
+requires the default `topicFilter` of `kv@` so it receives every numbered batch.
 Model filtering happens after sequence checking. A gap, repeat, backwards
 sequence, detected disconnect, malformed frame or undecodable payload
 clears that pool's entries. A full queue dropping a nonempty batch also
 clears the pool. Private engine entries and other pools survive.
 A missing last event can go undetected until another message or a disconnect.
 
-The source learns live stores after subscription. Recovery does not restore
-warm inventory. A store whose parent is unavailable increments
+When the last reader detaches from a node, the router retires the subscription
+and drops its index for that pool, even during a rolling update. The pool can
+still hold KV, but a new subscription learns only live stores.
+A store whose parent is unavailable increments
 `llm_d_epp_kv_cache_events_stores_skipped_total` with
 `reason="unresolved_parent"`. It needs replay after the parent arrives.
 The daemon's replay endpoint cannot serve the router's snapshot protocol.

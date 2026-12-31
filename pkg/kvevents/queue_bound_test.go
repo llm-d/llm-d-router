@@ -418,6 +418,16 @@ func TestQueueBound_SharedPoolClearsOnRefusedEviction(t *testing.T) {
 
 	pod.store(t, 6)
 	pod.requireHeld(t, 106)
+
+	// A successful store must re-arm the reset for the next overflow.
+	release = pod.fillQueue(t, 7, 2)
+	pod.send(t, 10, buildBlockRemovedPayload(t, 106))
+	pod.requireRefused(t, 3)
+	release()
+	requireQueueDepth(t, 0)
+	assert.Empty(t, p.consumer.held(pod.endpoint))
+	assert.Equal(t, resets+2, p.consumer.resetCount(pod.endpoint))
+	other.requireHeld(t, 100)
 }
 
 func TestQueueBound_RemovalClearsThePodWhenTheQueueIsFull(t *testing.T) {

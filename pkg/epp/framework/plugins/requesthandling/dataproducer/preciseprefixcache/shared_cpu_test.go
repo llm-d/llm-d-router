@@ -89,7 +89,6 @@ func newPoolFixture(t *testing.T, minimum, gpu, prompt int) *poolFixture {
 		h.endpoints = append(h.endpoints, scheduling.NewEndpoint(md, nil, nil))
 		event := fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: fwkdl.NewEndpoint(md, nil)}
 		require.NoError(t, h.pools.Extract(ctx, event))
-		require.NoError(t, h.pools.Extract(ctx, event))
 		if name != "b" {
 			store := &kvevents.BlockStoredEvent{BlockHashes: hashes, Tokens: tokens[:gpu*16], BlockSize: 16, DeviceTier: "gpu"}
 			require.NoError(t, engines.ProcessEvents(ctx, kvevents.EventSource{Endpoint: srckvevents.PodIdentifier(md), ModelName: "model"}, kvevents.EventBatch{Events: []kvevents.GenericEvent{store}}))
@@ -320,7 +319,7 @@ func TestSharedCPURejectsAmbiguousEngineIdentity(t *testing.T) {
 	server := miniredis.RunT(t)
 	handle, _ := newHandle(t)
 	pools, err := srckvevents.SharedCPUFactory("pools", json.NewDecoder(strings.NewReader(`{
-        "podDiscoveryConfig":{"podLabelSelector":"cache=blue"},
+        "podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},
         "modelName":"model","chunkSizeTokens":256
     }`)), handle)
 	require.NoError(t, err)
@@ -352,7 +351,7 @@ func TestSharedCPURejectsAmbiguousEngineIdentity(t *testing.T) {
 func TestSharedCPUSpeculativeSingleBlockMinimum(t *testing.T) {
 	handle, _ := newHandle(t)
 	pools, err := srckvevents.SharedCPUFactory("pools", json.NewDecoder(strings.NewReader(`{
-		"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},
+		"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},
 		"modelName":"model","chunkSizeTokens":256,"minLoadTokens":16
 	}`)), handle)
 	require.NoError(t, err)

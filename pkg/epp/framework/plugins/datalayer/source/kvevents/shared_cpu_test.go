@@ -36,9 +36,12 @@ import (
 func TestSharedCPUConfiguration(t *testing.T) {
 	for _, tc := range []struct{ name, raw, want string }{
 		{"missing_selector", `{"modelName":"model","chunkSizeTokens":256}`, "podLabelSelector"},
-		{"missing_model", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},"chunkSizeTokens":256}`, "modelName"},
-		{"invalid_minimum", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},"modelName":"model","chunkSizeTokens":16,"minLoadTokens":17}`, "minLoadTokens"},
-		{"replay_is_not_snapshot", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","snapshotSocketPort":5558},"modelName":"model","chunkSizeTokens":16}`, "socketPort"},
+		{"missing_port", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},"modelName":"model","chunkSizeTokens":16}`, "socketPort"},
+		{"narrow_topic", `{"topicFilter":"kv@node","podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"modelName":"model","chunkSizeTokens":16}`, "topicFilter"},
+		{"engine_rank_lookup", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557,"grpcBasePort":50051},"modelName":"model","chunkSizeTokens":16}`, "grpcBasePort"},
+		{"missing_model", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"chunkSizeTokens":256}`, "modelName"},
+		{"invalid_minimum", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"modelName":"model","chunkSizeTokens":16,"minLoadTokens":17}`, "minLoadTokens"},
+		{"replay_is_not_snapshot", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557,"snapshotSocketPort":5558},"modelName":"model","chunkSizeTokens":16}`, "socketPort"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := SharedCPUFactory("pool", plugin.StrictDecoder(json.RawMessage(tc.raw)), plugin.NewEppHandle(t.Context(), nil))
@@ -122,6 +125,38 @@ func newPoolSubscription(t *testing.T, c *recordingConsumer) (*SharedCPU, *fwkdl
 	require.True(t, ok)
 	require.Eventually(t, func() bool { return src.Version() > 0 }, 5*time.Second, time.Millisecond)
 	return src, md, events.EventSource{Endpoint: reader.Pool, ModelName: "model", Sequence: 1}
+}
+
+func TestSharedCPURepeatedDiscoveryKeepsSubscription(t *testing.T) {
+	src, md, source := newPoolSubscription(t, &recordingConsumer{name: "index"})
+	version := src.Version()
+	require.NoError(t, src.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: fwkdl.NewEndpoint(md, nil)}))
+	reader, ok := src.Reader(md, "model", 16)
+	require.True(t, ok)
+	require.Equal(t, source.Endpoint, reader.Pool)
+	require.Equal(t, version, src.Version())
+}
+
+func TestSharedCPUCountsIgnoredMedia(t *testing.T) {
+	c := &recordingConsumer{name: "index"}
+	src, _, source := newPoolSubscription(t, c)
+	for _, tt := range []struct {
+		name, reason string
+		event        events.GenericEvent
+	}{
+		{"missing_store_medium", "pool_store_medium_mismatch", &events.BlockStoredEvent{}},
+		{"gpu_store", "pool_store_medium_mismatch", &events.BlockStoredEvent{DeviceTier: "GPU"}},
+		{"gpu_removal", "pool_removal_medium_mismatch", &events.BlockRemovedEvent{DeviceTier: "GPU"}},
+		{"gpu_clear", "pool_clear_medium_mismatch", &events.AllBlocksClearedEvent{DeviceTier: "GPU"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dropped := metrics.EventsDropped.WithLabelValues("shared-cpu/pool/127.0.0.1", tt.reason)
+			before := testutil.ToFloat64(dropped)
+			require.NoError(t, src.ProcessEvents(t.Context(), source, events.EventBatch{Events: []events.GenericEvent{tt.event}}))
+			require.Equal(t, before+1, testutil.ToFloat64(dropped))
+			require.Zero(t, c.lastSequence())
+		})
+	}
 }
 
 func TestSharedCPURejectsIncompleteStoresAndForeignRemovals(t *testing.T) {

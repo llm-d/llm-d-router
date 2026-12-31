@@ -723,7 +723,7 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 			if err != nil || version == p.sharedCPU.Version() {
 				return agg, err
 			}
-			// A reset or detach invalidates the reader snapshot. Recompute
+			// A version change invalidates the reader snapshot. Recompute
 			// private hits for the format so tail-only scoring stays consistent.
 		}
 	}
