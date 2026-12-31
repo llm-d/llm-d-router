@@ -136,7 +136,7 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 	// Keep the full body as a map so model or priority can be injected; when
 	// nothing is mutated, WirePayload forwards RawBody unchanged. Large token,
 	// text, and media fields stay as raw JSON slices of rawBody.
-	bodyMap, err := parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	bodyMap, tokenIDs, strict, err := decodeGenerateEnvelope(rawBody)
 	if err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
@@ -175,14 +175,15 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
-	var tokenIDs []uint32
 	var text string
-	if hasInputIDs {
-		tokenIDs, err = parseInputIDs(inputIDsRaw)
+	switch {
+	case tokenIDs != nil:
+	case hasInputIDs:
+		tokenIDs, err = parseInputIDs(inputIDsRaw, !strict)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
-	} else {
+	default:
 		text, err = parseText(textRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
@@ -212,6 +213,27 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		body.Model = model
 	}
 	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
+}
+
+// decodeGenerateEnvelope reads the envelope of the body and, in the same scan,
+// input_ids. tokenIDs is nil if input_ids is not a flat array of token IDs.
+// strict is false if the strict scan refused the body, which then goes through
+// parserutil.UnmarshalEnvelope without reading input_ids.
+func decodeGenerateEnvelope(rawBody []byte) (bodyMap map[string]any, tokenIDs []uint32, strict bool, err error) {
+	bodyMap, strict = parserutil.UnmarshalStrictEnvelopeFunc(rawBody, func(key []byte, i int) (int, bool) {
+		if string(key) == reqcommon.FieldInputIDs {
+			if ids, end, ok := request.ScanCanonicalTokenIDs(rawBody, i); ok {
+				tokenIDs = ids
+				return end, true
+			}
+		}
+		return i, true
+	}, generateEnvelopeRawFields...)
+	if !strict {
+		tokenIDs = nil
+		bodyMap, err = parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	}
+	return bodyMap, tokenIDs, strict, err
 }
 
 // batchedGenerateResult keeps a batch in the payload map so the director
@@ -290,14 +312,18 @@ func parseText(data json.RawMessage) (string, error) {
 	return value, nil
 }
 
-func parseInputIDs(data json.RawMessage) ([]uint32, error) {
+// parseInputIDs decodes a flat input_ids array. tryCanonical is false if the
+// caller has already tried request.ParseCanonicalTokenIDs on it.
+func parseInputIDs(data json.RawMessage, tryCanonical bool) ([]uint32, error) {
 	// Strict on purpose: the fallback is a []uint32 decode, which refuses every
 	// decimal form, and the raw input_ids are forwarded to SGLang either way.
 	// Reading "1.0" here would pass on a value the fallback rejects, and would
 	// still refuse "1e0", so the two paths would disagree on which decimals a
 	// client may send.
-	if ids, ok := request.ParseCanonicalTokenIDs(data); ok {
-		return ids, nil
+	if tryCanonical {
+		if ids, ok := request.ParseCanonicalTokenIDs(data); ok {
+			return ids, nil
+		}
 	}
 
 	var ids []uint32
