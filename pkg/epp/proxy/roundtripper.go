@@ -629,14 +629,31 @@ func (c *call) setCorrelationHeaders(h http.Header) {
 	}
 }
 
-// end closes the session, then frees the buffered body and the call context.
-// Session cleanup hooks run while the body is still reserved. The session sees
-// the caller context, so a timeout or drain cancel of c.ctx does not read as a
-// client disconnect.
+// end ends a call whose response finished or failed. The session sees the
+// caller context, so a header timeout of c.ctx does not read as a client
+// disconnect.
 func (c *call) end() {
+	c.endWith(false)
+}
+
+// abandon ends a call whose caller stopped reading before the response ended. The session sees a cancelled
+// context, as in cmd/epp when the client of the gateway goes away.
+func (c *call) abandon() {
+	c.endWith(true)
+}
+
+// endWith closes the session, then frees the buffered body and the call context.
+// Session cleanup hooks run while the body is still reserved.
+func (c *call) endWith(abandoned bool) {
 	c.endOnce.Do(func() {
 		c.stopTimer()
-		c.sess.Close(c.req.Context())
+		ctx := c.req.Context()
+		if abandoned {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			cancel()
+		}
+		c.sess.Close(ctx)
 		c.releaseBody()
 		c.cancel(nil)
 	})

@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -710,10 +711,11 @@ func TestLegacyMessagesRenderLive(t *testing.T) {
 func BenchmarkLegacyMessagesPayload(b *testing.B) {
 	for _, count := range []int{1, 32, 256} {
 		b.Run(fmt.Sprintf("messages=%d", count), func(b *testing.B) {
-			msg := &fwkrequest.MessagesRequest{Messages: make([]fwkrequest.AnthropicMessage, count)}
-			for i := range msg.Messages {
-				msg.Messages[i] = fwkrequest.AnthropicMessage{Role: "user", Content: fwkrequest.AnthropicContent{Raw: strings.Repeat("text ", 64)}}
+			messages := make([]fwkrequest.AnthropicMessage, count)
+			for i := range messages {
+				messages[i] = fwkrequest.AnthropicMessage{Role: "user", Content: fwkrequest.AnthropicContent{Raw: strings.Repeat("text ", 64)}}
 			}
+			msg := (&fwkrequest.MessagesRequest{}).WithMessages(messages)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
@@ -726,10 +728,9 @@ func BenchmarkLegacyMessagesPayload(b *testing.B) {
 }
 
 func TestLegacyMessagesToRenderChatRequest_RawSystem(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		System:   fwkrequest.AnthropicContent{Raw: "You are helpful."},
-		Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hello"}}},
-	}
+	msg := (&fwkrequest.MessagesRequest{}).
+		WithSystem(fwkrequest.AnthropicContent{Raw: "You are helpful."}).
+		WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hello"}}})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -744,10 +745,9 @@ func TestLegacyMessagesToRenderChatRequest_Tools(t *testing.T) {
 	tools := []fwkrequest.AnthropicTool{
 		{Name: "get_weather", Description: "Get the weather", InputSchema: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}}}`)},
 	}
-	msg := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "What is the weather today?"}}},
-		Tools:    tools,
-	}
+	msg := (&fwkrequest.MessagesRequest{}).
+		WithTools(tools).
+		WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "What is the weather today?"}}})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -764,13 +764,10 @@ func TestLegacyMessagesToRenderChatRequest_Tools(t *testing.T) {
 
 func TestLegacyMessagesToRenderChatRequest_ToolDefaults(t *testing.T) {
 	strict, deferLoading := true, false
-	msg := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}},
-		Tools: []fwkrequest.AnthropicTool{
-			{Name: "no_schema"},
-			{Name: "flags", InputSchema: json.RawMessage(`null`), Strict: &strict, DeferLoading: &deferLoading},
-		},
-	}
+	msg := (&fwkrequest.MessagesRequest{}).WithTools([]fwkrequest.AnthropicTool{
+		{Name: "no_schema"},
+		{Name: "flags", InputSchema: json.RawMessage(`null`), Strict: &strict, DeferLoading: &deferLoading},
+	}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -794,15 +791,12 @@ func TestLegacyMessagesToRenderChatRequest_ToolDefaults(t *testing.T) {
 }
 
 func TestLegacyMessagesToRenderChatRequest_StructuredSystem(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		System: fwkrequest.AnthropicContent{
-			Structured: []fwkrequest.AnthropicContentBlock{
-				{Type: "text", Text: "System line 1."},
-				{Type: "text", Text: "System line 2."},
-			},
+	msg := (&fwkrequest.MessagesRequest{}).WithSystem(fwkrequest.AnthropicContent{
+		Structured: []fwkrequest.AnthropicContentBlock{
+			{Type: "text", Text: "System line 1."},
+			{Type: "text", Text: "System line 2."},
 		},
-		Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}},
-	}
+	}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -812,15 +806,12 @@ func TestLegacyMessagesToRenderChatRequest_StructuredSystem(t *testing.T) {
 }
 
 func TestLegacyMessagesToRenderChatRequest_SystemBillingHeaderStripped(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		System: fwkrequest.AnthropicContent{
-			Structured: []fwkrequest.AnthropicContentBlock{
-				{Type: "text", Text: "x-anthropic-billing-header: 7b3f2c"},
-				{Type: "text", Text: "Real system prompt."},
-			},
+	msg := (&fwkrequest.MessagesRequest{}).WithSystem(fwkrequest.AnthropicContent{
+		Structured: []fwkrequest.AnthropicContentBlock{
+			{Type: "text", Text: "x-anthropic-billing-header: 7b3f2c"},
+			{Type: "text", Text: "Real system prompt."},
 		},
-		Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}},
-	}
+	}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -829,9 +820,7 @@ func TestLegacyMessagesToRenderChatRequest_SystemBillingHeaderStripped(t *testin
 }
 
 func TestLegacyMessagesToRenderChatRequest_NoSystem(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}},
-	}
+	msg := (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -937,7 +926,7 @@ func TestLegacyMessagesToRenderChatRequest_StructuredMessage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			msg := &fwkrequest.MessagesRequest{Messages: tt.messages}
+			msg := (&fwkrequest.MessagesRequest{}).WithMessages(tt.messages)
 			result := messagesToRenderChatRequest(msg)
 			require.Len(t, result.Conversation, len(tt.wantConv))
 			for i, want := range tt.wantConv {
@@ -1062,7 +1051,9 @@ func TestLegacyMessagesRenderFieldChanges(t *testing.T) {
 			parsed, err := anthropic.NewAnthropicParser().ParseRequest(t.Context(), []byte(raw), map[string]string{":path": reqcommon.PathMessages})
 			require.NoError(t, err)
 			if tc.field == "tools" && tc.value != nil && tc.tools == "" {
-				parsed.Body.Messages.Tools[0].Name = tc.value.(string)
+				tools := slices.Clone(parsed.Body.Messages.Tools())
+				tools[0].Name = tc.value.(string)
+				parsed.Body.Messages.WithTools(tools)
 			}
 			payload := legacyMessagesPayload(parsed.Body.Messages)
 			baseline := prepareLegacyMessagesToolFields(parsed.Body, payload, true)
@@ -1186,10 +1177,9 @@ func TestLegacyProduceMessages(t *testing.T) {
 				"system":   "Be helpful.",
 				"messages": []any{map[string]any{"role": "user", "content": "Hi"}},
 			},
-			Messages: &fwkrequest.MessagesRequest{
-				System:   fwkrequest.AnthropicContent{Raw: "Be helpful."},
-				Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}},
-			},
+			Messages: (&fwkrequest.MessagesRequest{}).
+				WithSystem(fwkrequest.AnthropicContent{Raw: "Be helpful."}).
+				WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Hi"}}}),
 		},
 	}
 	require.NoError(t, p.Produce(context.Background(), req, nil))
@@ -1239,20 +1229,18 @@ func TestLegacyPythonArguments(t *testing.T) {
 }
 
 func TestLegacyMessagesToRenderChatRequest_ToolUseAndThinking(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{
-			{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Book a table"}},
-			{Role: "assistant", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "thinking", Thinking: "The user wants dinner."},
-					{Type: "redacted_thinking"},
-					{Type: "text", Text: "Sure."},
-					{Type: "tool_use", ID: "toolu_01", Name: "book_table", Input: json.RawMessage(`{"guests":2,"time":"19:00"}`)},
-					{Type: "tool_use", ID: "toolu_02", Name: "notify", Input: json.RawMessage(`null`)},
-				},
-			}},
-		},
-	}
+	msg := (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{
+		{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Book a table"}},
+		{Role: "assistant", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "thinking", Thinking: "The user wants dinner."},
+				{Type: "redacted_thinking"},
+				{Type: "text", Text: "Sure."},
+				{Type: "tool_use", ID: "toolu_01", Name: "book_table", Input: json.RawMessage(`{"guests":2,"time":"19:00"}`)},
+				{Type: "tool_use", ID: "toolu_02", Name: "notify", Input: json.RawMessage(`null`)},
+			},
+		}},
+	})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -1281,15 +1269,13 @@ func TestLegacyMessagesToRenderChatRequest_ToolUseAndThinking(t *testing.T) {
 }
 
 func TestLegacyMessagesToRenderChatRequest_AssistantToolOnlyOmitsContent(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{
-			{Role: "assistant", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "tool_use", ID: "toolu_01", Name: "run", Input: json.RawMessage(`{"cmd":"ls"}`)},
-				},
-			}},
-		},
-	}
+	msg := (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{
+		{Role: "assistant", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "tool_use", ID: "toolu_01", Name: "run", Input: json.RawMessage(`{"cmd":"ls"}`)},
+			},
+		}},
+	})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -1299,23 +1285,21 @@ func TestLegacyMessagesToRenderChatRequest_AssistantToolOnlyOmitsContent(t *test
 }
 
 func TestLegacyMessagesToRenderChatRequest_ToolResult(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{
-			{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "tool_result", ToolUseID: "toolu_01", Content: json.RawMessage(
-						`[{"type":"text","text":"stdout line 1"},{"type":"text","text":"stdout line 2"},` +
-							`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"abc"}}]`)},
-					{Type: "text", Text: "What do you see?"},
-				},
-			}},
-			{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "tool_result", ToolUseID: "toolu_02", Content: json.RawMessage(`"plain string result"`)},
-				},
-			}},
-		},
-	}
+	msg := (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{
+		{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "tool_result", ToolUseID: "toolu_01", Content: json.RawMessage(
+					`[{"type":"text","text":"stdout line 1"},{"type":"text","text":"stdout line 2"},` +
+						`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"abc"}}]`)},
+				{Type: "text", Text: "What do you see?"},
+			},
+		}},
+		{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "tool_result", ToolUseID: "toolu_02", Content: json.RawMessage(`"plain string result"`)},
+			},
+		}},
+	})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -1345,15 +1329,13 @@ func TestLegacyMessagesToRenderChatRequest_ToolResult(t *testing.T) {
 }
 
 func TestLegacyMessagesToRenderChatRequest_ToolResultOnlyUserDropped(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		Messages: []fwkrequest.AnthropicMessage{
-			{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "tool_result", ToolUseID: "toolu_01", Content: json.RawMessage(`"result"`)},
-				},
-			}},
-		},
-	}
+	msg := (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{
+		{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "tool_result", ToolUseID: "toolu_01", Content: json.RawMessage(`"result"`)},
+			},
+		}},
+	})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -1362,27 +1344,23 @@ func TestLegacyMessagesToRenderChatRequest_ToolResultOnlyUserDropped(t *testing.
 }
 
 func TestLegacyMessagesToRenderChatRequest_FullAgenticTurn(t *testing.T) {
-	msg := &fwkrequest.MessagesRequest{
-		System: fwkrequest.AnthropicContent{Raw: "You can use tools."},
-		Tools: []fwkrequest.AnthropicTool{{
-			Name:        "get_weather",
-			Description: "Get the weather",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`),
+	msg := (&fwkrequest.MessagesRequest{}).WithSystem(fwkrequest.AnthropicContent{Raw: "You can use tools."}).WithTools([]fwkrequest.AnthropicTool{{
+		Name:        "get_weather",
+		Description: "Get the weather",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`),
+	}}).WithMessages([]fwkrequest.AnthropicMessage{
+		{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Weather in Zurich?"}},
+		{Role: "assistant", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "tool_use", ID: "toolu_01", Name: "get_weather", Input: json.RawMessage(`{"city":"Zurich"}`)},
+			},
 		}},
-		Messages: []fwkrequest.AnthropicMessage{
-			{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "Weather in Zurich?"}},
-			{Role: "assistant", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "tool_use", ID: "toolu_01", Name: "get_weather", Input: json.RawMessage(`{"city":"Zurich"}`)},
-				},
-			}},
-			{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "tool_result", ToolUseID: "toolu_01", Content: json.RawMessage(`"Sunny, 22C"`)},
-				},
-			}},
-		},
-	}
+		{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "tool_result", ToolUseID: "toolu_01", Content: json.RawMessage(`"Sunny, 22C"`)},
+			},
+		}},
+	})
 
 	result := messagesToRenderChatRequest(msg)
 
@@ -1410,13 +1388,10 @@ func TestLegacyProduceMessagesToolSchemaOrder(t *testing.T) {
 
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			Messages: &fwkrequest.MessagesRequest{
-				Tools: []fwkrequest.AnthropicTool{{
-					Name:        "get_weather",
-					InputSchema: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`),
-				}},
-				Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}}},
-			},
+			Messages: (&fwkrequest.MessagesRequest{}).WithTools([]fwkrequest.AnthropicTool{{
+				Name:        "get_weather",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`),
+			}}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}}}),
 		},
 	}
 	require.NoError(t, p.Produce(context.Background(), req, nil))

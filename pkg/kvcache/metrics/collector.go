@@ -185,12 +185,12 @@ var (
 			"Total number of ZMQ subscriber errors", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel, "operation"})
 	// LiveOnlySubscribers counts subscribers indexing live events without a
-	// snapshot base after a load failed, from the first such event
-	// until the subscriber follows a complete event sequence again or is removed.
+	// snapshot base after a load failed or while one has to wait, from the first
+	// such event until the subscriber follows a complete event sequence again or is removed.
 	LiveOnlySubscribers = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_live_only_subscribers",
 		Help: metricsutil.HelpMsgWithStability(
-			"Number of ZMQ subscribers indexing from live events only after a failed snapshot load",
+			"Number of ZMQ subscribers indexing from live events only, after a failed snapshot load or while one has to wait",
 			compbasemetrics.ALPHA),
 	})
 	// SnapshotLoadDuration observes successful snapshot loads, from the request
@@ -230,7 +230,7 @@ var (
 	}, []string{podIdentifierLabel})
 	// EventsDropped counts KV-event messages dropped before indexing, labeled by
 	// pod identifier and drop reason (e.g. "malformed_frame", "replay_cooldown", "decode_error",
-	// "topic_pod_mismatch").
+	// "topic_pod_mismatch", "queue_full").
 	EventsDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_dropped_total",
 		Help: metricsutil.HelpMsgWithStability(

@@ -19,7 +19,9 @@ package predictedlatency
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -27,7 +29,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	"github.com/jellydator/ttlcache/v3"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -36,6 +40,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	latencypredictor "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient"
 )
 
 const (
@@ -1198,6 +1203,160 @@ func TestPredictedLatency_MultipleRequests_DifferentPods(t *testing.T) {
 	queue1 := value1.(*requestPriorityQueue)
 	queue2 := value2.(*requestPriorityQueue)
 	assert.NotEqual(t, queue1, queue2)
+}
+
+func collectGaugeTypes(t *testing.T) map[string]float64 {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 32)
+	llmdInferenceGauges.Collect(ch)
+	close(ch)
+	got := make(map[string]float64)
+	for m := range ch {
+		var dm dto.Metric
+		require.NoError(t, m.Write(&dm))
+		for _, lp := range dm.GetLabel() {
+			if lp.GetName() == "type" {
+				got[lp.GetValue()] = dm.GetGauge().GetValue()
+			}
+		}
+	}
+	return got
+}
+
+func runStreamingRequestLifecycle(t *testing.T, pl *PredictedLatency, ep fwksched.Endpoint, req *fwksched.InferenceRequest) {
+	t.Helper()
+	ctx := t.Context()
+	require.NoError(t, pl.Produce(ctx, req, []fwksched.Endpoint{ep}))
+	require.NoError(t, pl.PreRequest(ctx, req, createTestSchedulingResult(ep.GetMetadata())))
+	time.Sleep(5 * time.Millisecond)
+	pl.ResponseBody(ctx, req, &fwkrh.Response{}, ep.GetMetadata())
+	time.Sleep(5 * time.Millisecond)
+	pl.ResponseBody(ctx, req, &fwkrh.Response{}, ep.GetMetadata())
+	pl.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, ep.GetMetadata())
+}
+
+func TestPredictedLatency_ResponseBody_SkipsPredictedMetricsWhenPredictionMissing(t *testing.T) {
+	t.Cleanup(resetMetrics)
+
+	tests := []struct {
+		name             string
+		predictInProduce bool
+		neverScraped     bool
+		predictor        latencypredictor.PredictorInterface
+	}{
+		{
+			name:             "predictor_error",
+			predictInProduce: true,
+			predictor:        &mockPredictor{err: errors.New("connection refused")},
+		},
+		{
+			name:             "predict_in_produce_disabled",
+			predictInProduce: false,
+			predictor: &mockPredictor{predictions: map[string]*latencypredictor.PredictionResponse{
+				"0.1": {TTFT: 500, TPOT: 30},
+			}},
+		},
+		{
+			name:             "never_scraped_endpoint",
+			predictInProduce: true,
+			neverScraped:     true,
+			predictor: &mockPredictor{predictions: map[string]*latencypredictor.PredictionResponse{
+				"0.0": {TTFT: 500, TPOT: 30},
+			}},
+		},
+		{
+			name:             "zero_prediction",
+			predictInProduce: true,
+			predictor: &mockPredictor{predictions: map[string]*latencypredictor.PredictionResponse{
+				"0.1": {TTFT: 0, TPOT: 0},
+			}},
+		},
+		{
+			name:             "non_finite_prediction",
+			predictInProduce: true,
+			predictor: &mockPredictor{predictions: map[string]*latencypredictor.PredictionResponse{
+				"0.1": {TTFT: math.NaN(), TPOT: math.Inf(1)},
+			}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetMetrics()
+			cfg := DefaultConfig
+			cfg.StreamingMode = true
+			cfg.PredictInProduce = tt.predictInProduce
+			pl := NewPredictedLatency(tt.name, cfg, tt.predictor)
+
+			var ep fwksched.Endpoint
+			if tt.neverScraped {
+				ep = createNeverScrapedTestEndpoint("pod-a")
+			} else {
+				ep = createTestEndpoint("pod-a", 0.1, 0, 0)
+			}
+			req := createTestInferenceRequest("req-"+tt.name, 0, 0)
+			req.Body.Model = testModelName
+			req.TargetModel = testModelName
+
+			runStreamingRequestLifecycle(t, pl, ep, req)
+
+			assert.Equal(t, 0, testutil.CollectAndCount(llmdRequestPredictedTTFT), "missing prediction must not emit predicted TTFT histogram")
+			assert.Equal(t, 0, testutil.CollectAndCount(llmdRequestPredictedTPOT), "missing prediction must not emit predicted TPOT histogram")
+
+			gauges := collectGaugeTypes(t)
+			assert.Greater(t, gauges[typeTTFT], 0.0, "actual TTFT gauge should still be recorded")
+			assert.Greater(t, gauges[typeTPOT], 0.0, "actual TPOT gauge should still be recorded")
+			assert.NotContains(t, gauges, typePredictedTTFT, "missing prediction must not emit predicted TTFT gauge")
+			assert.NotContains(t, gauges, typePredictedTPOT, "missing prediction must not emit predicted TPOT gauge")
+		})
+	}
+}
+
+func TestPredictedLatency_ResponseBody_RecordsPredictedMetricsWhenPredictionPresent(t *testing.T) {
+	resetMetrics()
+	t.Cleanup(resetMetrics)
+
+	cfg := DefaultConfig
+	cfg.StreamingMode = true
+	pred := &mockPredictor{predictions: map[string]*latencypredictor.PredictionResponse{
+		"0.1": {TTFT: 500, TPOT: 30},
+	}}
+	pl := NewPredictedLatency("predictor-ok", cfg, pred)
+
+	ep := createTestEndpoint("pod-a", 0.1, 0, 0)
+	req := createTestInferenceRequest("req-predictor-ok", 0, 0)
+	req.Body.Model = testModelName
+	req.TargetModel = testModelName
+
+	runStreamingRequestLifecycle(t, pl, ep, req)
+
+	ttftHist, err := getHistogram(llmdRequestPredictedTTFT, "predictor-ok", LatencyDataProviderPluginType, testModelName, testModelName)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), ttftHist.GetSampleCount())
+	assert.InDelta(t, 0.5, ttftHist.GetSampleSum(), 1e-9)
+
+	tpotHist, err := getHistogram(llmdRequestPredictedTPOT, "predictor-ok", LatencyDataProviderPluginType, testModelName, testModelName)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), tpotHist.GetSampleCount())
+	assert.InDelta(t, 0.03, tpotHist.GetSampleSum(), 1e-9)
+
+	gauges := collectGaugeTypes(t)
+	assert.Greater(t, gauges[typeTTFT], 0.0)
+	assert.Greater(t, gauges[typeTPOT], 0.0)
+	assert.InDelta(t, 0.5, gauges[typePredictedTTFT], 1e-9)
+	assert.InDelta(t, 0.03, gauges[typePredictedTPOT], 1e-9)
+}
+
+func TestPredictFirstTPOT_MissingPredictionDoesNotAppendZero(t *testing.T) {
+	req := createTestInferenceRequest("req-missing-tpot", 0, 0)
+	ep := createTestEndpoint("pod-a", 0.1, 0, 0)
+	plCtx := newPredictedLatencyContext(req)
+	plCtx.targetMetadata = ep.GetMetadata()
+
+	predictFirstTPOT(t.Context(), plCtx)
+
+	assert.Empty(t, plCtx.predictedTPOTObservations)
+	assert.Zero(t, plCtx.avgPredictedTPOT)
 }
 
 // Benchmark tests

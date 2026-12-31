@@ -91,13 +91,12 @@ func TestEstimateBackend_CapsClientDeclaredPlaceholders(t *testing.T) {
 		{
 			name: "anthropic base64 image declares a huge size",
 			ctx:  t.Context(),
-			body: &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-				Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+			body: &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).
+				WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 					Structured: []fwkrequest.AnthropicContentBlock{{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{
 						Type: "base64", MediaType: "image/png", Data: hugePNG,
 					})}},
-				}}},
-			}},
+				}}})},
 		},
 		{
 			name: "responses image declares a huge size",

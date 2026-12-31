@@ -16,6 +16,11 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/filter_test.go
     user_guide: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/README.md
     config_example: test/testdata/plugins/beta/endpoint-health-filter.yaml
+  - type: header-profile-handler
+    benchmark: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/header_profile_handler_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/header_profile_handler_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/README.md
+    config_example: test/testdata/plugins/beta/header-profile-handler.yaml
   - type: priority-holdback-policy
     benchmark: pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback/priority_holdback_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback/priority_holdback_test.go

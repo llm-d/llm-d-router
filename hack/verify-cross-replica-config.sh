@@ -395,7 +395,6 @@ EOF
     per_role=(--set router.inferencePool.create=false --set router.proxy.mode=service
               --set router.proxy.failOpen=false --set router.coordinator.enabled=true
               --set router.callerAuth.secretName=caller-auth
-              --set router.epp.flags.allow-experimental-plugins=true
               --set router.coordinator.eppTopology=perRole)
     assert_rejected 'router.epp.haMode=gke-preferred-backends is not supported for the decode EPP of router.coordinator.eppTopology=perRole' \
       "${per_role[@]}" --set router.coordinator.roles.decode.epp.haMode=gke-preferred-backends
