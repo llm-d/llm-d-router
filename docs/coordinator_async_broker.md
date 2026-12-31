@@ -108,7 +108,7 @@ To enable the step, add this block as the first entry under `steps:` in the coor
 | `mode_header` | `x-llm-d-async-mode` | selects the serving mode per request |
 | `tenant_header` | `x-llm-d-tenant` | resolves the tenant (quota account, fairness id) |
 | `timeout_header` | `x-llm-d-request-timeout-seconds` | per-request deadline for queued modes |
-| `routes` | none | selects queue and tier per (model, tenant), first match wins, empty fields match anything |
+| `routes` | none | selects queue and tier per (mode, model, tenant), first match wins, empty fields match anything. `mode` is `passthrough`, `enqueue`, or `wait` |
 | `default_queue` | `request-sortedset` | queue for requests matching no route |
 | `objectives` | none | InferenceObjective names stamped per tier, selected by quota classification. Tier names are matched case-insensitively |
 | `quota` | prefix `quota:`, attribute `userid`, window 300s | reserved concurrency limits per tenant, counters shared with the AP's redis-quota gate; set `window_seconds` to match the gate's `window` (the gate defaults to `1m`). Tenants without an entry are always classified reserved. Tenant names in `limits` are matched case-insensitively, while the counter key keeps the tenant as sent |
@@ -120,6 +120,22 @@ To enable the step, add this block as the first entry under `steps:` in the coor
 | `eval_queue` | `eval:primary` (when mirroring) | durable evaluation queue name storing primary requests and responses keyed by `<tenant>:<request_id>` |
 | `eval_transport` | `{ type: redis }` (when mirroring) | evaluation queue transport (`type` + transport-specific `params`). Built-in `redis` transport reuses `redis_url` by default (or accepts `params.redis_url` for a dedicated Redis), bounds retained entries with `params.max_entries` (default `10000`, `0` disables), and optionally applies `params.ttl_seconds` |
 | `mirroring_config` | none | list of asynchronous shadow mirror targets (`redis_url`, `models`, `routes`, `headers`, `traffic_fraction`, `timeout_seconds`, `eval_queue`, `result_queue`) |
+
+### A queue for deferred requests
+
+An `enqueue` request can wait for hours, while a client holds a connection for each `wait` request. With `mode` on a route, each kind gets its own queue in the async processor, and with it the gate, the tier and the `result_ttl_seconds` of that queue:
+
+```yaml
+    routes:
+      - mode: "enqueue"
+        queue: "background"
+        tier: "batch"
+      - model: "my-model"
+        queue: "team-a-queue"
+        tier: "interactive"
+```
+
+A request keeps its id across modes, so a client can enqueue a request and wait for it later.
 
 ### Shadow traffic mirroring (`mirroring_config`)
 

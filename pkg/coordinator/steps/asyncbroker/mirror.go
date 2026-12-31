@@ -457,7 +457,7 @@ func (m *mirrorManager) executeSubmitJob(ctx context.Context, job mirrorSubmitJo
 	}
 
 	for _, t := range job.targets {
-		queue, _ := t.cfg.route(job.model, job.tenant)
+		queue, _ := t.cfg.route(job.mode, job.model, job.tenant)
 		headers := make(map[string]string, len(job.baseHeaders)+len(t.cfg.Headers))
 		for k, v := range job.baseHeaders {
 			headers[k] = v

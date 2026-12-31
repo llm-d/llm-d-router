@@ -375,7 +375,7 @@ pipeline:
     #   params:
     #     # The Redis holding the async processor's queues. Required.
     #     redis_url: "redis://redis:6379"
-    #     # Routes select the broker queue and tier per (model, tenant);
+    #     # Routes select the broker queue and tier per (mode, model, tenant);
     #     # first match wins, empty fields match anything.
     #     routes:
     #       - model: "my-model"

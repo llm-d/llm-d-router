@@ -161,6 +161,13 @@ func TestAsyncBrokerConfigValidation(t *testing.T) {
 			wantErr: "timeouts.wait",
 		},
 		{
+			name: "route with unknown mode",
+			mutate: func(p map[string]any) {
+				p["routes"] = []any{map[string]any{"queue": "q"}, map[string]any{"mode": "async", "queue": "q"}}
+			},
+			wantErr: `routes[1].mode must be passthrough, enqueue, or wait, got "async"`,
+		},
+		{
 			name: "negative quota window",
 			mutate: func(p map[string]any) {
 				p["quota"] = map[string]any{"window_seconds": -60}
@@ -858,6 +865,48 @@ func TestAsyncBrokerPassthroughNamesFromConfigFile(t *testing.T) {
 			require.NoError(t, step.Execute(t.Context(), reqCtx2))
 			assert.Equal(t, "gold-overflow", reqCtx2.OriginalHeaders.Get("x-llm-d-inference-objective"),
 				"tenant %q's quota limit of 1 must be enforced", tt.tenant)
+		})
+	}
+}
+
+// TestAsyncBrokerRouteMode checks that deferred requests can have a queue of
+// their own while waiting ones for the same model use another.
+func TestAsyncBrokerRouteMode(t *testing.T) {
+	tests := []struct {
+		mode          string
+		wantQueue     string
+		wantObjective string
+	}{
+		{mode: "enqueue", wantQueue: "background"},
+		{mode: "wait", wantQueue: "interactive"},
+		{mode: "passthrough", wantObjective: "live-reserved"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.mode, func(t *testing.T) {
+			step, rdb := newAsyncTestStep(t, map[string]any{
+				"routes": []any{
+					map[string]any{"mode": "enqueue", "queue": "background"},
+					map[string]any{"mode": "passthrough", "tier": "live"},
+					map[string]any{"model": "test-model", "queue": "interactive"},
+				},
+				"objectives":       map[string]any{"live": map[string]any{"reserved": "live-reserved"}},
+				"default_queue":    "fallback",
+				"wait_cap_seconds": 1,
+			})
+			reqCtx, _ := asyncReqCtx(t, `{"model":"test-model"}`, map[string]string{
+				defaultModeHeader: tc.mode, defaultTenantHeader: "team-a",
+			})
+
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
+				require.ErrorIs(t, err, pipeline.ErrPipelineDone)
+			}
+
+			for _, queue := range []string{"background", "interactive", "fallback"} {
+				n, err := rdb.ZCard(t.Context(), queue).Result()
+				require.NoError(t, err)
+				assert.Equal(t, queue == tc.wantQueue, n == 1, "queue %s has %d requests", queue, n)
+			}
+			assert.Equal(t, tc.wantObjective, reqCtx.OriginalHeaders.Get("x-llm-d-inference-objective"))
 		})
 	}
 }

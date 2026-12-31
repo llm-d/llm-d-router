@@ -270,7 +270,7 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 		}()
 	}
 
-	_, tier := s.cfg.route(reqCtx.Model, tenant)
+	_, tier := s.cfg.route(asyncModePassthrough, reqCtx.Model, tenant)
 	// Identity headers are step-owned: strip client-supplied values
 	// unconditionally so priority cannot be self-assigned, even for tiers
 	// without a configured objective mapping.
@@ -357,7 +357,7 @@ func (s *Step) serveQueued(ctx context.Context, reqCtx *pipeline.RequestContext,
 		}
 	}
 
-	queue, _ := s.cfg.route(reqCtx.Model, tenant)
+	queue, _ := s.cfg.route(mode, reqCtx.Model, tenant)
 	now := time.Now()
 
 	metadata := map[string]string{s.cfg.Quota.Attribute: tenant}
