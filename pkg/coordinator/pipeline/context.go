@@ -302,21 +302,22 @@ type RequestContext struct {
 	SGLangInputTokens *int
 
 	// PrefillCachedTokens is the prompt-cache hit count the prefill worker
-	// reported, read from the details object its route documents:
-	// usage.prompt_tokens_details.cached_tokens, or
-	// usage.input_tokens_details.cached_tokens on the Responses routes. The
-	// decode step substitutes it into the usage block it streams to the client,
+	// reported, read from the field its route documents:
+	// usage.prompt_tokens_details.cached_tokens,
+	// usage.input_tokens_details.cached_tokens on the Responses routes, or
+	// usage.cache_read_input_tokens on the Messages route. The decode step
+	// substitutes it into the usage block it streams to the client,
 	// because a decode worker counts the KV blocks transferred from prefill as
 	// prompt-cache hits of its own, so its count describes the handoff rather
 	// than the prompt cache.
 	//
-	// A non-nil value, zero included, is a measurement: the details object
+	// A non-nil value, zero included, is a measurement: the usage block
 	// carried the number. nil means no prefill measurement applies to this
 	// request, and the decode worker's own usage must reach the client
 	// unchanged. PrefillStep leaves it nil when prefill did not run, when the
-	// prefill response carried no usage block, when that block's details object
-	// carried no number (vLLM without --enable-prompt-tokens-details sends no
-	// details however many tokens were cached), and when a kv-nixl handoff
+	// prefill response carried no usage block, when that block carried no
+	// cached-token number (vLLM without --enable-prompt-tokens-details sends
+	// none however many tokens were cached), and when a kv-nixl handoff
 	// returned no transfer params, since decode then recomputes the prompt and
 	// nothing inflates the count it reports. A consumer that treats nil as zero
 	// reports no cache hits for a request that had them.
@@ -324,12 +325,13 @@ type RequestContext struct {
 	// PrefillCreatedCacheTokens is the KV/prefix-cache write count the prefill
 	// worker reported: at prompt_tokens_details.created_cache_tokens on the
 	// chat, completions, and generate routes, at
-	// input_tokens_details.cache_write_tokens on the Responses routes. The
-	// decode step substitutes it into the usage block it streams to the
-	// client, because a decode worker never runs the prefill, so the count it
-	// reports describes nothing rather than the cache writes. It follows the
-	// nil semantics of PrefillCachedTokens and is left nil under the same
-	// conditions, including a prefiller that measured no write count.
+	// input_tokens_details.cache_write_tokens on the Responses routes, and at
+	// cache_creation_input_tokens on the Messages route. The decode step
+	// substitutes it into the usage block it streams to the client, because a
+	// decode worker never runs the prefill, so the count it reports describes
+	// nothing rather than the cache writes. It follows the nil semantics of
+	// PrefillCachedTokens and is left nil under the same conditions, including
+	// a prefiller that measured no write count.
 	PrefillCreatedCacheTokens *int
 	// PeerTopology carries the prefill endpoint's encoded topology from the
 	// prefill response to the decode request, for topology-affinity-filter

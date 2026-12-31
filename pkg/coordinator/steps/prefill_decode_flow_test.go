@@ -976,6 +976,68 @@ func TestCreatedCacheTokens_FlowFromPrefillToDecode(t *testing.T) {
 	}
 }
 
+// The Messages route splits the prompt into input_tokens and the two cache
+// counts, so the client must see the prefill worker's split. A stream reports
+// it in message_start and again in message_delta.
+func TestMessagesCacheCounts_FlowFromPrefillToDecode(t *testing.T) {
+	const (
+		prefillUsage = `{"input_tokens":62,"output_tokens":1,"cache_read_input_tokens":16,"cache_creation_input_tokens":240}`
+		decodeUsage  = `{"input_tokens":0,"output_tokens":4,"cache_read_input_tokens":318,"cache_creation_input_tokens":0}`
+		wantUsage    = `{"cache_creation_input_tokens":240,"cache_read_input_tokens":16,"input_tokens":62,"output_tokens":4}`
+	)
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		decode string
+		want   string
+	}{
+		{
+			name:   "json",
+			decode: `{"type":"message","usage":` + decodeUsage + `}`,
+			want:   `{"type":"message","usage":` + wantUsage + `}`,
+		},
+		{
+			name:   "streaming",
+			stream: true,
+			decode: "data: {\"type\":\"message_start\",\"message\":{\"usage\":" + decodeUsage + "}}\n\n" +
+				"data: {\"type\":\"message_delta\",\"usage\":" + decodeUsage + "}\n\n" +
+				"data: {\"type\":\"message_stop\"}\n\n",
+			want: "data: {\"message\":{\"usage\":" + wantUsage + "},\"type\":\"message_start\"}\n\n" +
+				"data: {\"type\":\"message_delta\",\"usage\":" + wantUsage + "}\n\n" +
+				"data: {\"type\":\"message_stop\"}\n\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
+					_, _ = w.Write([]byte(`{"kv_transfer_params":{"remote_block_ids":[1]},"usage":` + prefillUsage + `}`))
+					return
+				}
+				_, _ = w.Write([]byte(tc.decode))
+			}))
+			defer gwServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
+			reqCtx := cachedTokensRequestContext(tc.stream)
+			reqCtx.OriginalPath = reqcommon.PathMessages
+			recorder := httptest.NewRecorder()
+			reqCtx.ResponseWriter = recorder
+
+			prefillStep, _ := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+			if err := prefillStep.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("prefill failed: %v", err)
+			}
+			decodeStep, _ := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+			if err := decodeStep.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("decode failed: %v", err)
+			}
+			if got := recorder.Body.String(); got != tc.want {
+				t.Errorf("client body = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // A prefill response that measured no cache-write count leaves the decode
 // worker's own measurement, or its absence, unchanged: vLLM reports no
 // created_cache_tokens without --enable-prompt-tokens-details, and a decode

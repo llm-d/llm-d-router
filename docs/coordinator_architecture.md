@@ -904,7 +904,9 @@ the prompt cache. The `decode` step substitutes the prefill worker's count into 
 usage block it streams to the client, in the single JSON document or in the SSE usage
 frame, so a disaggregated request reports the cache hits a single-worker request
 would. The count is written to the field the route documents:
-`prompt_tokens_details`, or `input_tokens_details` on the Responses routes. Where no
+`prompt_tokens_details`, `input_tokens_details` on the Responses routes, or
+`cache_read_input_tokens` on the Messages route, where `input_tokens` changes by the
+same amount so that the counts still add up to the prompt length. Where no
 prefill measurement applies, the decode worker's own count reaches the client
 unchanged; `PrefillCachedTokens` documents those cases. The rewriting lives in
 [pkg/common/usage](../pkg/common/usage) and is shared with the routing sidecar.
