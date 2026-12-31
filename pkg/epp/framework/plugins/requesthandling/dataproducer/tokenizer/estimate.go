@@ -325,13 +325,18 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 	}
 
 	// Conversations is a JSON structure rather than one prompt string, so it is
-	// serialized and packed as bytes. It is the only such body.
+	// packed as JSON. It is the only such body.
 	if body.Conversations != nil {
-		raw, err := json.Marshal(body.Conversations.Items)
-		if err != nil {
-			return nil, err
+		p := b.newPacker()
+		payload, _ := body.Payload.(fwkrequest.PayloadMap)
+		if raw, ok := payload["items"].(json.RawMessage); !ok || !p.writeCompactJSONObjects(raw, "type", "role", "content") {
+			raw, err := json.Marshal(body.Conversations.Items)
+			if err != nil {
+				return nil, err
+			}
+			p.WriteBytes(raw)
 		}
-		return promptTokens(PackBytes(raw), nil), nil
+		return promptTokens(p.Finish(), nil), nil
 	}
 
 	if text, ok := estimateText(body); ok {
@@ -745,22 +750,32 @@ func writeValidJSONString(p *tokenPacker, quoted []byte) {
 // chatCompletions, it sums the text bytes first so a text-only stream is one
 // allocation.
 func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesRequest) []fwkrequest.MultiModalFeature {
-	var tools []byte
-	if len(req.Tools()) > 0 {
-		if raw, err := json.Marshal(req.Tools()); err == nil {
-			tools = raw
-		} else {
-			p.nonCalibratable = true
-		}
-	}
 	sys, sysTextOnly := anthropicSystemTextChecked(req.System())
 	if !sysTextOnly {
 		p.nonCalibratable = true
 	}
-	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages()))
-	p.WriteBytes(tools)
+	p.Grow(len(req.RawTools()) + len(sys) + messagesTextBytes(req.Messages()))
+	if !p.writeMessagesTools(req) {
+		p.nonCalibratable = true
+	}
 	p.WriteString(sys)
 	return b.appendMessages(p, nil, req.Messages())
+}
+
+// writeMessagesTools writes the tool definitions with the fields of
+// AnthropicTool. The rest of a definition is no part of the prompt, such as a
+// cache_control breakpoint.
+func (p *tokenPacker) writeMessagesTools(req *fwkrequest.MessagesRequest) bool {
+	if raw := req.RawTools(); raw != nil &&
+		p.writeCompactJSONObjects(raw, "name", "description", "input_schema", "strict", "defer_loading") {
+		return true
+	}
+	if len(req.Tools()) == 0 {
+		return true
+	}
+	raw, err := json.Marshal(req.Tools())
+	p.WriteBytes(raw)
+	return err == nil
 }
 
 // messagesTextBytes sums the plain-text bytes appendMessages writes. Like
@@ -1257,6 +1272,55 @@ func (p *tokenPacker) writeCompactJSONArray(items []json.RawMessage) bool {
 		}
 	}
 	p.WriteString("]")
+	return true
+}
+
+// writeCompactJSONObjects writes the objects of a JSON array like
+// writeCompactJSON, each with the given fields only and in that order. It leaves
+// out a field that is null or an empty string, and writes nothing for an empty
+// array. When raw is anything but an array of objects, it restores the packer
+// state and returns false.
+func (p *tokenPacker) writeCompactJSONObjects(raw []byte, fields ...string) bool {
+	outLen, n, tail := len(p.out), p.n, p.tail
+	values := make([]json.RawMessage, len(fields))
+	count, onlyObjects := 0, true
+	isArray, _ := reqcommon.VisitJSONArrayElements(raw, func(object json.RawMessage) error {
+		clear(values)
+		isObject, _ := reqcommon.VisitJSONObjectBytes(object, func(key []byte, value json.RawMessage) error {
+			if i := slices.Index(fields, string(key)); i >= 0 {
+				values[i] = value
+			}
+			return nil
+		})
+		onlyObjects = onlyObjects && isObject
+
+		if count == 0 {
+			p.WriteString("[{")
+		} else {
+			p.WriteString(",{")
+		}
+		count++
+		separator := `"`
+		for i, value := range values {
+			if value == nil || string(value) == "null" || string(value) == `""` {
+				continue
+			}
+			p.WriteString(separator)
+			p.WriteString(fields[i])
+			p.WriteString(`":`)
+			p.appendCompactJSON(value)
+			separator = `,"`
+		}
+		p.WriteString("}")
+		return nil
+	})
+	if !isArray || !onlyObjects {
+		p.restore(outLen, n, tail)
+		return false
+	}
+	if count > 0 {
+		p.WriteString("]")
+	}
 	return true
 }
 

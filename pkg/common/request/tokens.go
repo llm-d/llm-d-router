@@ -388,7 +388,7 @@ func RejectStatefulResponsesFields(body map[string]any) error {
 	if BoolFieldEnabled(body, FieldBackground) {
 		return fmt.Errorf("field %q is not supported by the router", FieldBackground)
 	}
-	hasFile, readable := inputReferencesFile(body[FieldInput])
+	hasFile, readable := InputReferencesFile(body[FieldInput])
 	if !readable {
 		return fmt.Errorf("field %q could not be read as a JSON array or string", FieldInput)
 	}
@@ -443,10 +443,10 @@ var (
 	rawUnicodeEscape = []byte(`\u`)
 )
 
-// inputReferencesFile reports whether a Responses input value (decoded or raw)
+// InputReferencesFile reports whether a Responses input value (decoded or raw)
 // nests a Files API file_id reference. readable is false when v is neither
 // absent, null, a JSON string, nor a valid JSON array.
-func inputReferencesFile(v any) (hasFile, readable bool) {
+func InputReferencesFile(v any) (hasFile, readable bool) {
 	switch t := v.(type) {
 	case nil, string:
 		return false, true

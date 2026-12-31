@@ -1531,6 +1531,7 @@ type MessagesRequest struct {
 	messages Lazy[[]AnthropicMessage]
 	system   Lazy[AnthropicContent]
 	tools    Lazy[[]AnthropicTool]
+	rawTools json.RawMessage
 	// CacheSalt isolates prefix caches for security.
 	CacheSalt string `json:"cache_salt,omitempty"`
 }
@@ -1582,14 +1583,20 @@ func (r *MessagesRequest) Tools() []AnthropicTool {
 
 // WithTools sets the value that Tools returns.
 func (r *MessagesRequest) WithTools(tools []AnthropicTool) *MessagesRequest {
-	r.tools = NewLazy(tools)
+	r.tools, r.rawTools = NewLazy(tools), nil
 	return r
 }
 
 // WithRawTools is WithRawMessages for Tools.
 func (r *MessagesRequest) WithRawTools(raw json.RawMessage) *MessagesRequest {
-	r.tools = lazyExactCase[[]AnthropicTool](raw)
+	r.tools, r.rawTools = lazyExactCase[[]AnthropicTool](raw), raw
 	return r
+}
+
+// RawTools returns the JSON that Tools decodes, or nil if WithTools set the
+// value. Callers must not modify it.
+func (r *MessagesRequest) RawTools() json.RawMessage {
+	return r.rawTools
 }
 
 // lazyExactCase returns a Lazy whose first Get decodes raw with
