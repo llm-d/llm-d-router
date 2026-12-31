@@ -132,22 +132,19 @@ var _ = ginkgo.Describe("Stall and burst with a small engine queue", ginkgo.Orde
 		gomega.Expect(burstRejected).To(gomega.BeZero())
 	})
 
-	ginkgo.It("should report engine rejections when the burst shares one cached prefix", func() {
+	ginkgo.It("should have no engine rejections when the burst shares one cached prefix", func() {
 		prefix := stallBurstWords("p", 3000)
 		gomega.Expect(stallBurstSend(1, 10, func(int) string { return prefix })()).To(gomega.BeZero())
 		time.Sleep(time.Second)
 
 		// Four of five requests extend the cached prefix, the rest are new prompts.
+		// The warm engine takes 18 of them, and the filter spills the others.
 		rejected := stallBurstSend(stallBurstSize, 10, func(i int) string {
 			if i%5 == 4 {
 				return stallBurstWords(fmt.Sprintf("c%d-", i), 3000)
 			}
 			return prefix + stallBurstWords(fmt.Sprintf("s%d-", i), 20)
 		})()
-
-		// Affinity keeps the burst on the warm endpoint and overflows its queue, so
-		// this spec only reports the count. It becomes an assertion of zero once
-		// #5603 settles the filter order.
-		ginkgo.AddReportEntry("engine rejections", fmt.Sprintf("%d of %d", rejected, stallBurstSize))
+		gomega.Expect(rejected).To(gomega.BeZero())
 	})
 }))
