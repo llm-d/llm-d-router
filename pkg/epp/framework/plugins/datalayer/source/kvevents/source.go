@@ -66,6 +66,7 @@ type Source struct {
 	selector       labels.Selector
 	pool           *events.Pool
 	subscribers    *events.SubscriberManager
+	requestResync  func(endpoint string)
 	mu             sync.RWMutex
 	started        bool
 	consumers      []consumer
@@ -186,6 +187,7 @@ func (s *Source) start(consumer events.EventConsumer, opts ...events.SubscriberO
 		return err
 	}
 	s.subscribers = events.NewSubscriberManager(s.pool, opts...)
+	s.requestResync = s.subscribers.RequestResync
 	s.pool.Start(ctx)
 	go func() {
 		<-ctx.Done()
@@ -464,7 +466,7 @@ func (s *Source) Reset(ctx context.Context, source events.EventSource) error {
 // consumer i.
 func (s *Source) awaitResync(endpoint string, i int) {
 	s.resyncState(endpoint, true).pending[i] = true
-	s.subscribers.RequestResync(endpoint)
+	s.requestResync(endpoint)
 }
 
 // resyncState returns the endpoint's resync state, creating it when create

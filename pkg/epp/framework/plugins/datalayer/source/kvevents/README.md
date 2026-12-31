@@ -72,12 +72,13 @@ rebuild leaves the other consumers alone and is retried. Rebuilds for one endpoi
 are at least 30 seconds apart. Without `snapshotSocketPort`, the reset consumer
 rebuilds from live events alone.
 
-`kvevents.ErrIndexWrite` is the exception. The consumer's index refused to remove
-some blocks and still holds the others, so the source keeps the consumer's state
-until the snapshot loads and resets it then. The snapshot is requested when the
-endpoint's next live message arrives, so an idle endpoint keeps the entries until
-then. Without `snapshotSocketPort`, the source does not reset the consumer, and
-the blocks that were not removed can stay routable.
+`kvevents.ErrIndexWrite` is the exception. The consumer's index refused a write,
+so some blocks can be missing, and some that were due for removal can remain. The
+source keeps the consumer's state until the snapshot loads and resets it then. The
+first live message for the endpoint after the 30-second limit allows it requests
+the snapshot, so an idle endpoint keeps the entries. Without `snapshotSocketPort`,
+the source does not reset the consumer, and the blocks that were not removed can
+stay routable.
 
 `socketPort` must be positive. The source's state dump lists the endpoints with
 an active subscriber and the plugins with a bound consumer.

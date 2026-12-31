@@ -177,7 +177,7 @@ func TestSourceIsolatesConsumerFailures(t *testing.T) {
 		t.Run(strconv.FormatBool(panics), func(t *testing.T) {
 			bad := &recordingConsumer{name: "bad", err: errors.New("failed"), panics: panics}
 			good := &recordingConsumer{name: "good"}
-			s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, subscribers: events.NewSubscriberManager(nil)}
+			s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, requestResync: func(string) {}}
 			source := events.EventSource{Endpoint: "engine:8000", Sequence: 2}
 			require.NoError(t, s.ProcessEvents(t.Context(), source, events.EventBatch{}))
 			require.Equal(t, []string{"batch:engine:8000", "reset:engine:8000"}, bad.operations)
@@ -191,7 +191,7 @@ func TestSourceIsolatesConsumerFailures(t *testing.T) {
 func TestSourceResyncReachesOnlyTheFailedConsumer(t *testing.T) {
 	bad := &recordingConsumer{name: "bad", err: errors.New("failed")}
 	good := &recordingConsumer{name: "good"}
-	s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, subscribers: events.NewSubscriberManager(nil)}
+	s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, requestResync: func(string) {}}
 	ctx := t.Context()
 	at := func(seq uint64, resync bool) events.EventSource {
 		return events.EventSource{Endpoint: "engine:8000", Sequence: seq, Resync: resync}
@@ -229,7 +229,7 @@ func TestSourceResyncRecovery(t *testing.T) {
 	setup := func(t *testing.T) (*Source, *recordingConsumer, *recordingConsumer) {
 		bad := &recordingConsumer{name: "bad", err: errors.New("failed")}
 		other := &recordingConsumer{name: "other"}
-		s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: other.TypedName(), EventConsumer: other}}, subscribers: events.NewSubscriberManager(nil)}
+		s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: other.TypedName(), EventConsumer: other}}, requestResync: func(string) {}}
 		require.NoError(t, s.ProcessEvents(ctx, at(2, false), events.EventBatch{}))
 		bad.err = nil
 		bad.operations, other.operations, bad.sequences, other.sequences = nil, nil, nil, nil
@@ -259,8 +259,12 @@ func TestSourceResyncRecovery(t *testing.T) {
 
 	t.Run("failed_reset_waits_for_next_resync", func(t *testing.T) {
 		s, bad, other := setup(t)
+		var requests []string
+		s.requestResync = func(endpoint string) { requests = append(requests, endpoint) }
 		bad.resetErr = errors.New("refused")
 		require.ErrorIs(t, s.Reset(ctx, at(4, true)), bad.resetErr)
+		// Without a request, the subscriber would load no further snapshot.
+		require.Equal(t, []string{"engine:8000"}, requests)
 		bad.resetErr = nil
 		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
 		require.NoError(t, s.Reset(ctx, at(6, true)))
@@ -269,6 +273,7 @@ func TestSourceResyncRecovery(t *testing.T) {
 		require.Empty(t, other.operations)
 		require.NoError(t, s.Reset(ctx, at(8, true)))
 		require.Len(t, bad.operations, 4, "a consumer that was reset waits for no further resync")
+		require.Len(t, requests, 1, "a reset that succeeded requests no resync")
 	})
 
 	t.Run("a consumer that fails during a resync waits for the next one", func(t *testing.T) {
@@ -660,9 +665,15 @@ func TestSourceRebuildsIndexAfterFailedRemoval(t *testing.T) {
 		binary.BigEndian.PutUint64(frame, seq.Add(1))
 		require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)))
 	}
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		send(c, payload())
-		require.True(c, resident(c, 2))
+	// A startup frame that is still on its way could start another rebuild, which
+	// would drop block 1, so the last frame sent must have arrived.
+	// The consumer never sees a frame that the snapshot covers, so another follows.
+	require.Eventually(t, func() bool {
+		if resident(t, 2) && other.lastSequence() == seq.Load() {
+			return true
+		}
+		send(t, payload())
+		return false
 	}, 5*time.Second, 20*time.Millisecond)
 	// Block 1 is stored once, since the pool holds back a removal until every
 	// store of the block is matched.
@@ -712,8 +723,8 @@ func TestSourceResetsAfterFailedRemovalOnlyForResync(t *testing.T) {
 	setup := func() (*Source, *recordingConsumer, *recordingConsumer) {
 		index, other := &recordingConsumer{name: "index", err: refused}, &recordingConsumer{name: "other"}
 		return &Source{
-			consumers:   []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
-			subscribers: events.NewSubscriberManager(nil),
+			consumers:     []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
+			requestResync: func(string) {},
 		}, index, other
 	}
 
@@ -749,8 +760,8 @@ func TestSourceResyncsOnlyTheConsumerWhoseFullResetFailed(t *testing.T) {
 	ctx := t.Context()
 	index, other := &recordingConsumer{name: "index", resetErr: errors.New("refused")}, &recordingConsumer{name: "other"}
 	s := &Source{
-		consumers:   []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
-		subscribers: events.NewSubscriberManager(nil),
+		consumers:     []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
+		requestResync: func(string) {},
 	}
 	require.ErrorIs(t, s.Reset(ctx, events.EventSource{Endpoint: "engine:8000"}), index.resetErr)
 	index.resetErr = nil
@@ -816,7 +827,7 @@ func TestSourceKeepsLiveOnlyEndpointAfterFailedRemoval(t *testing.T) {
 
 func TestSourceForgetsRetiredEndpointAfterFailedReset(t *testing.T) {
 	index := &recordingConsumer{name: "index", resetErr: errors.New("refused")}
-	s := &Source{consumers: []consumer{{owner: index.TypedName(), EventConsumer: index}}, subscribers: events.NewSubscriberManager(nil)}
+	s := &Source{consumers: []consumer{{owner: index.TypedName(), EventConsumer: index}}, requestResync: func(string) {}}
 	require.ErrorIs(t, s.Reset(t.Context(), events.EventSource{Endpoint: "engine:8000", Retired: true}), index.resetErr)
 	require.Empty(t, s.resyncs)
 }
