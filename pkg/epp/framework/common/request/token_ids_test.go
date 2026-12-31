@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -581,7 +582,9 @@ func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 		}
 		// Inside a body, the array ends where the scan says, and what it read is
 		// what the parser reads from the array alone.
-		body := append(bytes.TrimLeft(data, " \t\r\n"), `,"other":[1]}`...)
+		// The body is a copy: append could write behind data, which the fuzz
+		// minimizer passes with spare capacity.
+		body := slices.Concat(bytes.TrimLeft(data, " \t\r\n"), []byte(`,"other":[1]}`))
 		scanned, end, scanOK := ScanTokenIDList(body, 0)
 		if scanOK {
 			if want, ok := ParseTokenIDList(body[:end]); !ok || !json.Valid(body[:end]) || !reflect.DeepEqual(want, scanned) {

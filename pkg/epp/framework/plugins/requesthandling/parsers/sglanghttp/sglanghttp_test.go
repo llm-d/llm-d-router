@@ -188,6 +188,8 @@ func TestSGLangHTTPParser_ParseRequest_InputIDForms(t *testing.T) {
 		"whitespace":                {body: ` { "input_ids" : [ 1 , 2 ] } `, want: []uint32{1, 2}},
 		"escaped_key":               {body: `{"input_\u0069ds":[1]}`, want: []uint32{1}},
 		"after_text":                {body: `{"text":"a","input_ids":[1]}`, want: []uint32{1}},
+		"null_element":              {body: `{"input_ids":[1,null]}`, want: []uint32{1, 0}},
+		"null_element_repeated_key": {body: `{"input_ids":[1],"input_ids":[2,null]}`, want: []uint32{2, 0}},
 		"repeated_key":              {body: `{"input_ids":[1],"input_ids":[2]}`, want: []uint32{2}},
 		"repeated_key_ends_a_batch": {body: `{"input_ids":[1],"input_ids":[[2],[3]]}`},
 		"repeated_key_ends_as_null": {body: `{"input_ids":[1],"input_ids":null,"text":"a"}`},
