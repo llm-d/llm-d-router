@@ -195,3 +195,15 @@ jobs:
           elif [ "$ISSUE_STATE" = open ] && ! grep -qxF needs-triage <<< "$labels"; then
             gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label needs-triage
           fi
+
+  report-acceptance:
+    needs: triage
+    if: github.event_name == 'issue_comment'
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    uses: ./.github/workflows/pr-triage.yaml
+    with:
+      issue: ${{ github.event.issue.number }}
