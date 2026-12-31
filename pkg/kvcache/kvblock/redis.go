@@ -234,8 +234,24 @@ func isPipelineFailure(results []*redis.StringSliceCmd) bool {
 // It is not transactional: a failed call may leave some request keys or engine
 // key mappings written. Nothing is rolled back.
 func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
+	pipe := r.RedisClient.Pipeline()
+	if _, err := queueRedisAdd(ctx, pipe, engineKeys, requestKeys, entries, geometry...); err != nil {
+		return err
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("failed to add entries to Redis: %w", err)
+	}
+
+	return nil
+}
+
+// queueRedisAdd queues the writes of RedisIndex.Add on pipe and returns the
+// engine key mappings among them.
+func queueRedisAdd(ctx context.Context, pipe redis.Pipeliner, engineKeys, requestKeys []BlockHash,
+	entries []PodEntry, geometry ...EngineGeometry,
+) (map[BlockHash][]BlockHash, error) {
 	if len(requestKeys) == 0 || len(entries) == 0 {
-		return fmt.Errorf("no keys or entries provided for adding to index")
+		return nil, fmt.Errorf("no keys or entries provided for adding to index")
 	}
 
 	// Pre-encode pod fields once so multi-key adds do not re-marshal per key.
@@ -243,7 +259,7 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	for _, entry := range entries {
 		field, err := encodeRedisPodField(entry)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		fieldValues = append(fieldValues, field, "")
 	}
@@ -255,7 +271,6 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	// is not yet present. Supporting ClusterClient later still requires
 	// handling concurrent per-shard pipeline dispatch and multi-key
 	// pruneEngineKeyScript.
-	pipe := r.RedisClient.Pipeline()
 
 	// Store requestKey -> PodEntry mappings first.
 	for _, requestKey := range requestKeys {
@@ -267,8 +282,9 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 	//   equal  (4 eng, 4 req) -> 1:1   E0->R0, E1->R1, ...
 	//   many:1 (4 eng, 1 req) -> E0->R0, E1->R0, E2->R0, E3->R0
 	//   1:many (1 eng, 4 req) -> E0->[R0, R1, R2, R3]
+	var mappings map[BlockHash][]BlockHash
 	if engineKeys != nil {
-		mappings := engineToRequestMapping(engineKeys, requestKeys, geometry...)
+		mappings = engineToRequestMapping(engineKeys, requestKeys, geometry...)
 		var members []redis.Z
 		for ek, rks := range mappings {
 			members = members[:0]
@@ -279,12 +295,10 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 		}
 	}
 
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("failed to add entries to Redis: %w", err)
-	}
-
-	return nil
+	return mappings, nil
 }
+
+var errNothingToEvict = errors.New("no keys or entries provided for eviction from index")
 
 // Evict removes keys and their associated pod entries from the index backend.
 // keyType indicates whether the keys are EngineKeys (each resolved independently
@@ -293,7 +307,7 @@ func (r *RedisIndex) Add(ctx context.Context, engineKeys, requestKeys []BlockHas
 // evicted and every engine key mapping in place. Nothing is rolled back.
 func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error {
 	if len(keys) == 0 || len(entries) == 0 {
-		return fmt.Errorf("no keys or entries provided for eviction from index")
+		return errNothingToEvict
 	}
 
 	switch keyType {
@@ -328,10 +342,21 @@ func (r *RedisIndex) Evict(ctx context.Context, keyType KeyType, keys []BlockHas
 // GetRequestKeys returns them. Engine keys with no mapping are skipped. It
 // returns the number of engine keys pruned.
 func (r *RedisIndex) pruneEngineKeys(ctx context.Context, engineKeys []BlockHash, groups [][]BlockHash) (int64, error) {
-	// scriptKeys and scriptArgs carry the per-engine-key layout that
-	// pruneEngineKeyScript expects.
-	var scriptKeys []string
-	scriptArgs := []interface{}{EmptyBlockHash.String()}
+	scriptKeys, scriptArgs := pruneScriptInput(engineKeys, groups)
+	if len(scriptKeys) == 0 {
+		return 0, nil
+	}
+	pruned, err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, scriptArgs...).Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return 0, fmt.Errorf("failed to prune engine key mappings: %w", err)
+	}
+	return pruned, nil
+}
+
+// pruneScriptInput returns the KEYS and ARGV of pruneEngineKeyScript for the
+// engine keys that have a mapping in groups.
+func pruneScriptInput(engineKeys []BlockHash, groups [][]BlockHash) (scriptKeys []string, scriptArgs []any) {
+	scriptArgs = []any{EmptyBlockHash.String()}
 	for i, rks := range groups {
 		if len(rks) == 0 {
 			continue
@@ -342,20 +367,25 @@ func (r *RedisIndex) pruneEngineKeys(ctx context.Context, engineKeys []BlockHash
 			scriptKeys = append(scriptKeys, rk.String())
 		}
 	}
-
-	if len(scriptArgs) == 1 {
-		return 0, nil
-	}
-	pruned, err := pruneEngineKeyScript.Run(ctx, r.RedisClient, scriptKeys, scriptArgs...).Int64()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return 0, fmt.Errorf("failed to prune engine key mappings: %w", err)
-	}
-	return pruned, nil
+	return scriptKeys, scriptArgs
 }
 
 // evictPodsFromRequestKeys removes the given pod entries from the request keys
 // in one pipeline.
 func (r *RedisIndex) evictPodsFromRequestKeys(ctx context.Context, requestKeys []BlockHash, entries []PodEntry) error {
+	pipe := r.RedisClient.Pipeline()
+	if err := queueRedisEvict(ctx, pipe, requestKeys, entries); err != nil {
+		return err
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("failed to evict entries from Redis: %w", err)
+	}
+	return nil
+}
+
+// queueRedisEvict queues the removal of the pod entries from the request keys
+// on pipe.
+func queueRedisEvict(ctx context.Context, pipe redis.Pipeliner, requestKeys []BlockHash, entries []PodEntry) error {
 	fields := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		field, err := encodeRedisPodField(entry)
@@ -365,13 +395,8 @@ func (r *RedisIndex) evictPodsFromRequestKeys(ctx context.Context, requestKeys [
 		fields = append(fields, field)
 	}
 
-	pipe := r.RedisClient.Pipeline()
 	for _, requestKey := range requestKeys {
 		pipe.HDel(ctx, requestKey.String(), fields...)
-	}
-
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("failed to evict entries from Redis: %w", err)
 	}
 
 	// HDEL deletes the hash once no fields remain, so emptied request keys
@@ -408,6 +433,19 @@ func decodeRedisPodField(field string) (redisPodField, bool) {
 // with engineKeys, in one pipeline. An engine key with no mapping yields an
 // empty slice.
 func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
+	groups, err := r.readMappings(ctx, engineKeys)
+	if err != nil {
+		return nil, err
+	}
+	for i, members := range groups {
+		groups[i] = trimInteriorMark(members)
+	}
+	return groups, nil
+}
+
+// readMappings returns the sorted set members of each engine key in score
+// order, with the interior mark, in one pipeline.
+func (r *RedisIndex) readMappings(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
 	pipe := r.RedisClient.Pipeline()
 	cmds := make([]*redis.StringSliceCmd, len(engineKeys))
 	for i, key := range engineKeys {
@@ -431,7 +469,7 @@ func (r *RedisIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash)
 			}
 			rks = append(rks, BlockHash(hash))
 		}
-		groups[i] = trimInteriorMark(rks)
+		groups[i] = rks
 	}
 	return groups, nil
 }
@@ -448,17 +486,27 @@ func (r *RedisIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) (Bl
 		return EmptyBlockHash, err
 	}
 	if len(vals) == 0 {
-		return EmptyBlockHash, fmt.Errorf("%w: engine key not found: %s", ErrNoRequestKey, engineKey.String())
+		return lastRequestKey(engineKey, nil)
 	}
 
 	hash, err := strconv.ParseUint(vals[0], 10, 64)
 	if err != nil {
 		return EmptyBlockHash, fmt.Errorf("invalid hash format: %s", vals[0])
 	}
-	if BlockHash(hash) == EmptyBlockHash {
+	return lastRequestKey(engineKey, []BlockHash{BlockHash(hash)})
+}
+
+// lastRequestKey returns the last of the members mapped to engineKey. The error
+// wraps ErrNoRequestKey when there is none or it is the interior mark.
+func lastRequestKey(engineKey BlockHash, members []BlockHash) (BlockHash, error) {
+	if len(members) == 0 {
+		return EmptyBlockHash, fmt.Errorf("%w: engine key not found: %s", ErrNoRequestKey, engineKey.String())
+	}
+	last := members[len(members)-1]
+	if last == EmptyBlockHash {
 		return EmptyBlockHash, fmt.Errorf("%w: engine key %s ends inside a canonical block", ErrNoRequestKey, engineKey.String())
 	}
-	return BlockHash(hash), nil
+	return last, nil
 }
 
 const redisEngineKeyPrefix = "engine:"

@@ -18,10 +18,15 @@ package eviction
 
 import (
 	"container/heap"
+	"fmt"
+	"runtime/debug"
 	"sync"
 
-	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/internal/policyguard"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // Labels of the two policies in plugin_panics_total.
@@ -94,7 +99,7 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 }
 
 func (q *EvictionQueue) accept(item *flowcontrol.EvictionItem) bool {
-	defer policyguard.Recover(filterExtensionPoint, q.filter)
+	defer recoverPolicy(filterExtensionPoint, q.filter)
 	return q.filter.Accept(item)
 }
 
@@ -202,8 +207,19 @@ func (h *evictionHeap) Less(i, j int) bool {
 
 // policyLess returns policy.Less(a, b). ok is false if the policy panicked.
 func (h *evictionHeap) policyLess(a, b *flowcontrol.EvictionItem) (less, ok bool) {
-	defer policyguard.Recover(orderingExtensionPoint, h.policy)
+	defer recoverPolicy(orderingExtensionPoint, h.policy)
 	return h.policy.Less(a, b), true
+}
+
+// recoverPolicy catches a panic from an eviction policy, logs it with its stack
+// trace, and increments plugin_panics_total.
+func recoverPolicy(extensionPoint string, p plugin.Plugin) {
+	if r := recover(); r != nil {
+		name := p.TypedName()
+		metrics.RecordPluginPanic(extensionPoint, name.Type, name.Name)
+		log.Log.Error(fmt.Errorf("%v", r), "Plugin panicked", "extensionPoint", extensionPoint, "plugin", name,
+			"stack", string(debug.Stack()))
+	}
 }
 
 func (h evictionHeap) Swap(i, j int) {

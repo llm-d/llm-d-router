@@ -129,7 +129,6 @@ const routerEPPBlock = `epp:
   config_file: /etc/router/epp-config.yaml
   pool_name: ` + poolNameBase + `
   pool_namespace: "${NAMESPACE}"
-  allow_experimental_plugins: true
   # log_level 5 also runs the engine at TRACE, which logs every endpoint's
   # metrics on each refresh. 250ms keeps the router log readable and still
   # refreshes several times within the 2s metrics staleness threshold.

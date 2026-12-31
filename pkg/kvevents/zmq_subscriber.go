@@ -89,11 +89,13 @@ type zmqSubscriber struct {
 	replayTimers      replayTimers
 	queueMu           sync.Mutex
 	retired           bool
+	resetOnLoss       bool
 	subscriberMetrics *metrics.SubscriberMetrics
 
-	// attempted is set by the first attempt to connect. It and lastTopic are used
-	// for a deviceTier stream only.
+	// attempted is set by the first attempt to connect, and used for a deviceTier
+	// stream only.
 	attempted bool
+	// lastTopic is the topic of the last batch of a stream without a snapshot.
 	lastTopic string
 
 	// Stream state persists across reconnections within subscriber lifetime.
@@ -213,6 +215,11 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
 			// We run the subscriber in a separate function to handle socket
 			// setup/teardown and connection retries cleanly.
 			z.runSubscriber(ctx)
+			if z.resetOnLoss && z.hasLastLiveSeq && ctx.Err() == nil {
+				// A replacement publisher can resume at the expected sequence.
+				z.resetForSource("")
+				z.hasLastLiveSeq = false
+			}
 			// wait before retrying, unless the context has been canceled.
 			select {
 			case <-time.After(z.replayTimers.RetryInterval):
@@ -268,8 +275,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		// attempt, also one that found no publisher.
 		logger.Info("Connected again to a stream without a snapshot, clearing its tier",
 			"deviceTier", z.deviceTier, "endpoint", z.endpoint)
-		z.resetForSource(z.lastTopic)
-		z.hasLastLiveSeq = false
+		z.resetForSource("")
 	}
 
 	// A ChunkedSnapshotDecoder engine names its topic in the snapshot, so the
@@ -282,6 +288,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		z.rebuild(ctx, "", rebuildConnected)
 	}
 
+	var clearedOnRefusal bool
 	frames := make(chan zmq4.Msg)
 	// frameWaiting is set while a received frame waits to be taken from frames.
 	// It stays unset when the cursor is not polled.
@@ -343,34 +350,46 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		topic, seq, payload, ok := parseEventFrame(msg.Frames)
 		if !ok {
 			metrics.EventsDropped.WithLabelValues(z.podIdentifier, "malformed_frame").Inc()
+			if z.resetOnLoss {
+				z.resetForSource("")
+				z.hasLastLiveSeq = false
+			}
 			debugLogger.Error(nil, "Malformed event frame",
 				"frameCount", len(msg.Frames), "endpoint", z.endpoint)
 			continue
 		}
 
 		if z.snapshotEndpoint == "" {
-			// A per-endpoint subscriber reads a single publisher, so a backwards
-			// sequence means the engine restarted with an empty cache. The bound
-			// global socket interleaves many publishers, so its sequences move
-			// backwards without a restart.
-			if z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq {
+			// A backwards sequence signals a restart on a single publisher.
+			// Contiguous streams also reset on gaps and repeats. Reapplying a
+			// store twice would suppress its next removal in the dedup filter.
+			// A global socket interleaves independent publishers.
+			switch {
+			case z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq && seq-z.lastLiveSeq > 1:
+				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
+				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
+				z.resetForSource(topic)
+			case z.resetOnLoss && z.hasLastLiveSeq && seq == z.lastLiveSeq:
+				metrics.EventsSequenceRepeats.WithLabelValues(z.podIdentifier).Inc()
+				debugLogger.Info("Repeated event sequence, clearing pod state", "seq", seq, "endpoint", z.endpoint)
+				z.resetForSource(topic)
+			case z.sourceEndpoint != "" && z.hasLastLiveSeq && seq < z.lastLiveSeq:
 				logger.Info("Detected event sequence reset, clearing pod state",
 					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
 					"endpoint", z.endpoint)
-				z.resetForSource(topic)
-			} else if z.deviceTier != "" && z.hasLastLiveSeq && seq > z.lastLiveSeq+1 {
-				// Nothing repeats a missed removal, so the whole tier goes.
-				logger.Info("Detected gap in event sequence, clearing the stream's tier",
-					"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq,
-					"deviceTier", z.deviceTier, "endpoint", z.endpoint)
-				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
-				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
 				z.resetForSource(topic)
 			}
 			z.lastTopic = topic
 			z.lastLiveSeq = seq
 			z.hasLastLiveSeq = true
-			z.addTask(ctx, topic, seq, payload)
+			if z.addTask(ctx, topic, seq, payload) {
+				clearedOnRefusal = false
+			} else if z.resetOnLoss && !clearedOnRefusal && !emptyBatch(payload) {
+				// The last event can be an eviction. One reset covers all
+				// refusals until another batch enters the queue.
+				z.resetForSource(topic)
+				clearedOnRefusal = true
+			}
 			continue
 		}
 
@@ -564,14 +583,15 @@ func (z *zmqSubscriber) newTask(
 	}
 
 	msg := &RawMessage{
-		Topic:          topic,
-		Sequence:       seq,
-		Payload:        payload,
-		SourceEndpoint: z.sourceEndpoint,
-		PodIdentifier:  z.podIdentifier,
-		resync:         z.resyncing,
-		replayed:       replayed,
-		deviceTier:     z.deviceTier,
+		Topic:              topic,
+		Sequence:           seq,
+		Payload:            payload,
+		SourceEndpoint:     z.sourceEndpoint,
+		PodIdentifier:      z.podIdentifier,
+		resync:             z.resyncing,
+		replayed:           replayed,
+		resetOnDecodeError: z.resetOnLoss,
+		deviceTier:         z.deviceTier,
 	}
 	// carried is bound inside the branch on purpose. Taking &sc directly makes
 	// sc escape, so it heap-allocates on every message including the ones the
@@ -612,6 +632,10 @@ func (z *zmqSubscriber) enqueue(msg *RawMessage) {
 // resync is dropped: the reset consumers rebuild with the others.
 func (z *zmqSubscriber) resetForSource(topic string) {
 	z.resync.Store(false)
+	if topic == "" {
+		// A tier is cleared per model, which the topic names.
+		topic = z.lastTopic
+	}
 	z.enqueue(&RawMessage{Topic: topic, SourceEndpoint: z.sourceEndpoint, reset: true, deviceTier: z.deviceTier})
 }
 
