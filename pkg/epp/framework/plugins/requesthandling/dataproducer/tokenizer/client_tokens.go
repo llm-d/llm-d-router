@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 
@@ -56,11 +57,20 @@ func expandedGeneratePrompt(ctx context.Context, request *scheduling.InferenceRe
 }
 
 // hasContentParts reports whether body carries media as content_parts, which
-// only vLLM's HTTP generate API has.
+// only vLLM's HTTP generate API has. A parser can keep the array as raw JSON.
 func hasContentParts(body *fwkrequest.InferenceRequestBody) bool {
 	payload, _ := body.Payload.(fwkrequest.PayloadMap)
-	parts, _ := payload["content_parts"].([]any)
-	return len(parts) > 0
+	switch parts := payload["content_parts"].(type) {
+	case []any:
+		return len(parts) > 0
+	case json.RawMessage:
+		// The syntax is checked by then, so whatever follows the opening bracket
+		// is an element or the closing one.
+		elements, isArray := bytes.CutPrefix(bytes.TrimSpace(parts), []byte("["))
+		return isArray && !bytes.HasPrefix(bytes.TrimSpace(elements), []byte("]"))
+	default:
+		return false
+	}
 }
 
 // clientPromptTokenIDs returns the prompt token IDs a request already carries:

@@ -540,6 +540,60 @@ func BenchmarkEstimatePromptWithTools(b *testing.B) {
 	}
 }
 
+// BenchmarkEstimateChatToolCalls measures estimateBackend.produce on a 128 KiB
+// prompt followed by an assistant message whose eight tool calls carry JSON
+// object arguments, compact and pretty. Object arguments stream through
+// writeCompactJSON: no re-validation, no copy, and literal HTML characters, the
+// same contract the raw Tools path keeps.
+func BenchmarkEstimateChatToolCalls(b *testing.B) {
+	const promptSize = 128 << 10
+	text := strings.Repeat("the quick brown fox ", promptSize/20)
+	compact := make([]json.RawMessage, 8)
+	for i := range compact {
+		name := "call_" + strconv.Itoa(i)
+		compact[i] = json.RawMessage(`{"id":"` + name + `","type":"function","function":{"name":"get_weather","arguments":{"city":"Zurich","unit":"celsius","forecast":[{"day":1,"high":18.5,"low":9.5},{"day":2,"high":20.25,"low":11.0}],"note":"keeps <b>& literal"}}}`)
+	}
+	pretty := make([]json.RawMessage, len(compact))
+	prettyBytes := 0
+	for i, call := range compact {
+		var out bytes.Buffer
+		if err := json.Indent(&out, call, "", "    "); err != nil {
+			b.Fatal(err)
+		}
+		pretty[i] = out.Bytes()
+		prettyBytes += len(pretty[i])
+	}
+	compactBytes := 0
+	for _, call := range compact {
+		compactBytes += len(call)
+	}
+	for _, tc := range []struct {
+		name  string
+		calls []json.RawMessage
+		bytes int
+	}{
+		{name: "object_args_compact", calls: compact, bytes: len(text) + compactBytes},
+		{name: "object_args_pretty", calls: pretty, bytes: len(text) + prettyBytes},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			calls := make([]json.RawMessage, len(tc.calls))
+			copy(calls, tc.calls)
+			body := &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).
+				WithMessages([]fwkrequest.Message{
+					{Role: "user", Content: fwkrequest.Content{Raw: text}},
+					{Role: "assistant", ToolCalls: calls},
+				})}
+			b.SetBytes(int64(tc.bytes))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := (estimateBackend{}).produce(context.Background(), body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkEstimateTextPrompt measures a text prompt through produce, the path
 // a completions, embeddings, or generate request with a text input takes on the
 // estimate backend.
@@ -2476,6 +2530,52 @@ func TestTokenPacker_WriteCompactJSONArrayRestoresPrefix(t *testing.T) {
 	assert.Equal(t, referencePack([]byte("prefix")), p.Finish())
 }
 
+// TestEstimateBackend_ChatToolCallsObjectArgsNoExtraAllocs verifies that
+// tool calls with object arguments add no heap allocations beyond a text-only
+// chat request: the arguments stream through writeCompactJSON instead of a
+// json.Marshal copy per call.
+func TestEstimateBackend_ChatToolCallsObjectArgsNoExtraAllocs(t *testing.T) {
+	text := strings.Repeat("hello world ", 128)
+	baseBody := &fwkrequest.InferenceRequestBody{
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: text}}}),
+	}
+	compact := make([]json.RawMessage, 8)
+	pretty := make([]json.RawMessage, 8)
+	for i := range compact {
+		name := "call_" + strconv.Itoa(i)
+		compact[i] = json.RawMessage(`{"id":"` + name + `","type":"function","function":{"name":"get_weather","arguments":{"city":"Zurich","unit":"celsius","forecast":[{"day":1,"high":18.5,"low":9.5}],"note":"keeps <b>& literal"}}}`)
+		var out bytes.Buffer
+		if err := json.Indent(&out, compact[i], "", "    "); err != nil {
+			t.Fatal(err)
+		}
+		pretty[i] = out.Bytes()
+	}
+	baseAllocs := testing.AllocsPerRun(50, func() {
+		_, _ = estimateBackend{}.produce(context.Background(), baseBody)
+	})
+	for _, tc := range []struct {
+		name  string
+		calls []json.RawMessage
+	}{
+		{name: "compact", calls: compact},
+		{name: "pretty", calls: pretty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make([]json.RawMessage, len(tc.calls))
+			copy(calls, tc.calls)
+			body := &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).
+				WithMessages([]fwkrequest.Message{
+					{Role: "user", Content: fwkrequest.Content{Raw: text}},
+					{Role: "assistant", ToolCalls: calls},
+				})}
+			got := testing.AllocsPerRun(50, func() {
+				_, _ = estimateBackend{}.produce(context.Background(), body)
+			})
+			assert.Equal(t, baseAllocs, got, "object tool-call arguments must not allocate")
+		})
+	}
+}
+
 // TestEstimateBackend_ChatToolsNoExtraAllocs verifies that streaming raw chat
 // tools adds no heap allocations beyond a text-only chat request.
 func TestEstimateBackend_ChatToolsNoExtraAllocs(t *testing.T) {
@@ -2747,6 +2847,17 @@ func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
 			name:  "object_arguments_compacted_in_input_order",
 			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"get_time","arguments":{"z": 1, "a": 2}}}`)},
 			want:  `get_time{"z":1,"a":2}`,
+		},
+		{
+			name:  "object_arguments_keep_html_literal",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"write","arguments":{"q":"a<b&c>","z":1}}}`)},
+			// json.Marshal escaped these to \u003c-style escapes on the old path.
+			want: `write{"q":"a<b&c>","z":1}`,
+		},
+		{
+			name:  "object_arguments_pretty_whitespace_compacted",
+			calls: []json.RawMessage{json.RawMessage("{\n  \"function\": {\n    \"name\": \"f\",\n    \"arguments\": {\"z\":  1, \"a\":\t2}\n  }\n}")},
+			want:  `f{"z":1,"a":2}`,
 		},
 		{
 			name:  "duplicate_keys_last_wins",

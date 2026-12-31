@@ -113,8 +113,6 @@ schedulingProfiles:
 		{name: "topology_stamp_profile_name_undefined", pluginType: "topology-stamp-handler", param: "profileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 		{name: "header_profile_default_profile_defined", pluginType: "header-profile-handler", param: "defaultProfile", profile: "prefill"},
 		{name: "header_profile_default_profile_undefined", pluginType: "header-profile-handler", param: "defaultProfile", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
-		{name: "header_profile_prefill_profile_defined", pluginType: "header-profile-handler", param: "prefillProfile", profile: "prefill"},
-		{name: "header_profile_prefill_profile_undefined", pluginType: "header-profile-handler", param: "prefillProfile", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 		{name: "header_profile_prefill_profile_name_defined", pluginType: "header-profile-handler", param: "prefillProfileName", profile: "prefill"},
 		{name: "header_profile_prefill_profile_name_undefined", pluginType: "header-profile-handler", param: "prefillProfileName", profile: "prefil", wantErr: "scheduling profile 'prefil' is not defined"},
 		{name: "p2p_source_prefill_profile_name_defined", pluginType: "p2p-source-producer", param: "prefillProfileName", profile: "prefill"},

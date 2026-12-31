@@ -410,6 +410,46 @@ func TestEvictionQueue_UntrackAfterOrderingPanic(t *testing.T) {
 	assert.Equal(t, "3", q.PopIfBelow(math.MaxInt).RequestID)
 }
 
+type pairPanicOrdering struct {
+	testOrdering
+	a, b string
+}
+
+func (p *pairPanicOrdering) Less(x, y *flowcontrol.EvictionItem) bool {
+	if (x.RequestID == p.a && y.RequestID == p.b) || (x.RequestID == p.b && y.RequestID == p.a) {
+		panic("pair panic")
+	}
+	return p.testOrdering.Less(x, y)
+}
+
+func TestEvictionQueue_PairOnlyPanicRestoresOrder(t *testing.T) {
+	t.Parallel()
+	// c1 and c2 sit below r, so inserts never compare them. Removing r moves x(9)
+	// to the root and compares c1 with c2; settle must drop (c1, c2) and place y(7)
+	// ahead of x(9) so PopIfBelow(9) does not stay blocked behind x(9).
+	q := NewEvictionQueue(&pairPanicOrdering{a: "c1", b: "c2"}, &acceptAllFilter{})
+	q.Track(newItem("r", 1, 0))
+	q.Track(newItem("c1", 5, 0))
+	q.Track(newItem("c2", 6, 0))
+	q.Track(newItem("y", 7, 0))
+	q.Track(newItem("x", 9, 0))
+
+	q.Untrack("r")
+
+	assert.Equal(t, 2, q.EvictableLen())
+	assert.Equal(t, 4, q.InFlightLen())
+	require.NotNil(t, q.Peek())
+	assert.Equal(t, "y", q.Peek().RequestID)
+	require.Equal(t, "y", q.PopIfBelow(9).RequestID)
+	require.Equal(t, "x", q.PopIfBelow(math.MaxInt).RequestID)
+	assert.Zero(t, q.EvictableLen())
+	assert.Equal(t, 2, q.InFlightLen())
+
+	q.Untrack("c1")
+	q.Untrack("c2")
+	assert.Zero(t, q.InFlightLen())
+}
+
 // TestEvictionQueue_PanicsAreCounted covers a panic in each policy, and a request the filter policy panics on: it is in
 // flight and not evictable.
 func TestEvictionQueue_PanicsAreCounted(t *testing.T) {
