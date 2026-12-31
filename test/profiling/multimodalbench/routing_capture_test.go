@@ -206,9 +206,16 @@ func captureTokens(body map[string]any) []int {
 			add(word)
 		}
 	}
-	if prompt, ok := body["prompt"].(string); ok {
+	switch prompt := body["prompt"].(type) {
+	case string:
 		for _, word := range strings.Fields(prompt) {
 			add(word)
+		}
+	case []any:
+		// The render step replaced the text with its token IDs.
+		for _, id := range prompt {
+			number, _ := id.(float64)
+			tokens = append(tokens, int(number))
 		}
 	}
 	return tokens
