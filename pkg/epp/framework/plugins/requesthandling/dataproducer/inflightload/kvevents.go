@@ -19,7 +19,6 @@ package inflightload
 import (
 	"context"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -233,10 +232,8 @@ func sessionStamp(request *fwksched.InferenceRequest, engineType string, allowSt
 	if s, found := payload[sessionIDField].(string); found && s != "" {
 		return s, false, true
 	}
-	for key, value := range request.Headers {
-		if value != "" && strings.EqualFold(key, sessionIDHeader) {
-			return value, false, true
-		}
+	if value, _ := fwkrequest.HeaderValue(request.Headers, sessionIDHeader); value != "" {
+		return value, false, true
 	}
 	if xargs, found := parserutil.ObjectField(payload, extraArgsField); found {
 		if s, found := xargs[sessionIDField].(string); found && s != "" {

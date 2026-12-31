@@ -426,24 +426,12 @@ func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse,
 }
 
 func responseMediaType(headers map[string]string) string {
-	value, ok := headerValue(headers, reqcommon.HeaderContentType)
+	value, ok := request.HeaderValue(headers, reqcommon.HeaderContentType)
 	if !ok {
 		return ""
 	}
 	mediaType, _, _ := strings.Cut(value, ";")
 	return strings.ToLower(strings.TrimSpace(mediaType))
-}
-
-func headerValue(headers map[string]string, name string) (string, bool) {
-	if value, ok := headers[name]; ok {
-		return value, true
-	}
-	for key, value := range headers {
-		if strings.EqualFold(key, name) {
-			return value, true
-		}
-	}
-	return "", false
 }
 
 func extractUsageHeaders(headers map[string]string) *request.Usage {
@@ -455,7 +443,7 @@ func extractUsageHeaders(headers map[string]string) *request.Usage {
 		vllmOmniOutputTokensHeader: &usage.CompletionTokens,
 		vllmOmniTotalTokensHeader:  &usage.TotalTokens,
 	} {
-		value, ok := headerValue(headers, header)
+		value, ok := request.HeaderValue(headers, header)
 		if !ok {
 			continue
 		}
@@ -795,7 +783,7 @@ func parseMultipartFields(body []byte, headers map[string]string, kind string, v
 // no callback accepts are drained without capture.
 func parseMultipartForm(body []byte, headers map[string]string, kind string, visit func(string, []byte) error,
 	wantFile func(name string) bool, visitFile func(name string, media request.UploadedMedia) error) error {
-	contentTypeValue, _ := headerValue(headers, reqcommon.HeaderContentType)
+	contentTypeValue, _ := request.HeaderValue(headers, reqcommon.HeaderContentType)
 	mediaType, params, err := mime.ParseMediaType(contentTypeValue)
 	if err != nil || mediaType != "multipart/form-data" {
 		return fmt.Errorf("%s request must have a multipart/form-data content-type", kind)

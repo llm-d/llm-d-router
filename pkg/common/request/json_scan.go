@@ -45,22 +45,37 @@ const maxJSONNestingDepth = 10000
 // fits.
 const maxFloat64SafeDigits = 300
 
-// VisitJSONObject validates data as a single RFC 8259 JSON object in one pass
-// and invokes fn for each top-level member. Each raw value aliases data with
-// capacity capped at its length, so an append cannot overwrite adjacent bytes
-// in data. For string values, plainASCII reports whether every byte inside the
-// quotes is unescaped ASCII, which callers can pass to DecodeValidJSONString.
-//
-// Because validation runs during the pass, fn may run for earlier members
-// before a syntax error is encountered later in data. When data is invalid or
-// not a JSON object, VisitJSONObject returns (false, nil) and the caller must
-// discard any partial fields visited before the failure. A non-nil error from
-// fn stops iteration immediately and returns (true, err) without validating
-// the remaining bytes of data.
-func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plainASCII bool) error) (bool, error) {
-	return visitJSONObject(data, nil, nil, func(key []byte, raw json.RawMessage, plainASCII bool) error {
-		return fn(string(key), raw, plainASCII)
-	})
+// knownFields holds the names of common top-level request fields for InternKey.
+var knownFields = func() map[string]string {
+	fields := make(map[string]string)
+	for _, name := range []string{
+		FieldModel, FieldMessages, FieldInput, FieldPrompt, FieldTools, FieldToolChoice, FieldResponseFormat,
+		FieldStream, FieldStreamOptions, FieldMaxTokens, FieldMaxCompletionTokens, FieldTruncatePromptTokens,
+		FieldN, FieldCacheSalt, FieldPriority, FieldLogprobs, FieldTopLogprobs, FieldSamplingParams, FieldKVTransferParams,
+		"temperature", "top_p", "stop", "seed", "user", "presence_penalty", "frequency_penalty", "parallel_tool_calls",
+		// Chat completions.
+		FieldChatTemplateKwargs, FieldContinueFinalMessage, FieldAddGenerationPrompt,
+		"chat_template", "return_assistant_tokens_mask", "modalities", "documents",
+		// Responses.
+		FieldInstructions, FieldMaxOutputTokens, FieldPreviousResponseID, FieldConversation, FieldBackground, FieldStore,
+		"reasoning", "truncation",
+		// Anthropic messages.
+		FieldSystem, FieldThinking, "top_k", "stop_sequences", "metadata", "output_config",
+		// The generate APIs of vLLM and SGLang.
+		FieldText, "token_ids", "input_ids", "features",
+	} {
+		fields[name] = name
+	}
+	return fields
+}()
+
+// InternKey returns key as a string. It does not allocate for common request
+// fields.
+func InternKey(key []byte) string {
+	if name, ok := knownFields[string(key)]; ok {
+		return name
+	}
+	return string(key)
 }
 
 // FieldScanner reads the value of an object member in place of the generic
@@ -71,9 +86,21 @@ func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plain
 // the end of the data also makes the value invalid.
 type FieldScanner func(key []byte, i int) (end int, ok bool)
 
-// VisitJSONObjectNumbers is VisitJSONObjectBytes for callers that decode values
-// later. If scan is not nil, it can read values itself; when it returns false,
-// data counts as invalid. plainASCII is false for the values it reads.
+// VisitJSONObjectNumbers validates data as a single RFC 8259 JSON object in one
+// pass and invokes fn for each top-level member. Keys are decoded and read-only.
+// Plain ASCII keys and all values alias data, the values with capacity capped at
+// their length, so an append cannot overwrite adjacent bytes in data. For string
+// values, plainASCII reports whether every byte inside the quotes is unescaped
+// ASCII, which callers can pass to DecodeValidJSONString.
+//
+// Because validation runs during the pass, fn may run for earlier members
+// before a syntax error is encountered later in data. When data is invalid or
+// not a JSON object, ok is false and the caller must discard any partial fields
+// visited before the failure. A non-nil error from fn stops iteration immediately
+// and is returned with ok true, without validating the remaining bytes of data.
+//
+// If scan is not nil, it can read values itself; when it returns false, data
+// counts as invalid. plainASCII is false for the values it reads.
 //
 // VisitJSONObjectNumbers also reports whether every number in data, except in
 // the values scan reads, is certain to fit in float64, which json.Unmarshal
@@ -87,8 +114,8 @@ func VisitJSONObjectNumbers(data []byte, scan FieldScanner,
 	return ok, !unsafeNumber, err
 }
 
-// VisitJSONObjectBytes follows VisitJSONObject's validation rules and passes
-// decoded keys as read-only bytes. Plain ASCII keys and values alias data.
+// VisitJSONObjectBytes is VisitJSONObjectNumbers without a FieldScanner and
+// without the check of the numbers.
 func VisitJSONObjectBytes(data []byte, fn func(key []byte, raw json.RawMessage) error) (bool, error) {
 	return visitJSONObject(data, nil, nil, func(key []byte, raw json.RawMessage, _ bool) error {
 		return fn(key, raw)
@@ -158,7 +185,7 @@ func visitJSONObject(data []byte, scan FieldScanner, unsafeNumber *bool,
 // VisitJSONArrayElements invokes fn with each element of a JSON array as a
 // zero-copy slice of data, with capacity capped at its length. Data must be a
 // valid JSON array (for example, a raw field slice from DecodeRequestBody or
-// VisitJSONObject). It returns (false, nil) when data is not a valid JSON
+// VisitJSONObjectNumbers). It returns (false, nil) when data is not a valid JSON
 // array; a non-nil error from fn stops iteration immediately and returns
 // (true, err) without validating the remaining bytes of data.
 func VisitJSONArrayElements(data []byte, fn func(elem json.RawMessage) error) (bool, error) {
