@@ -790,7 +790,7 @@ func TestSessionHandleResponseBody_TimesFirstTokenPastOpeningComments(t *testing
 }
 
 // vLLM with --enable-prefill-progress sends frames before the first output that hold only the number of prompt tokens
-// left to compute (GenerateResponse.prefill_progress, field 3).
+// left to compute, in GenerateResponse.prefill_progress.
 func TestSessionHandleResponseBody_PrefillProgress(t *testing.T) {
 	t.Parallel()
 	frame := func(message *vllmpb.GenerateResponse) []byte {
