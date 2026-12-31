@@ -413,3 +413,39 @@ func TestProduce_ReportsIndexFreshnessOnMatchSpan(t *testing.T) {
 	assert.Equal(t, eventSpan.SpanContext().SpanID(), span.Links()[0].SpanContext.SpanID())
 	assert.Equal(t, eventSpan.SpanContext().TraceID(), span.Links()[0].SpanContext.TraceID())
 }
+
+func TestProduce_SharedCPUEventFreshness(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+	h := newPoolFixture(t, 1, 17, 513)
+	// Rank B can only hit the pool, so an engine event cannot supply the link.
+	endpoints := h.endpoints[1:2]
+	reader, ok := h.pools.Reader(endpoints[0].GetMetadata(), h.req.TargetModel, 16)
+	require.True(t, ok)
+	source := kvevents.EventSource{Endpoint: reader.Pool, ModelName: h.req.TargetModel}
+	store := &kvevents.BlockStoredEvent{
+		DeviceTier: "CPU", BlockSize: 256, BlockHashes: []uint64{101},
+		Tokens: h.req.Body.TokenizedRequest.Prompts[0].TokenIDs[:256],
+	}
+	ctx, applied := otel.Tracer("test").Start(t.Context(), "events_process")
+	err := h.pools.ProcessEvents(ctx, source, kvevents.EventBatch{
+		Timestamp: float64(time.Now().Add(-5*time.Second).UnixNano()) / float64(time.Second),
+		Events:    []kvevents.GenericEvent{store},
+	})
+	applied.End()
+	require.NoError(t, err)
+
+	require.NoError(t, h.producer.Produce(t.Context(), h.req, endpoints))
+	span := spanByName(t, recorder, "match_block_keys")
+	age, ok := spanAttrs(span)[semconv.LLMDKVCacheIndexFreshnessMaxAgeSecondsKey]
+	require.True(t, ok)
+	assert.InDelta(t, 5, age.AsFloat64(), 2)
+	require.Len(t, span.Links(), 1)
+	assert.True(t, applied.SpanContext().Equal(span.Links()[0].SpanContext))
+
+	recorder.Reset()
+	require.NoError(t, h.pools.Reset(t.Context(), source))
+	require.NoError(t, h.producer.Produce(t.Context(), h.req, endpoints))
+	span = spanByName(t, recorder, "match_block_keys")
+	assert.NotContains(t, spanAttrs(span), semconv.LLMDKVCacheIndexFreshnessMaxAgeSecondsKey)
+	assert.Empty(t, span.Links())
+}
