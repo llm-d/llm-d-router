@@ -423,9 +423,10 @@ func TestInFlightLoadProducer_EngineLoadMultiProfileAndCloneRelease(t *testing.T
 
 		// Verify addedTokensEntry.Clone() shares postScrape idempotently: releasing
 		// a clone and then the original decrements postScrape at most once.
-		key := fwkplugin.StateKey(addedTokensKey(ep.GetMetadata().ID.String(), "prefill"))
-		entry, err := fwkplugin.ReadPluginStateKey[*addedTokensEntry](p.PluginState, req.RequestID, key)
+		reqEntry, err := fwkplugin.ReadPluginStateKey[*requestLoadEntry](p.PluginState, req.RequestID, requestLoadStateKey)
 		require.NoError(t, err)
+		entry := reqEntry.getProfile(addedTokensKey(ep.GetMetadata().ID.String(), "prefill"))
+		require.NotNil(t, entry)
 		cloned := entry.Clone().(*addedTokensEntry)
 		cloned.releaseTokens()
 		require.Equal(t, int64(1400), readInFlightLoad(t, ep, p.dk).Tokens)

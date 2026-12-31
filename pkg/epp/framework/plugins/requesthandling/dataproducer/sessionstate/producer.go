@@ -32,14 +32,18 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 )
 
 const (
 	defaultEvictionTTL           = time.Hour
 	defaultEvictionSweepInterval = 5 * time.Minute
-	// defaultMaxSessions holds about 65 MiB of session state when every
-	// identity is defaultMaxIdentityBytes long.
+	// defaultMaxSessions bounds session state at roughly 200 MiB,
+	// plus 8 bytes per recorded prompt block hash, when every
+	// identity is defaultMaxIdentityBytes long and every session is bound to an
+	// endpoint.
 	defaultMaxSessions = 100000
 	// defaultMaxIdentityBytes is several times the length of the session IDs
 	// the built-in agent headers carry.
@@ -60,6 +64,11 @@ type Parameters struct {
 	// MaxIdentityBytes is the longest agent identity tracked; requests with a
 	// longer identity get no session state. Zero disables the limit.
 	MaxIdentityBytes int `json:"maxIdentityBytes,omitempty"`
+	// PrefixProducerName selects which prefix-cache producer's
+	// PromptBlockHashes attribute to capture in PreRequest. Empty defaults to
+	// approx-prefix-cache-producer, a name a lone precise-prefix-cache-producer
+	// also publishes under. Set it when several prefix producers are configured.
+	PrefixProducerName string `json:"prefixProducerName,omitempty"`
 }
 
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
@@ -88,12 +97,16 @@ var (
 	_ fwkrh.ResponseBodyEndOfStreamOnly = &Producer{}
 	_ fwkrh.RequestAbandoned            = &Producer{}
 	_ fwkplugin.ConsumerPlugin          = &Producer{}
+	_ fwkdl.Registrant                  = &Producer{}
+	_ fwkdl.EndpointExtractor           = (*Producer)(nil)
 )
 
 // Producer tracks session history within one EPP instance.
 type Producer struct {
-	typedName fwkplugin.TypedName
-	dk        fwkplugin.DataKey
+	typedName          fwkplugin.TypedName
+	dk                 fwkplugin.DataKey
+	endpointSessionsDK fwkplugin.DataKey
+	promptHashesDK     fwkplugin.DataKey
 
 	registry SessionStateRegistry
 
@@ -126,6 +139,8 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 	p := &Producer{
 		typedName:             fwkplugin.TypedName{Type: SessionStateProducerType, Name: name},
 		dk:                    SessionStateDataKey.WithNonEmptyProducerName(name),
+		endpointSessionsDK:    EndpointSessionsDataKey.WithNonEmptyProducerName(name),
+		promptHashesDK:        attrprefix.PromptBlockHashesDataKey.WithNonEmptyProducerName(params.PrefixProducerName),
 		evictionTTL:           ttl,
 		evictionSweepInterval: sweep,
 		maxIdentityBytes:      params.MaxIdentityBytes,
@@ -142,18 +157,68 @@ func (p *Producer) TypedName() fwkplugin.TypedName {
 	return p.typedName
 }
 
-// Produces declares the SessionState request attribute written by this producer.
+// Produces declares the request and endpoint attributes written by this producer.
 func (p *Producer) Produces() map[fwkplugin.DataKey]any {
-	return map[fwkplugin.DataKey]any{p.dk: SessionState{}}
+	return map[fwkplugin.DataKey]any{
+		p.dk:                 SessionState{},
+		p.endpointSessionsDK: EndpointSessions{},
+	}
 }
 
 // Consumes declares agent identity as a required input. The agent-identity
 // plugin is intentionally not a default producer, so operators must enable an
-// identity provider explicitly rather than having one auto-created.
+// identity provider explicitly rather than having one auto-created. The prompt
+// block hashes come from a DataProducer, which runs after RequestHeader, and
+// are read only in PreRequest.
 func (p *Producer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
-		Required: map[fwkplugin.DataKey]any{agentidentity.AgentIdentityKey: ""},
+		Required:             map[fwkplugin.DataKey]any{agentidentity.AgentIdentityKey: ""},
+		OptionalInPreRequest: map[fwkplugin.DataKey]any{p.promptHashesDK: attrprefix.PromptBlockHashes{}},
 	}
+}
+
+// RegisterDependencies subscribes the producer to endpoint lifecycle events so
+// it can attach session views to new endpoints and unbind sessions when an
+// endpoint leaves the pool.
+func (p *Producer) RegisterDependencies(r fwkdl.Registrar) error {
+	p.registry.EnableEndpointTracking()
+	return r.Register(fwkdl.PendingRegistration{
+		Owner:      p.TypedName(),
+		SourceType: sourcenotifications.EndpointNotificationSourceType,
+		Extractor:  p,
+		DefaultSource: sourcenotifications.NewEndpointDataSource(
+			sourcenotifications.EndpointNotificationSourceType,
+			sourcenotifications.EndpointNotificationSourceType,
+		),
+	})
+}
+
+// Extract attaches EndpointSessions views on endpoint creation or update and
+// clears session bindings when an endpoint is removed.
+func (p *Producer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+	if event.Endpoint == nil {
+		return nil
+	}
+	id := metadataEndpointID(event.Endpoint.GetMetadata())
+	if id == "" {
+		return nil
+	}
+
+	switch event.Type {
+	case fwkdl.EventDelete:
+		if !p.registry.UnregisterEndpoint(id, event.Endpoint) {
+			log.FromContext(ctx).V(logging.DEFAULT).Info("Ignoring stale delete for replaced endpoint", "endpoint", id)
+			break
+		}
+		log.FromContext(ctx).V(logging.DEFAULT).Info("Cleared session bindings for deleted endpoint", "endpoint", id)
+	case fwkdl.EventAddOrUpdate:
+		view := p.registry.RegisterEndpoint(id, event.Endpoint)
+		if attrs := event.Endpoint.GetAttributes(); attrs != nil {
+			attrs.Put(p.endpointSessionsDK, view)
+		}
+		log.FromContext(ctx).V(logging.DEBUG).Info("Attached session view attribute to endpoint", "key", p.endpointSessionsDK.String(), "endpoint", id)
+	}
+	return nil
 }
 
 // RequestHeader marks the session as seen and publishes its state before flow
@@ -179,24 +244,32 @@ func (p *Producer) Produce(context.Context, *fwksched.InferenceRequest, []fwksch
 	return nil
 }
 
-// RequestAbandoned ends the pending state of a request that leaves before
-// PreRequest, for example when flow control rejects it.
+// RequestAbandoned ends the pending or in-flight state of a request that
+// leaves before completion, for example when flow control rejects it or a
+// sibling PreRequest plugin fails.
 func (p *Producer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
 	if request == nil {
 		return
 	}
-	p.registry.ReleasePending(request.RequestID)
+	identity, ok := p.readAgentIdentity(request)
+	if !ok {
+		p.registry.ReleasePending(request.RequestID)
+		return
+	}
+	p.registry.AbandonRequest(identity, request.RequestID)
 }
 
-// PreRequest records one dispatched turn. A request counts once even when
-// several profiles run.
-func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequest, _ *fwksched.SchedulingResult) error {
+// PreRequest records one dispatched turn, binds the primary profile's picked
+// endpoint when present, and charges the prompt token estimate into
+// InFlightTokens. A request counts once even when several profiles run.
+func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	identity, ok := p.readAgentIdentity(request)
 	if !ok {
 		return nil
 	}
 
-	p.registry.RecordDispatch(identity, request.RequestID)
+	promptHashes, _ := attrprefix.ReadPromptBlockHashes(request, p.promptHashesDK)
+	p.registry.RecordDispatch(identity, request.RequestID, primaryEndpointID(result), EstimatePromptTokens(request.RequestSizeBytes), promptHashes)
 	return nil
 }
 
@@ -205,8 +278,22 @@ func (p *Producer) ResponseBodyEndOfStreamOnly() bool {
 	return true
 }
 
-// ResponseBody updates session counters after the response lifecycle ends.
-// Only naturally completed responses contribute completion and token totals.
+func primaryEndpointID(result *fwksched.SchedulingResult) string {
+	endpoint := result.PrimaryEndpoint()
+	if endpoint == nil {
+		return ""
+	}
+	return metadataEndpointID(endpoint.GetMetadata())
+}
+
+func metadataEndpointID(md *fwkdl.EndpointMetadata) string {
+	if md == nil || (md.ID.Namespace == "" && md.ID.Name == "") {
+		return ""
+	}
+	return md.ID.String()
+}
+
+// ResponseBody settles the turn after the response lifecycle ends.
 func (p *Producer) ResponseBody(
 	_ context.Context,
 	request *fwksched.InferenceRequest,
@@ -227,11 +314,18 @@ func (p *Producer) ResponseBody(
 	}
 	p.registry.RecordResponse(
 		identity,
+		request.RequestID,
 		response.TerminationCause == fwkrh.TerminationCauseNatural,
 		TurnUsage{
 			InputTokens:  int64(response.Usage.PromptTokens),
 			OutputTokens: int64(response.Usage.CompletionTokens),
+			TotalTokens:  int64(response.Usage.TotalTokens),
 			CachedTokens: cachedTokens,
+		},
+		ResponseSignal{
+			Rejected:     response.TerminationCause == fwkrh.TerminationCauseAnswered || response.IsErrorResponse(),
+			FinishReason: response.FinishReason,
+			HasToolCalls: response.HasToolCalls,
 		},
 	)
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
@@ -94,6 +95,27 @@ func TestScopeRequest_UndeclaredReadResolvesAsAbsent(t *testing.T) {
 	value, ok = request.GetAttribute(undeclaredKey)
 	assert.True(t, ok)
 	assert.Equal(t, "secret", value)
+}
+
+func TestScopeRequest_OptionalInPreRequestReadsOnlyInPreRequest(t *testing.T) {
+	plug := newRequestScopePlugin("request-pre-request-read")
+	plug.consumes.OptionalInPreRequest = map[fwkplugin.DataKey]any{undeclaredKey: nil}
+	RegisterScopeSpecs([]fwkplugin.Plugin{plug})
+
+	request := &fwksched.InferenceRequest{RequestID: "req"}
+	request.PutAttribute(consumedKey, "consumed-value")
+	request.PutAttribute(undeclaredKey, "late-value")
+
+	scoped, _ := ScopeRequest(testLogger(), fwkrh.PreRequestExtensionPoint, plug, request)
+	value, ok := scoped.GetAttribute(undeclaredKey)
+	assert.True(t, ok)
+	assert.Equal(t, "late-value", value)
+	_, ok = scoped.GetAttribute(consumedKey)
+	assert.True(t, ok, "PreRequest still reads the other declared keys")
+
+	scoped, _ = ScopeRequest(testLogger(), "test-extension-point", plug, request)
+	_, ok = scoped.GetAttribute(undeclaredKey)
+	assert.False(t, ok, "the key resolves as absent at other extension points")
 }
 
 // Enumeration lists only the keys the plugin may read, so it cannot be used to

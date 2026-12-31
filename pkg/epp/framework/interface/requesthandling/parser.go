@@ -197,6 +197,12 @@ type ParsedResponse struct {
 	// exactly one choice that finished with "stop" or "length". Nil otherwise, including
 	// when the response body exceeds the parser's size limit.
 	Completion *Completion
+	// FinishReason is the finish or stop reason observed in this parsed payload,
+	// or empty when this chunk or body did not report one.
+	FinishReason string
+	// HasToolCalls reports whether this parsed payload contained a tool or
+	// function call.
+	HasToolCalls bool
 }
 
 // DisjointInputTokens holds the input token counts one parse observed, split by

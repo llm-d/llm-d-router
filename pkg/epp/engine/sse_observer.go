@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
 // selectSSEResponseObserver returns an in-process caller's SSEResponseObserver
@@ -104,6 +105,7 @@ func (s *Session) syncSSEResponseObserver(flush bool) {
 		s.ResponseStreamErrorStatus = snap.StreamErrorStatus
 		s.responseStatusCode = errcommon.ModelServerStatusCode(strconv.Itoa(snap.StreamErrorStatus))
 	}
+	s.recordResponseSignals(snap.FinishReason, snap.HasToolCalls)
 	if snap.HasUsage {
 		var details *fwkrequest.PromptTokenDetails
 		if snap.Usage.HasCachedTokens {
@@ -122,5 +124,20 @@ func (s *Session) syncSSEResponseObserver(flush bool) {
 			TotalTokens:        snap.Usage.TotalTokens,
 			PromptTokenDetails: details,
 		}
+	}
+}
+
+func (s *Session) recordResponseSignals(finishReason string, hasToolCalls bool) {
+	if s.responseStatusCode != "" || (finishReason == "" && !hasToolCalls) {
+		return
+	}
+	if s.ResponseSignals == nil {
+		s.ResponseSignals = &requestcontrol.ResponseSignals{}
+	}
+	if finishReason != "" {
+		s.ResponseSignals.FinishReason = finishReason
+	}
+	if hasToolCalls {
+		s.ResponseSignals.HasToolCalls = true
 	}
 }

@@ -324,7 +324,7 @@ func TestTextBytes_CoversTextFields(t *testing.T) {
 		{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
 			{Type: reqcommon.PartTypeText, Text: text},
 			{Type: blockTypeThinking, Thinking: text},
-			{Type: blockTypeToolUse, ID: "toolu_1", Name: "get_weather", Input: json.RawMessage(args)},
+			{Type: reqcommon.BlockTypeToolUse, ID: "toolu_1", Name: "get_weather", Input: json.RawMessage(args)},
 		}}},
 		{Role: "assistant", Content: fwkrequest.AnthropicContent{Raw: text}},
 	}
