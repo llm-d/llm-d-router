@@ -294,28 +294,57 @@ func histogramFor(vec *prometheus.HistogramVec, labelValues ...string) (*dto.His
 // Every prompt token the chosen endpoint lacks in GPU memory lands on exactly
 // one reason, so the reasons sum to the prompt minus the GPU hit.
 func TestRecordGPUMiss(t *testing.T) {
-	resetPredictionMetrics()
-	t.Cleanup(resetPredictionMetrics)
-
-	RecordGPUMiss("test-plugin", "test-type", RolePrefill, GPUMiss{
-		Selected: 100, BestPredicted: 150, BestAvailable: 180,
-		SelectedConfirmed: 300, BestAvailableConfirmed: 450, PromptTokens: 500,
-	})
-
-	total := 0.0
-	for reason, want := range map[string]float64{
-		GPUMissPlacementLowerTier: 80,
-		GPUMissFiltered:           0,
-		GPUMissNotPicked:          0,
-		GPUMissLowerTier:          120,
-		GPUMissPeerLowerTier:      150,
-		GPUMissUncached:           50,
+	for _, tc := range []struct {
+		name string
+		miss GPUMiss
+		want map[string]float64
+	}{
+		{
+			name: "chosen_endpoint_restores_more_than_the_peers_hold",
+			miss: GPUMiss{
+				Selected: 100, BestPredicted: 150, BestAvailable: 180,
+				SelectedConfirmed: 300, BestAvailableConfirmed: 450, PromptTokens: 500,
+			},
+			want: map[string]float64{
+				GPUMissPlacementLowerTier: 80,
+				GPUMissFiltered:           0,
+				GPUMissNotPicked:          0,
+				GPUMissLowerTier:          120,
+				GPUMissPeerLowerTier:      150,
+				GPUMissUncached:           50,
+			},
+		},
+		{
+			name: "peers_hold_more_than_the_chosen_endpoint_restores",
+			miss: GPUMiss{
+				Selected: 100, BestPredicted: 150, BestAvailable: 180,
+				SelectedConfirmed: 120, BestAvailableConfirmed: 450, PromptTokens: 500,
+			},
+			want: map[string]float64{
+				GPUMissPlacementLowerTier: 20,
+				GPUMissFiltered:           30,
+				GPUMissNotPicked:          30,
+				GPUMissLowerTier:          0,
+				GPUMissPeerLowerTier:      270,
+				GPUMissUncached:           50,
+			},
+		},
 	} {
-		got := testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, reason))
-		assert.Equal(t, want, got, reason)
-		total += got
+		t.Run(tc.name, func(t *testing.T) {
+			resetPredictionMetrics()
+			t.Cleanup(resetPredictionMetrics)
+
+			RecordGPUMiss("test-plugin", "test-type", RolePrefill, tc.miss)
+
+			total := 0.0
+			for reason, want := range tc.want {
+				got := testutil.ToFloat64(gpuMissTokens.WithLabelValues("test-plugin", "test-type", RolePrefill, reason))
+				assert.Equal(t, want, got, reason)
+				total += got
+			}
+			assert.Equal(t, float64(tc.miss.PromptTokens-tc.miss.Selected), total)
+		})
 	}
-	assert.Equal(t, float64(500-100), total)
 }
 
 // A prefix held in GPU memory elsewhere is attributed to placement even when
