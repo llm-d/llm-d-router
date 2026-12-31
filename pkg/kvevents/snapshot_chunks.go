@@ -121,7 +121,7 @@ func (z *zmqSubscriber) requestChunkedSnapshot(
 ) (int64, []byte, [][]byte, error) {
 	dealer := zmq4.NewDealer(ctx, zmq4.WithTimeout(z.pool.snapshotTimeout), zmq4.WithDialerMaxRetries(0))
 	defer dealer.Close()
-	if err := dealer.Dial(z.snapshotEndpoint); err != nil {
+	if err := dialSnapshot(ctx, dealer, z.snapshotEndpoint); err != nil {
 		return 0, nil, nil, err
 	}
 	if err := dealer.SendMulti(zmq4.NewMsgFrom([]byte{}, []byte(snapshotRequest))); err != nil {
@@ -189,7 +189,7 @@ func (z *zmqSubscriber) fetchCursor(ctx context.Context, decoder ChunkedSnapshot
 	defer cancel()
 	dealer := zmq4.NewDealer(ctx, zmq4.WithTimeout(cursorTimeout), zmq4.WithDialerMaxRetries(0))
 	defer dealer.Close()
-	if err := dealer.Dial(z.snapshotEndpoint); err != nil {
+	if err := dialSnapshot(ctx, dealer, z.snapshotEndpoint); err != nil {
 		return SnapshotChunk{}, err
 	}
 	if err := dealer.SendMulti(zmq4.NewMsgFrom([]byte{}, []byte(cursorRequest))); err != nil {
