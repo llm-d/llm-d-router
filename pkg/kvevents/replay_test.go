@@ -120,6 +120,22 @@ func TestEventRecorderSkipsRefusedEvents(t *testing.T) {
 	assert.Equal(t, uint64(1), got[1].Sequence)
 }
 
+// The recorder is locked, as it is while a write is in progress.
+func TestEventRecorderDoesNotDelayTheQueueDepth(t *testing.T) {
+	pool := recordingPool(t, recordingPath(t), stubAdapter{})
+	pool.recorder.mu.Lock()
+	offered := make(chan struct{})
+	go func() {
+		defer close(offered)
+		pool.offerLive(&RawMessage{Topic: "kv@pod-1@model-1", Payload: []byte{1}})
+	}()
+	assert.Eventually(t, func() bool { return pool.queueDepth.Load() == 1 },
+		5*time.Second, 5*time.Millisecond, "a queued event must count before it is recorded")
+	pool.recorder.mu.Unlock()
+	<-offered
+	pool.Shutdown(t.Context())
+}
+
 // A message appended after reopening the same sink extends the recording.
 func TestEventRecorderAppendsAcrossSessions(t *testing.T) {
 	path := recordingPath(t)
