@@ -799,6 +799,7 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set(reqcommon.PeerTopologyHeaderKey, "host=attacker,zone=evil")
 	req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
+	req.Header.Set(reqcommon.EPPVersionHeaderKey, "canary")
 	req.Header.Set("Prefer", "if-available")
 	req.Header.Set("x-user-data", "keep-me")
 	rec := httptest.NewRecorder()
@@ -812,6 +813,9 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	}
 	if got := step.captured.OriginalHeaders.Get(reqcommon.EPPProfileHeaderKey); got != "" {
 		t.Fatalf("client-supplied epp-profile must be stripped, got %q", got)
+	}
+	if got := step.captured.OriginalHeaders.Get(reqcommon.EPPVersionHeaderKey); got != "" {
+		t.Fatalf("client-supplied %s must be stripped, got %q", reqcommon.EPPVersionHeaderKey, got)
 	}
 	if got := step.captured.OriginalHeaders.Get("Prefer"); got != "" {
 		t.Fatalf("client-supplied Prefer must be stripped, got %q", got)

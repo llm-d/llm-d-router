@@ -50,6 +50,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -1492,6 +1493,14 @@ type sseChunkParser interface {
 	ParseSSEChunk(chunk []byte) (*fwkrequest.Usage, int)
 }
 
+// isPrefillProgress reports whether chunk holds only prefill progress frames, which vLLM sends
+// before the first output. A frame split across two chunks counts as content.
+func (s *Session) isPrefillProgress(contentType string, chunk []byte) bool {
+	return s.FirstTokenTimestamp.IsZero() &&
+		s.apiSurface == reqcommon.APITypeVLLMGenerate.Surface() &&
+		grpcframe.IsContentType(contentType) && vllmwire.OnlyPrefillProgress(chunk)
+}
+
 func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte, endOfStream bool, mono time.Duration) {
 	if s.apiSurface == reqcommon.APISurfaceUnknown && !s.headersReceived && s.Request != nil {
 		if path := s.Request.Headers[":path"]; path != "" {
@@ -1506,12 +1515,11 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	s.ResponseSize += len(responseBytes)
 	contentType := s.Response.Headers[reqcommon.HeaderContentType]
 	isEventStream := reqcommon.IsEventStream(contentType)
-	// openingComments reports a chunk that holds only the SSE comment lines a
-	// stream opens with, such as the keepalives the P/D sidecar sends while
-	// prefill runs. Such a chunk carries no response content, so it is not the
-	// first response byte.
-	openingComments := isEventStream && s.sseOpening.OnlyComments(responseBytes)
-	if !openingComments && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+	// beforeContent reports a chunk that a stream opens with while prefill runs, such as the keepalives of the P/D
+	// sidecar. It carries no response content, so it is not the first response byte.
+	beforeContent := isEventStream && s.sseOpening.OnlyComments(responseBytes) ||
+		s.isPrefillProgress(contentType, responseBytes)
+	if !beforeContent && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
 		if endOfStream && !s.ResponseCompleteTimestamp.IsZero() {
 			s.FirstTokenTimestamp = s.ResponseCompleteTimestamp
 		} else {
@@ -1519,7 +1527,7 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		}
 	}
 
-	if !openingComments && s.ModelServerStreaming && len(responseBytes) > 0 {
+	if !beforeContent && s.ModelServerStreaming && len(responseBytes) > 0 {
 		if s.lastChunkReceived != 0 {
 			itl := (mono - s.lastChunkReceived).Seconds()
 			if itl >= 0 && s.itlObserver == nil {
@@ -1632,10 +1640,9 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		metrics.RecordRequestTPOT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp, s.ResponseCompleteTimestamp, s.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), s, ttftRecorded)
 	}
-	// Plugins treat their first body call as the first response byte, so a frame
-	// with only the comments a stream opens with reaches them only when it ends
-	// the stream.
-	if !endOfStream && (len(responseBytes) == 0 || openingComments) {
+	// Plugins treat their first body call as the first response byte, so a chunk
+	// before the content reaches them only when it ends the stream.
+	if !endOfStream && (len(responseBytes) == 0 || beforeContent) {
 		return
 	}
 	s.apply(s.deps.Director.HandleResponseBody(ctx, &s.RequestContext, endOfStream))

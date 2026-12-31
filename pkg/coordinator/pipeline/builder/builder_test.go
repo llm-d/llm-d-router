@@ -40,12 +40,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/asyncbroker"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps/eppsplit"
 )
 
 func TestValidatePipeline(t *testing.T) {
 	render := config.StepConfig{Type: steps.RenderStepName}
 	decode := config.StepConfig{Type: steps.DecodeStepName}
 	broker := config.StepConfig{Type: asyncbroker.StepName}
+	split := config.StepConfig{Type: eppsplit.StepName}
 	forward := map[string]any{steps.ParamForwardPromptTokenIDs: true}
 	forwardDecode := config.StepConfig{Type: steps.DecodeStepName, Params: forward}
 	forwardCondDecode := config.StepConfig{Type: steps.ConditionalDecodeStepName, Params: forward}
@@ -180,6 +182,21 @@ func TestValidatePipeline(t *testing.T) {
 		{
 			name:    "async-broker after another step is rejected",
 			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{decode, broker}},
+			wantErr: true,
+		},
+		{
+			name:    "epp_split_after_async_broker_is_accepted",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{broker, split, decode}},
+			wantErr: false,
+		},
+		{
+			name:    "epp_split_after_render_is_rejected",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{render, split, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "epp_split_after_async_broker_and_render_is_rejected",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatPassthrough, Steps: []config.StepConfig{broker, render, split, decode}},
 			wantErr: true,
 		},
 		{
@@ -491,6 +508,7 @@ func TestBuildAcceptsPipelineSettingsWithEveryStep(t *testing.T) {
 		"    - type: async-broker\n"+
 		"      params:\n"+
 		"        redis_url: redis://"+miniredis.RunT(t).Addr()+"\n"+
+		"    - type: epp-split\n"+
 		"    - type: replace-media-urls\n"+
 		"    - type: render\n"+
 		"    - type: conditional-decode\n"+
@@ -937,6 +955,28 @@ func TestBuildAcceptsSupportedHandoff(t *testing.T) {
 			}
 			if _, err := Build(cfg, gateway.New(config.GatewayConfig{})); err != nil {
 				t.Fatalf("Build: %v", err)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsEPPSplitInLoopback(t *testing.T) {
+	for _, engine := range []string{config.LoopbackEngineVLLM, config.LoopbackEngineSGLang} {
+		t.Run(engine, func(t *testing.T) {
+			cfg := &config.Config{
+				Server: config.ServerConfig{Loopback: config.FrontendLoopbackConfig{
+					Engine:       engine,
+					FrontendAddr: "127.0.0.1:30000",
+					CallbackAddr: "127.0.0.1:8081",
+				}},
+				Pipeline: config.PipelineConfig{Steps: []config.StepConfig{
+					{Type: eppsplit.StepName},
+					{Type: steps.DecodeStepName},
+				}},
+			}
+			_, err := Build(cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), "server.loopback.engine") {
+				t.Fatalf("Build with %s loopback and epp-split returned %v", engine, err)
 			}
 		})
 	}

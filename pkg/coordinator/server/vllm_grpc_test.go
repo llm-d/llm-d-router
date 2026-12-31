@@ -1607,7 +1607,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			},
 			"features": map[string]any{
 				"mm_hashes":       map[string]any{"image": []string{"mm-hash-1"}},
-				"mm_placeholders": map[string]any{"image": []map[string]any{{"offset": 1, "length": 2}}},
+				"mm_placeholders": map[string]any{"image": []map[string]any{{"offset": 1, "length": 2, "is_embed": []bool{false, true}}}},
 				"kwargs_data":     map[string]any{"image": []string{rawKwargs}},
 			},
 			"content_parts":      nil,
@@ -1652,6 +1652,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Equal(t, []byte("ipc-tensor-bytes"), encodeReq.GetMedia()[0].GetFeatures().GetKwargs())
 		requirePreparedPrompt(t, prompt, prefillReq, decodeReq)
 		require.Empty(t, cmp.Diff(ecOut, prefillReq.GetKv().GetEcTransferParams(), protocmp.Transform()))
+		require.Equal(t, []bool{false, true}, encodeReq.GetMedia()[0].GetFeatures().GetIsEmbed())
 		mu.Unlock()
 
 		// 1b. Unary JSON POST /inference/v1/generate with raw content_parts forwards PromptInfo.media.
@@ -1987,6 +1988,71 @@ func TestHTTPGenerateLargeTemplateIntegers(t *testing.T) {
 			require.Equal(t, want, gate.GetChatTemplateKwargs().AsMap())
 		})
 	}
+}
+
+// An encoder that returns no PromptInfo.media leaves prefill and decode with the
+// client's media, so each item's is_embed mask has to come from the request.
+func TestVLLMHTTPGenerate_PrefillFallbackKeepsClientIsEmbed(t *testing.T) {
+	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			return []*vllmpb.GenerateResponse{{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 7},
+				Outputs: &vllmpb.SequenceOutput{
+					NumTokens:  1,
+					TokenIds:   []uint32{99},
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1},
+				},
+			}}, nil
+		},
+	})
+	gwClient := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+	params := map[string]any{steps.ParamKVConnector: kv.SharedStorage, steps.ParamECConnector: ec.NIXL}
+	encodeStep, err := steps.NewEncodeStep(gwClient, map[string]any{steps.ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	prefillStep, err := steps.NewPrefillStep(gwClient, params)
+	require.NoError(t, err)
+	decodeStep, err := steps.NewDecodeStep(gwClient, params)
+	require.NoError(t, err)
+	addr := startCoordinatorH2C(
+		t,
+		config.ServerConfig{},
+		pipeline.New([]pipeline.Step{encodeStep, prefillStep, decodeStep}),
+		gwClient,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC),
+	)
+
+	body := `{"model":"m","token_ids":[1,7,7,3,8,8,2],"features":{` +
+		`"mm_hashes":{"video":["h1","h2"]},` +
+		`"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[false,true]},{"offset":4,"length":2,"is_embed":[true,false]}]},` +
+		`"kwargs_data":{"video":["a3c=","a3c="]}}}`
+	req, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(body))
+	require.NoError(t, err)
+	resp, err := (&http.Client{}).Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	videoItem := func(hash string, offset uint64, isEmbed []bool) *vllmpb.MediaItem {
+		return &vllmpb.MediaItem{
+			Modality: vllmpb.Modality_MODALITY_VIDEO,
+			Uuid:     hash,
+			Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: hash, MmHash: proto.String(hash), Offset: offset, Length: 2, Kwargs: []byte("kw"), IsEmbed: isEmbed,
+			}},
+		}
+	}
+	want := []*vllmpb.MediaItem{
+		videoItem("h1", 1, []bool{false, true}),
+		videoItem("h2", 4, []bool{true, false}),
+	}
+	calls := upstream.Calls()
+	phases := make([]string, 0, len(calls))
+	for _, call := range calls {
+		phase := call.Header.Get(reqcommon.EPPProfileHeaderKey)
+		phases = append(phases, phase)
+		require.Empty(t, cmp.Diff(want, call.Request.GetMedia(), protocmp.Transform()), phase)
+	}
+	require.Equal(t, []string{gateway.PhaseEncode, gateway.PhasePrefill, gateway.PhaseDecode}, phases)
 }
 
 func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testing.T) {
@@ -2349,6 +2415,86 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 			errText: "cannot specify both features and content_parts",
 		},
 		{
+			name:    "is_embed_shorter_than_length",
+			body:    `{"model":"m","token_ids":[1,32000,32000],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "is_embed: has 1 entries, want length 2",
+		},
+		{
+			name:    "is_embed_with_non_bool_entry",
+			body:    `{"model":"m","token_ids":[1,32000,32000],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2,"is_embed":[true,1]}]}}}`,
+			errText: "is_embed: entry 1 must be a boolean",
+		},
+		{
+			name:    "placeholders_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "placeholders_for_a_modality_mm_hashes_lacks",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":1}],"video":[{"offset":2,"length":1}]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "kwargs_data_for_a_modality_mm_hashes_lacks",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":1}]},"kwargs_data":{"video":["a3c="]}}}`,
+			errText: "kwargs_data[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "placeholders_with_empty_mm_hashes_array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
+		},
+		{
+			name:    "kwargs_data_with_empty_mm_hashes_array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":["a3c="]}}}`,
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
+		},
+		{
+			name:    "placeholders_list_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":[{"offset":1,"length":2}]}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "kwargs_data_list_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"kwargs_data":["a3c="]}}`,
+			errText: "kwargs_data must be an object",
+		},
+		{
+			name:    "empty_placeholders_list",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":[]}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "non_object_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":"x"}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "empty_placeholders_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":{"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "image_with_empty_video_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}],"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "image_with_empty_video_kwargs_data",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]},"kwargs_data":{"video":[]}}}`,
+			errText: "kwargs_data[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "null_mm_hashes_entry_with_empty_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":null},"mm_placeholders":{"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "non_array_placeholders_with_empty_mm_hashes_array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":"x"}}}`,
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
+		},
+		{
 			name:    "sampling_params.n above 1",
 			body:    `{"model":"m","token_ids":[1],"sampling_params":{"n":2}}`,
 			errText: "sampling_params.n > 1 is not supported",
@@ -2400,6 +2546,12 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		st, _ := postJSON(`{"model":"` + tc.model + `","token_ids":[1]}`)
 		require.Equal(t, tc.wantHTTP, st, "model=%s", tc.model)
 	}
+
+	// 5. Empty arrays in every field are a text-only request.
+	st, errJSON := postJSON(`{"model":"m","token_ids":[1,7,7],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":[]}}}`)
+	require.Equal(t, http.StatusOK, st, errJSON)
+	calls := upstream.Calls()
+	require.Empty(t, calls[len(calls)-1].Request.GetMedia())
 }
 
 func TestVLLMHTTPGenerate_ConditionalDecodeHitMidStreamSSEErrorAndCancel(t *testing.T) {
