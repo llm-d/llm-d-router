@@ -28,6 +28,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -127,7 +129,7 @@ featureGates:
 			endpointCandidates := contracts.EndpointCandidates(
 				requestcontrol.NewDatastoreEndpointCandidates(ds))
 			admissionController, controlPlane, _, startPublisher, err := initAdmissionControl(
-				ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, eppConfig, handle, cfg.AllowExperimentalPlugins, endpointCandidates, "", "", logr.Discard())
+				ctx, cfg.RefreshMetricsInterval, cfg.MetricsStalenessThreshold, cfg.RequestBodyMemoryLimit, eppConfig, handle, cfg.AllowExperimentalPlugins, endpointCandidates, "", "", logr.Discard())
 			require.NoError(t, err)
 
 			if wantEnabled {
@@ -145,6 +147,40 @@ featureGates:
 					"no priority band control plane should exist when the gate is off")
 				require.Nil(t, startPublisher)
 			}
+		})
+	}
+}
+
+func TestFlowControlMaxBytesDefaultsToHalfTheRequestBodyBudget(t *testing.T) {
+	const bodyLimit = 64 << 20
+	testCases := []struct {
+		name         string
+		bodyLimit    int64
+		flowControl  string
+		wantMaxBytes uint64
+	}{
+		{name: "unset", bodyLimit: bodyLimit, wantMaxBytes: bodyLimit / 2},
+		{name: "zero", bodyLimit: bodyLimit, flowControl: "flowControl:\n  maxBytes: \"0\"\n", wantMaxBytes: bodyLimit / 2},
+		{name: "explicit_value", bodyLimit: bodyLimit, flowControl: "flowControl:\n  maxBytes: \"1Gi\"\n", wantMaxBytes: 1 << 30},
+		{name: "one_byte_budget", bodyLimit: 1, wantMaxBytes: 1},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := New(t.Context(), testConfig(func(c *Config) {
+				c.ConfigText = minimalConfigYAML + tc.flowControl
+				c.FeatureGates = []string{flowcontrol.FeatureGate}
+				c.RequestBodyMemoryLimit = tc.bodyLimit
+				c.MaxRequestBodySize = DefaultMaxRequestBodySizeForLimit(tc.bodyLimit)
+			}), WithEndpointDiscovery(&stubDiscovery{
+				name:  fwkplugin.TypedName{Type: "stub", Name: "stub-disc"},
+				ready: make(chan struct{}),
+			}), WithLogger(logr.Discard()))
+			require.NoError(t, err)
+
+			flowRegistry, ok := eng.priorityBandControlPlane.(*fcregistry.FlowRegistry)
+			require.True(t, ok, "the flow registry is the priority band control plane")
+			require.Equal(t, tc.wantMaxBytes, flowRegistry.Stats().Global.CapacityBytes)
 		})
 	}
 }

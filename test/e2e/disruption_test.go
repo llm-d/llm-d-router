@@ -18,11 +18,18 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
+	"testing"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -55,19 +62,61 @@ var disruptionClient = &http.Client{Timeout: 10 * time.Second}
 
 // sendRawCompletion sends a completion request and returns the HTTP status code.
 func sendRawCompletion() (int, error) {
+	return sendRawCompletionWith(context.Background(), disruptionClient)
+}
+
+// sendRawCompletionWith sends one completion request with the given client, for a
+// caller that needs its own per-request timeout or cancellation.
+func sendRawCompletionWith(ctx context.Context, httpClient *http.Client) (int, error) {
 	body := fmt.Sprintf(`{"model":"%s","prompt":"%s","max_tokens":%d}`, simModelName, simplePrompt, echoOutputTokens)
-	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://localhost:%d/v1/completions", getPort()), strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://localhost:%d/v1/completions", getPort()), strings.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := disruptionClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// The status arrives before the body, so a response cut off part way through
+	// still carries a 200. The caller needs the read error to see that.
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return resp.StatusCode, fmt.Errorf("reading response body: %w", err)
+	}
 	return resp.StatusCode, nil
+}
+
+// The ext_proc filter runs with response_body_mode FULL_DUPLEX_STREAMED, so the
+// response body passes through the EPP. An EPP that stops mid-response leaves
+// the client with a 200 and a short body, which must not count as a success.
+func TestSendRawCompletionWithTruncatedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n")
+		_, _ = buf.WriteString(`{"choices":[{"text":"cut off here`)
+		_ = buf.Flush()
+	}))
+	defer server.Close()
+
+	restore := basePort
+	basePort = server.Listener.Addr().(*net.TCPAddr).Port
+	defer func() { basePort = restore }()
+
+	tc := &trafficCounter{}
+	status, err := sendRawCompletionWith(context.Background(), &http.Client{Timeout: 5 * time.Second})
+	tc.record(status, err, 0)
+
+	if tc.successes() != 0 || tc.failures() != 1 {
+		t.Fatalf("truncated response not recorded as a failure: status=%d err=%v report=%s",
+			status, err, tc.report())
+	}
 }
 
 // podGone returns true when the named pod no longer appears in the pod list
@@ -132,7 +181,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 			targetPod := decodePods[0]
 
 			ginkgo.By("Force-deleting decode pod " + targetPod)
-			deletePodByName(targetPod, 0)
+			deletePodByName(targetPod)
 
 			ginkgo.By("Waiting for killed pod to be replaced")
 			gomega.Eventually(podGone(targetPod, nsName, 1), podRemovalTimeout, 1*time.Second).Should(gomega.BeTrue())
@@ -193,7 +242,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 				"streaming request failed to connect")
 
 			ginkgo.By(fmt.Sprintf("Force-deleting decode pod %s during the stream", targetPod))
-			deletePodByName(targetPod, 0)
+			deletePodByName(targetPod)
 
 			err := <-errCh
 			if err != nil {
@@ -278,7 +327,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 			eppPodName := eppPods[0].Name
 
 			ginkgo.By("Force-deleting EPP pod " + eppPodName)
-			deletePodByName(eppPodName, 0)
+			deletePodByName(eppPodName)
 
 			ginkgo.By("Verifying requests fail while EPP is down")
 			gomega.Eventually(func() bool {
@@ -325,7 +374,7 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				runTrafficLoop(ctx, tc)
+				runTrafficLoop(ctx, tc, disruptionClient)
 			}()
 
 			ginkgo.By("Scaling to zero")
@@ -419,16 +468,74 @@ type trafficCounter struct {
 	mu           sync.Mutex
 	successCount int
 	failCount    int
+	// statuses counts every HTTP status the loop saw and transportErrors every
+	// request that failed with an error, body reads included, so a report names
+	// what the client got instead of assuming one code.
+	statuses        map[int]int
+	transportErrors map[string]int
+	// slowest is the longest any one request took, so a slow node can be told
+	// from a dropped request.
+	slowest time.Duration
 }
 
-func (tc *trafficCounter) record(status int, err error) {
+func (tc *trafficCounter) record(status int, err error, took time.Duration) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
-	if err != nil || status != http.StatusOK {
-		tc.failCount++
-	} else {
-		tc.successCount++
+	if took > tc.slowest {
+		tc.slowest = took
 	}
+	switch {
+	case err != nil:
+		tc.failCount++
+		if tc.transportErrors == nil {
+			tc.transportErrors = map[string]int{}
+		}
+		tc.transportErrors[transportErrorKey(err)]++
+	default:
+		if status == http.StatusOK {
+			tc.successCount++
+		} else {
+			tc.failCount++
+		}
+		if tc.statuses == nil {
+			tc.statuses = map[int]int{}
+		}
+		tc.statuses[status]++
+	}
+}
+
+// transportErrorKey groups errors by cause, so a report counts kinds of failure
+// rather than listing one line per request with its own ephemeral port.
+func transportErrorKey(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection reset"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "eof"
+	default:
+		return "other: " + err.Error()
+	}
+}
+
+// report renders the counts for a spec's log.
+func (tc *trafficCounter) report() string {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	parts := make([]string, 0, len(tc.statuses)+len(tc.transportErrors))
+	for _, status := range slices.Sorted(maps.Keys(tc.statuses)) {
+		parts = append(parts, fmt.Sprintf("%d=%d", status, tc.statuses[status]))
+	}
+	for _, key := range slices.Sorted(maps.Keys(tc.transportErrors)) {
+		parts = append(parts, fmt.Sprintf("%s=%d", key, tc.transportErrors[key]))
+	}
+	return fmt.Sprintf("%d ok, %d failed, slowest %s [%s]", tc.successCount, tc.failCount,
+		tc.slowest.Round(time.Millisecond), strings.Join(parts, " "))
 }
 
 func (tc *trafficCounter) failures() int {
@@ -443,8 +550,14 @@ func (tc *trafficCounter) successes() int {
 	return tc.successCount
 }
 
-func runTrafficLoop(ctx context.Context, tc *trafficCounter) {
+// runTrafficLoop sends one request per requestInterval with httpClient until ctx
+// ends, recording every status and transport error. Each request carries the
+// client's timeout as its own deadline, so a stall delays the next request
+// rather than outliving the loop.
+func runTrafficLoop(ctx context.Context, tc *trafficCounter, httpClient *http.Client) {
 	defer ginkgo.GinkgoRecover()
+	gomega.Expect(httpClient.Timeout).Should(gomega.BeNumerically(">", 0),
+		"the traffic client needs a timeout to bound each request")
 	ticker := time.NewTicker(requestInterval)
 	defer ticker.Stop()
 	for {
@@ -452,20 +565,26 @@ func runTrafficLoop(ctx context.Context, tc *trafficCounter) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			status, err := sendRawCompletion()
-			tc.record(status, err)
+			start := time.Now()
+			status, err := sendRawCompletionWith(ctx, httpClient)
+			// Cancelling the loop ends it without recording that request.
+			if err != nil && ctx.Err() != nil {
+				return
+			}
+			tc.record(status, err, time.Since(start))
 		}
 	}
 }
 
-// deletePodByName force-deletes a pod by name with the given grace period (0 = immediate).
-func deletePodByName(podName string, gracePeriodSeconds int64) {
+// deletePodByName force-deletes a pod by name, so the pod gets no graceful shutdown.
+func deletePodByName(podName string) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
 			Namespace: getNamespace(),
 		},
 	}
+	gracePeriodSeconds := int64(0)
 	opts := &client.DeleteOptions{
 		GracePeriodSeconds: &gracePeriodSeconds,
 	}

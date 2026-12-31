@@ -112,7 +112,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	EventsSequenceGaps.WithLabelValues("pod-a").Inc()
 	EventsMissed.WithLabelValues("pod-a").Add(2)
 	EventsDropped.WithLabelValues("pod-a", "decode_error").Inc()
-	EventsProcessingLag.Observe(0.05)
+	EventsProcessingLag.WithLabelValues("vllm", "pod-a").Observe(0.05)
 
 	mfs, err := reg.Gather()
 	if err != nil {
@@ -158,17 +158,24 @@ func TestCleanupSubscriberDropsPerPodSeries(t *testing.T) {
 	EventsMissed.WithLabelValues("pod-a").Add(3)
 	EventsDropped.WithLabelValues("pod-a", "malformed_frame").Inc()
 	EventsDropped.WithLabelValues("pod-a", "decode_error").Inc()
+	EventsProcessingLag.WithLabelValues("vllm", "pod-a").Observe(1)
 	SubscriberReconnections.WithLabelValues("pod-b").Inc()
 	MessagesReceived.WithLabelValues("pod-b").Inc()
 	ZMQErrors.WithLabelValues("pod-b", "recv").Inc()
 	EventsSequenceGaps.WithLabelValues("pod-b").Inc()
 	EventsMissed.WithLabelValues("pod-b").Inc()
 	EventsDropped.WithLabelValues("pod-b", "replay_cooldown").Inc()
+	// A second engine type under the same pod: the lag histogram is the one
+	// per-pod series with a label besides the pod, so cleanup has to reach
+	// every engine's child rather than one named pair.
+	EventsProcessingLag.WithLabelValues("sglang", "pod-a").Observe(2)
+	EventsProcessingLag.WithLabelValues("vllm", "pod-b").Observe(3)
 
 	CleanupSubscriber("pod-a")
 
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(SubscriberReconnections, MessagesReceived, ZMQErrors, EventsSequenceGaps, EventsMissed, EventsDropped)
+	reg.MustRegister(SubscriberReconnections, MessagesReceived, ZMQErrors, EventsSequenceGaps, EventsMissed,
+		EventsDropped, EventsProcessingLag)
 	mfs, err := reg.Gather()
 	if err != nil {
 		t.Fatalf("Gather() failed: %v", err)
@@ -184,13 +191,13 @@ func TestCleanupSubscriberDropsPerPodSeries(t *testing.T) {
 		}
 	}
 
-	// pod-b must be untouched: six series across the six per-pod metrics.
+	// pod-b must be untouched: seven series across the seven per-pod metrics.
 	remaining := 0
 	for _, mf := range mfs {
 		remaining += len(mf.GetMetric())
 	}
-	if remaining != 6 {
-		t.Errorf("expected 6 remaining pod-b series, got %d", remaining)
+	if remaining != 7 {
+		t.Errorf("expected 7 remaining pod-b series, got %d", remaining)
 	}
 
 	CleanupSubscriber("pod-b")

@@ -61,7 +61,7 @@ func (pl *PredictedLatency) Produce(ctx context.Context, request *fwksched.Infer
 			logger.V(logutil.DEBUG).Info("No prefix cache score found in pod attribute, defaulting to 0", "pod", endpoint.GetMetadata().ID.Name)
 			prefixCacheScore = 0.0
 		}
-		predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.Name] = prefixCacheScore
+		predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.String()] = prefixCacheScore
 
 		if pl.config.UseEncoderCacheFeatures {
 			pl.captureEncoderCacheSizes(ctx, predictedLatencyCtx, endpoint)
@@ -161,7 +161,7 @@ func (pl *PredictedLatency) captureEncoderCacheSizes(ctx context.Context, predic
 		matchedSize = inputSize
 	}
 	predictedLatencyCtx.encoderInputSize = inputSize
-	predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.Name] = matchedSize
+	predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.String()] = matchedSize
 	logger.V(logutil.DEBUG).Info("Encoder cache sizes for pod",
 		"pod", endpoint.GetMetadata().String(),
 		"encoderInputSize", inputSize,

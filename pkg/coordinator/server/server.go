@@ -43,6 +43,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline/builder"
 )
 
 var serverLog = ctrl.Log.WithName("server")
@@ -105,15 +106,15 @@ const (
 // The span starts under the method alone and routeSpanName renames it once a
 // route matches. Naming it after the raw path would give every passthrough
 // path and every async request ID its own span name.
-func otelHandler(next http.Handler) http.Handler {
-	return otelhttp.NewHandler(next, "coordinator",
+func otelHandler(next http.Handler, opts ...otelhttp.Option) http.Handler {
+	return otelhttp.NewHandler(next, "coordinator", append(opts,
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.Method
 		}),
 		otelhttp.WithFilter(func(r *http.Request) bool {
 			return r.URL == nil || (r.URL.Path != pathHealthz && r.URL.Path != pathReadyz)
 		}),
-	)
+	)...)
 }
 
 func isServedInferencePath(cleanPath string) bool {
@@ -192,6 +193,13 @@ type RouteRegistrar interface {
 	RegisterRoutes(r chi.Router)
 }
 
+// AsyncServingStep is implemented by pipeline steps that let a client header
+// replace the response of a request, for example with a queued-request
+// envelope. AsyncModeHeader returns the name of that header.
+type AsyncServingStep interface {
+	AsyncModeHeader() string
+}
+
 // Option configures optional Server settings at construction time.
 type Option func(*Server)
 
@@ -228,7 +236,9 @@ func WithReadinessCheck(check func() error) Option {
 // server.loopback.frontend_addr. Callers must pass it when server.loopback
 // uses an in-process gateway client, because an in-process gateway rewrites
 // the destination to a worker pod. Server passes rt directly to the frontend
-// proxy, so the caller owns pooling, timeouts, and trace propagation.
+// proxy, so the caller owns pooling, timeouts, and trace propagation. The
+// frontend check of /readyz does not use rt.
+// rt must set Request on its responses, as http.Transport does.
 func WithFrontendTransport(rt http.RoundTripper) Option {
 	return func(s *Server) {
 		s.frontendTransport = rt
@@ -240,6 +250,10 @@ type Server struct {
 	// frontendTransport holds the RoundTripper from WithFrontendTransport.
 	// When nil, New reuses gwClient.Transport() unless the gateway is in-process.
 	frontendTransport            http.RoundTripper
+	loopback                     config.FrontendLoopbackConfig
+	forwarded                    forwardedRequests
+	renderSlots                  renderSlots
+	asyncModeHeaders             []string
 	httpServer                   *http.Server
 	callbackServer               *http.Server
 	pipeline                     *pipeline.Pipeline
@@ -318,17 +332,20 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	if err := cfg.ValidateLoopback(s.workerProtocol); err != nil {
 		return nil, err
 	}
-	if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+	if cfg.Loopback.Engine != "" {
 		if len(p.Steps()) == 0 {
 			return nil, errors.New("server: server.loopback requires at least one pipeline step")
 		}
-		protocols := new(http.Protocols)
-		protocols.SetUnencryptedHTTP2(true)
-		s.callbackServer = &http.Server{
-			Addr:        cfg.Loopback.CallbackAddr,
-			Handler:     s.vllmGenerationHandler(),
-			ReadTimeout: cfg.ReadTimeout,
-			Protocols:   protocols,
+		s.loopback = cfg.Loopback
+		s.renderSlots = newRenderSlots(cfg.Loopback.MaxInflight)
+		s.callbackServer = &http.Server{Addr: cfg.Loopback.CallbackAddr, ReadTimeout: cfg.ReadTimeout}
+		if cfg.Loopback.Engine == config.LoopbackEngineVLLM {
+			protocols := new(http.Protocols)
+			protocols.SetUnencryptedHTTP2(true)
+			s.callbackServer.Protocols = protocols
+			s.callbackServer.Handler = s.vllmGenerationHandler()
+		} else {
+			s.callbackServer.Handler = s.sglangCallbackHandler(gwClient)
 		}
 		frontendTransport := s.frontendTransport
 		if frontendTransport == nil {
@@ -338,6 +355,7 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 			frontendTransport = gwClient.Transport()
 		}
 		s.frontendProxy = newFrontendProxy(cfg.Loopback.FrontendAddr, frontendTransport)
+		s.readinessChecks = append(s.readinessChecks, newFrontendReadiness(cfg.Loopback, frontendReadinessTimeout).Ready)
 	}
 
 	r := chi.NewRouter()
@@ -359,7 +377,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 		r.Post(reqcommon.PathResponses, s.handleInference)
 		r.Post(reqcommon.PathMessages, s.handleInference)
 		r.Post(reqcommon.PathVLLMGenerate, s.handleInference)
-		// r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		if builder.SupportsSGLangHTTPGenerate(p.Steps(), s.workerProtocol) || cfg.Loopback.Engine == config.LoopbackEngineSGLang {
+			r.Post(reqcommon.PathSGLangGenerate, s.handleInference)
+		}
 		for _, gr := range grpcRoutes {
 			scan := gr.scan
 			r.Post(gr.path, func(w http.ResponseWriter, req *http.Request) {
@@ -374,6 +394,9 @@ func New(cfg config.ServerConfig, p *pipeline.Pipeline, gwClient *gateway.Client
 	for _, step := range p.Steps() {
 		if rr, ok := step.(RouteRegistrar); ok {
 			rr.RegisterRoutes(r)
+		}
+		if as, ok := step.(AsyncServingStep); ok {
+			s.asyncModeHeaders = append(s.asyncModeHeaders, as.AsyncModeHeader())
 		}
 	}
 
@@ -411,6 +434,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	if s.callbackServer == nil {
 		return s.servePublic(ctx, l)
+	}
+	// Serve may receive a listener bound to a different port than listen_addr.
+	bound := config.ServerConfig{ListenAddr: l.Addr().String(), Loopback: s.loopback}
+	if err := bound.ValidateLoopback(s.workerProtocol); err != nil {
+		_ = l.Close()
+		return err
 	}
 	callback, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", s.callbackServer.Addr)
 	if err != nil {

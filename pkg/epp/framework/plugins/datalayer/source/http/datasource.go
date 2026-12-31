@@ -38,6 +38,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/time/rate"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -57,6 +58,11 @@ const defaultStepTimeout = time.Second
 // unfiltered fallback after returning an empty 200 payload for a filtered
 // query, before re-probing with extra query parameters.
 const filterFallbackReprobeInterval = 5 * time.Minute
+
+// authFailureLogInterval bounds the log of polls rejected with 401 or 403 to
+// one line per interval per source. The poll error counter carries the
+// per-poll signal.
+const authFailureLogInterval = time.Minute
 
 // HTTPDataSource is a typed polling dispatcher. T is the data type the source
 // produces; bound extractors must implement Extractor[PollInput[T]].
@@ -110,14 +116,19 @@ type HTTPDataSource[T any] struct {
 
 	mu   sync.RWMutex
 	exts []fwkdl.PollingExtractor[T]
+	// sharers are those of exts that share their scrapes with other EPP replicas.
+	sharers []fwkdl.ScrapeSharer
 
 	// certWatcher, when set, hot-reloads the mTLS client certificate. Start runs it.
 	certWatcher *certwatcher.CertWatcher
 	startOnce   sync.Once
 
 	// shared, when set, lets endpoints that resolve to the same URL share one
-	// fetch per TTL (see WithSharedScrape).
+	// fetch per TTL (see WithSharedScrape) or per scrape slot (see
+	// WithAutoSharedScrape).
 	shared *sharedScrape
+
+	authFailureLog rate.Sometimes
 }
 
 // TLSOptions configures the https transport. The zero value verifies the target
@@ -135,10 +146,10 @@ type TLSOptions struct {
 	SkipVerify bool
 	// CACertPath is a PEM CA bundle used to verify the target instead of the
 	// system pool. Setting it enables verification even when SkipVerify is set.
-	// Must be an absolute path.
+	// NewHTTPDataSource requires an absolute path.
 	CACertPath string
 	// ClientCertPath and ClientKeyPath present a client certificate for mTLS.
-	// Both must be set together. Paths must be absolute.
+	// Both must be set together. NewHTTPDataSource requires absolute paths.
 	ClientCertPath string
 	ClientKeyPath  string
 }
@@ -159,6 +170,8 @@ type options struct {
 	pathsLabel             string
 	merge                  func(parts []any, paths []string) any
 	sharedScrapeTTL        time.Duration
+	autoSharedScrape       bool
+	authorization          string
 }
 
 // WithPortOverride makes the source scrape podIP:port instead of the
@@ -197,6 +210,13 @@ func WithInterval(d time.Duration) Option {
 // dialing directly.
 func WithProxyURL(proxyURL *url.URL) Option {
 	return func(o *options) { o.proxyURL = proxyURL }
+}
+
+// WithAuthorization sends value as the Authorization header of every request,
+// for example "Bearer <token>" for a model server started with --api-key. An
+// empty value sends no header.
+func WithAuthorization(value string) Option {
+	return func(o *options) { o.authorization = value }
 }
 
 // ParseProxyURLOption parses a proxy URL from plugin parameters and returns a
@@ -298,6 +318,16 @@ func WithSharedScrape(ttl time.Duration) Option {
 	return func(o *options) { o.sharedScrapeTTL = ttl }
 }
 
+// WithAutoSharedScrape is WithSharedScrape without a TTL to choose: the runtime
+// polls the endpoints of one host and port together, once per interval, and
+// those that resolve to the same URL share that interval's fetch. An endpoint's
+// first poll, the first after its address changed, and one after a poll that
+// overran the interval can fetch again. It needs no explicit interval. It takes
+// precedence over WithSharedScrape.
+func WithAutoSharedScrape() Option {
+	return func(o *options) { o.autoSharedScrape = true }
+}
+
 // ParseSharedScrapeOption parses a duration string from plugin parameters and
 // returns a WithSharedScrape Option. An empty string returns a no-op Option so
 // callers can always append the result.
@@ -343,7 +373,7 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 	if cfg.sharedScrapeTTL < 0 {
 		return nil, fmt.Errorf("sharedScrapeTTL must be non-negative, got %s", cfg.sharedScrapeTTL)
 	}
-	if cfg.sharedScrapeTTL > 0 {
+	if cfg.sharedScrapeTTL > 0 && !cfg.autoSharedScrape {
 		// Without an explicit interval the source runs every base tick (as
 		// short as 50ms), so a longer ttl would silently stretch each
 		// endpoint's refresh period to the ttl.
@@ -372,29 +402,28 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 				return http.ErrUseLastResponse
 			},
 		},
+		authorization: cfg.authorization,
 	}
 	var watcher *certwatcher.CertWatcher
 	if scheme == "https" || cfg.proxyURL != nil {
 		// baseTransport is shared by every source; a source that changes it gets a copy.
 		transport := baseTransport.Clone()
-		if scheme == "https" {
-			tlsCfg, cw, err := tlsClientConfig(tlsOpts)
-			if err != nil {
-				return nil, err
-			}
-			transport.TLSClientConfig = tlsCfg
-			watcher = cw
-		}
 		if cfg.proxyURL != nil {
 			transport.Proxy = http.ProxyURL(cfg.proxyURL)
 		}
 		cl.Transport = transport
-		if watcher != nil {
-			rt := &rotatingTransport{}
-			rt.current.Store(transport)
-			watcher.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+		if scheme == "https" {
+			rt, cw, err := TLSTransport(transport, tlsOpts)
+			if err != nil {
+				return nil, err
+			}
 			cl.Transport = rt
+			watcher = cw
 		}
+	}
+	shared := newSharedScrapeOrNil(cfg.sharedScrapeTTL)
+	if cfg.autoSharedScrape {
+		shared = newSharedScrape(0)
 	}
 	return &HTTPDataSource[T]{
 		typedName:              fwkplugin.TypedName{Type: pluginType, Name: pluginName},
@@ -415,7 +444,8 @@ func NewHTTPDataSource[T any](scheme, path string, tlsOpts TLSOptions,
 		certWatcher:            watcher,
 		pathsLabel:             cfg.pathsLabel,
 		merge:                  cfg.merge,
-		shared:                 newSharedScrapeOrNil(cfg.sharedScrapeTTL),
+		shared:                 shared,
+		authFailureLog:         rate.Sometimes{Interval: authFailureLogInterval},
 	}, nil
 }
 
@@ -469,6 +499,26 @@ func parsePath(path string) (*url.URL, error) {
 	return target, nil
 }
 
+// TLSTransport sets the TLS client config of t from opts. With a client
+// certificate it returns, in place of t, a transport that sends requests
+// through a clone of t and re-clones it when the certificate rotates, so t must
+// be fully configured before the call. It also returns the watcher that serves
+// the certificate; rotations on disk are read only while its Start runs.
+func TLSTransport(t *http.Transport, opts TLSOptions) (http.RoundTripper, *certwatcher.CertWatcher, error) {
+	tlsCfg, cw, err := tlsClientConfig(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	t.TLSClientConfig = tlsCfg
+	if cw == nil {
+		return t, nil, nil
+	}
+	rt := &rotatingTransport{}
+	rt.current.Store(t)
+	cw.RegisterCallback(func(tls.Certificate) { rt.rotate() })
+	return rt, cw, nil
+}
+
 // rotatingTransport delegates to a transport that is replaced whenever the client
 // certificate rotates, so keep-alive connections handshaken with the previous
 // certificate are not reused. Connections in flight at rotation finish on the old
@@ -513,10 +563,8 @@ var (
 )
 
 // caCertPool loads a PEM CA bundle for TLS verification.
-// Callers must validate that path is an absolute filesystem path (NewHTTPDataSource
-// enforces this on TLSOptions.CACertPath).
 func caCertPool(path string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured and validated as absolute in NewHTTPDataSource
+	pem, err := os.ReadFile(path) //#nosec -- path is operator-configured
 	if err != nil {
 		return nil, fmt.Errorf("%w %s: %w", ErrReadCACert, path, err)
 	}
@@ -532,7 +580,7 @@ func caCertPool(path string) (*x509.CertPool, error) {
 // client certificate is served from the returned watcher so rotations on disk are
 // picked up once it is started; the CA pool is loaded once.
 func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, error) {
-	cfg := &tls.Config{InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: opts.SkipVerify && opts.CACertPath == ""} //#nosec -- see TLSOptions doc; operator-supplied flag with documented threat model
 	if opts.CACertPath != "" {
 		pool, err := caCertPool(opts.CACertPath)
 		if err != nil {
@@ -556,14 +604,33 @@ func tlsClientConfig(opts TLSOptions) (*tls.Config, *certwatcher.CertWatcher, er
 func (s *HTTPDataSource[T]) TypedName() fwkplugin.TypedName { return s.typedName }
 func (s *HTTPDataSource[T]) Interval() time.Duration        { return s.interval }
 
+var _ fwkdl.ScrapeHostProvider = (*HTTPDataSource[any])(nil)
+
+// ScrapeHost returns the host and port the source scrapes for meta. ok is false
+// unless the source was built with WithAutoSharedScrape and has no TTL.
+func (s *HTTPDataSource[T]) ScrapeHost(meta *fwkdl.EndpointMetadata) (host string, ok bool) {
+	if s.shared == nil || s.shared.ttl > 0 {
+		return "", false
+	}
+	return s.getEndpoint(meta).Host, true
+}
+
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.
 func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, error) {
+	data, _, err := s.poll(ctx, ep)
+	return data, err
+}
+
+// poll is Poll that also returns when a shared scrape (sharedScrapeTTL) was
+// fetched: the earliest fetch across the endpoint's paths. A cached result
+// keeps the time of the fetch that produced it. Zero when nothing is shared.
+func (s *HTTPDataSource[T]) poll(ctx context.Context, ep fwkdl.Endpoint) (T, time.Time, error) {
 	var zero T
 	meta := ep.GetMetadata()
 	target := s.getEndpoint(meta)
 	paths, err := s.endpointPaths(meta)
 	if err != nil {
-		return zero, err
+		return zero, time.Time{}, err
 	}
 	var extraRawQuery string
 	var fallbackNow time.Time
@@ -575,16 +642,26 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 	}
 	parse := func(r io.Reader) (any, error) { return s.parser(r) }
 	var raw any
+	var fetched time.Time
 	if len(paths) == 1 {
-		raw, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
+		raw, fetched, err = s.pollPath(ctx, meta, target, paths[0], extraRawQuery, fallbackNow, parse)
 	} else {
 		results, errs := make([]any, len(paths)), make([]error, len(paths))
+		// Only a shared scrape reports fetch times; unshared polls skip the slice.
+		var times []time.Time
+		if s.shared != nil {
+			times = make([]time.Time, len(paths))
+		}
 		// Capture copies so the single-path poll keeps its query and timestamp on the stack.
 		extra, now := extraRawQuery, fallbackNow
 		var wg sync.WaitGroup
 		for i, p := range paths {
 			wg.Go(func() {
-				results[i], errs[i] = s.pollPath(ctx, meta, target, p, extra, now, parse)
+				var at time.Time
+				results[i], at, errs[i] = s.pollPath(ctx, meta, target, p, extra, now, parse)
+				if times != nil {
+					times[i] = at
+				}
 			})
 		}
 		wg.Wait()
@@ -597,23 +674,26 @@ func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, err
 				names[i] = p.String()
 			}
 			raw = s.merge(results, names)
+			if times != nil {
+				fetched = slices.MinFunc(times, time.Time.Compare)
+			}
 		}
 	}
 	// The client's errors name the URL, not the endpoint, because endpoints
 	// that share a scrape also share its error.
 	if err != nil {
-		return zero, fmt.Errorf("%s: %w", meta.GetID(), err)
+		return zero, time.Time{}, fmt.Errorf("%s: %w", meta.GetID(), err)
 	}
 	// Defensive: unreachable with the current Client (parser passthrough); remove with Client[T] refactor.
 	typed, ok := raw.(T)
 	if !ok {
-		return zero, fmt.Errorf("HTTPDataSource %s: parser returned %T, expected %T", s.typedName, raw, zero)
+		return zero, time.Time{}, fmt.Errorf("HTTPDataSource %s: parser returned %T, expected %T", s.typedName, raw, zero)
 	}
-	return typed, nil
+	return typed, fetched, nil
 }
 
 func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMetadata, target, p *url.URL,
-	extraRawQuery string, fallbackNow time.Time, parse func(io.Reader) (any, error)) (any, error) {
+	extraRawQuery string, fallbackNow time.Time, parse func(io.Reader) (any, error)) (any, time.Time, error) {
 	u := *target
 	if p != nil {
 		u.Path, u.RawPath, u.RawQuery = p.Path, p.RawPath, p.RawQuery
@@ -630,7 +710,8 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 	if applyFilter {
 		u.RawQuery = appendRawQuery(origRawQuery, extraRawQuery)
 	}
-	fetch := func(reqURL url.URL, filtered bool) (any, bool, error) {
+	// fetch reports the fetch time of a shared scrape; zero when nothing is shared.
+	fetch := func(reqURL url.URL, filtered bool) (any, bool, time.Time, error) {
 		reqCopy := reqURL
 		parseFn := parse
 		// Only a filtered fetch with the retry check set reads the flag; others skip the wrapper.
@@ -639,18 +720,19 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 		}
 		get := func(ctx context.Context) (any, error) { return s.client.Get(ctx, &reqCopy, meta, parseFn) }
 		var res any
+		var at time.Time
 		var err error
-		if s.shared != nil {
-			res, err = s.shared.get(ctx, reqCopy.String(), get)
+		if s.shared != nil && s.shared.shares(ctx, meta) {
+			res, at, err = s.shared.get(ctx, reqCopy.String(), get)
 		} else {
 			res, err = get(ctx)
 		}
 		if r, ok := res.(ignoredFilterResult); ok {
-			return r.res, r.ignored, err
+			return r.res, r.ignored, at, err
 		}
-		return res, false, err
+		return res, false, at, err
 	}
-	res, ignored, err := fetch(u, applyFilter)
+	res, ignored, at, err := fetch(u, applyFilter)
 	var status *statusError
 	checked := err == nil && applyFilter && s.retryUnfilteredOnEmpty != nil
 	found, complete := 0, true
@@ -661,7 +743,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 	case applyFilter && errors.As(err, &status) && rejectsQuery(status.code) && s.retryUnfilteredOnEmpty != nil:
 		// A server or proxy refused the query itself; the unfiltered URL may still work.
 		u.RawQuery = origRawQuery
-		res, _, err = fetch(u, false)
+		res, _, at, err = fetch(u, false)
 		s.recordFilterFallback(ctx, baseURLKey, time.Now(), "server rejected name[] query")
 	case checked && ignored:
 		// The server sent the full response, so an unfiltered retry cannot add a family:
@@ -672,8 +754,8 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 		// (e.g. multiprocess Prometheus without support_collectors_without_names);
 		// fall back to an unfiltered scrape and memoize per base scrape URL.
 		u.RawQuery = origRawQuery
-		filtered := res
-		res, _, err = fetch(u, false)
+		filtered, filteredAt := res, at
+		res, _, at, err = fetch(u, false)
 		switch {
 		case err != nil && ctx.Err() != nil:
 			// The poll itself was cancelled or timed out: surface it. The incomplete filtered
@@ -681,7 +763,7 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 			s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 		case err != nil && found > 0:
 			// The unfiltered scrape failed: keep the usable partial answer and probe again next tick.
-			res, err = filtered, nil
+			res, at, err = filtered, filteredAt, nil
 		case err != nil:
 			s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 		default:
@@ -689,14 +771,14 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 				s.recordFilterFallback(ctx, baseURLKey, time.Now(), "filtered scrape empty or incomplete")
 			} else {
 				// The full response holds fewer required families than the filtered one.
-				res = filtered
+				res, at = filtered, filteredAt
 			}
 		}
 	}
 	if err != nil && p != nil {
 		err = fmt.Errorf("%s: %w", p.EscapedPath(), err)
 	}
-	return res, err
+	return res, at, err
 }
 
 // Dispatch polls the endpoint and fans the result out to every bound
@@ -707,17 +789,31 @@ func (s *HTTPDataSource[T]) pollPath(ctx context.Context, meta *fwkdl.EndpointMe
 // dispatcher could not produce data). Per-extractor failures are recorded
 // in LlmdDataLayerExtractErrorsTotal and do NOT surface as a returned error.
 // This keeps the collector's poll/extract counters cleanly separated.
+// ErrPollSkipped means that another EPP replica scrapes the endpoint.
 func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) error {
+	s.mu.RLock()
+	sharers := s.sharers
+	allShare := len(sharers) > 0 && len(sharers) == len(s.exts)
+	s.mu.RUnlock()
+	if allShare && !s.needsScrape(ep, sharers) {
+		return fwkdl.ErrPollSkipped
+	}
 	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
-	data, err := s.Poll(pollCtx, ep)
+	data, scrapeTime, err := s.poll(pollCtx, ep)
 	cancelPoll()
 	if err != nil {
+		var status *statusError
+		if errors.As(err, &status) && (status.code == http.StatusUnauthorized || status.code == http.StatusForbidden) {
+			s.authFailureLog.Do(func() {
+				log.FromContext(ctx).Error(err, "endpoint rejected the poll with 401 or 403", "source", s.typedName)
+			})
+		}
 		return err
 	}
-	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep}
 	s.mu.RLock()
 	exts := slices.Clone(s.exts)
 	s.mu.RUnlock()
+	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime}
 	for _, ext := range exts {
 		if ctx.Err() != nil {
 			return nil
@@ -727,6 +823,18 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 		cancelExt()
 	}
 	return nil
+}
+
+// needsScrape reports whether any of the sharers needs this replica to scrape
+// the endpoint. Data-parallel ranks behind one port have one URL.
+func (s *HTTPDataSource[T]) needsScrape(ep fwkdl.Endpoint, sharers []fwkdl.ScrapeSharer) bool {
+	target := s.getEndpoint(ep.GetMetadata()).String()
+	for _, sharer := range sharers {
+		if sharer.NeedsScrape(ep, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // runExtractor invokes ext under panic recovery; both failures and panics increment LlmdDataLayerExtractErrorsTotal.
@@ -758,6 +866,9 @@ func (s *HTTPDataSource[T]) AppendExtractor(ext fwkplugin.Plugin) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exts = append(s.exts, typed)
+	if sharer, ok := ext.(fwkdl.ScrapeSharer); ok && sharer.SharesScrapes() {
+		s.sharers = append(s.sharers, sharer)
+	}
 	if s.onExtractor != nil {
 		s.onExtractor(ext)
 	}

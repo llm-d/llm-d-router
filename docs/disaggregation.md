@@ -111,6 +111,18 @@ writes the response itself, and a decode that sends no response headers within
 so only the sidecar marks stages, and the EPP strips the header before the
 response reaches the client.
 
+`unattributed` replaces the value where the outcome says nothing about the
+endpoints the EPP picked:
+
+- on a response written before the sidecar called the decoder with no stage
+  failed, which is the sidecar's own failure
+- on every response when the sidecar picked the decode data-parallel rank
+  (`--moriio-write-mode` with `--moriio-dp-size` above 1)
+- on a prefill failure when it picked the prefill rank
+
+A prefill on a rank the sidecar picked reports `none` when it completes. The EPP
+charges `unattributed`, like any value it does not know, to no endpoint.
+
 When both spellings are present the sidecar reads the old one, against the usual
 preference for the current name. Sanitization was deployed under the old name,
 so an EPP that predates the rename strips a client-supplied old name but
@@ -119,6 +131,28 @@ client-supplied `x-llm-d-` value from overriding the target that EPP chose. An
 upgraded EPP writes both with the same value, so the order changes nothing once
 EPP is upgraded, and the `x-llm-d-` name is read on its own once the old names
 are removed.
+
+#### Prefill usage response headers
+
+The HTTP `nixlv2` sidecar reports prefill usage in the initial headers of
+successful `text/event-stream` responses to `/v1/chat/completions` and
+`/v1/responses`.
+
+- `x-llm-d-usage-input-tokens` reports the input token count.
+- `x-llm-d-usage-cached-tokens` reports the number of input tokens served from cache.
+- `x-llm-d-usage-cache-write-tokens` reports the number of tokens written to cache.
+
+The sidecar emits a header only when the prefiller reports its count, including
+an explicit zero. Serial dispatch requires a non-empty `kv_transfer_params`
+object in the prefill response. If it is missing or empty, the sidecar omits all
+three headers and relays the decoder's usage in the stream.
+
+Parallel dispatch constructs the KV handoff before sending either request. It
+uses each available prefill cache count for both the header and SSE usage,
+regardless of whether the prefiller echoes `kv_transfer_params`. SSE usage
+keeps the decoder's count for any cache field the prefiller omits.
+
+The chunked decode path enabled by `--decode-chunk-size` omits these headers.
 
 #### Upgrade order
 
@@ -510,6 +544,8 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 - `nonCachedTokens`: Non-cached suffix length in tokens at which the plugin's gate fires: it triggers disaggregation for normal requests, or answers HTTP 204 No Content for `Prefer: if-available` requests. `0` disables both.
 - `promptTokens`: Minimum prompt length in tokens before the plugin's routing and gating logic applies. Prompts shorter than this run locally on the decode worker without remote prefill; the conditional-decode gate honors the same shortcut. `0` disables it.
 - `prefixMatchInfoProducerName`: Name of the prefix-cache producer whose cache state the decider reads for both the disaggregation decision and the conditional-decode gate. If unspecified, the `approx-prefix-cache-producer` is used.
+- `prefillBusyTokens`: Tokens in flight at which a prefill endpoint counts as busy. When the picked prefill endpoint is busy, the decode worker prefills the request locally. Use it with a load-aware scorer in the prefill profile, because other prefill endpoints are not considered. `0` (default) disables it. The conditional-decode gate ignores it.
+- `decodeKVCacheUtilThreshold`: KV cache utilization of the decode endpoint, between 0 and 1, from which the prefill stays remote although the prefill endpoint is busy. It also stays remote while the utilization is unknown. The value comes from the latest metrics scrape, so it is not a hard limit. `0` (default) sets no limit.
 
 **Conditional-decode gate**
 
@@ -678,6 +714,9 @@ Specifies which KV transfer protocol the sidecar uses to coordinate prefill/deco
 | `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
 | `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
 
+With `nixlv2` and `mooncake`, `kv_transfer_params` name the KV of one prompt, so the
+sidecar sends a `/v1/completions` request with several prompts to the decoder only.
+
 With `offloading`, the sidecar dispatches prefill and decode concurrently. It
 injects role-keyed `kv_transfer_params`, each key named for the remote party it
 describes: the prefiller receives `{"remote_decoder": {"kv_request_id": <id>}}`
@@ -803,11 +842,45 @@ requests to encode and prefill workers with `max_new_tokens` set to 1. The
 decode worker receives the client method path and streams or returns the
 response.
 
-For multimodal requests, the sidecar forwards full media items on encode
-requests, and on prefill and decode requests when encode does not run. After
-encode runs, the sidecar strips pixel bytes and preprocessed kwargs on prefill
-and decoder-only requests, and strips all media items on decode requests behind
-a prefiller.
+For raw media, the sidecar sends the client prompt and all media items in
+one encode request with `response.prompt_token_ids` and
+`response.prompt_media` enabled. The prepared prompt consists of the expanded
+`PromptInfo.token_ids` and `PromptInfo.media` with CPU-only kwargs.
+
+For preprocessed features, the sidecar sends one encode request per item
+with the first prompt token and the item's placeholder tokens. It requests
+only `response.prompt_media`, restores each returned item's original offset,
+and keeps the client's expanded token IDs.
+
+Prefill, or decode without a prefiller, receives the prepared prompt without
+`media_io_kwargs`. The sidecar falls back to the client prompt and full media
+and logs at `V(DEFAULT)` in these cases.
+
+- A raw media response lacks token IDs or media, or a per-item response
+  fails to return exactly one item of the original length.
+- `ec-nixl` lacks a non-empty descriptor for any `features.identifier`.
+  The worker receives the available descriptors and encodes the missing items.
+- `ec-mooncake` cannot match each prepared item to a transfer and a
+  non-empty descriptor by `features.identifier`. With full media, the worker
+  receives transfer parameters only if the encoders reported a non-empty
+  descriptor for every item.
+
+After prefill, decode receives no `ec_transfer_params`. In `nixlv2` pull
+mode, the sidecar treats a non-empty `remote_block_ids` list as full KV
+coverage and reuses the prepared prompt without `media_io_kwargs`. Even on
+a full KV hit, vLLM recomputes the last prompt token to sample the next
+token. If that token needs a media embedding or prefill returns no block
+IDs, the sidecar falls back to full media and logs at `V(DEFAULT)`.
+
+With MoRI-IO write mode, `mooncake`, `offloading`, or `shared-storage`,
+decode after prefill always receives the client prompt and full media.
+When encode does not run, both prefill and decode use the client input.
+
+Decode workers started with `--language-model-only --enable-mm-embeds` reject
+full media and require a prepared prompt. After prefill they also require
+`nixlv2` pull mode. The sidecar selects the prepared prompt from the encoder
+response alone. Run prefill and decode workers on a vLLM version at least as
+new as the encoder's and upgrade them before the encoder.
 
 With `shared-storage` over gRPC, the sidecar always runs prefill before decode
 because `GenerateRequest` has no `cache_hit_threshold` field. For sequential
@@ -967,7 +1040,7 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 | `sglang` | — | `SGLANG_BOOTSTRAP_PORT` | `8998` | Port used for the SGLang bootstrap endpoint on prefill pods. |
 | `nixlv2` | `--enable-p2p-pull` | — | `false` | Declare the OffloadingConnector P2P tier available for cached-prefix pulls when the PD connector is NIXLv2, i.e. the engines run `MultiConnector(NixlConnector + OffloadingConnector)`. NIXL moves KV prefill to decode while the OffloadingConnector pulls the cached prefix named by the request body's `kv_transfer_params.remote_kv_source`. Rejected at startup with any other connector; `offloading` provides the tier natively and needs no flag. |
 | `nixlv2`, `mooncake`, `sglang` | `--prefill-timeout` | — | `0` (no timeout) | Timeout for the first prefill attempt and for each retry separately. An attempt that times out before the prefill response arrives is retried under `--prefill-max-retries`. When the last attempt times out, the sidecar answers `504` with `x-llm-d-failed-stage: prefill`. `mooncake` and `sglang` send decode alongside prefill and do not retry prefill: a prefill that times out before the client response starts also cancels decode, which would otherwise wait for KV until the engine's own KV-wait timeout, and the client gets the same `504`. Set the timeout above the longest prefill a healthy pod takes for the largest admitted prompt. Keep the total of all attempts and backoffs below the gateway's route timeout: when the gateway gives up first, the sidecar sees a client disconnect and records no prefill failure. Adding `504` to the `endpoint-health-filter`'s `responseFailureCodes` lets the EPP eject a prefill pod that keeps timing out; with a timeout below a healthy pod's prefill time, it also ejects that pod. Not applied with `--moriio-parallel-dispatch`. |
-| `nixlv2` | `--decode-header-timeout` | — | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request. |
+| `nixlv2`, `shared-storage`, `offloading` | `--decode-header-timeout` | — | `0` (no timeout) | Timeout for the decoder's response headers on a streaming HTTP request, counted from when decode is sent after prefill completes. On `shared-storage` it also bounds the decode-first attempt of a request with `cache_hit_threshold`. An OpenAI-compatible server sends the headers of a streaming response when it accepts the request, before its engine produces a token, so a decoder that sends none in time is hung: the sidecar cancels decode and answers `504` with `x-llm-d-failed-stage: decode`, which `endpoint-health-filter` counts against the decode endpoint. The response body that follows the headers is not bounded. Non-streaming and gRPC requests, MoRI-IO parallel dispatch, and every request when `--decode-chunk-size` is set are not bounded. Set it above the longest time a healthy decoder takes to accept a request. |
 
 ---
 

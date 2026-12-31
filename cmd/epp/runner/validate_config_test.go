@@ -18,6 +18,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,6 +30,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/labels"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
@@ -53,7 +56,23 @@ schedulingProfiles:
     weight: 2
 `
 
+const anonymousPeersType = "anonymous-peer-discovery"
+
+// anonymousPeers is a PeerDiscovery that does not implement SelfIdentifier.
+type anonymousPeers struct{ fwkdl.PeerDiscovery }
+
+func (anonymousPeers) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: anonymousPeersType, Name: "peers"}
+}
+
 func TestValidateConfig(t *testing.T) {
+	fwkplugin.Register(anonymousPeersType, fwkplugin.StabilityBeta, func(string, *json.Decoder, fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return anonymousPeers{}, nil
+	})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, anonymousPeersType)
+		delete(fwkplugin.RegistryMetadata, anonymousPeersType)
+	})
 	// k8s-peer-discovery rejects a namespace that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "")
 	require.NoError(t, os.Unsetenv("NAMESPACE"))
@@ -79,6 +98,27 @@ func TestValidateConfig(t *testing.T) {
       pluginRef: file-disc
 `
 
+	// fileDiscoverySyncerConfig returns the plugins and dataLayer block of
+	// fileDiscoveryConfig plus a plugin named syncer, defined by syncerPlugin.
+	// flowControl.crossReplica references it when flowControl is set, and
+	// dataLayer.crossReplica otherwise.
+	fileDiscoverySyncerConfig := func(syncerPlugin string, flowControl bool) string {
+		header, tail := "", "  crossReplica:\n    syncerPluginRef: syncer\n"
+		if flowControl {
+			header, tail = "featureGates:\n- flowControl\n", "flowControl:\n  crossReplica:\n    syncerPluginRef: syncer\n"
+		}
+		return editBase(t, "kind: EndpointPickerConfig\nplugins:\n- type: approx-prefix-cache-producer",
+			"kind: EndpointPickerConfig\n"+header+"plugins:\n- name: file-disc\n  type: file-discovery\n  parameters:\n    path: "+endpointsFile+
+				"\n- name: syncer\n  "+syncerPlugin+
+				"\n- type: approx-prefix-cache-producer") + `dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-disc
+` + tail
+	}
+	const p2pSyncerPlugin = "type: p2p-syncer\n  parameters:\n    port: \"9010\""
+	const redisSyncerPlugin = "type: redis-syncer"
+
 	peersConfig := func(ref string) string {
 		return editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
 			"plugins:\n- name: peers\n  type: k8s-peer-discovery\n  parameters:\n    selector: app=epp\n    port: \"9002\"\n    namespace: peer-ns"+
@@ -86,6 +126,13 @@ func TestValidateConfig(t *testing.T) {
   discovery:
     peers:
       pluginRef: ` + ref + "\n"
+	}
+
+	sharedScrapesConfig := func(syncInterval string) string {
+		return strings.Replace(peersConfig("peers"), "plugins:\n",
+			"plugins:\n- type: metrics-data-source\n- type: core-metrics-extractor\n  parameters:\n    syncCrossReplicaState: true\n- "+p2pSyncerPlugin+"\n", 1) +
+			"  crossReplica:\n    syncerPluginRef: p2p-syncer\n    syncInterval: " + syncInterval +
+			"\n  sources:\n  - pluginRef: metrics-data-source\n    extractors:\n    - pluginRef: core-metrics-extractor\n"
 	}
 
 	k8sDiscoveryConfig := kubernetesDiscoveryConfig(t)
@@ -145,11 +192,19 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:    "either pool-name or endpoint-selector must be set",
 		},
 		{
-			name:           "objectives file in kubernetes mode",
+			name:           "objectives_file_with_inference_pool",
 			configText:     validateConfigBase,
 			poolName:       "epp",
 			objectivesFile: invalidObjectivesFile,
-			wantErr:        "objectives-file requires file discovery",
+			wantErr:        "objectives-file requires file discovery or endpoint-selector",
+		},
+		{
+			name:                "invalid_objectives_file_with_endpoint_selector",
+			configText:          validateConfigBase,
+			endpointSelector:    "app=vllm",
+			endpointTargetPorts: []int{8000},
+			objectivesFile:      invalidObjectivesFile,
+			wantErr:             "objective 0: name is required",
 		},
 		{
 			name:           "invalid objectives file with file discovery",
@@ -162,6 +217,28 @@ func TestValidateConfig(t *testing.T) {
 			configText:     fileDiscoveryConfig,
 			objectivesFile: filepath.Join(t.TempDir(), "missing.yaml"),
 			wantErr:        "missing.yaml",
+		},
+		{
+			name:       "data_layer_p2p_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, false),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "flow_control_p2p_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, true),
+			allowAlpha: true,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+		},
+		{
+			name:       "data_layer_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, false),
+			allowAlpha: true,
+		},
+		{
+			name:       "flow_control_redis_syncer_with_file_discovery",
+			configText: fileDiscoverySyncerConfig(redisSyncerPlugin, true),
+			allowAlpha: true,
 		},
 		{
 			name:       "peer discovery references an undefined plugin",
@@ -183,6 +260,38 @@ func TestValidateConfig(t *testing.T) {
 			wantErr:       `namespace "peer-ns" must match pool namespace "pool-ns"`,
 		},
 		{
+			name: "dns_peer_discovery_with_p2p_syncer",
+			configText: editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+				"plugins:\n- name: peers\n  type: dns-peer-discovery\n  parameters:\n    hostname: epp-peers\n    port: \"9010\""+
+					"\n- name: syncer\n  "+p2pSyncerPlugin+"\n- type: approx-prefix-cache-producer") +
+				"dataLayer:\n  discovery:\n    peers:\n      pluginRef: peers\n  crossReplica:\n    syncerPluginRef: syncer\n",
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
+			name:          "shared scrapes at the sync interval of the chart",
+			configText:    sharedScrapesConfig("20ms"),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+		},
+		{
+			name:          "shared scrapes older than the staleness threshold",
+			configText:    sharedScrapesConfig("200ms"),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+			wantErr:       "metricsStalenessThreshold of plugin utilization-detector is 200ms",
+		},
+		{
+			// Every replica scrapes every endpoint then, whatever the sync interval.
+			name:          "peer discovery that does not report the replica's own ID",
+			configText:    strings.Replace(sharedScrapesConfig("200ms"), "type: k8s-peer-discovery", "type: "+anonymousPeersType, 1),
+			poolName:      "epp",
+			poolNamespace: "peer-ns",
+			allowAlpha:    true,
+		},
+		{
 			// A Kubernetes-backed discovery plugin runs under the controller
 			// manager, so validation accepts it without pool-name.
 			name:       "kubernetes_backed_discovery_plugin",
@@ -193,13 +302,6 @@ func TestValidateConfig(t *testing.T) {
 			name:       "eviction_enabled_without_allow_experimental_plugins",
 			configText: evictionConfig(true),
 			poolName:   "epp",
-			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
-		},
-		{
-			name:       "eviction_enabled_with_allow_experimental_plugins",
-			configText: evictionConfig(true),
-			poolName:   "epp",
-			allowAlpha: true,
 		},
 		{
 			name:       "eviction_enabled_with_flow_control_gate_off",
@@ -223,28 +325,7 @@ schedulingProfiles:
 flowControl:
   enableEviction: true
 `,
-			poolName:   "epp",
-			allowAlpha: true,
-		},
-		{
-			name: "eviction_enabled_with_colliding_user_plugin_name_without_flag",
-			configText: `apiVersion: llm-d.ai/v1
-kind: EndpointPickerConfig
-featureGates:
-- flowControl
-plugins:
-- name: sheddable-eviction-filter
-  type: max-score-picker
-- type: single-profile-handler
-schedulingProfiles:
-- name: default
-  plugins:
-  - pluginRef: sheddable-eviction-filter
-flowControl:
-  enableEviction: true
-`,
 			poolName: "epp",
-			wantErr:  "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
 		},
 	}
 
@@ -329,12 +410,6 @@ func TestRunValidateConfig(t *testing.T) {
 			name:       "eviction_enabled_without_allow_experimental_plugins",
 			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
 			args:       []string{"--pool-name=epp"},
-			wantErr:    "has Alpha stability level, but command line flag --allow-experimental-plugins is not set",
-		},
-		{
-			name:       "eviction_enabled_with_allow_experimental_plugins",
-			configText: editBase(t, "kind: EndpointPickerConfig\n", "kind: EndpointPickerConfig\nfeatureGates:\n- flowControl\n") + "flowControl:\n  enableEviction: true\n",
-			args:       []string{"--pool-name=epp", "--allow-experimental-plugins=true"},
 		},
 	}
 

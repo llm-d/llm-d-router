@@ -18,6 +18,7 @@ package asyncbroker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -189,6 +190,10 @@ func (s *Step) Close() error {
 
 func (s *Step) Name() string { return StepName }
 
+// AsyncModeHeader names the client header without which Execute leaves a
+// request untouched.
+func (s *Step) AsyncModeHeader() string { return s.cfg.ModeHeader }
+
 func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	// Async serving applies to JSON HTTP requests only. A native gRPC Generate
 	// request cannot receive an OpenAI JSON error, so the step leaves it
@@ -271,7 +276,7 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 	// without a configured objective mapping.
 	reqCtx.OriginalHeaders.Del(s.cfg.ObjectiveHeader)
 	reqCtx.OriginalHeaders.Del(s.cfg.FairnessHeader)
-	if pair, ok := s.cfg.Objectives[tier]; ok {
+	if pair, ok := s.cfg.Objectives[strings.ToLower(tier)]; ok {
 		objective := pair.Reserved
 		if classification == asyncClassificationOverflow {
 			objective = pair.Overflow
@@ -296,6 +301,14 @@ func (s *Step) passthrough(ctx context.Context, reqCtx *pipeline.RequestContext,
 				s.logger.V(logutil.DEFAULT).Info("skipping primary eval record: response exceeded buffer cap",
 					"id", reqID, "max_bytes", rec.maxBytes)
 				coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreSkippedOversize)
+				return
+			}
+			// Mirrored passthrough responses are never streams, so a success
+			// that is not one whole JSON value was cut off mid-body.
+			if resStatusIsSuccess(rec.statusCode) && !json.Valid(rec.body.Bytes()) {
+				s.logger.V(logutil.DEFAULT).Info("skipping primary eval record: response is incomplete",
+					"id", reqID, "bytes", rec.body.Len())
+				coordmetrics.IncMirrorResultsStored(coordmetrics.MirrorPoolPrimary, coordmetrics.MirrorStoreSkippedIncomplete)
 				return
 			}
 			s.mirrors.enqueuePrimaryEval(entryKey, EvalRecord{

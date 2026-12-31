@@ -270,7 +270,7 @@ func TestValidateKubernetesDiscoveryPluginFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(&Config{EndpointSelector: selector}), "endpoint-selector cannot be set")
 
-	require.ErrorIs(t, validateKubernetesDiscoveryPluginFlags(&Config{ObjectivesFile: "/etc/epp/objectives.yaml"}), errObjectivesFileRequiresFileDiscovery)
+	require.ErrorIs(t, validateKubernetesDiscoveryPluginFlags(&Config{ObjectivesFile: "/etc/epp/objectives.yaml"}), errUnsupportedObjectivesFile)
 
 	require.ErrorContains(t, validateKubernetesDiscoveryPluginFlags(&Config{DataParallelStartRankLabel: "leaderworkerset.sigs.k8s.io/group-index"}), "dataParallelStartRankLabel",
 		"the plugin ignores the Pod discovery flag, so a leftover flag must not start every rank at 0")
@@ -284,7 +284,7 @@ func TestValidateKubernetesDiscoveryFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, validateKubernetesDiscoveryFlags(&Config{EndpointSelector: selector}))
 	require.ErrorContains(t, validateKubernetesDiscoveryFlags(&Config{PoolName: "pool", EndpointSelector: selector}), "cannot both be set")
-	require.ErrorIs(t, validateKubernetesDiscoveryFlags(&Config{PoolName: "pool", ObjectivesFile: "/etc/epp/objectives.yaml"}), errObjectivesFileRequiresFileDiscovery)
+	require.ErrorIs(t, validateKubernetesDiscoveryFlags(&Config{PoolName: "pool", ObjectivesFile: "/etc/epp/objectives.yaml"}), errUnsupportedObjectivesFile)
 }
 
 func TestEppWorkloadGKNN(t *testing.T) {

@@ -722,7 +722,7 @@ func TestSidecarTraceLogPrivacy(t *testing.T) {
 					s.decodeWithP2PSource(rw, r, p2pRouting{source: &kvSource{kvRequestID: "request", p2pPeer: p2pPeer{host: "peer", port: 8000}}})
 				case "mooncake":
 					s.mooncakeEngineIDs.Add(prefillURL.Host, map[string]string{"0": "engine"})
-					s.handleMooncake(rw, r, prefillURL.Host, reqcommon.APITypeChatCompletions)
+					s.handleMooncake(rw, r, prefillURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
 				case "sglang":
 					s.handleSGLang(rw, r, prefillURL.Host)
 				case "shared":
@@ -949,7 +949,7 @@ func TestSidecarJSONErrorLogPrivacy(t *testing.T) {
 					s.handleECNIXL(rw, r, "", []string{upstreamURL.Host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
 					wantCode = http.StatusBadGateway
 				case "bootstrap":
-					s.handleMooncake(rw, r, upstreamURL.Host, reqcommon.APITypeChatCompletions)
+					s.handleMooncake(rw, r, upstreamURL.Host, p2pRouting{}, reqcommon.APITypeChatCompletions)
 					wantCode = http.StatusBadGateway
 				}
 				require.Equal(t, wantCode, rw.Code, rw.Body.String())
@@ -3290,6 +3290,10 @@ func TestHandleNIXLV2ParallelToolCallingMetrics(t *testing.T) {
 			prefillStarted := make(chan struct{})
 			prefill := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, err := io.ReadAll(r.Body)
+				if tt.missingReplica && err != nil {
+					// The failed decode cancels prefill, which can cut its request body short.
+					return
+				}
 				assert.NoError(t, err)
 				prefillBodies <- raw
 				close(prefillStarted)

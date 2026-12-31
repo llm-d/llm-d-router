@@ -1,1 +1,30 @@
 {{- include "llm-d-router.crossReplica.notes" . -}}
+{{- /* The perRole topology has one EPP image and one Envoy cluster for each role. */ -}}
+{{- $epps := include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray | default (list (dict "cluster" "ext_proc" "epp" .Values.router.epp)) -}}
+{{- /* Semver 0.x.y or 1.0.x. A regex, because semverCompare fails the render on a non-semver tag.
+       v1.1.0 release candidates support the keepalive, so they do not match. */ -}}
+{{- $preV110 := "^v?(0\\.(0|[1-9][0-9]*)|1\\.0)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$" -}}
+{{- if and (include "llm-d-router.proxy" . | fromYaml).enabled (eq (include "llm-d-router.proxyType" .) "envoy") -}}
+{{- $envoy := index (include "llm-d-router.proxyConfigMapData" . | fromYaml) "envoy.yaml" | default "" | fromYaml -}}
+{{- $static := $envoy.static_resources | default $envoy.staticResources -}}
+{{- /* The kind checks keep a malformed user envoy.yaml from failing the render. */ -}}
+{{- range $epp := $epps -}}
+{{- $tag := toString $epp.epp.image.tag -}}
+{{- $key := "router.epp.image.tag" -}}
+{{- if $epp.role -}}
+{{- if (((index $.Values.router.coordinator.roles $epp.role).epp).image).tag -}}
+{{- $key = printf "router.coordinator.roles.%s.epp.image.tag" $epp.role -}}
+{{- end -}}
+{{- end -}}
+{{- if and (not $epp.epp.image.digest) (regexMatch $preV110 $tag) -}}
+{{- range (and (kindIs "map" $static) (kindIs "slice" $static.clusters) $static.clusters) | default list -}}
+{{- if and (kindIs "map" .) (eq (toString .name) $epp.cluster) (regexMatch `"http2(_protocol_options|ProtocolOptions)":{[^{}]*"connection(_k|K)eepalive":{[^}]*"interval":"[^"]+"` (pick . "http2_protocol_options" "http2ProtocolOptions" "typed_extension_protocol_options" "typedExtensionProtocolOptions" | toJson)) }}
+WARNING: {{ $key }} {{ $tag }}{{ with $epp.role }} of the {{ . }} EPP{{ end }} is older than v1.1.0. EPP images before v1.1.0
+do not support the HTTP/2 keepalive that Envoy sends on the ext_proc connection.
+They can close the connection with GOAWAY too_many_pings, which fails in-flight requests.
+Use an EPP image tag of v1.1.0 or later.
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

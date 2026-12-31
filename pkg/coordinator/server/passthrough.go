@@ -196,6 +196,9 @@ var forwardedHeaderKeys = []struct {
 	{canonical: "X-Forwarded-Proto", lower: "x-forwarded-proto"},
 }
 
+// passthroughBufferPool outlives the proxy, which is built for each request.
+var passthroughBufferPool = &frontendBufferPool{}
+
 // newPassthroughProxy builds the reverse proxy that streams to the gateway.
 // The rewrite routes the outbound URL to the gateway address, strips the
 // coordinator-owned headers, and stamps the decode profile and sanitized
@@ -258,6 +261,7 @@ func newPassthroughProxy(logger logr.Logger, gatewayURL *url.URL, transport http
 		},
 		FlushInterval: -1,
 		Transport:     transport,
+		BufferPool:    passthroughBufferPool,
 		ErrorLog:      log.New(&passthroughErrorLogWriter{logger: logger}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			isGRPC := isGRPCRequest(req)

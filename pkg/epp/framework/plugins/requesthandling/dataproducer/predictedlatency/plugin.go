@@ -397,7 +397,7 @@ type predictedLatencyCtx struct {
 
 	// encoderInputSize is the request's total multimodal encoder item size;
 	// encoderMatchedSizeForEndpoints is the per-endpoint portion likely present
-	// in that endpoint's encoder cache, keyed by endpoint name. Both stay 0
+	// in that endpoint's encoder cache, keyed by NamespacedName.String(). Both stay 0
 	// when encoder-cache features are disabled or the request is text-only.
 	encoderInputSize               int
 	encoderMatchedSizeForEndpoints map[string]int
@@ -500,12 +500,12 @@ func (pl *PredictedLatency) parseSLOHeaders(ctx context.Context, request *fwksch
 
 	predictedLatencyCtx.ttftSLO, err = parseFloatHeader(*request, TTFTSLOHeaderKey)
 	if err != nil {
-		logger.V(logutil.DEBUG).Error(errcommon.Error{Code: errcommon.BadRequest, Msg: fmt.Sprintf("%v must be a float: %v", TTFTSLOHeaderKey, err)}, "PredictedLatency: Error parsing TTFT SLO from header")
+		logger.V(logutil.DEBUG).Info("Ignoring invalid TTFT SLO header", "err", err)
 	}
 
 	predictedLatencyCtx.avgTPOTSLO, err = parseFloatHeader(*request, TPOTSLOHeaderKey)
 	if err != nil {
-		logger.V(logutil.DEBUG).Error(errcommon.Error{Code: errcommon.BadRequest, Msg: fmt.Sprintf("%v must be a float: %v", TPOTSLOHeaderKey, err)}, "PredictedLatency: Error parsing TPOT SLO from header")
+		logger.V(logutil.DEBUG).Info("Ignoring invalid TPOT SLO header", "err", err)
 	}
 }
 

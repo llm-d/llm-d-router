@@ -1,0 +1,111 @@
+// Copyright 2026 The llm-d Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package llmd.epp.p2psyncer.v2;
+
+option go_package = "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb";
+
+// PeerSync carries cross-replica endpoint state from a publishing replica to
+// one peer and carries capability negotiation and future repair traffic in the
+// reverse direction.
+service PeerSync {
+  rpc Sync(stream SyncRequest) returns (stream SyncResponse);
+}
+
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_SNAPSHOTS = 1;
+  CAPABILITY_SEQUENCED = 2;
+}
+
+message SyncRequest {
+  oneof body {
+    Hello hello = 1;
+    SnapshotBatch snapshot = 2;
+    Heartbeat heartbeat = 3;
+    SequenceBatch sequence = 4;
+    Leaving leaving = 5;
+  }
+}
+
+message SyncResponse {
+  oneof body {
+    HelloAck hello_ack = 1;
+    RepairRequest repair = 2;
+  }
+}
+
+message Hello {
+  string replica_id = 1;
+  string pod_name = 2;
+  uint32 max_frame_bytes = 3;
+  repeated Capability capabilities = 4;
+}
+
+message HelloAck {
+  string replica_id = 1;
+  string pod_name = 2;
+  uint32 max_frame_bytes = 3;
+  repeated Capability capabilities = 4;
+}
+
+message EndpointValue {
+  string endpoint_id = 1;
+  bytes payload = 2;
+}
+
+message SnapshotBatch {
+  string state_key = 1;
+  repeated EndpointValue values = 2;
+  repeated string deleted = 3;
+}
+
+message Heartbeat {}
+
+// SequencePage carries generations [start, start+len(elements)) for one
+// endpoint. A page with no elements is a marker whose start is the publisher
+// tip. Epoch starts at 1 and increases when the publisher restarts a window.
+// Epoch 0 is invalid.
+message SequencePage {
+  string endpoint_id = 1;
+  uint64 epoch = 2;
+  uint64 base = 3;
+  uint64 start = 4;
+  repeated bytes elements = 5;
+}
+
+// SequenceBatch carries one or more SequencePage entries for one state key.
+message SequenceBatch {
+  string state_key = 1;
+  repeated SequencePage pages = 2;
+}
+
+// RepairRange asks a publisher to resend generations starting at from for one
+// endpoint and epoch.
+message RepairRange {
+  string endpoint_id = 1;
+  uint64 epoch = 2;
+  uint64 from = 3;
+}
+
+// RepairRequest groups repair ranges for one state key on the reverse stream.
+message RepairRequest {
+  string state_key = 1;
+  repeated RepairRange ranges = 2;
+}
+
+// Leaving ends the stream and withdraws all state for the replica in Hello.
+message Leaving {}

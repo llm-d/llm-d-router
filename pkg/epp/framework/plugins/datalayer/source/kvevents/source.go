@@ -192,7 +192,7 @@ func (s *Source) TypedName() plugin.TypedName { return s.typedName }
 // an empty configured value to vLLM to match New.
 func (s *Source) EngineType() string {
 	if s.config == nil || s.config.EngineType == "" {
-		return engineadapter.EngineTypeVLLM
+		return events.EngineTypeVLLM
 	}
 	return s.config.EngineType
 }
@@ -206,7 +206,7 @@ func (s *Source) StampSessionID() bool {
 	if s.stampSessionID != nil {
 		return *s.stampSessionID
 	}
-	return s.EngineType() != engineadapter.EngineTypeSGLang
+	return s.EngineType() != events.EngineTypeSGLang
 }
 
 // RegisterDependencies subscribes the source to endpoint lifecycle events.

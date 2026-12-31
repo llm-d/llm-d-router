@@ -111,7 +111,7 @@ type SglangServiceClient interface {
 	// `/health_generate`: fires a 1-token probe and watches the response
 	// heartbeat. UNAVAILABLE on a stalled pipeline.
 	HealthCheck(ctx context.Context, in *HealthCheckRequest, opts ...grpc.CallOption) (*HealthCheckResponse, error)
-	// `/get_model_info`: static model metadata, no scheduler round-trip.
+	// `/model_info`: static model metadata, no scheduler round-trip.
 	GetModelInfo(ctx context.Context, in *GetModelInfoRequest, opts ...grpc.CallOption) (*GetModelInfoResponse, error)
 	// `/server_info`: one control round-trip, shaped through the runtime-metric
 	// allowlist (never the raw server-args dump, which embeds keys).
@@ -1033,7 +1033,7 @@ type SglangServiceServer interface {
 	// `/health_generate`: fires a 1-token probe and watches the response
 	// heartbeat. UNAVAILABLE on a stalled pipeline.
 	HealthCheck(context.Context, *HealthCheckRequest) (*HealthCheckResponse, error)
-	// `/get_model_info`: static model metadata, no scheduler round-trip.
+	// `/model_info`: static model metadata, no scheduler round-trip.
 	GetModelInfo(context.Context, *GetModelInfoRequest) (*GetModelInfoResponse, error)
 	// `/server_info`: one control round-trip, shaped through the runtime-metric
 	// allowlist (never the raw server-args dump, which embeds keys).

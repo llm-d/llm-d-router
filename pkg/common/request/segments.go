@@ -18,6 +18,7 @@ package request
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 )
@@ -58,6 +59,85 @@ func SetSegmentedBody(req *http.Request, segments [][]byte) int64 {
 	req.GetBody = func() (io.ReadCloser, error) { return NewSegmentsReader(segments), nil }
 	req.ContentLength = total
 	return total
+}
+
+// inProcessBodyKey is the context key under which SetInProcessSegmentedBody
+// records the identity marker of the body it installs.
+type inProcessBodyKey struct{}
+
+// inProcessBody is a single-segment body that SegmentedBody can return without
+// copying. id is allocated on its own, so the context can hold the marker
+// without keeping the segment reachable.
+type inProcessBody struct {
+	seg [1][]byte
+	r   bytes.Reader
+	id  *byte
+}
+
+func (b *inProcessBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+func (b *inProcessBody) Close() error { return nil }
+
+func (b *inProcessBody) getBody() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(b.seg[0])), nil
+}
+
+// SetInProcessSegmentedBody installs segments as the body of req like
+// SetSegmentedBody, for a request served by an in-process RoundTripper. A
+// single non-empty segment becomes a reader that SegmentedBody returns without
+// copying, and req's context is replaced with a child that records the
+// reader's identity marker. net/http does not treat that reader as in-memory,
+// so an HTTP/1.1 transport would flush headers before the body; requests sent
+// over the network should use SetSegmentedBody.
+func SetInProcessSegmentedBody(req *http.Request, segments [][]byte) int64 {
+	var single []byte
+	for _, s := range segments {
+		if len(s) == 0 {
+			continue
+		}
+		if single != nil {
+			return SetSegmentedBody(req, segments)
+		}
+		single = s
+	}
+	if single == nil {
+		return SetSegmentedBody(req, segments)
+	}
+	b := &inProcessBody{seg: [1][]byte{single}, id: new(byte)}
+	b.r.Reset(single)
+	req.Body = b
+	req.GetBody = b.getBody
+	req.ContentLength = int64(len(single))
+	*req = *req.WithContext(context.WithValue(req.Context(), inProcessBodyKey{}, b.id))
+	return req.ContentLength
+}
+
+// SegmentedBody returns the segments backing req.Body when req.Body is the
+// unread reader that SetInProcessSegmentedBody installed on req, or an unread
+// reader from NewSegmentsReader, and ContentLength still matches it. It returns
+// false after the body is read or replaced. The result may contain empty
+// segments. Callers must not modify the returned slices.
+func SegmentedBody(req *http.Request) ([][]byte, bool) {
+	if req == nil {
+		return nil, false
+	}
+	switch r := req.Body.(type) {
+	case *segmentsReader:
+		if r.idx != 0 || r.off != 0 || req.ContentLength != SegmentsLen(r.segs) {
+			return nil, false
+		}
+		return r.segs, true
+	case *inProcessBody:
+		n := int64(len(r.seg[0]))
+		if int64(r.r.Len()) != n || req.ContentLength != n {
+			return nil, false
+		}
+		if id, _ := req.Context().Value(inProcessBodyKey{}).(*byte); id != r.id {
+			return nil, false
+		}
+		return r.seg[:], true
+	}
+	return nil, false
 }
 
 // SegmentsLen returns the total length of segments.

@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -63,6 +64,7 @@ type lifecycleSyncer struct {
 	fwkdl.CrossReplicaSyncer
 	typedName            fwkplugin.TypedName
 	started              atomic.Bool
+	closed               atomic.Bool
 	startCount           atomic.Int32
 	startErr             error
 	publishedBeforeStart chan string
@@ -71,6 +73,8 @@ type lifecycleSyncer struct {
 	peerSource           fwkdl.PeerSource
 	setPeerCount         atomic.Int32
 }
+
+var _ fwkdl.CrossReplicaCloser = (*lifecycleSyncer)(nil)
 
 func newLifecycleSyncer(pluginType, name string) *lifecycleSyncer {
 	return &lifecycleSyncer{
@@ -82,6 +86,8 @@ func newLifecycleSyncer(pluginType, name string) *lifecycleSyncer {
 }
 
 func (s *lifecycleSyncer) TypedName() fwkplugin.TypedName { return s.typedName }
+
+func (s *lifecycleSyncer) Close(context.Context) { s.closed.Store(true) }
 
 func (s *lifecycleSyncer) Start(context.Context) error {
 	s.startCount.Add(1)
@@ -548,6 +554,16 @@ flowControl:
 		require.ErrorContains(t, err, "dataLayer.discovery.peers")
 	})
 
+	t.Run("new_requires_peers_for_flow_control_only_consumer", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		_, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithoutPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithLogger(logr.Discard()))
+		require.ErrorContains(t, err, "dataLayer.discovery.peers")
+	})
+
 	t.Run("k8s_setup_connects_peers_starts_syncer_and_publishes", func(t *testing.T) {
 		curSyncer, curPeers = newPair(nil)
 		gknn := common.GKNN{
@@ -609,14 +625,24 @@ flowControl:
 	})
 
 	t.Run("non_k8s_start_starts_flow_control_only_syncer_and_propagates_error", func(t *testing.T) {
-		curSyncer, curPeers = newPair(errors.New("port busy"))
+		// RunModeNonK8s rejects a PeerConsumer, so this syncer does not implement one.
+		const plainSyncerType = "test-engine-fc-only-plain-syncer"
+		syncer := newLifecycleSyncer(plainSyncerType, "fc-syncer")
+		syncer.startErr = errors.New("port busy")
+		fwkplugin.Register(plainSyncerType, fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return syncer, nil
+		})
+		t.Cleanup(func() {
+			delete(fwkplugin.Registry, plainSyncerType)
+			delete(fwkplugin.RegistryMetadata, plainSyncerType)
+		})
 		disc := &countingDiscovery{
 			name:  fwkplugin.TypedName{Type: "stub-disc", Name: "stub-disc"},
 			ready: make(chan struct{}),
 			block: true,
 		}
 		eng, err := New(t.Context(), testConfig(func(c *Config) {
-			c.ConfigText = fcOnlyWithoutPeers
+			c.ConfigText = strings.Replace(fcOnlyWithoutPeers, syncerType, plainSyncerType, 1)
 			c.PoolName = "pool-a"
 			c.PoolNamespace = "prod"
 		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
@@ -626,7 +652,7 @@ flowControl:
 		defer cancel()
 		err = eng.Start(startCtx)
 		require.ErrorContains(t, err, "port busy")
-		assert.Equal(t, int32(1), curSyncer.startCount.Load())
+		assert.Equal(t, int32(1), syncer.startCount.Load())
 	})
 
 	t.Run("shared_syncer_with_no_datalayer_contributors_still_starts_once", func(t *testing.T) {
@@ -701,6 +727,94 @@ flowControl:
 		}, 2*time.Second, 10*time.Millisecond)
 		assert.Empty(t, curSyncer.publishedBeforeStart)
 	})
+}
+
+func TestCloseCrossReplicaSyncers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_handle", func(t *testing.T) {
+		require.NotPanics(t, func() { CloseCrossReplicaSyncers(nil) })
+	})
+
+	newHandle := func(ctx context.Context) (fwkplugin.Handle, *lifecycleSyncer) {
+		handle := fwkplugin.NewEppHandle(ctx, nil)
+		syncer := newLifecycleSyncer(localsyncer.LocalSyncerType, "syncer")
+		handle.AddPlugin(syncer.TypedName().Name, syncer)
+		return handle, syncer
+	}
+
+	t.Run("nil_context", func(t *testing.T) {
+		handle, syncer := newHandle(nil)
+		require.NotPanics(t, func() { CloseCrossReplicaSyncers(handle) })
+		assert.False(t, syncer.closed.Load())
+	})
+
+	t.Run("canceled_context", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			handle, syncer := newHandle(ctx)
+			CloseCrossReplicaSyncers(handle)
+			// Without the cancellation guard, the helper can return before Close runs.
+			synctest.Wait()
+			assert.False(t, syncer.closed.Load())
+		})
+	})
+
+	t.Run("live_context", func(t *testing.T) {
+		handle, syncer := newHandle(t.Context())
+		CloseCrossReplicaSyncers(handle)
+		assert.True(t, syncer.closed.Load())
+	})
+}
+
+func TestNewAndValidateConfigRejectSameErrors(t *testing.T) {
+	const alphaType = "test-startup-checks-alpha"
+	fwkplugin.Register(alphaType, fwkplugin.StabilityAlpha,
+		func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return &stubDiscovery{name: fwkplugin.TypedName{Type: alphaType, Name: name}}, nil
+		})
+	t.Cleanup(func() {
+		delete(fwkplugin.Registry, alphaType)
+		delete(fwkplugin.RegistryMetadata, alphaType)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		plugins   string
+		dataLayer string
+		wantErr   string
+	}{
+		{
+			name:      "endpoint_discovery_wrong_plugin_type",
+			dataLayer: "dataLayer:\n  discovery:\n    endpoints:\n      pluginRef: random-picker\n",
+			wantErr:   `plugin "random-picker" does not implement EndpointDiscovery`,
+		},
+		{
+			name:    "plugin_stability",
+			plugins: "  - name: alpha\n    type: " + alphaType + "\n",
+			wantErr: "plugin stability validation failed",
+		},
+		{
+			name: "data_layer",
+			plugins: "  - name: endpoint-source\n    type: endpoint-notification-source\n" +
+				"  - name: metrics-extractor\n    type: core-metrics-extractor\n",
+			dataLayer: "dataLayer:\n  sources:\n    - pluginRef: endpoint-source\n" +
+				"      extractors:\n        - pluginRef: metrics-extractor\n",
+			wantErr: "failed to configure datalayer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(func(c *Config) {
+				c.ConfigText = strings.Replace(minimalConfigYAML, "plugins:\n", "plugins:\n"+tc.plugins, 1) + tc.dataLayer
+				c.PoolName = "epp"
+				c.PoolNamespace = "default"
+			})
+			_, err := New(t.Context(), cfg, WithLogger(logr.Discard()))
+			require.ErrorContains(t, err, tc.wantErr)
+			require.ErrorContains(t, ValidateConfig(t.Context(), cfg, WithLogger(logr.Discard())), tc.wantErr)
+		})
+	}
 }
 
 func TestValidateConfig(t *testing.T) {

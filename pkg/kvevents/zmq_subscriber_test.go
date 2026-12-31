@@ -130,12 +130,20 @@ func seqFrame(seq uint64) []byte {
 
 func newTestPool(t *testing.T, ctx context.Context) (kvblock.Index, kvblock.TokenProcessor, *kvevents.Pool) {
 	t.Helper()
+	return newTestPoolWithTimeout(t, ctx, 0)
+}
+
+func newTestPoolWithTimeout(
+	t *testing.T, ctx context.Context, snapshotTimeout time.Duration,
+) (kvblock.Index, kvblock.TokenProcessor, *kvevents.Pool) {
+	t.Helper()
 
 	index, err := kvblock.NewIndex(ctx, kvblock.DefaultIndexConfig())
 	require.NoError(t, err)
 	tokenProcessor, err := kvblock.NewChunkedTokenDatabase(kvblock.DefaultTokenProcessorConfig())
 	require.NoError(t, err)
-	pool, err := kvevents.NewPool(kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter())
+	pool, err := kvevents.NewPoolWithSnapshotTimeoutForTest(
+		kvevents.DefaultConfig(), index, tokenProcessor, engineadapter.NewVLLMAdapter(), snapshotTimeout)
 	require.NoError(t, err)
 	pool.Start(ctx)
 	t.Cleanup(func() {
@@ -424,7 +432,9 @@ type snapshotServer struct {
 	cut       int64
 	publisher []byte
 	batches   [][]byte
-	requests  atomic.Int32
+	// silent takes a request and never answers it.
+	silent   bool
+	requests atomic.Int32
 }
 
 func (s *snapshotServer) set(cut int64, batches ...[]byte) {
@@ -473,7 +483,13 @@ func startSnapshotServer(t *testing.T, ctx context.Context) (*snapshotServer, st
 			server.mu.Lock()
 			frames := [][]byte{seqFrame(uint64(server.cut)), server.publisher} //nolint:gosec // signed on the wire
 			frames = append(frames, server.batches...)
+			silent := server.silent
 			server.mu.Unlock()
+			if silent {
+				<-ctx.Done()
+				_ = rep.Close()
+				return
+			}
 			if err := rep.Send(zmq4.NewMsgFrom(frames...)); err != nil {
 				return
 			}
@@ -491,10 +507,17 @@ func newSnapshotHarnessWithTimers(
 	t *testing.T, timers kvevents.ReplayTimersForTest, cut int64, batches ...[]byte,
 ) (*subscriberHarness, *snapshotServer) {
 	t.Helper()
+	return newSnapshotHarnessWithTimeout(t, timers, 0, cut, batches...)
+}
+
+func newSnapshotHarnessWithTimeout(
+	t *testing.T, timers kvevents.ReplayTimersForTest, snapshotTimeout time.Duration, cut int64, batches ...[]byte,
+) (*subscriberHarness, *snapshotServer) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 
-	index, _, pool := newTestPool(t, ctx)
+	index, _, pool := newTestPoolWithTimeout(t, ctx, snapshotTimeout)
 
 	pub := zmq4.NewPub(ctx)
 	pubEndpoint := listenEphemeral(t, pub)
@@ -562,6 +585,18 @@ func TestZMQSubscriber_UnavailableSnapshotIndexesLiveEvents(t *testing.T) {
 	require.Eventually(t, func() bool { return h.indexed(100) && h.indexed(200) },
 		5*time.Second, 50*time.Millisecond, "live frames must be indexed while the snapshot is unavailable")
 	assert.Equal(t, int32(1), server.requests.Load(), "the snapshot is retried only after the cooldown")
+}
+
+func TestZMQSubscriber_SilentSnapshotServerTimesOut(t *testing.T) {
+	h, server := newSnapshotHarnessWithTimeout(t, kvevents.ReplayTimersForTest{}, 100*time.Millisecond, 5)
+	server.mu.Lock()
+	server.silent = true
+	server.mu.Unlock()
+
+	h.send(t, 5, buildDistinctBlockStoredPayload(t, 100))
+	require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 20*time.Millisecond,
+		"live frames must be indexed once the snapshot request times out")
+	assert.Equal(t, int32(1), server.requests.Load())
 }
 
 func TestZMQSubscriber_SnapshotCooldown(t *testing.T) {
@@ -855,22 +890,33 @@ func TestZMQSubscriber_DecodeErrorSeriesCleanedUpOnRemove(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
+// A snapshot rebuild carries the engine timestamps of the batches it replaces,
+// so observing lag for it would report the age of the snapshot rather than how
+// far behind live indexing is.
 func TestZMQSubscriber_SnapshotSkipsProcessingLagMetric(t *testing.T) {
-	readLag := func() (uint64, float64) {
-		var m dto.Metric
-		require.NoError(t, metrics.EventsProcessingLag.Write(&m))
-		return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+	// The metric is per engine and pod, so the count comes from every child.
+	// An unchanged count is the whole contract: no sample was taken at all, so
+	// the sum cannot have moved either.
+	readLagCount := func() uint64 {
+		ch := make(chan prometheus.Metric, 64)
+		metrics.EventsProcessingLag.Collect(ch)
+		close(ch)
+		var count uint64
+		for metric := range ch {
+			var m dto.Metric
+			require.NoError(t, metric.Write(&m))
+			count += m.GetHistogram().GetSampleCount()
+		}
+		return count
 	}
 
-	countBefore, sumBefore := readLag()
+	countBefore := readLagCount()
 	h, _ := newSnapshotHarness(t, 5, buildDistinctBlockStoredPayload(t, 100))
 
 	h.send(t, 5, buildDistinctBlockStoredPayload(t, 999))
 	require.Eventually(t, func() bool { return h.indexed(100) }, 5*time.Second, 50*time.Millisecond)
 
-	countAfterSnapshot, sumAfterSnapshot := readLag()
-	assert.Equal(t, countBefore, countAfterSnapshot)
-	assert.InDelta(t, sumBefore, sumAfterSnapshot, 1e-9)
+	assert.Equal(t, countBefore, readLagCount(), "a snapshot rebuild must not sample the lag histogram")
 }
 
 func makeTestTokens(blockHash uint64) []uint32 {

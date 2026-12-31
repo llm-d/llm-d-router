@@ -55,6 +55,11 @@ func recordingPath(t *testing.T) string {
 // recordingPool builds a pool that records its received wire events to path.
 func recordingPool(t *testing.T, path string, adapter EngineAdapter) *Pool {
 	t.Helper()
+	return boundedRecordingPool(t, path, adapter, 0)
+}
+
+func boundedRecordingPool(t *testing.T, path string, adapter EngineAdapter, maxQueueDepth int) *Pool {
+	t.Helper()
 	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
 	require.NoError(t, err)
 	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
@@ -63,6 +68,7 @@ func recordingPool(t *testing.T, path string, adapter EngineAdapter) *Pool {
 	require.NoError(t, err)
 	cfg := DefaultConfig()
 	cfg.EventRecordingPath = path
+	cfg.MaxQueueDepth = maxQueueDepth
 	pool, err := NewPool(cfg, idx, tp, adapter)
 	require.NoError(t, err)
 	return pool
@@ -96,6 +102,22 @@ func TestEventRecorderRoundTrip(t *testing.T) {
 		assert.Equal(t, want.Payload, got[i].Payload)
 		assert.Equal(t, want.SourceEndpoint, got[i].SourceEndpoint)
 	}
+}
+
+// The pool has not started, so its queue stays full after two events.
+func TestEventRecorderSkipsRefusedEvents(t *testing.T) {
+	path := recordingPath(t)
+	pool := boundedRecordingPool(t, path, stubAdapter{}, 2)
+	z := newZMQSubscriber(pool, t.Name(), "10.0.0.1:8000", "", "", "kv@", true)
+	for seq := range uint64(4) {
+		assert.Equal(t, seq < 2, z.addTask(t.Context(), "kv@pod-1@model-1", seq, []byte{1}))
+	}
+	pool.Shutdown(context.Background())
+
+	got := recordedMessages(t, path)
+	require.Len(t, got, 2, "only queued events are recorded")
+	assert.Equal(t, uint64(0), got[0].Sequence)
+	assert.Equal(t, uint64(1), got[1].Sequence)
 }
 
 // A message appended after reopening the same sink extends the recording.
@@ -225,15 +247,25 @@ type timestampedAdapter struct{ stubAdapter }
 
 func (a timestampedAdapter) ParseMessage(msg *RawMessage) (string, string, EventBatch, error) {
 	pod, model, batch, err := a.stubAdapter.ParseMessage(msg)
-	batch.Timestamp = float64(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
+	// Engines emit the batch timestamp as seconds since the epoch, so a date in
+	// the past has to be set in seconds to read as the past.
+	batch.Timestamp = float64(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Unix())
 	return pod, model, batch, err
 }
 
 func processingLagCount(t *testing.T) uint64 {
 	t.Helper()
-	var m dto.Metric
-	require.NoError(t, metrics.EventsProcessingLag.(prometheus.Metric).Write(&m))
-	return m.GetHistogram().GetSampleCount()
+	// The metric is per engine and pod, so the count comes from every child.
+	ch := make(chan prometheus.Metric, 64)
+	metrics.EventsProcessingLag.Collect(ch)
+	close(ch)
+	var count uint64
+	for metric := range ch {
+		var m dto.Metric
+		require.NoError(t, metric.Write(&m))
+		count += m.GetHistogram().GetSampleCount()
+	}
+	return count
 }
 
 // Replayed batches carry the recording's original timestamps, and the

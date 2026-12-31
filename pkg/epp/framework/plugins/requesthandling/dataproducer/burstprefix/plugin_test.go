@@ -21,7 +21,6 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -30,6 +29,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -125,7 +125,11 @@ func TestProduce_CancelledContextBeforeSeal(t *testing.T) {
 
 	endpoints := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
 	err = p.Produce(ctx, tokenizedRequest([]uint32{1, 2, 3, 4}), endpoints)
-	require.Error(t, err, "a context cancelled before seal must return an error")
+	require.ErrorIs(t, err, context.Canceled)
+	p.mu.Lock()
+	opened := p.batch != nil
+	p.mu.Unlock()
+	assert.False(t, opened, "a pre-cancelled request must not start a window")
 
 	for _, ep := range endpoints {
 		v, ok := ep.Get(p.dk)
@@ -136,6 +140,81 @@ func TestProduce_CancelledContextBeforeSeal(t *testing.T) {
 		require.True(t, ok)
 		assert.Zero(t, info.MatchBlocks(), "a cancelled request must not produce a non-zero match")
 	}
+}
+
+func TestProduce_CancelledRequestLeavesOpenBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.MaxBatchSize = 3
+		cfg.BlockSizeTokens = 4
+		cfg.MaxPerReplica = unlimitedPerReplica
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+
+		enqueue := func(ctx context.Context, tokens []uint32) ([]fwksched.Endpoint, <-chan error) {
+			pods := []fwksched.Endpoint{testEndpoint("pod1")}
+			done := make(chan error, 1)
+			go func() { done <- p.Produce(ctx, tokenizedRequest(tokens), pods) }()
+			synctest.Wait()
+			return pods, done
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		shared := []uint32{1, 2, 3, 4}
+		other := []uint32{5, 6, 7, 8}
+		first, firstDone := enqueue(t.Context(), shared)
+		cancelled, cancelledDone := enqueue(ctx, other)
+		last, lastDone := enqueue(t.Context(), shared)
+		cancel()
+		require.ErrorIs(t, <-cancelledDone, context.Canceled)
+		_, ok := cancelled[0].Get(p.dk)
+		assert.False(t, ok)
+
+		// The replacement fits, but its only matching peer has left the window.
+		replacement := []fwksched.Endpoint{testEndpoint("pod1")}
+		require.NoError(t, p.Produce(t.Context(), tokenizedRequest(other), replacement))
+		require.NoError(t, <-firstDone)
+		require.NoError(t, <-lastDone)
+		assert.Empty(t, p.assignedReplica(t, replacement))
+		assert.Equal(t, "pod1", p.assignedReplica(t, first))
+		assert.Equal(t, "pod1", p.assignedReplica(t, last))
+	})
+}
+
+type cancelOnPutEndpoint struct {
+	fwksched.Endpoint
+	cancel context.CancelFunc
+}
+
+func (e cancelOnPutEndpoint) Put(key plugin.DataKey, value fwkdl.Cloneable) {
+	e.Endpoint.Put(key, value)
+	e.cancel()
+}
+
+func TestProduce_CancelledDuringPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultConfig
+		cfg.BlockSizeTokens = 4
+		p, err := newDataProducer(t.Context(), "burst", cfg)
+		require.NoError(t, err)
+		prompt := []uint32{1, 2, 3, 4}
+		peer := []fwksched.Endpoint{testEndpoint("pod1"), testEndpoint("pod2")}
+		done := make(chan error, 1)
+		go func() { done <- p.Produce(t.Context(), tokenizedRequest(prompt), peer) }()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pods := []fwksched.Endpoint{cancelOnPutEndpoint{testEndpoint("pod1"), cancel}, testEndpoint("pod2")}
+		err = p.Produce(ctx, tokenizedRequest(prompt), pods)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NoError(t, <-done)
+		assert.Equal(t, "pod1", p.assignedReplica(t, peer))
+		assert.Equal(t, "pod1", p.assignedReplica(t, pods[:1]))
+		_, ok := pods[1].Get(p.dk)
+		require.False(t, ok)
+	})
 }
 
 func TestProduce_SecondWindowAfterSeal(t *testing.T) {
@@ -290,7 +369,7 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 		})
 	})
 
-	t.Run("cancelled_request_reuses_scope_buffer_before_seal", func(t *testing.T) {
+	t.Run("cancelled_request_reuses_scope_buffer_during_assignment", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p, err := newDataProducer(t.Context(), "burst-cancel-race", config{
 				WindowDurationMs: 20,
@@ -323,19 +402,27 @@ func TestProduce_DoesNotRetainScopedEndpoints(t *testing.T) {
 			}()
 			synctest.Wait()
 
-			// Cancel request 1 before the 20ms batch window seals, then reuse
-			// its ScopeBuffer concurrently with the seal timer.
+			// Model the interval after seal detaches the batch. Cancellation
+			// can return while assign is still reading their candidates.
+			p.mu.Lock()
+			b := p.batch
+			b.closed = true
+			p.batch = nil
+			p.mu.Unlock()
+
 			cancel1()
 			require.ErrorIs(t, <-err1Ch, context.Canceled)
 
 			overwriteDone := make(chan struct{})
-			time.AfterFunc(20*time.Millisecond, func() {
+			go func() {
 				defer close(overwriteDone)
 				for range 50 {
 					scopeBuf1.Scope(logr.Discard(), fwkrh.DataProducerExtensionPoint, p, other)
 				}
-			})
+			}()
 
+			assign(b.entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
+			close(b.sealed)
 			require.NoError(t, <-err2Ch)
 			<-overwriteDone
 			assert.NotEmpty(t, p.assignedReplica(t, raw2))
