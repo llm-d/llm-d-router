@@ -65,6 +65,19 @@ type tierScoring struct {
 	tailOnly map[string]bool
 }
 
+// weight returns the scoring weight of a device tier and whether the tier is
+// primary. known is false for a tier that is neither configured nor
+// SpeculativeTier, which has a default weight.
+func (ts tierScoring) weight(tier string) (w float64, primary, known bool) {
+	if configured, ok := ts.weights[tier]; ok {
+		return configured, !ts.tailOnly[tier], true
+	}
+	if tier == SpeculativeTier {
+		return speculativeTierWeight, true, true
+	}
+	return unknownTierWeight, false, false
+}
+
 // tierScoringFromBackends resolves each configured backend's device tier.
 func tierScoringFromBackends(backends []*KVCacheBackendConfig) tierScoring {
 	ts := tierScoring{weights: make(map[string]float64, len(backends))}

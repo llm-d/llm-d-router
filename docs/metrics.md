@@ -1794,7 +1794,8 @@ that this router version ignores.
 An engine can also add a field to an event type that the adapter knows. The adapter then indexes the
 event without that field, and `llm_d_epp_kv_cache_events_unknown_fields_skipped_total` counts each
 event that carried a value for it. `tag` is the event tag and `field` is the field name as the engine
-sent it. Events encoded as arrays carry no field names and are not counted.
+sent it. vLLM and SGLang send events as maps, with field names. Events encoded as arrays, as older
+vLLM releases send them, carry no names and are not counted.
 
 `llm_d_epp_kv_cache_events_unweighted_tier_stores_total` counts stores in a device tier that has no
 entry in `indexerConfig.kvCacheBackendConfigs`. Their blocks are indexed but score 0, so a prefix held
