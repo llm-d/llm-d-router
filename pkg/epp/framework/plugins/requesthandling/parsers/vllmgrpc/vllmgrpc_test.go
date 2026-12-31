@@ -634,6 +634,7 @@ func TestVllmGRPCParser_ParseResponse(t *testing.T) {
 						CachedTokens: 5,
 					},
 				},
+				FinishReason: "stop",
 			},
 		},
 		{
@@ -775,6 +776,7 @@ func TestVllmGRPCParser_ParseResponse_MultipleFrames(t *testing.T) {
 					TotalTokens:        33,
 					PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 3},
 				},
+				FinishReason: "stop",
 			},
 		},
 		{
@@ -799,6 +801,7 @@ func TestVllmGRPCParser_ParseResponse_MultipleFrames(t *testing.T) {
 					TotalTokens:        19,
 					PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 4},
 				},
+				FinishReason: "stop",
 			},
 		},
 		{
@@ -811,6 +814,7 @@ func TestVllmGRPCParser_ParseResponse_MultipleFrames(t *testing.T) {
 					TotalTokens:        19,
 					PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2},
 				},
+				FinishReason: "stop",
 			},
 		},
 		{
@@ -864,6 +868,7 @@ func TestVllmGRPCParser_ParseResponse_TruncatedTrailingFrame(t *testing.T) {
 			TotalTokens:        11,
 			PromptTokenDetails: &fwkrequest.PromptTokenDetails{},
 		},
+		FinishReason: "stop",
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
@@ -990,6 +995,42 @@ func TestVllmGRPCParser_MultimodalHashLogging(t *testing.T) {
 				map[string]string{":path": "/vllm.grpc.engine.VllmEngine/Generate"})
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tt.want, sink.infos)
+		})
+	}
+}
+
+func TestVllmGRPCParser_ParseResponse_FinishReason(t *testing.T) {
+	t.Parallel()
+
+	parser := NewVllmGRPCParser()
+	tests := []struct {
+		name             string
+		finishReason     string
+		wantHasToolCalls bool
+	}{
+		{name: "stop", finishReason: "stop"},
+		{name: "length", finishReason: "length"},
+		{name: "abort", finishReason: "abort"},
+		{name: "tool_calls", finishReason: "tool_calls", wantHasToolCalls: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			payload := createGrpcPayload(t, &pb.GenerateResponse{
+				Response: &pb.GenerateResponse_Complete{
+					Complete: &pb.GenerateComplete{
+						FinishReason:     tt.finishReason,
+						PromptTokens:     10,
+						CompletionTokens: 5,
+					},
+				},
+			})
+			got, err := parser.ParseResponse(context.Background(), payload, nil, true)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.finishReason, got.FinishReason)
+			assert.Equal(t, tt.wantHasToolCalls, got.HasToolCalls)
 		})
 	}
 }

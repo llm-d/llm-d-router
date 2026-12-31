@@ -14,6 +14,13 @@ does not create an approximate producer. A consumer that names
 `approx-prefix-cache-producer` explicitly reads it too. A startup log line
 reports the second name.
 
+The producer also publishes each request's block hashes as `PromptBlockHashes`,
+which [`session-state-producer`](../sessionstate/) reads to estimate the KV cache
+a session holds. The only `PrefixCacheMatchInfo` producer in `plugins:` publishes
+them under the default name too, whether or not a consumer reads the default
+`PrefixCacheMatchInfo` name. Otherwise set `prefixProducerName` on
+`session-state-producer` to this plugin's name.
+
 To run the approximate producer beside it, list `approx-prefix-cache-producer`
 in `plugins:`. With a second producer of `PrefixCacheMatchInfo` in the
 configuration, consumers must reference this one by name:

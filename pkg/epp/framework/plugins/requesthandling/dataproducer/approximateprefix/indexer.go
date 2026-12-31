@@ -227,6 +227,25 @@ func (i *indexer) matchLongestPrefixInto(hashes []blockHash, candidates []Server
 	}
 }
 
+// peekPrefixMatch returns the contiguous leading block count in hashes held by
+// pod using hashLRU.Contains with galloping search, without modifying LRU
+// recency.
+func (i *indexer) peekPrefixMatch(hashes []blockHash, pod ServerID) int {
+	if len(hashes) == 0 {
+		return 0
+	}
+	i.mu.RLock()
+	pc := i.pods[pod]
+	i.mu.RUnlock()
+	if pc == nil {
+		return 0
+	}
+	pc.mu.RLock()
+	matched := runLength(pc.lru, hashes)
+	pc.mu.RUnlock()
+	return matched
+}
+
 // runLength returns the largest n such that the LRU holds hashes[n-1], relying
 // on the contiguous run described on Add. It uses only Contains, which does not
 // update recency, so callers need only the pod's read lock.
