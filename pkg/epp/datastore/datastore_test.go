@@ -1681,6 +1681,18 @@ func TestExtractActivePorts(t *testing.T) {
 			expectedPorts: sets.New(8000, 8002),
 		},
 		{
+			name: "pod_with_trailing_text_after_port_number",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "test-pod",
+					Namespace:   "default",
+					Annotations: map[string]string{activePortsAnnotation: "8000abc,8001-8002,8002"},
+				},
+			},
+			validPorts:    []int{8000, 8001, 8002},
+			expectedPorts: sets.New(8002),
+		},
+		{
 			name: "Pod with duplicate ports in annotation",
 			pod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
