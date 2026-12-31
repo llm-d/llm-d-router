@@ -491,6 +491,7 @@ Each scheduler invocation records an attempt and latency, including failures.
 | `no_profile_selected` | The profile handler selected no scheduler profile to run, for example a `header-profile-handler` request whose header names no configured profile. |
 | `profile_handler_error` | The profile handler failed the attempt with every profile run succeeding, or wrote a request attribute it does not declare. |
 | `plugin_panic` | A filter, scorer, picker or the profile handler panicked. `llm_d_epp_plugin_panics_total` names the plugin. |
+| `internal_panic` | A non-plugin panic unwound out of `Scheduler.Schedule`. |
 
 Requests rejected before scheduling, when no endpoint matches the request or screeners remove every
 candidate, are not scheduling attempts and are not counted by these metrics.
@@ -515,7 +516,7 @@ decisions.
 | Full metric name | Type | Labels | Notes |
 |---|---|---|---|
 | `llm_d_epp_plugin_duration_seconds` | Histogram | `extension_point`, `plugin_type`, `plugin_name` | Per-plugin execution time. |
-| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics the EPP recovered; the log line carries the stack. A panic in a plugin that prepares data for a request or decides on it failed that request with an internal error (an `OrderingPolicy` fails both requests it was comparing). A panic in a plugin that observes a response or ranks requests for eviction left the request running. |
+| `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics that the EPP recovers at scheduling, `DataProducer`, and request-control wrappers and in `EvictionQueue`. Data-layer extractor panics increment `llm_d_epp_datalayer_extract_errors_total` instead. Each log entry includes the stack trace. Panics in plugins that prepare data, decide on, or schedule a request fail that request with an internal error. Panics in response observation, request cleanup, or eviction policy plugins leave the request running. An eviction policy panic also removes the affected requests from the eviction heap. `ResponseBody` logs once per response, so this counter can exceed the number of log entries. The `ext_proc` stream recovery interceptor logs other synchronous stream panics and returns an internal error without incrementing this counter. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
 
@@ -1505,10 +1506,8 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `inference_pool`
 *   **Description:** Fraction of the global request-count capacity currently occupied across all
-    priority bands (0.0-1.0). A global request capacity applies when `flowControl.maxRequests` is
-    configured or when the live intake capacity is reported (an unset `maxRequests` follows it);
-    without either, the series is absent, not 0, and it is deleted when a previously applied
-    capacity goes away.
+    priority bands (0.0-1.0). A global request capacity applies only when `flowControl.maxRequests`
+    is configured; without it, the series is absent, not 0.
 *   **Usage:** The rollup companion to the per-band ratio. It lives in its own metric family so that
     aggregations over the per-band family (`sum`, `max`, `topk`) do not double count or rank against
     the rollup.

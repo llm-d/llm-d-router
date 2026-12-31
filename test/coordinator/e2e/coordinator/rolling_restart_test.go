@@ -387,6 +387,8 @@ func haRouterConfig() string {
 	// VERBOSE still logs each "Request handled" record and the p2p-syncer
 	// peer events; TRACE would rotate them out of the kubelet log file.
 	cfg := mustReplace(routerConfigFor(coordinatorConfigNIXL), "log_level: 5\n", "log_level: 3\n")
+	// The syncer, peer discovery and rollout screener have Alpha stability.
+	cfg = mustReplace(cfg, "epp:\n", "epp:\n  allow_experimental_plugins: true\n")
 	_, fastDrain, found := strings.Cut(cfg, "  # Recreated per spec")
 	gomega.Expect(found).To(gomega.BeTrue(), "the base config no longer explains its fast drain")
 	fastDrain, _, found = strings.Cut(fastDrain, "  shutdown_timeout: 1s\n")

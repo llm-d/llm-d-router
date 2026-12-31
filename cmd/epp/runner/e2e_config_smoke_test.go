@@ -36,6 +36,7 @@ var e2eArtifactSmokeConfigs = []string{
 	"../../../test/e2e/artifacts/config/pd-topology-epp-config.yaml",
 	"../../../test/e2e/artifacts/config/sim-epp-gpu-config.yaml",
 	// Beta graduation config examples (test/testdata/plugins/beta_maturity.yaml).
+	"../../../test/testdata/plugins/beta/header-profile-handler.yaml",
 	"../../../test/testdata/plugins/beta/endpoint-health-filter.yaml",
 	"../../../test/testdata/plugins/beta/retry-avoidance-filter.yaml",
 }
