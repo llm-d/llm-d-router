@@ -290,22 +290,108 @@ func TestWindowIndex_ClearLaterInBatch(t *testing.T) {
 	requireGroups(ctx, t, pool.WindowIndex(), keys)
 }
 
-// A sliding-window store whose blocks the prefix index does not map is skipped.
-func TestWindowIndex_UnresolvedStoreSkipped(t *testing.T) {
+// A clear that names a tier drops the pod's window entries on that tier alone.
+// Within a batch, it drops only that tier's sliding-window stores before it.
+func TestWindowIndex_ClearedTier(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(context.Background())
-	pool, _, tp := newWindowTestPool(t)
-	window := 16
+	window := 128
 	tokens := makeTokens(64)
-	engineKeys := makeEngineKeys(4, 3900)
-	metric := metrics.KVEventStoresSkipped.WithLabelValues(string(KVCacheSpecKindSlidingWindow), "unresolved_window_blocks")
-	before := counterValue(t, metric)
+	engineKeys := makeEngineKeys(4, 4400)
+	group := 1
+	full := groupStore(0, KVCacheSpecKindFullAttention, nil, tokens, engineKeys, 0)
+	onGPU := groupStore(1, KVCacheSpecKindSlidingWindow, &window, tokens, engineKeys, 0)
+	onCPU := &BlockStoredEvent{
+		BlockHashes: engineKeys, GroupIdx: &group, KVCacheSpecKind: KVCacheSpecKindSlidingWindow, DeviceTier: "CPU",
+	}
+	clearCPU := &AllBlocksClearedEvent{DeviceTier: "CPU"}
+	for _, tc := range []struct {
+		name    string
+		batches [][]GenericEvent
+	}{
+		{"stores in an earlier batch", [][]GenericEvent{{full, onGPU, onCPU}, {clearCPU}}},
+		{"stores in the same batch", [][]GenericEvent{{full, onGPU, onCPU, clearCPU}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, idx, tp := newWindowTestPool(t)
+			for _, events := range tc.batches {
+				process(ctx, pool, events...)
+			}
 
-	process(ctx, pool, groupStore(0, KVCacheSpecKindSlidingWindow, &window, tokens[48:], engineKeys[3:], engineKeys[2]))
+			keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, windowTestModel, nil)
+			require.NoError(t, err)
+			require.Len(t, keys, 4)
+			requireGroups(ctx, t, idx, keys, 0)
+			for _, key := range keys {
+				result, err := pool.WindowIndex().Lookup(ctx, []kvblock.BlockHash{key}, nil)
+				require.NoError(t, err)
+				require.Equal(t, []kvblock.PodEntry{
+					{PodIdentifier: windowTestPod, DeviceTier: "gpu", HasGroup: true, GroupIdx: 1},
+				}, result[key], "key %v", key)
+			}
+		})
+	}
+}
 
-	assert.Equal(t, 1.0, counterValue(t, metric)-before)
+// vLLM stores one block for each Mamba state it saves, and the event spans the
+// tokens computed since the group's last store. The entry goes to the block the
+// state ends at, the only position of the span that a request can resume from.
+func TestWindowIndex_MambaStoreAndRemove(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool, idx, tp := newWindowTestPool(t)
+	tokens := makeTokens(64)
+	engineKeys := makeEngineKeys(4, 5100)
+	group := 1
+	entry := func(tier string) kvblock.PodEntry {
+		return kvblock.PodEntry{PodIdentifier: windowTestPod, DeviceTier: tier, HasGroup: true, GroupIdx: 1}
+	}
+
+	process(ctx, pool,
+		groupStore(1, KVCacheSpecKindMamba, nil, tokens, engineKeys[3:], 0),
+		groupStore(0, KVCacheSpecKindFullAttention, nil, tokens, engineKeys, 0),
+		&BlockStoredEvent{BlockHashes: engineKeys[3:], GroupIdx: &group, KVCacheSpecKind: KVCacheSpecKindMamba, DeviceTier: "CPU"})
+
 	keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, windowTestModel, nil)
 	require.NoError(t, err)
-	requireGroups(ctx, t, pool.WindowIndex(), keys)
+	require.Len(t, keys, 4)
+	requireGroups(ctx, t, idx, keys, 0)
+	requireGroups(ctx, t, pool.WindowIndex(), keys[:3])
+	result, err := pool.WindowIndex().Lookup(ctx, keys[3:], nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []kvblock.PodEntry{entry("gpu"), entry("cpu")}, result[keys[3]])
+
+	process(ctx, pool, &BlockRemovedEvent{BlockHashes: engineKeys[3:], GroupIdx: &group})
+	requireGroups(ctx, t, idx, keys, 0)
+	result, err = pool.WindowIndex().Lookup(ctx, keys[3:], nil)
+	require.NoError(t, err)
+	require.Equal(t, []kvblock.PodEntry{entry("cpu")}, result[keys[3]])
+}
+
+// A store whose blocks the prefix index does not map is skipped.
+func TestWindowIndex_UnresolvedStoreSkipped(t *testing.T) {
+	window := 16
+	for _, tc := range []struct {
+		kind   KVCacheSpecKind
+		window *int
+	}{
+		{KVCacheSpecKindSlidingWindow, &window},
+		{KVCacheSpecKindMamba, nil},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			ctx := logging.NewTestLoggerIntoContext(context.Background())
+			pool, _, tp := newWindowTestPool(t)
+			tokens := makeTokens(64)
+			engineKeys := makeEngineKeys(4, 3900)
+			metric := metrics.KVEventStoresSkipped.WithLabelValues(string(tc.kind), "unresolved_window_blocks")
+			before := counterValue(t, metric)
+
+			process(ctx, pool, groupStore(0, tc.kind, tc.window, tokens[48:], engineKeys[3:], engineKeys[2]))
+
+			assert.Equal(t, 1.0, counterValue(t, metric)-before)
+			keys, err := tp.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, windowTestModel, nil)
+			require.NoError(t, err)
+			requireGroups(ctx, t, pool.WindowIndex(), keys)
+		})
+	}
 }
 
 func TestWindowIndex_ConfiguredSize(t *testing.T) {

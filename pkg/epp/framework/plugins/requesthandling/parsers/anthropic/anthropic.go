@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -41,6 +40,48 @@ const (
 	messagesAPI    = "messages"
 	countTokensAPI = "messages/count_tokens"
 )
+
+// The shapes of the MessagesRequest fields that are decoded when they are read.
+// They must reject every value those Go types reject, because the read cannot
+// report an error. A json.RawMessage field is left out, because it holds any
+// value. None of those types decodes a number, so any number fits.
+var (
+	stringShape = &reqcommon.JSONShape{String: true}
+	boolShape   = &reqcommon.JSONShape{Bool: true}
+
+	// contentShape is the shape of request.AnthropicContent.
+	contentShape = &reqcommon.JSONShape{
+		String: true,
+		Elem: &reqcommon.JSONShape{Fields: map[string]*reqcommon.JSONShape{
+			reqcommon.FieldType: stringShape,
+			reqcommon.FieldText: stringShape,
+			"id":                stringShape,
+			"name":              stringShape,
+			"tool_use_id":       stringShape,
+			"thinking":          stringShape,
+		}},
+	}
+	// messagesShape is the shape of []request.AnthropicMessage.
+	messagesShape = &reqcommon.JSONShape{Elem: &reqcommon.JSONShape{Fields: map[string]*reqcommon.JSONShape{
+		reqcommon.FieldRole:    stringShape,
+		reqcommon.FieldContent: contentShape,
+	}}}
+	// toolsShape is the shape of []request.AnthropicTool.
+	toolsShape = &reqcommon.JSONShape{Elem: &reqcommon.JSONShape{Fields: map[string]*reqcommon.JSONShape{
+		"name":          stringShape,
+		"description":   stringShape,
+		"strict":        boolShape,
+		"defer_loading": boolShape,
+	}}}
+
+	fieldShapes = map[string]*reqcommon.JSONShape{
+		reqcommon.FieldMessages: messagesShape,
+		reqcommon.FieldSystem:   contentShape,
+		reqcommon.FieldTools:    toolsShape,
+	}
+)
+
+var errNoMessages = errors.New("invalid messages request: must have at least one message")
 
 // compile-time type validation
 var (
@@ -81,6 +122,11 @@ func (p *AnthropicParser) WithName(name string) *AnthropicParser {
 	return p
 }
 
+// ParseRequest parses the request body and headers and returns a map representation.
+//
+// The json.RawMessage values in the payload map, and the messages, system, and
+// tools until each is first read, point into body instead of copying it. Callers
+// must leave body unchanged while any of these values is in use.
 func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
 	if request.MatchPathSuffix(path, messagesAPI+"/render") {
@@ -92,9 +138,22 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 		return nil, fmt.Errorf("unsupported API endpoint: %s", path)
 	}
 
-	bodyMap, err := parserutil.UnmarshalEnvelope(body, "system")
-	if err != nil {
-		return nil, fmt.Errorf("error unmarshaling request body: %w", err)
+	// count_tokens delegates token counting to the server and passes its response
+	// through, so only the envelope is read: Messages stays nil, while the model
+	// still resolves and rewrites.
+	var bodyMap map[string]any
+	var messagesReq *request.MessagesRequest
+	if !countTokens {
+		var err error
+		if bodyMap, messagesReq, err = parseMessagesEnvelope(body); err != nil {
+			return nil, err
+		}
+	}
+	if messagesReq == nil {
+		var err error
+		if bodyMap, err = parserutil.UnmarshalEnvelope(body, reqcommon.FieldSystem); err != nil {
+			return nil, fmt.Errorf("error unmarshaling request body: %w", err)
+		}
 	}
 
 	result := &request.InferenceRequestBody{
@@ -108,25 +167,17 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 		result.Model = model
 	}
 
-	// count_tokens delegates token counting to the server and passes its response
-	// through, so only the envelope is read: Messages stays nil, while the model
-	// still resolves and rewrites.
 	if countTokens {
 		return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: true}, nil
 	}
 
-	var messagesReq request.MessagesRequest
-	if err := request.UnmarshalExactCase(body, &messagesReq); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) && typeErr.Field != "" {
-			err = &fwkrh.RequestFieldError{Field: typeErr.Field, Err: err}
+	if messagesReq == nil {
+		var err error
+		if messagesReq, err = decodeMessages(body); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("error parsing messages request: %w", err)
 	}
-	if len(messagesReq.Messages) == 0 {
-		return nil, errors.New("invalid messages request: must have at least one message")
-	}
-	result.Messages = &messagesReq
+	result.Messages = messagesReq
 	stream, err := reqcommon.StreamRequested(bodyMap)
 	if err != nil {
 		return nil, fmt.Errorf("invalid messages stream field: %w", err)
@@ -134,6 +185,60 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 	result.Stream = stream
 
 	return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: false}, nil
+}
+
+// parseMessagesEnvelope builds a /v1/messages request and its payload in one pass
+// over body, and leaves messages, system, and tools undecoded until they are read.
+// The request and error are nil if the result could differ from decodeMessages,
+// which then also produces the error for a body that it rejects.
+func parseMessagesEnvelope(body []byte) (map[string]any, *request.MessagesRequest, error) {
+	scan := func(key []byte, i int) (int, bool) {
+		if shape := fieldShapes[string(key)]; shape != nil {
+			return shape.Scan(body, i)
+		}
+		return i, true
+	}
+	payload, ok := parserutil.UnmarshalStrictEnvelopeFunc(body, scan, reqcommon.FieldSystem)
+	if !ok {
+		return nil, nil, nil
+	}
+	req := &request.MessagesRequest{}
+	// decodeMessages reports a cache_salt of the wrong type before empty messages.
+	switch salt := payload[reqcommon.FieldCacheSalt].(type) {
+	case nil:
+	case string:
+		req.CacheSalt = salt
+	default:
+		return nil, nil, nil
+	}
+	messages, ok := payload[reqcommon.FieldMessages].(json.RawMessage)
+	if !ok || len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 {
+		return nil, nil, errNoMessages
+	}
+	req.WithRawMessages(messages)
+	if system, ok := payload[reqcommon.FieldSystem].(json.RawMessage); ok {
+		req.WithRawSystem(system)
+	}
+	if tools, ok := payload[reqcommon.FieldTools].(json.RawMessage); ok {
+		req.WithRawTools(tools)
+	}
+	return payload, req, nil
+}
+
+// decodeMessages decodes a whole /v1/messages body.
+func decodeMessages(body []byte) (*request.MessagesRequest, error) {
+	var req request.MessagesRequest
+	if err := request.UnmarshalExactCase(body, &req); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) && typeErr.Field != "" {
+			err = &fwkrh.RequestFieldError{Field: typeErr.Field, Err: err}
+		}
+		return nil, fmt.Errorf("error parsing messages request: %w", err)
+	}
+	if len(req.Messages()) == 0 {
+		return nil, errNoMessages
+	}
+	return &req, nil
 }
 
 // RewriteModelName writes the resolved model into the request payload map.
@@ -150,7 +255,7 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
 	}
-	if isEventStream(headers) {
+	if contentType, _ := request.HeaderValue(headers, reqcommon.HeaderContentType); reqcommon.IsEventStream(contentType) {
 		return parseStreamResponse(body), nil
 	}
 
@@ -159,19 +264,6 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 		return nil, err
 	}
 	return &fwkrh.ParsedResponse{Usage: usage}, nil
-}
-
-func isEventStream(headers map[string]string) bool {
-	for k, v := range headers {
-		if !strings.EqualFold(k, reqcommon.HeaderContentType) {
-			continue
-		}
-		mediaType, _, _ := strings.Cut(v, ";")
-		if strings.EqualFold(strings.TrimSpace(mediaType), reqcommon.MediaTypeEventStream) {
-			return true
-		}
-	}
-	return false
 }
 
 func extractUsage(responseBytes []byte) (*request.Usage, error) {
@@ -196,36 +288,20 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 }
 
 // inputTokens accumulates the three Messages API input counts across the events
-// of one chunk. input_tokens counts only the tokens that were neither read from
-// nor written to the prompt cache, so the prompt the server processed is
-// input_tokens + cache_read_input_tokens + cache_creation_input_tokens.
-//
-// Each bucket is updated only by a positive value so a later event that omits
-// or zeroes a bucket keeps the count an earlier event reported.
+// of one chunk, and whether any event reported cache_read_input_tokens.
 type inputTokens struct {
-	input         int
-	cacheRead     int
-	cacheCreation int
-	hasRead       bool
+	usagecommon.MessagesInput
+	hasRead bool
 }
 
 func (t *inputTokens) add(usg map[string]any) {
-	if input, _ := usagecommon.Count(usg[reqcommon.FieldInputTokens]); input > 0 {
-		t.input = input
-	}
-	if read, ok := usagecommon.Count(usg[reqcommon.FieldCacheReadInputTokens]); ok {
+	if t.Add(usg) {
 		t.hasRead = true
-		if read > 0 {
-			t.cacheRead = read
-		}
-	}
-	if creation, _ := usagecommon.Count(usg[reqcommon.FieldCacheCreationInputTokens]); creation > 0 {
-		t.cacheCreation = creation
 	}
 }
 
 func (t inputTokens) apply(usage *request.Usage) {
-	if total := t.input + t.cacheRead + t.cacheCreation; total > 0 {
+	if total := t.PromptTokens(); total > 0 {
 		usage.PromptTokens = total
 	}
 	// An explicit zero records a cache miss in PromptTokenDetails. The metrics
@@ -233,7 +309,7 @@ func (t inputTokens) apply(usage *request.Usage) {
 	// so dropping the zero leaves the misses out of the histogram and inflates
 	// the reported hit rate.
 	if t.hasRead {
-		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: t.cacheRead}
+		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: t.CacheRead}
 	}
 }
 
@@ -302,10 +378,7 @@ func parseStreamResponse(chunk []byte) *fwkrh.ParsedResponse {
 	tokens.apply(usage)
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	resp.Usage = usage
-	resp.DisjointInputTokens = &fwkrh.DisjointInputTokens{
-		Uncached:      tokens.input,
-		CacheRead:     tokens.cacheRead,
-		CacheCreation: tokens.cacheCreation,
-	}
+	disjoint := fwkrh.DisjointInputTokens(tokens.MessagesInput)
+	resp.DisjointInputTokens = &disjoint
 	return resp
 }

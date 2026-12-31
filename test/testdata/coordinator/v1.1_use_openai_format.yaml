@@ -1,0 +1,8 @@
+# The deprecated form of pipeline.worker_format in v1.1. The two exclude each
+# other, so it is not in v1.1.yaml. The rules of that file apply here too.
+gateway:
+  address: http://inference-gateway:80
+pipeline:
+  use_openai_format: true
+  steps:
+    - type: decode

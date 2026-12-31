@@ -83,6 +83,10 @@ func (f *fakeKVCacheIndexer) MatchBlockKeys(ctx context.Context, keys []kvblock.
 	return map[string]kvcache.PodMatch{}, nil
 }
 
+func (f *fakeKVCacheIndexer) MatchBlockKeysWithSharedCPU(context.Context, []kvblock.BlockHash, int, sets.Set[string], map[string]kvcache.SharedCPUReader) (map[string]kvcache.PodMatch, error) {
+	panic("unexpected shared CPU lookup")
+}
+
 type fakeKVBlockIndex struct {
 	addFn   func(ctx context.Context, prevKeys, keys []kvblock.BlockHash, entries []kvblock.PodEntry) error
 	evictFn func(ctx context.Context, keyType kvblock.KeyType, keys []kvblock.BlockHash, entries []kvblock.PodEntry) error
@@ -115,7 +119,7 @@ func (f *fakeKVBlockIndex) GetRequestKeys(_ context.Context, _ []kvblock.BlockHa
 	return nil, nil
 }
 
-func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string) error {
+func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string, _ ...string) error {
 	if f.clearFn != nil {
 		return f.clearFn(ctx, podIdentifier)
 	}

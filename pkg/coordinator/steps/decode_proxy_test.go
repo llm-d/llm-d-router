@@ -224,6 +224,34 @@ func TestNewDecodeProxy_StripsPeerTopologyFromClientResponse(t *testing.T) {
 	}
 }
 
+// The gateway's Envoy sets x-envoy-upstream-service-time for EPP. The client
+// listener suppresses the x-envoy-* headers, so the coordinator must not pass
+// this one on from the gateway's reply.
+func TestNewDecodeProxy_StripsEnvoyServiceTimeFromClientResponse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(reqcommon.HeaderEnvoyUpstreamServiceTime, "12")
+		w.Header().Set("x-keep", "kept")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, upstream.URL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+
+	proxy, _ := newDecodeProxy(logr.Discard(), http.DefaultTransport, nil)
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(reqcommon.HeaderEnvoyUpstreamServiceTime); got != "" {
+		t.Errorf("%s reached the client: %q", reqcommon.HeaderEnvoyUpstreamServiceTime, got)
+	}
+	if got := rec.Header().Get("x-keep"); got != "kept" {
+		t.Errorf("x-keep = %q, want kept", got)
+	}
+}
+
 // TestNewDecodeProxy_MidStreamTruncationLogged drives the proxy against an
 // upstream that promises a large Content-Length, writes a few bytes, then drops
 // the connection. The copy fails after the 200 has been sent, so the only
@@ -437,26 +465,38 @@ func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
 }
 
 // The vLLM generate route has no error envelope, so an empty 5xx gets a bare
-// 502, as a transport failure does, without being recorded as one.
+// 502, as a transport failure does, without being recorded as one. An empty 503
+// stays a 503.
 func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
-	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode:    http.StatusInternalServerError,
-			Header:        http.Header{},
-			Body:          http.NoBody,
-			ContentLength: 0,
-		}, nil
-	})
-	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
-	rec := httptest.NewRecorder()
+	for _, tc := range []struct {
+		name     string
+		upstream int
+		want     int
+	}{
+		{name: "internal_server_error", upstream: http.StatusInternalServerError, want: http.StatusBadGateway},
+		{name: "service_unavailable", upstream: http.StatusServiceUnavailable, want: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    tc.upstream,
+					Header:        http.Header{},
+					Body:          http.NoBody,
+					ContentLength: 0,
+				}, nil
+			})
+			proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+			rec := httptest.NewRecorder()
 
-	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
+			proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
 
-	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.Empty(t, rec.Body.String())
-	require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
-	require.Equal(t, http.StatusInternalServerError, outcome.Status)
-	require.NoError(t, outcome.TransportErr)
+			require.Equal(t, tc.want, rec.Code)
+			require.Empty(t, rec.Body.String())
+			require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+			require.Equal(t, tc.upstream, outcome.Status)
+			require.NoError(t, outcome.TransportErr)
+		})
+	}
 }
 
 func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
@@ -1050,7 +1090,7 @@ func TestPrefillStep_LargeRawFieldUsesSegmentedBody(t *testing.T) {
 	}
 	probe := newReqCtx()
 	format := resolveFormat(step.workerFormat, probe.OriginalPath)
-	expectedBody, err := step.buildPrefillBody(context.Background(), probe, format)
+	expectedBody, _, err := step.buildPrefillBody(context.Background(), probe, format)
 	require.NoError(t, err)
 	want, err := reqcommon.MarshalRequestBody(expectedBody)
 	require.NoError(t, err)

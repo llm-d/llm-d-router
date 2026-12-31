@@ -123,7 +123,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   assert_yaml "${TEMP_DIR}/config.yaml" '[.plugins[] | select(.name == "shared-guard")] | length == 0'
 
   # crossReplica applies after the shared plugins.
-  sync=(--set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.replicas=3)
+  sync=(--set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.address=redis.example:6379 --set router.epp.haMode=all-active --set router.epp.replicas=3)
   render -f "${TEMP_DIR}/shared.yaml" "${sync[@]}"
   selected_config "${TEMP_DIR}/config.yaml"
   assert_yaml "${TEMP_DIR}/config.yaml" '[.plugins[] | select(.name == "shared-tokens" or .type == "redis-syncer")] | length == 2'

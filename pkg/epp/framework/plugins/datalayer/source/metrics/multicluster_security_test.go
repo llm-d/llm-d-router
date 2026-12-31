@@ -81,17 +81,9 @@ func TestMetricsParserRejectsResponseCutAtCap(t *testing.T) {
 		{name: "after_indent", last: " " + sample, at: 1},                 // only the leading space fits
 		{name: "after_newline", last: sample, at: 0},                      // the whole series is past the cap
 		{name: "in_long_line", last: longSample, at: len(longSample) - 2}, // cut past the 64 KiB read buffer
+		{name: "exact_cap", last: sample, at: len(sample)},                // complete, but fills the cap
 	} {
-		pad := maxResponseBytes - cut.at
-		var b strings.Builder
-		b.WriteString("# TYPE vllm:num_requests_waiting gauge\n" + `vllm:num_requests_waiting{engine="0"} 1` + "\n")
-		padLine := "# " + strings.Repeat("x", 1021) + "\n"
-		for b.Len()+len(padLine)+3 <= pad { // leave room for the last padding comment
-			b.WriteString(padLine)
-		}
-		b.WriteString("# " + strings.Repeat("x", pad-b.Len()-3) + "\n")
-		require.Equal(t, pad, b.Len())
-		body := b.String() + cut.last
+		body := paddedMetrics(t, maxResponseBytes-cut.at) + cut.last
 
 		for _, path := range []struct {
 			name     string
@@ -134,6 +126,44 @@ func BenchmarkMetricsParserLongLineCutAtCap(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A complete response one byte under the cap parses on both paths.
+func TestMetricsParserKeepsResponseOneByteUnderCap(t *testing.T) {
+	const sample = `vllm:num_requests_waiting{engine="1"} 122` + "\n"
+	body := paddedMetrics(t, maxResponseBytes-1-len(sample)) + sample
+	require.Len(t, body, maxResponseBytes-1)
+	for _, path := range []struct {
+		name     string
+		families []string
+	}{
+		{name: "filtered_families", families: []string{"vllm:num_requests_waiting"}},
+		{name: "whole_response"},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			parse, _ := newMetricsParser(path.families)
+			got, err := parse(strings.NewReader(body))
+			require.NoError(t, err)
+			series := got["vllm:num_requests_waiting"].GetMetric()
+			require.Len(t, series, 2)
+			require.Equal(t, "1", series[1].GetLabel()[0].GetValue())
+			require.InDelta(t, 122, series[1].GetGauge().GetValue(), 0)
+		})
+	}
+}
+
+// paddedMetrics returns n bytes of metrics text: one engine="0" sample, then comment lines.
+func paddedMetrics(t *testing.T, n int) string {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString("# TYPE vllm:num_requests_waiting gauge\n" + `vllm:num_requests_waiting{engine="0"} 1` + "\n")
+	padLine := "# " + strings.Repeat("x", 1021) + "\n"
+	for b.Len()+len(padLine)+3 <= n { // leave room for the last padding comment
+		b.WriteString(padLine)
+	}
+	b.WriteString("# " + strings.Repeat("x", n-b.Len()-3) + "\n")
+	require.Equal(t, n, b.Len())
+	return b.String()
 }
 
 // A complete last sample without a final newline still parses on the filtered path when
