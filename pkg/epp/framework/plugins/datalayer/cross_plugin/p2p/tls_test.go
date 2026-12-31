@@ -1502,7 +1502,7 @@ func v2Hello(t *testing.T, srv *replica, creds credentials.TransportCredentials,
 	}}})
 	reply, err := stream.Recv()
 	if err != nil {
-		return nil, err
+		return stream, err
 	}
 	require.NotNil(t, reply.GetHelloAck())
 	return stream, nil
@@ -1584,8 +1584,9 @@ func TestV2MTLSResumedSessionKeepsIdentity(t *testing.T) {
 	second, err := v2Hello(t, srv, creds, "epp-client")
 	require.NoError(t, err)
 	require.True(t, resumed(second))
-	_, err = v2Hello(t, srv, creds, "epp-other")
+	third, err := v2Hello(t, srv, creds, "epp-other")
 	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	require.True(t, resumed(third))
 }
 
 func TestV2ToV1FallbackOverMTLS(t *testing.T) {

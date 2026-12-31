@@ -116,7 +116,9 @@ func TestV2SyncWithDNSPeerDiscovery(t *testing.T) {
 	b.loads.set(testEndpointID, 1)
 	publishUntil(t, func() bool { return a.requests(testEndpointID) == 3 && b.requests(testEndpointID) == 3 }, a, b)
 	for i, r := range replicas {
+		r.syncer.linksMu.Lock()
 		link := r.syncer.links[types.NamespacedName{Name: addrs[1-i].String()}]
+		r.syncer.linksMu.Unlock()
 		require.NotNil(t, link)
 		require.EqualValues(t, linkProtocolV2, link.protocol())
 	}

@@ -2203,8 +2203,20 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 }
 
 func testPeerSetChurn(t *testing.T, protocolVersion string) {
+	_, before := goroutineStacks()
 	a := newReplicaWithProtocol(t, "a", protocolVersion, "127.0.0.1:0", 30*time.Second, 10*time.Second)
 	b := newReplicaWithProtocol(t, "b", protocolVersion, "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	// Goroutines that are still ending would raise the baseline of the next subtest.
+	t.Cleanup(func() {
+		a.cancel()
+		a.syncer.close()
+		b.cancel()
+		b.syncer.close()
+		assert.Eventually(t, func() bool {
+			_, total := goroutineStacks()
+			return total <= before+2
+		}, eventually, 10*time.Millisecond)
+	})
 	mesh(a, b)
 	// A value delivered in each direction shows that both links are connected
 	// and served, so the baseline includes the goroutines of the link that the
