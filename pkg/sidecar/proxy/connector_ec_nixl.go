@@ -46,9 +46,9 @@ func (s *Server) fanoutEncoderCollect(
 	apiType reqcommon.APIType,
 ) (map[string]any, int, int, error) {
 	logger := log.FromContext(ctx)
-	items := s.mmItemsForFanout(ctx, originalRequest, requestID, apiType)
+	items := s.mmItemsToEncode(ctx, originalRequest, requestID, apiType)
 	if len(items) == 0 {
-		logger.V(logging.DEBUG).Info("no multimodal items, skipping encoder", "requestID", requestID)
+		logger.V(logging.DEBUG).Info("no multimodal items to encode, skipping encoder", "requestID", requestID)
 		return nil, 0, 0, nil
 	}
 

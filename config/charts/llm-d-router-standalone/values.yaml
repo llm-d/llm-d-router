@@ -419,6 +419,7 @@ router:
                                           - x-llm-d-prefiller-data-parallel-rank
                                           - x-llm-d-encoder-hosts-ports
                                           - x-encoder-hosts-ports
+                                          - x-llm-d-encoder-cached-items
                                           - x-data-parallel-host-port
                                           - x-llm-d-kv-cache-prefill-p2p-host-port
                                           - x-llm-d-kv-cache-source-p2p-host-port

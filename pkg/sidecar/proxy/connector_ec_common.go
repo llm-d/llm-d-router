@@ -29,6 +29,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -194,6 +196,26 @@ func extractMMItems(logger logr.Logger, requestData map[string]any, apiType reqc
 // extraction logs with requestID.
 func (s *Server) mmItemsForFanout(ctx context.Context, originalRequest map[string]any, requestID string, apiType reqcommon.APIType) []map[string]any {
 	return extractMMItems(log.FromContext(ctx).WithValues("requestID", requestID), originalRequest, apiType)
+}
+
+// encoderCachedItemsKey carries the value of routing.EncoderCachedItemsHeader.
+const encoderCachedItemsKey contextKey = "encoder_cached_items"
+
+// mmItemsToEncode returns the items of mmItemsForFanout without those that the
+// worker reading the encoder output has in its prefix cache. The EPP names them
+// as the first ones of a total, and all items are returned when that total is
+// not the number of items here.
+func (s *Server) mmItemsToEncode(ctx context.Context, originalRequest map[string]any, requestID string, apiType reqcommon.APIType) []map[string]any {
+	items := s.mmItemsForFanout(ctx, originalRequest, requestID, apiType)
+	value, _ := ctx.Value(encoderCachedItemsKey).(string)
+	first, total, _ := strings.Cut(value, "/")
+	cached, err := strconv.Atoi(first)
+	if err != nil || cached < 0 || cached > len(items) || total != strconv.Itoa(len(items)) {
+		return items
+	}
+	log.FromContext(ctx).V(logging.DEBUG).Info("skipping multimodal items that are in the prefix cache",
+		"requestID", requestID, "cached", cached, "items", len(items))
+	return items[cached:]
 }
 
 // anthropicImagePart turns a Messages API image block into the image_url

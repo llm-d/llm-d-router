@@ -62,6 +62,12 @@ in the request body as `kv_transfer_params.remote_kv_source`, the form vLLM read
 its header is the signal that the body carries it, so the sidecar reads the body
 only then.
 
+When the worker that reads the encoder output has some of the request's media items
+in its prefix cache, EPP can name them in `x-llm-d-encoder-cached-items`. With `2/3`,
+the sidecar sends only the third of three items to an encode worker. It ignores the
+header when the request has another number of items, for vLLM gRPC requests, and with
+the `ec-mooncake` connector.
+
 When the Prefill Worker serves several data-parallel ranks behind its port (see [Data-parallel ranks behind one port](data-parallel-ranks.md)), EPP also sends
 `x-llm-d-prefiller-data-parallel-rank` with the data-parallel rank it picked on
 the Prefill Worker. The sidecar sends that rank to the Prefill Worker as

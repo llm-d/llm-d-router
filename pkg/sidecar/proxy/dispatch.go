@@ -243,6 +243,7 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		if len(encoderHostPorts) == 1 {
 			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")
 		}
+		encoderCachedItems := routing.TakeRoutingHeaderValue(r.Header, routing.EncoderCachedItemsHeader)
 		// Every stage request is cloned from r, and SGLang applies the override
 		// ahead of the body, so a copy would send the prefill and encode
 		// requests to the decode rank. The SGLang connector writes the rank of
@@ -290,6 +291,7 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 				}
 				route.encoders = len(allowedEncoders)
 				metrics.RecordDisagg(route.path)
+				r = r.WithContext(context.WithValue(r.Context(), encoderCachedItemsKey, encoderCachedItems))
 				s.handleECConnector(w, r, prefillHostPort, allowedEncoders, p2p, apiType)
 				return
 			}
