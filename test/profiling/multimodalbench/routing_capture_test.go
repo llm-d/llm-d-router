@@ -378,6 +378,10 @@ func captureTopology(t *testing.T, topo topologyKind, requests []captureRequest)
 	recorder.Stop()
 	var out bytes.Buffer
 	require.NoError(t, session.WriteRecords(ctx, &out))
+	status := session.Status()
+	require.Zero(t, status.Dropped)
+	require.Zero(t, status.Unfinished)
+	require.Equal(t, int64(2*len(requests)), status.Records)
 	return out.Bytes(), calls.Load()
 }
 

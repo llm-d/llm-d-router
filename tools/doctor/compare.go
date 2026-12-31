@@ -74,10 +74,13 @@ func compareCaptures(a, b []capture.Record) (rows []comparison, differences []st
 		return profiles
 	}
 	pa, pb := byProfile(a), byProfile(b)
-	var names []string
-	for _, r := range slices.Concat(a, b) {
-		if !slices.Contains(names, r.Profile) {
-			names = append(names, r.Profile)
+	names := make([]string, 0, len(pa)+len(pb))
+	for name := range pa {
+		names = append(names, name)
+	}
+	for name := range pb {
+		if _, ok := pa[name]; !ok {
+			names = append(names, name)
 		}
 	}
 	slices.Sort(names)
@@ -103,7 +106,7 @@ func compareCaptures(a, b []capture.Record) (rows []comparison, differences []st
 				continue
 			}
 			if x.HashScheme != y.HashScheme || x.BlockSize != y.BlockSize || !slices.Equal(x.BlockHashes, y.BlockHashes) {
-				check(false, &row.prompt, "prompt blocks differ, counts", len(x.BlockHashes), len(y.BlockHashes))
+				check(false, &row.prompt, "prompt blocks differ,", promptBlocks(x), promptBlocks(y))
 				continue
 			}
 			row.prompt++
@@ -115,6 +118,11 @@ func compareCaptures(a, b []capture.Record) (rows []comparison, differences []st
 		rows = append(rows, row)
 	}
 	return rows, differences
+}
+
+// promptBlocks returns how many prompt blocks r has and how they were hashed.
+func promptBlocks(r capture.Record) string {
+	return fmt.Sprintf("count %d, blockSize %d, hashScheme %q", len(r.BlockHashes), r.BlockSize, r.HashScheme)
 }
 
 // tokens returns the predicted cached tokens, "none" when no prefix producer ran.

@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,9 +151,65 @@ func TestRunCompare(t *testing.T) {
 		"decode: 1 decisions | 0",
 		"prefill 1 (a1 | c1): candidates [p1 p2] | [p2]",
 		"prefill 1 (a1 | c1): endpoint p1 | p2",
-		"prefill 2 (a2 | c2): prompt blocks differ, counts 2 | 2",
+		`prefill 2 (a2 | c2): prompt blocks differ, count 2, blockSize 4, hashScheme "prefixhash" | count 2, blockSize 4, hashScheme "prefixhash"`,
 		"",
 	}, strings.Split(out.String(), "\n")[1:])
+}
+
+// Each case changes one field of the second capture's only decision.
+func TestRunCompareNamesTheDifference(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(r *capture.Record)
+		want   string
+	}{
+		"predicted_tokens": {
+			func(r *capture.Record) { r.PredictedCachedTokens = ptr(8) },
+			"predicted cached tokens 4 | 8",
+		},
+		"no_prediction": {
+			func(r *capture.Record) { r.PredictedCachedTokens = nil },
+			"predicted cached tokens 4 | none",
+		},
+		"block_size": {
+			func(r *capture.Record) { r.BlockSize = 8 },
+			`prompt blocks differ, count 2, blockSize 4, hashScheme "prefixhash" | count 2, blockSize 8, hashScheme "prefixhash"`,
+		},
+		"hash_scheme": {
+			func(r *capture.Record) { r.HashScheme = "other" },
+			`prompt blocks differ, count 2, blockSize 4, hashScheme "prefixhash" | count 2, blockSize 4, hashScheme "other"`,
+		},
+		"no_block_hashes": {
+			func(r *capture.Record) { r.BlockHashes = nil },
+			`prompt blocks differ, count 2, blockSize 4, hashScheme "prefixhash" | count 0, blockSize 4, hashScheme "prefixhash"`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := record(0, "p1", both, 1, 2)
+			before.Profile, before.PredictedCachedTokens = "prefill", ptr(4)
+			after := before
+			tc.change(&after)
+
+			var out bytes.Buffer
+			err := run([]string{"compare", writeCapture(t, before), writeCapture(t, after)}, &out)
+
+			require.ErrorContains(t, err, "differ in 1 places")
+			require.Contains(t, strings.Split(out.String(), "\n"), "prefill 1 (req | req): "+tc.want)
+		})
+	}
+}
+
+func TestRunCompareListsTheFirstDifferences(t *testing.T) {
+	var before, after [maxDifferences + 5]capture.Record
+	for i := range before {
+		before[i], after[i] = record(i, "p1", both, 1), record(i, "p2", both, 1)
+	}
+
+	var out bytes.Buffer
+	err := run([]string{"compare", writeCapture(t, before[:]...), writeCapture(t, after[:]...)}, &out)
+
+	require.EqualError(t, err, fmt.Sprintf("the captures differ in %d places", len(before)))
+	require.Equal(t, maxDifferences, strings.Count(out.String(), ": endpoint p1 | p2\n"))
+	require.NotContains(t, out.String(), "none", "both captures have no prediction")
 }
 
 // A request that was not tokenized has no prompt blocks, so nothing shows that both captures saw the same one.
@@ -186,6 +243,7 @@ func TestRunUsageErrors(t *testing.T) {
 		"no files":        {"analyze", "--fleet-kv-blocks", "8"},
 		"no capacity":     {"analyze", path},
 		"one_capture":     {"compare", path},
+		"three_captures":  {"compare", path, path, path},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Error(t, run(args, &bytes.Buffer{}))

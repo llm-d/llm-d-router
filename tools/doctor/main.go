@@ -33,8 +33,8 @@ limitations under the License.
 // requests, one at a time, in front of the same endpoints. It pairs the
 // decisions of each profile in order and compares the prompt blocks, the
 // candidates, the picked endpoint and the predicted cached tokens. It exits
-// with an error when a pair differs. Pickers break ties at random, so use a
-// configuration whose scores do not tie.
+// with an error when a pair differs or has no prompt blocks. Pickers break ties
+// at random, so use a configuration whose scores do not tie.
 package main
 
 import (
