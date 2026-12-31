@@ -26,6 +26,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -210,8 +211,8 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 		Model:     "llama-3",
 		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
 		MultimodalEntries: []pipeline.MultimodalEntry{
-			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
-			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3, IsEmbed: []bool{false, true, true}}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3, IsEmbed: []bool{true, true, false}}},
 		},
 		ECTransferParams: []map[string]any{
 			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
@@ -253,6 +254,15 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 	}
 	if imageHashes[0] != "hash-a" || imageHashes[1] != "hash-b" {
 		t.Fatalf("unexpected mm_hashes: %v", imageHashes)
+	}
+
+	// Verify each placeholder keeps its own is_embed mask
+	wantPlaceholders := map[string]any{"image": []any{
+		map[string]any{"offset": 1.0, "length": 3.0, "is_embed": []any{false, true, true}},
+		map[string]any{"offset": 4.0, "length": 3.0, "is_embed": []any{true, true, false}},
+	}}
+	if got := features["mm_placeholders"]; !reflect.DeepEqual(got, wantPlaceholders) {
+		t.Fatalf("mm_placeholders = %v, want %v", got, wantPlaceholders)
 	}
 
 	// Verify kwargs_data carries per-image base64 tensors
@@ -544,6 +554,7 @@ func TestPrefillStep_CompletionsFormat(t *testing.T) {
 		OriginalPath:      reqcommon.PathCompletions,
 		Model:             "test-model",
 		TokenIDs:          []uint32{1, 2345, 6789},
+		Body:              map[string]any{reqcommon.FieldPrompt: "hello", reqcommon.FieldSuffix: " end"},
 		MultimodalEntries: nil,
 		KVTransferParams:  make(map[string]any),
 	}
@@ -559,6 +570,9 @@ func TestPrefillStep_CompletionsFormat(t *testing.T) {
 	prompt, ok := prefillBody["prompt"].([]any)
 	if !ok || len(prompt) != 3 {
 		t.Fatalf("expected prompt with 3 token_ids, got %v", prefillBody["prompt"])
+	}
+	if _, ok := prefillBody[reqcommon.FieldSuffix]; ok {
+		t.Fatal("prefill sent suffix alongside rendered token IDs")
 	}
 	if prefillBody["request_id"] != "req-compl" {
 		t.Fatalf("expected request_id, got %v", prefillBody["request_id"])
@@ -608,7 +622,7 @@ func TestPrefillStep_CompletionsFormat_NoRenderedTokens(t *testing.T) {
 		OriginalPath:     reqcommon.PathCompletions,
 		Model:            "test-model",
 		TokenIDs:         nil,
-		Body:             map[string]any{"prompt": "Hello"},
+		Body:             map[string]any{"prompt": "Hello", reqcommon.FieldSuffix: json.RawMessage(`" world"`)},
 		KVTransferParams: make(map[string]any),
 	}
 
@@ -618,6 +632,9 @@ func TestPrefillStep_CompletionsFormat_NoRenderedTokens(t *testing.T) {
 
 	if prefillBody["prompt"] != "Hello" {
 		t.Fatalf("expected original prompt to pass through, got %v", prefillBody["prompt"])
+	}
+	if got := prefillBody[reqcommon.FieldSuffix]; got != " world" {
+		t.Fatalf("prefill suffix = %v, want %q", got, " world")
 	}
 }
 
@@ -1311,7 +1328,7 @@ func TestPrefillStep_UnsupportedFormat(t *testing.T) {
 		KVTransferParams: make(map[string]any),
 	}
 
-	body, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, reqcommon.APIType(99))
+	body, _, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, reqcommon.APIType(99))
 	if err == nil {
 		t.Fatalf("expected error for unsupported format, got body %v", body)
 	}
@@ -1470,7 +1487,7 @@ func TestPrefillStep_FreshBodyForwardsCacheSaltAndPriority(t *testing.T) {
 				Body:             tc.body,
 				KVTransferParams: make(map[string]any),
 			}
-			body, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, tc.format)
+			body, _, err := step.(*PrefillStep).buildPrefillBody(context.Background(), reqCtx, tc.format)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1643,6 +1660,8 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 		{"unrendered_truncation_side", nil, map[string]any{"prompt": "hi", "truncate_prompt_tokens": float64(8), "truncation_side": "right"}, false},
 		{"unrendered_add_special_tokens", nil, map[string]any{"prompt": "hi", "add_special_tokens": false}, false},
 		{"unrendered_prompt_embeds", nil, map[string]any{"prompt_embeds": "ZW1iZWRz"}, false},
+		{"unrendered_suffix", nil, map[string]any{"prompt": "hi", reqcommon.FieldSuffix: " end"}, false},
+		{"unrendered_empty_suffix", nil, map[string]any{"prompt": "hi", reqcommon.FieldSuffix: ""}, false},
 		{"token_prompt_with_truncate_prompt_tokens", []uint32{1, 2, 3}, map[string]any{"prompt": []any{1.0, 2.0, 3.0}, "truncate_prompt_tokens": float64(2)}, false},
 		{"no_prompt_shaping_fields", nil, map[string]any{"prompt": "hi"}, false},
 	} {
@@ -1657,7 +1676,7 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 					KVTransferParams: make(map[string]any),
 				}
 			}
-			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeCompletions)
+			prefillBody, _, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeCompletions)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1671,7 +1690,7 @@ func TestPrefillStep_CompletionsTokenizesPromptLikeDecode(t *testing.T) {
 			if got, want := prefillBody[reqcommon.FieldPrompt], decodeCtx.Body[reqcommon.FieldPrompt]; fmt.Sprint(got) != fmt.Sprint(want) {
 				t.Errorf("prompt: prefill has %v, decode has %v", got, want)
 			}
-			for _, field := range []string{reqcommon.FieldPromptEmbeds, reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens} {
+			for _, field := range []string{reqcommon.FieldPromptEmbeds, reqcommon.FieldTruncatePromptTokens, reqcommon.FieldTruncationSide, reqcommon.FieldAddSpecialTokens, reqcommon.FieldSuffix} {
 				got, inPrefill := prefillBody[field]
 				want, inDecode := decodeCtx.Body[field]
 				if field == reqcommon.FieldTruncatePromptTokens && tc.omitsTruncate {
@@ -1730,7 +1749,7 @@ func TestPrefillStep_GenerateSendsPromptLikeDecode(t *testing.T) {
 					KVTransferParams: make(map[string]any),
 				}
 			}
-			prefillBody, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeVLLMGenerate)
+			prefillBody, _, err := prefill.(*PrefillStep).buildPrefillBody(context.Background(), newReqCtx(), reqcommon.APITypeVLLMGenerate)
 			if err != nil {
 				t.Fatal(err)
 			}

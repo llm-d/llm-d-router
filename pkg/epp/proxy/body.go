@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -166,10 +167,16 @@ type eppResponseBody struct {
 	resp     *http.Response
 	mode     engine.BodyMode
 	// hold withholds a body the engine rewrites until the session returns it.
-	hold    bool
-	pending []byte // engine output not yet returned to the caller
-	err     error  // terminal read result, io.EOF after the response ended
-	closed  bool
+	hold bool
+	// finishOnClose defers end-of-stream completion until Close so an
+	// in-process caller scanning SSE can finish processing the final chunk
+	// before EPP finalizes usage metrics.
+	finishOnClose bool
+	eof           bool
+	eofAt         time.Time
+	pending       []byte // engine output not yet returned to the caller
+	err           error  // terminal read result, io.EOF after the response ended
+	closed        bool
 	// drainBuf reads the tail that Close drains, which is whitespace or the
 	// first bytes of a payload the caller left unread.
 	drainBuf [64]byte
@@ -177,11 +184,12 @@ type eppResponseBody struct {
 
 func newResponseBody(c *call, resp *http.Response, action engine.ResponseHeaderAction) *eppResponseBody {
 	return &eppResponseBody{
-		c:        c,
-		upstream: resp.Body,
-		resp:     resp,
-		mode:     action.BodyMode,
-		hold:     action.BodyMode == engine.BodyModeBuffer && action.LengthChanges,
+		c:             c,
+		upstream:      resp.Body,
+		resp:          resp,
+		mode:          action.BodyMode,
+		hold:          action.BodyMode == engine.BodyModeBuffer && action.LengthChanges,
+		finishOnClose: action.FinishOnClose,
 	}
 }
 
@@ -203,10 +211,14 @@ func (b *eppResponseBody) Read(p []byte) (int, error) {
 		m := copy(p, out)
 		b.pending = append(b.pending, out[m:]...)
 		if err == io.EOF {
-			if rest := b.finish(); len(b.pending) == 0 {
-				b.pending = rest
-			} else {
-				b.pending = append(b.pending, rest...)
+			switch {
+			case b.finishOnClose:
+				b.eof = true
+				b.eofAt = time.Now()
+			case len(b.pending) == 0:
+				b.pending = b.finish()
+			default:
+				b.pending = append(b.pending, b.finish()...)
 			}
 		}
 		if err != nil {
@@ -235,10 +247,19 @@ func (b *eppResponseBody) chunk(data []byte) []byte {
 // finish ends the response in the session and closes the call. It returns
 // the bytes the session still holds.
 func (b *eppResponseBody) finish() []byte {
+	return b.finishAt(time.Time{})
+}
+
+func (b *eppResponseBody) finishAt(completedAt time.Time) []byte {
 	if trailers := b.trailers(); len(trailers) > 0 {
 		b.c.sess.OnResponseTrailers(b.c.callCtx, trailers)
 	}
-	out, _ := b.c.sess.OnResponseBodyChunk(b.c.callCtx, nil, true)
+	var out []byte
+	if completedAt.IsZero() {
+		out, _ = b.c.sess.OnResponseBodyChunk(b.c.callCtx, nil, true)
+	} else {
+		out, _ = b.c.sess.OnResponseBodyCompleteAt(b.c.callCtx, completedAt)
+	}
 	if b.mode == engine.BodyModeBuffer && !b.hold {
 		out = nil
 	}
@@ -260,17 +281,30 @@ func (b *eppResponseBody) trailers() map[string]string {
 // Close drains the rest of the body under drainLimit and drainTimeout while it
 // holds only whitespace, so a caller that stops after the last JSON value or
 // data: [DONE] still completes the call. A caller that closes before the
-// payload ends, or after the session was cancelled, does not complete it.
+// payload ends, or after the session was cancelled, does not complete it; nor
+// does a caller that reported its SSE scan aborted, whose body is not drained.
 func (b *eppResponseBody) Close() error {
 	if b.closed {
 		return nil
 	}
 	b.closed = true
-	if b.err == nil && b.c.sess.Context().Err() == nil && isBlank(b.pending) {
+	// A caller that stopped scanning early did not record the whole stream, so
+	// the response is not drained or completed, and Session.Close ends it
+	// abnormally.
+	aborted := b.c.sess.SSEScanAborted()
+	if !aborted && b.err == nil && b.c.sess.Context().Err() == nil && isBlank(b.pending) {
 		b.drain()
 	}
+	if b.finishOnClose && b.eof && isBlank(b.pending) && !aborted {
+		b.finishAt(b.eofAt)
+	}
 	err := b.upstream.Close()
-	b.c.end()
+	if b.err == nil || b.err == io.EOF {
+		// No read from the pod failed, so a call still open here was given up by its caller.
+		b.c.abandon()
+	} else {
+		b.c.end()
+	}
 	return err
 }
 
@@ -279,6 +313,10 @@ func (b *eppResponseBody) drain() {
 	defer stop.Stop()
 	for total := 0; total < drainLimit; {
 		n, err := b.upstream.Read(b.drainBuf[:])
+		if err != nil && err != io.EOF && context.Cause(b.c.ctx) != errDrainTimeout {
+			// A read that drainTimeout cut short is not a pod failure.
+			b.err = err
+		}
 		data := b.drainBuf[:n]
 		if !isBlank(data) {
 			return
@@ -286,7 +324,12 @@ func (b *eppResponseBody) drain() {
 		total += n
 		b.chunk(data)
 		if err == io.EOF {
-			b.finish()
+			if b.finishOnClose {
+				b.eof = true
+				b.eofAt = time.Now()
+			} else {
+				b.finish()
+			}
 			return
 		}
 		if err != nil {

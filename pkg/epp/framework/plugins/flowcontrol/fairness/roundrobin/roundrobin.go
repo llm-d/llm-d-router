@@ -92,7 +92,8 @@ func (p *roundRobin) NewState(_ context.Context) any {
 
 // scanQueue folds q into the scan of the Pick in progress. The caller must hold c.mu.
 func (c *roundRobinCursor) scanQueue(q flowcontrol.FlowQueueAccessor) bool {
-	if q == nil || q.Len() == 0 {
+	// Peek is also nil when the queue holds only items its OrderingPolicy panicked on.
+	if q == nil || q.Len() == 0 || q.Peek() == nil {
 		return true
 	}
 	s := &c.scan

@@ -1171,14 +1171,14 @@ func TestTokensToKVBlockKeysAllocations(t *testing.T) {
 		numTokens = 10000
 	)
 
-	// The fractional bounds leave room for runtime noise but still fail if the
-	// intermediate [][]uint32 is reintroduced (+1 alloc in both modes).
+	// A nonempty parent skips the cbor-fnv model-name hash, which uses
+	// a CBOR buffer that sync.Pool randomly drops under -race.
 	for _, tc := range []struct {
 		algorithm string
-		maxAllocs float64
+		parent    kvblock.BlockHash
 	}{
-		{kvblock.HashAlgorithmCBORFNV, 6.5},
-		{kvblock.HashAlgorithmXXH64, 1.5},
+		{kvblock.HashAlgorithmCBORFNV, kvblock.BlockHash(1)},
+		{kvblock.HashAlgorithmXXH64, kvblock.EmptyBlockHash},
 	} {
 		t.Run(tc.algorithm, func(t *testing.T) {
 			processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
@@ -1192,21 +1192,13 @@ func TestTokensToKVBlockKeysAllocations(t *testing.T) {
 				tokens[i] = uint32(i) //#nosec G115 -- test data, i is small
 			}
 
-			// Warm up any lazy state before measuring.
-			_, err = processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, "alloc-model", nil)
-			require.NoError(t, err)
-
-			var callErr error
 			got := testing.AllocsPerRun(10, func() {
-				_, callErr = processor.TokensToKVBlockKeys(
-					kvblock.EmptyBlockHash, tokens, "alloc-model", nil)
+				if _, err := processor.TokensToKVBlockKeys(tc.parent, tokens, "alloc-model", nil); err != nil {
+					t.Fatal(err)
+				}
 			})
-			require.NoError(t, callErr)
 			t.Logf("allocs/op: %.1f", got)
-			if got > tc.maxAllocs {
-				t.Errorf("TokensToKVBlockKeys(%s) allocated %.1f times per call, want <= %.1f",
-					tc.algorithm, got, tc.maxAllocs)
-			}
+			assert.LessOrEqual(t, got, 1.0, "only the result slice should allocate")
 		})
 	}
 }

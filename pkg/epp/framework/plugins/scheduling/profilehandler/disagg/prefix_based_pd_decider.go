@@ -28,10 +28,14 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 )
 
@@ -54,6 +58,23 @@ type PrefixBasedPDDeciderConfig struct {
 	// PrefixCacheMatchInfo to read on the decode endpoint. Empty defaults to the
 	// approximate-prefix producer.
 	PrefixMatchInfoProducerName string `json:"prefixMatchInfoProducerName,omitempty"`
+
+	// PrefillBusyTokens is the number of tokens in flight at which a prefill
+	// endpoint counts as busy. When the endpoint picked by the prefill profile
+	// is busy, the decode endpoint prefills the request. Zero disables this
+	// check.
+	PrefillBusyTokens int64 `json:"prefillBusyTokens,omitempty"`
+
+	// DecodeKVCacheUtilThreshold keeps the prefill on a busy prefill endpoint
+	// when the decode endpoint's KV cache utilization is at or above this
+	// fraction, or its latest scrape did not report it. It needs
+	// PrefillBusyTokens. Zero sets no limit.
+	DecodeKVCacheUtilThreshold float64 `json:"decodeKVCacheUtilThreshold,omitempty"`
+
+	// InFlightLoadProducerName selects the in-flight load producer whose
+	// InFlightLoad PrefillBusyTokens is compared with. Empty defaults to the
+	// inflight-load-producer.
+	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 }
 
 func (p PrefixBasedPDDeciderConfig) validate() error {
@@ -63,6 +84,18 @@ func (p PrefixBasedPDDeciderConfig) validate() error {
 
 	if p.PromptTokens < 0 {
 		return errors.New("promptTokens parameter of prefix disaggregation decider cannot be negative")
+	}
+
+	if p.PrefillBusyTokens < 0 {
+		return errors.New("prefillBusyTokens parameter of prefix disaggregation decider cannot be negative")
+	}
+
+	if p.DecodeKVCacheUtilThreshold < 0 || p.DecodeKVCacheUtilThreshold > 1 {
+		return errors.New("decodeKVCacheUtilThreshold parameter of prefix disaggregation decider must be between 0 and 1")
+	}
+
+	if p.DecodeKVCacheUtilThreshold > 0 && p.PrefillBusyTokens == 0 {
+		return errors.New("decodeKVCacheUtilThreshold parameter of prefix disaggregation decider needs prefillBusyTokens")
 	}
 
 	return nil
@@ -75,6 +108,7 @@ var (
 	_ plugin.ConsumerPlugin   = &PrefixBasedPDDecider{}
 	_ plugin.ProducerPlugin   = &PrefixBasedPDDecider{}
 	_ prefixMatchInfoConsumer = &PrefixBasedPDDecider{}
+	_ prefillPickDecider      = &PrefixBasedPDDecider{}
 )
 
 // remotePrefillDecisionAttributeKey memoizes the needsRemotePrefill outcome on
@@ -92,6 +126,7 @@ type PrefixBasedPDDecider struct {
 	typedName         plugin.TypedName
 	config            PrefixBasedPDDeciderConfig
 	prefixMatchInfoDK plugin.DataKey
+	inFlightLoadDK    plugin.DataKey
 }
 
 // PrefixBasedPDDeciderPluginFactory defines the factory function for creating
@@ -134,6 +169,7 @@ func NewPrefixBasedPDDecider(config PrefixBasedPDDeciderConfig) (*PrefixBasedPDD
 		prefixMatchInfoDK: attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(
 			config.PrefixMatchInfoProducerName,
 		),
+		inFlightLoadDK: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 	}, nil
 }
 
@@ -170,12 +206,18 @@ func (d *PrefixBasedPDDecider) Produces() map[plugin.DataKey]any {
 // validation instead of a silent per-request forward when a producer is
 // missing.
 func (d *PrefixBasedPDDecider) Consumes() plugin.DataDependencies {
-	return plugin.DataDependencies{
-		Required: map[plugin.DataKey]any{
-			d.prefixMatchInfoDK:                  attrprefix.PrefixCacheMatchInfo{},
-			tokenproducer.TokenizedPromptDataKey: fwkrequest.TokenizedRequest{},
-		},
+	required := map[plugin.DataKey]any{
+		d.prefixMatchInfoDK:                  attrprefix.PrefixCacheMatchInfo{},
+		tokenproducer.TokenizedPromptDataKey: fwkrequest.TokenizedRequest{},
 	}
+	if d.config.PrefillBusyTokens > 0 {
+		required[d.inFlightLoadDK] = attrconcurrency.InFlightLoad{}
+	}
+	if d.config.DecodeKVCacheUtilThreshold > 0 {
+		required[attrmetrics.ScalarMetricDataKey(metrics.KVCacheUsagePercentKey)] = attrmetrics.ScalarMetricValue(0)
+		required[attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent)] = fwkdl.ScalarSample{}
+	}
+	return plugin.DataDependencies{Required: required}
 }
 
 // PreRequest gates requests carrying "Prefer: if-available". It claims the
@@ -235,6 +277,31 @@ func (d *PrefixBasedPDDecider) disaggregate(ctx context.Context, request *schedu
 		return false
 	}
 	return needs
+}
+
+// acceptPrefillPick declines a busy prefill endpoint, unless the decode
+// endpoint's KV cache is too full to take the prefill over or its latest scrape
+// did not report how full it is. A prefill endpoint without the load attribute
+// does not count as busy.
+func (d *PrefixBasedPDDecider) acceptPrefillPick(ctx context.Context, decodeEndpoint, prefillEndpoint scheduling.Endpoint) bool {
+	if d.config.PrefillBusyTokens == 0 {
+		return true
+	}
+	raw, _ := prefillEndpoint.Get(d.inFlightLoadDK)
+	load, ok := raw.(*attrconcurrency.InFlightLoad)
+	if !ok || load.Tokens < d.config.PrefillBusyTokens {
+		return true
+	}
+	if limit := d.config.DecodeKVCacheUtilThreshold; limit > 0 {
+		m := decodeEndpoint.GetMetrics()
+		sample, ok := m.ScalarSample(fwkdl.ScalarFieldKVCacheUsagePercent)
+		if !ok || !sample.ScrapeTime.Equal(m.UpdateTime) || m.KVCacheUsagePercent >= limit {
+			return true
+		}
+	}
+	log.FromContext(ctx).V(logging.DEBUG).Info("Prefill endpoint is busy, prefilling on the decode endpoint",
+		"prefillTokensInFlight", load.Tokens, "threshold", d.config.PrefillBusyTokens)
+	return false
 }
 
 // needsRemotePrefill answers whether the request's non-cached suffix on the

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -52,6 +53,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
@@ -68,6 +70,7 @@ type Dependencies struct {
 	Responders               []fwkrh.Responder
 	PluginHandle             fwkplugin.HandlePlugins
 	DecisionRecorder         *decisionhistory.Recorder
+	CaptureRecorder          *capture.Recorder
 	ReadinessCheckers        []fwkplugin.ReadinessChecker
 	EndpointsReady           func() bool
 	SpanKind                 trace.SpanKind
@@ -86,6 +89,7 @@ type Engine struct {
 	priorityBandControlPlane         contracts.PriorityBandControlPlane
 	pluginHandle                     fwkplugin.HandlePlugins
 	decisionRecorder                 *decisionhistory.Recorder
+	captureRecorder                  *capture.Recorder
 	readinessCheckers                []fwkplugin.ReadinessChecker
 	protocolSupporters               []AppProtocolSupporter
 	endpointsReady                   func() bool
@@ -135,6 +139,7 @@ func NewWithDependencies(deps Dependencies) *Engine {
 		priorityBandControlPlane: deps.PriorityBandControlPlane,
 		pluginHandle:             deps.PluginHandle,
 		decisionRecorder:         deps.DecisionRecorder,
+		captureRecorder:          deps.CaptureRecorder,
 		readinessCheckers:        slices.Clone(deps.ReadinessCheckers),
 		protocolSupporters:       supporters,
 		endpointsReady:           deps.EndpointsReady,
@@ -417,6 +422,8 @@ func (e *Engine) runConfigWatcher(ctx context.Context) error {
 // AdminHandlers returns the transport-neutral HTTP debug and inspection handlers
 // keyed by URL path for whichever backing components are configured. Callers
 // decide which paths to expose (for example gating /v1/endpoints on a flag).
+// The scheduling capture paths start and stop captures and serve request IDs,
+// so a caller that sets a capture recorder must authenticate their clients.
 func (e *Engine) AdminHandlers() map[string]http.Handler {
 	handlers := make(map[string]http.Handler, 3)
 	if e.pluginHandle != nil {
@@ -431,6 +438,9 @@ func (e *Engine) AdminHandlers() map[string]http.Handler {
 	}
 	if e.decisionRecorder != nil {
 		handlers[SchedulingDecisionsDebugPath] = NewSchedulingDecisionsDebugHandler(e.decisionRecorder)
+	}
+	if e.captureRecorder != nil {
+		maps.Copy(handlers, schedulingCaptureHandlers(e.captureRecorder))
 	}
 	return handlers
 }

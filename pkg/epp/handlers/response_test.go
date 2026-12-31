@@ -511,7 +511,7 @@ func (d *responseHeaderMutatingDirector) HandleResponseHeader(_ context.Context,
 	return reqCtx
 }
 
-func TestProcessResponseHeaders_EmitsOnlyChangedStripsFailedStageAndCollapsesDuplicates(t *testing.T) {
+func TestProcessResponseHeaders_EmitsOnlyChangedStripsFailedStageAndKeepsDuplicates(t *testing.T) {
 	t.Parallel()
 
 	t.Run("emits_only_changed_and_strips_failed_stage", func(t *testing.T) {
@@ -554,9 +554,11 @@ func TestProcessResponseHeaders_EmitsOnlyChangedStripsFailedStageAndCollapsesDup
 		assert.Equal(t, []string{routing.FailedStageHeader}, mutation.GetRemoveHeaders())
 	})
 
-	t.Run("duplicate_inbound_response_header_reemitted", func(t *testing.T) {
+	t.Run("duplicate_inbound_response_header_emitted_only_when_changed", func(t *testing.T) {
 		t.Parallel()
-		server := newTestStreamingServer(engine.Dependencies{Director: &mockDirector{}})
+		server := newTestStreamingServer(engine.Dependencies{Director: &responseHeaderMutatingDirector{
+			mutate: func(headers map[string]string) { headers["x-dup-rewritten"] = "new" },
+		}})
 		srv := &replayProcessServer{
 			ctx: log.IntoContext(t.Context(), logr.Discard()),
 			reqs: []*extProcPb.ProcessingRequest{{
@@ -566,6 +568,8 @@ func TestProcessResponseHeaders_EmitsOnlyChangedStripsFailedStageAndCollapsesDup
 							{Key: ":status", RawValue: []byte("200")},
 							{Key: "x-dup", RawValue: []byte("first")},
 							{Key: "x-dup", RawValue: []byte("second")},
+							{Key: "x-dup-rewritten", RawValue: []byte("first")},
+							{Key: "x-dup-rewritten", RawValue: []byte("second")},
 							{Key: "x-unique", RawValue: []byte("stay")},
 						}},
 					},
@@ -579,7 +583,8 @@ func TestProcessResponseHeaders_EmitsOnlyChangedStripsFailedStageAndCollapsesDup
 		for _, h := range mutation.GetSetHeaders() {
 			gotSet[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 		}
-		assert.Equal(t, "second", gotSet["x-dup"])
+		assert.NotContains(t, gotSet, "x-dup")
+		assert.Equal(t, "new", gotSet["x-dup-rewritten"])
 		assert.NotContains(t, gotSet, "x-unique")
 	})
 
