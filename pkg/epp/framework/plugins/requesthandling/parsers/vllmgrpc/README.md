@@ -15,14 +15,13 @@ Extracts model name, prompt content, and token metadata from the gRPC request bi
 
 The two parsers read different gRPC services, which different vLLM servers provide. The migration changes the engine, the client and the router, not only the parser name.
 
-| | Old | New |
+| | `vllmgrpc-parser` | `vllminference-parser` |
 | :--- | :--- | :--- |
-| Parser | `vllmgrpc-parser` | `vllminference-parser` |
 | gRPC service | `vllm.grpc.engine.VllmEngine` | `vllm.Inference` |
 | vLLM server | `vllm serve <model> --grpc --port 50051` serves gRPC in place of HTTP | `VLLM_USE_RUST_FRONTEND=1 vllm serve <model> --port 8000 --grpc-port 50051` serves gRPC next to HTTP |
 | Embeddings | `VllmEngine/Embed` | Not over gRPC. `vllm serve <model>` serves `/v1/embeddings` over HTTP. |
 
-Old chart values:
+Chart values with `vllmgrpc-parser`:
 
 ```yaml
 router:
@@ -37,7 +36,7 @@ router:
       - passthrough-parser
 ```
 
-New chart values. The chart selects `vllminference-parser` for this pool, and the EPP reads the metrics from the HTTP port:
+Chart values with `vllminference-parser`. The chart selects it for this pool, and the EPP reads the metrics from the HTTP port:
 
 ```yaml
 router:
