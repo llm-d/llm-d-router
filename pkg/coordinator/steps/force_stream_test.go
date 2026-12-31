@@ -4329,6 +4329,14 @@ func TestForceStreamIncremental_ChatReasoningBudget(t *testing.T) {
 			calls:  1,
 		},
 		{
+			name: "send_pending_reasoning_when_content_starts",
+			stream: sse(`{"choices":[{"delta":{"reasoning":"think"}}]}`,
+				fmt.Sprintf(`{"choices":[{"delta":{"reasoning":%q}}]}`, large[:forceStreamFrameBytes/2]),
+				fmt.Sprintf(`{"choices":[{"delta":{"content":%q},"finish_reason":"stop"}]}`, large[:forceStreamFrameBytes]), "[DONE]"),
+			result: coordmetrics.ForceStreamResultForced,
+			calls:  1,
+		},
+		{
 			name:   "before_commit",
 			stream: mixed,
 			result: coordmetrics.ForceStreamResultFallbackBudget,

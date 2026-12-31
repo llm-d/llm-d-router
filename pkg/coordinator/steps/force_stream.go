@@ -1034,11 +1034,11 @@ func forcedReplyPayload(step string, reply *incrementalReply, reassembler *sseRe
 // incrementalReply sends a forced reply to the client in pieces as its frames
 // fold. The content accumulates in the reassembler, as it does for buffered
 // delivery. The first content piece is sent as soon as it folds, so the client
-// sees the reply start at the first token; later pieces are sent each time a
-// frame of content (forceStreamFrameBytes) has accumulated, and the rest once
-// the stream ends (see finish). The response commits with the first piece, so
-// the chunked body carries no Content-Length. A reply that ends or fails before
-// any content folds takes the buffered delivery's path, with a Content-Length.
+// sees the reply start at the first token. Later pieces are sent in batches
+// (see flush), and the rest once the stream ends (see finish).
+// The response commits with the first piece, so the chunked body carries no
+// Content-Length. A reply that ends or fails before any content folds takes
+// the buffered delivery's path, with a Content-Length.
 // Every frame before the commit passed the error and lossy checks buffered
 // delivery applies.
 type incrementalReply struct {
@@ -1053,17 +1053,21 @@ func newIncrementalReply(w http.ResponseWriter, upstreamHeader http.Header, r *s
 	return &incrementalReply{w: w, rc: http.NewResponseController(w), upstreamHeader: upstreamHeader, stream: newReplyStream(r)}
 }
 
-// flush sends the first content piece as soon as it folds, and later pieces
-// once a frame of content has accumulated.
+// flush sends the first content piece immediately, then batches later pieces
+// until a frame fills or the stream switches fields.
 func (ir *incrementalReply) flush(budget *forceStreamBudget, step string, sizes *forceStreamSizes) error {
 	// Encode every frame so the bytes the reply holds sit in the buffer. The gate
 	// measures the encoded bytes: encoding/json escapes <, > and & to six bytes
 	// each, so the decoded content would understate what the reply holds and the
 	// reservation accounts for.
+	before := len(ir.stream.e.buf)
 	ir.stream.drain(false)
 	n := len(ir.stream.e.buf)
 	send := n > 0 && (!ir.committed || n >= forceStreamFrameBytes)
 	if c := ir.stream.r.choices[0]; c != nil && len(c.otherFields) > 0 {
+		// When the open string stops growing, send its pending bytes so
+		// the waiting fields can use that space.
+		send = send || n > 0 && n == before
 		held := ir.stream.r.bufferedBytes()
 		if !send {
 			held += int64(n)

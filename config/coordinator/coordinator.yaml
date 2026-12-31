@@ -292,7 +292,9 @@ pipeline:
   # reserve for its generated reply (human-readable, default 256KiB, capped
   # to the buffer size). It must exceed the fixed 2KiB reply-envelope
   # overhead, or no output could be buffered; a smaller value fails config
-  # load. A Responses request also reserves its own body size from the
+  # load. Chat reasoning and reasoning_content count toward this limit,
+  # including bytes already sent during incremental delivery.
+  # A Responses request also reserves its own body size from the
   # buffer, outside this cap, since its reply echoes the request fields.
   # env: COORDINATOR_PIPELINE_FORCE_STREAM_MAX_REQUEST_SIZE
   # force_stream_max_request_size: 256KiB
@@ -316,8 +318,9 @@ pipeline:
   # delivery's estimate.
   # Incremental delivery initially reserves up to one frame (16KiB) and
   # its envelope. Chat streams the first non-empty string among content,
-  # reasoning and reasoning_content. Other strings wait until the stream
-  # ends and reserve additional buffer space as needed.
+  # reasoning and reasoning_content. When the stream switches fields,
+  # pending bytes of the first string are sent. Other strings wait until
+  # the stream ends and reserve additional buffer space as needed.
   # The scanner accepts upstream lines up to the relayed-content ceiling.
   # A frame past the ceiling triggers a fallback before the commit and
   # aborts the connection after it.
