@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -544,11 +545,13 @@ func (h *TestHarness) WithPods(pods []PodState) *TestHarness {
 	// Create K8s Objects.
 	for _, p := range pods {
 		name := fmt.Sprintf("pod-%d", p.index)
+		labels := map[string]string{"app": TestPoolName}
+		maps.Copy(labels, p.labels)
 
 		pod := fwkk8s.MakePod(name).
 			Namespace(h.Namespace).
 			ReadyCondition(). // Sets Status.Conditions.
-			Labels(map[string]string{"app": TestPoolName}).
+			Labels(labels).
 			IP(fmt.Sprintf("192.168.1.%d", p.index+1)).
 			Complete().
 			ObjRef()
@@ -665,12 +668,19 @@ type PodState struct {
 	queueSize    int
 	kvCacheUsage float64
 	activeModels []string
+	labels       map[string]string
 }
 
 // P constructs a Pod State: Index, Queue, KV%, Models...
 // Usage: P(0, 5, 0.2, "model-a")
 func P(idx int, q int, kv float64, models ...string) PodState {
 	return PodState{index: idx, queueSize: q, kvCacheUsage: kv, activeModels: models}
+}
+
+// WithLabels returns a copy of p whose pod also carries labels.
+func (p PodState) WithLabels(labels map[string]string) PodState {
+	p.labels = labels
+	return p
 }
 
 type label struct{ name, value string }

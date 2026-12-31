@@ -394,7 +394,7 @@ func (p *VllmInferenceParser) RewritePriority(_ fwkrh.PriorityRewriteContext, pa
 	if !ok {
 		return payload, false, nil
 	}
-	framed, err := vllmwire.RewritePriority(raw, toVLLMPriority(priority))
+	framed, err := vllmwire.RewritePriority(raw, parsers.ToVLLMPriority(priority))
 	if err != nil {
 		return nil, false, fmt.Errorf("rewriting priority: %w", err)
 	}
@@ -421,15 +421,6 @@ func (p *VllmInferenceParser) DropTransferFields(payload fwkrequest.MarshalableP
 		return payload, nil, nil
 	}
 	return fwkrequest.PayloadBytes(framed), dropped, nil
-}
-
-// toVLLMPriority negates EPP priority (sourced from InferenceObjective's int32
-// Spec.Priority) into vLLM scheduler priority.
-func toVLLMPriority(priority int) int32 {
-	if priority <= math.MinInt32 {
-		return math.MaxInt32
-	}
-	return -int32(priority) //#nosec G115 -- InferenceObjective.Spec.Priority is int32
 }
 
 // ParseResponse scans framed vllm.GenerateResponse messages for token usage and

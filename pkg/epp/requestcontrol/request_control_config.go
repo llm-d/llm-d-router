@@ -57,7 +57,7 @@ type Config struct {
 	perChunkResponseStreamingIdx []int
 
 	// propagatePriority gates whether the director injects the resolved priority
-	// into the outbound request body. Off by default so the body is untouched.
+	// into the outbound request. Off by default so the client priority is untouched.
 	propagatePriority bool
 
 	// composeFairnessIDs gates whether the director composes the fairness-ID
@@ -81,7 +81,7 @@ type Config struct {
 }
 
 // WithPropagatePriority enables or disables injecting the resolved request
-// priority into the outbound request body.
+// priority into the outbound request.
 func (c *Config) WithPropagatePriority(propagatePriority bool) *Config {
 	c.propagatePriority = propagatePriority
 	return c

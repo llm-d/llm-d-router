@@ -37,7 +37,7 @@ type Config struct {
 	FlowControlConfig  *flowcontrol.Config
 	ParserRegistry     *parsing.ParserRegistry
 	// PropagatePriority mirrors requestHandler.propagatePriority: when true the
-	// director injects the resolved priority into the outbound request body.
+	// director injects the resolved priority into the outbound request.
 	PropagatePriority bool
 	// ComposeFairnessIDs mirrors requestHandler.composeFairnessIDs: when true the
 	// director composes the fairness-ID header with the agent identity into

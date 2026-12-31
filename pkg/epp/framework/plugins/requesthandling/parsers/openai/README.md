@@ -22,6 +22,10 @@ The embeddings endpoint also accepts vLLM's chat-style input: `messages` holding
 > priority scheduling is governed by EPP). When disabled, the request body is
 > forwarded unchanged. When enabled, EPP also removes a client `X-Vllm-Priority`
 > header, which vLLM would otherwise read ahead of the body `priority` field.
+> The multipart body of `/v1/audio/transcriptions` and `/v1/audio/translations` is
+> not rewritten. For endpoints labeled `llm-d.ai/engine-type: vllm`, EPP sets
+> `X-Vllm-Priority` to the resolved priority instead, which vLLM reads ahead of a
+> client `priority` form field.
 
 > [!NOTE]
 > Requesting usage in chat completions and completions streams is controlled by the global switch

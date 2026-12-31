@@ -11,9 +11,11 @@ Supported endpoints:
 **Parameters:** None.
 
 > [!NOTE]
-> Priority propagation does not apply to this parser. The Anthropic messages schema
-> declares no `priority` field and ignores extra keys, so the parser does not
-> implement `PriorityRewriter` and no priority is injected into the request body.
+> The Anthropic messages schema declares no `priority` field and ignores extra keys,
+> so the parser does not implement `PriorityRewriter` and no priority is injected
+> into the request body. With `requestHandler.propagatePriority` enabled, the EPP
+> sends the resolved priority to endpoints labeled `llm-d.ai/engine-type: vllm` in
+> the `X-Vllm-Priority` header.
 > Model resolution can still rewrite the body, as it does on `/v1/messages`.
 
 ---
