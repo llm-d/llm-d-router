@@ -58,6 +58,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -71,7 +72,6 @@ import (
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
@@ -283,10 +283,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Remove untrusted client fields before model rewrite, token-producer, and
 	// PreRequest plugins (p2psource, forwardtokens, selectivekv) run so
 	// untrusted caller fields cannot steer tokenization or KV transfer.
-	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody); err != nil {
+	//
+	// Both checks verify a proof over the wire body and share its digest. The
+	// digest stays local, because the session drops RawBody before it ends.
+	bodyDigest := reqcommon.NewBodyDigest(reqCtx.Request.RawBody)
+	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody, bodyDigest); err != nil {
 		return reqCtx, err
 	}
-	d.sanitizeRoutingHeaders(ctx, reqCtx)
+	d.sanitizeRoutingHeaders(ctx, reqCtx, bodyDigest)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -604,7 +608,7 @@ func (d *Director) callerTrusted(reqCtx *RequestContext) bool {
 // kv.ec_transfer_params_json, and kv_hints on vllm.Inference, and bootstrap_host,
 // bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
 // sglang.api.v1.
-func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	if d.callerTrusted(reqCtx) {
 		return nil
 	}
@@ -612,17 +616,17 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
 	route, ok := externalTextRouteName(body)
 	if !ok {
-		return d.dropTransferParams(ctx, reqCtx, body)
+		return d.dropTransferParams(ctx, reqCtx, body, bodyDigest)
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body)
+		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body, bodyDigest)
 	}
 	found := reqcommon.FindExternalTextFields(payload)
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -639,7 +643,7 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 	return nil
 }
 
-func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext) {
+func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestContext, bodyDigest *reqcommon.BodyDigest) {
 	if d.callerTrusted(reqCtx) {
 		return
 	}
@@ -663,14 +667,9 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 		recordedFailure = true
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckRoutingHeaders, reason)
 	}
-	for _, screener := range d.requestControlPlugins.screeners {
-		protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener)
-		if !ok {
-			continue
-		}
-		name := protected.TrustedRoutingHeaderName()
+	sanitize := func(name string) {
 		if name == "" || headers[name] == "" {
-			continue
+			return
 		}
 		if !unsanitized && auth != nil && !verifyAttempted {
 			verifyAttempted = true
@@ -678,7 +677,7 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 				recordFailure(metrics.TrustedCallerAuthFailureMissing)
 			} else {
 				var err error
-				verified, err = auth.VerifyRoutingHeaders(proof, headers[reqcommon.EPPProfileHeaderKey], reqCtx.Request.RawBody)
+				verified, err = auth.VerifyRoutingHeadersDigest(proof, headers[reqcommon.EPPProfileHeaderKey], bodyDigest)
 				if err != nil {
 					recordFailure(trustedCallerAuthFailureReason(err))
 					verified = nil
@@ -694,6 +693,13 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 			}
 		}
 	}
+	// The token-producer reads the placeholder spans, so no screener names them.
+	sanitize(reqcommon.MMPlaceholderSpansHeaderKey)
+	for _, screener := range d.requestControlPlugins.screeners {
+		if protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener); ok {
+			sanitize(protected.TrustedRoutingHeaderName())
+		}
+	}
 	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
 		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
 	}
@@ -703,15 +709,15 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 // profile and unmodified wire body when trustedCallerAuth is configured and the
 // caller did not mark the body as unsanitized passthrough traffic. It runs only
 // after protected fields are detected so clean client requests pay no HMAC cost.
-func (d *Director) verifyTrustedCaller(reqCtx *RequestContext) (bool, error) {
+func (d *Director) verifyTrustedCaller(reqCtx *RequestContext, bodyDigest *reqcommon.BodyDigest) (bool, error) {
 	auth := d.requestControlPlugins.TrustedCallerAuth()
 	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
 		return false, nil
 	}
-	err := auth.Verify(
+	err := auth.VerifyDigest(
 		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
 		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
-		reqCtx.Request.RawBody,
+		bodyDigest,
 	)
 	if err != nil {
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
@@ -858,7 +864,7 @@ type httpBodyCarrier interface {
 // the director strips fields from a PayloadMap only. It therefore rejects the
 // request under both strip and reject unless the request carries a valid
 // trusted caller signature.
-func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestContext, route string, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestContext, route string, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	payload, ok := body.Payload.(fwkrequest.PayloadProto)
 	if !ok {
 		return nil
@@ -878,7 +884,7 @@ func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestCont
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -927,19 +933,19 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
 // dropped and never rejected, as in the Coordinator. A payload that is not a
 // map goes to the parser when it implements TransferFieldsDropper.
-func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	if body == nil || body.RenderRequest {
 		return nil
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return d.dropWireTransferFields(ctx, reqCtx, body)
+		return d.dropWireTransferFields(ctx, reqCtx, body, bodyDigest)
 	}
 	found := reqcommon.FindTransferParams(payload)
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -954,7 +960,7 @@ func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContex
 
 // dropWireTransferFields removes the client's transfer fields from a native
 // gRPC generate request through the parser that owns its wire format.
-func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) error {
+func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
 	dropper, ok := reqCtx.Parser.(fwkrh.TransferFieldsDropper)
 	if !ok {
 		return nil
@@ -975,7 +981,7 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestCo
 	if len(dropped) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
 	if trusted {
 		return nil
 	}
@@ -1246,7 +1252,7 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 				shares[model.ModelRewrite] += float64(weight(model))
 			}
 		}
-		target := rendezvous.Pick(shares, key)
+		target := trafficsplit.Pick(shares, key)
 		clear(shares)
 		rewriteSharesPool.Put(shares)
 		return target
@@ -1266,7 +1272,7 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 				share += weight(prev)
 			}
 		}
-		score := rendezvous.Score(key, name, float64(share))
+		score := trafficsplit.Score(key, name, float64(share))
 		if best == "" || score < bestScore || (score == bestScore && name < best) {
 			best, bestScore = name, score
 		}

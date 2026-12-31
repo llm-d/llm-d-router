@@ -729,6 +729,7 @@ func TestLoadMissingFile(t *testing.T) {
 
 func TestLoadLoopback(t *testing.T) {
 	t.Setenv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR", "127.0.0.1:8081")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_MAX_INFLIGHT", "16")
 	cfg, err := Load(writeConfig(t, `server:
   loopback:
     engine: vllm
@@ -739,7 +740,7 @@ pipeline:
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := FrontendLoopbackConfig{Engine: "vllm", FrontendAddr: "127.0.0.1:8000", CallbackAddr: "127.0.0.1:8081"}
+	want := FrontendLoopbackConfig{Engine: "vllm", FrontendAddr: "127.0.0.1:8000", CallbackAddr: "127.0.0.1:8081", MaxInflight: 16}
 	if cfg.Server.Loopback != want {
 		t.Errorf("loopback = %+v, want %+v", cfg.Server.Loopback, want)
 	}

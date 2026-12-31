@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
@@ -34,7 +35,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/semaphore"
-	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -50,6 +50,7 @@ const (
 	defaultEventSourceDeviceTier  = kvcache.GPUTier
 	defaultPodSelector            = ""
 	defaultMaxConcurrentSnapshots = 8
+	defaultMaxQueueDepth          = 16384
 )
 
 // normalizeDeviceTier lowercases an event's device tier and defaults an empty
@@ -151,6 +152,20 @@ const reasonUnresolvedParent = "unresolved_parent"
 // offload of a stored block, none of whose blocks the index maps.
 const reasonUnresolvedBlocks = "unresolved_blocks"
 
+// reasonIndexReadFailed labels a skipped store whose parent or blocks the index
+// could not look up, such as during an outage of its Redis server.
+const reasonIndexReadFailed = "index_read_failed"
+
+// skipReason returns the reason for a store skipped after GetRequestKey returned
+// err: unresolved when the index has no request key, and reasonIndexReadFailed when
+// it could not be read.
+func skipReason(err error, unresolved string) string {
+	if err == nil || errors.Is(err, kvblock.ErrNoRequestKey) {
+		return unresolved
+	}
+	return reasonIndexReadFailed
+}
+
 // anchorableStore reports whether ev's engine blocks are smaller than the
 // canonical block, divide it evenly and carry their tokens, so that each one
 // has a position on the canonical hash chain.
@@ -226,6 +241,9 @@ type Config struct {
 	TopicFilter string `json:"topicFilter"`
 	// Concurrency is the number of parallel workers to run.
 	Concurrency int `json:"concurrency"`
+	// MaxQueueDepth is the queue length at which a worker's queue refuses live
+	// events. README.md describes how the pod recovers. Default: 16384.
+	MaxQueueDepth int `json:"maxQueueDepth,omitempty"`
 	// EngineType selects the inference engine adapter ("vllm" or "sglang").
 	// Default: "vllm".
 	EngineType string `json:"engineType,omitempty"`
@@ -248,11 +266,11 @@ type Config struct {
 	// Kubernetes pods and creates/removes ZMQ subscribers dynamically.
 	DiscoverPods bool `json:"discoverPods"`
 	// EventRecordingPath enables wire-event recording when set: every event
-	// message the subscribers hand to the pool is appended to this file as a
-	// length-delimited record, capturing the stream Pool.ReplayFile feeds
-	// back. Records buffer and flush in batches; the final buffered bytes
-	// reach the file when the pool shuts down, so a pool whose owner never
-	// calls Shutdown loses the tail of its recording. Leave it unset outside
+	// message the pool queues is appended to this file as a length-delimited
+	// record, capturing the stream Pool.ReplayFile feeds back. Events refused at
+	// MaxQueueDepth are not recorded. Records buffer and flush in batches; the final
+	// buffered bytes reach the file when the pool shuts down, so a pool whose owner
+	// never calls Shutdown loses the tail of its recording. Leave it unset outside
 	// a capture or replay session.
 	EventRecordingPath string `json:"eventRecordingPath,omitempty"`
 	// PodDiscoveryConfig holds the configuration for pod discovery.
@@ -341,7 +359,7 @@ func isLocalZMQEndpoint(endpoint string) bool {
 // Pool keeps transient event-stream state while durable key mappings are
 // delegated to the Index.
 type Pool struct {
-	queues         []workqueue.TypedRateLimitingInterface[*RawMessage]
+	queues         []*shardQueue
 	concurrency    int // can replace use with len(queues)
 	index          kvblock.Index
 	tokenProcessor kvblock.TokenProcessor
@@ -375,8 +393,7 @@ type Pool struct {
 	// joining pods does not load all of their snapshots at once.
 	snapshotLimiter *semaphore.Weighted
 	snapshotTimeout time.Duration
-	// recorder appends every received wire event to a file sink when event
-	// recording is configured; nil otherwise.
+	// recorder is the sink of Config.EventRecordingPath, nil without one.
 	recorder *eventRecorder
 	wg       sync.WaitGroup
 	// queueDepth mirrors the number of tasks queued across all shards. It is
@@ -415,6 +432,13 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 			"which the EPP subscribes to by default, or set kvEventsConfig.allowUntrustedPublishers", cfg.ZMQEndpoint)
 	}
 
+	if cfg.MaxQueueDepth < 0 {
+		return nil, fmt.Errorf("kvEventsConfig.maxQueueDepth must not be negative, got %d", cfg.MaxQueueDepth)
+	}
+	maxQueueDepth := cfg.MaxQueueDepth
+	if maxQueueDepth == 0 {
+		maxQueueDepth = defaultMaxQueueDepth
+	}
 	maxConcurrentSnapshots := defaultMaxConcurrentSnapshots
 	if pd := cfg.PodDiscoveryConfig; pd != nil {
 		if pd.GrpcBasePort < 0 {
@@ -435,7 +459,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	}
 
 	p := &Pool{
-		queues:          make([]workqueue.TypedRateLimitingInterface[*RawMessage], cfg.Concurrency),
+		queues:          make([]*shardQueue, cfg.Concurrency),
 		concurrency:     cfg.Concurrency,
 		index:           index,
 		engineType:      engineTypeOrDefault(cfg.EngineType),
@@ -468,7 +492,7 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 	}
 
 	for i := 0; i < p.concurrency; i++ {
-		p.queues[i] = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[*RawMessage]())
+		p.queues[i] = newShardQueue(maxQueueDepth)
 	}
 
 	metrics.Register()
@@ -641,7 +665,7 @@ func (p *Pool) Shutdown(ctx context.Context) {
 
 // AddTask is called by the subscriber to add a message to the processing queue.
 // It records the message when event recording is configured, then dispatches
-// it to a queue.
+// it to a queue. Config.MaxQueueDepth does not apply to it.
 func (p *Pool) AddTask(task *RawMessage) {
 	if p.recorder != nil {
 		p.recorder.record(task)
@@ -649,23 +673,33 @@ func (p *Pool) AddTask(task *RawMessage) {
 	p.dispatch(task)
 }
 
-// dispatch hashes the sharding key to select a queue, ensuring messages for
-// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) offerLive(task *RawMessage) bool {
+	if !p.queueFor(task).offer(task) {
+		return false
+	}
+	if p.recorder != nil {
+		p.recorder.record(task)
+	}
+	p.addQueueDepth(1)
+	return true
+}
+
 func (p *Pool) dispatch(task *RawMessage) {
+	p.queueFor(task).Add(task)
+	p.addQueueDepth(1)
+}
+
+// queueFor hashes the sharding key to select a queue, ensuring messages for
+// the same source endpoint always go to the same worker (ordered queue).
+func (p *Pool) queueFor(task *RawMessage) *shardQueue {
 	key := task.SourceEndpoint
 	if key == "" {
 		key = p.adapter.ShardingKey(task)
 	}
 	// Use an FNV-1a hash to deterministically select a queue.
 	h := fnv.New32a()
-	_, err := h.Write([]byte(key))
-	if err != nil {
-		return
-	}
-
-	queueIndex := int64(h.Sum32()) % int64(p.concurrency)
-	p.queues[queueIndex].Add(task)
-	p.addQueueDepth(1)
+	_, _ = h.Write([]byte(key)) // never fails
+	return p.queues[int64(h.Sum32())%int64(p.concurrency)]
 }
 
 // worker is the main processing loop for a single worker goroutine.
@@ -986,6 +1020,10 @@ func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, 
 // canonical block are dropped. The cache salt goes to the canonical block holding
 // its engine block.
 //
+// When neither block size divides the other, items carrying offsets and lengths
+// (SGLang) are placed by their token spans instead, since an engine block then
+// straddles a canonical boundary.
+//
 // When all entries are nil (text-only prompts), this simply produces a nil-filled
 // slice of the correct length.
 func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonicalBlockSize, numTokens int) []*kvblock.BlockExtraFeatures {
@@ -994,7 +1032,16 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	if canonicalBlockCount == 0 {
 		return nil
 	}
-	if engineBlockCount == 0 || engineBlockCount == canonicalBlockCount {
+	if engineBlockCount == 0 {
+		return engineFeatures
+	}
+	if size := numTokens / engineBlockCount; size*engineBlockCount == numTokens &&
+		size%canonicalBlockSize != 0 && canonicalBlockSize%size != 0 {
+		if spanned, ok := realignBySpan(engineFeatures, size, canonicalBlockSize, canonicalBlockCount); ok {
+			return spanned
+		}
+	}
+	if engineBlockCount == canonicalBlockCount {
 		return engineFeatures
 	}
 
@@ -1050,6 +1097,53 @@ func realignExtraFeatures(engineFeatures []*kvblock.BlockExtraFeatures, canonica
 	}
 
 	return canonical
+}
+
+// realignBySpan tags each canonical block with the MM items whose token spans overlap it, once per item,
+// and puts each engine block's cache salt on the canonical block holding its first token.
+// ok is false unless every item has a usable offset and a length.
+func realignBySpan(engineFeatures []*kvblock.BlockExtraFeatures, engineBlockSize, canonicalBlockSize, canonicalBlockCount int) ([]*kvblock.BlockExtraFeatures, bool) {
+	canonical := make([]*kvblock.BlockExtraFeatures, canonicalBlockCount)
+	lastItem := make([]int, canonicalBlockCount)
+	for c := range lastItem {
+		lastItem[c] = -1
+	}
+	item := -1
+	for e, ef := range engineFeatures {
+		if ef == nil {
+			continue
+		}
+		if !offsetsUsable(ef, engineBlockSize) || len(ef.MMLengths) != len(ef.MMHashes) {
+			return nil, false
+		}
+		blockStart := e * engineBlockSize
+		for k, hash := range ef.MMHashes {
+			if ef.MMOffsets[k] >= 0 || item < 0 {
+				item++
+			}
+			start, end := itemSpan(ef, k, engineBlockSize)
+			last := min((blockStart+end-1)/canonicalBlockSize, canonicalBlockCount-1)
+			for c := (blockStart + start) / canonicalBlockSize; start < end && c <= last; c++ {
+				if lastItem[c] != item {
+					lastItem[c] = item
+					features := featuresAt(canonical, c)
+					features.MMHashes = append(features.MMHashes, hash)
+				}
+			}
+		}
+		if c := blockStart / canonicalBlockSize; ef.CacheSalt != "" && c < canonicalBlockCount {
+			featuresAt(canonical, c).CacheSalt = ef.CacheSalt
+		}
+	}
+	return canonical, true
+}
+
+// featuresAt returns canonical[c], creating it when nil.
+func featuresAt(canonical []*kvblock.BlockExtraFeatures, c int) *kvblock.BlockExtraFeatures {
+	if canonical[c] == nil {
+		canonical[c] = &kvblock.BlockExtraFeatures{}
+	}
+	return canonical[c]
 }
 
 // continuesFromPrevBlock reports whether first continues the last item of prev
@@ -1156,30 +1250,47 @@ func (p *Pool) handleDeviceTierUpdate(
 		return false
 	}
 
-	seen := make(map[kvblock.BlockHash]struct{})
-	var resolvedKeys []kvblock.BlockHash
+	// An engine key that ends inside a canonical block does not name the block.
+	named := make([]kvblock.BlockHash, 0, len(engineKeys))
+	var readErr error
 	for _, ek := range engineKeys {
-		rk, err := p.index.GetRequestKey(ctx, ek)
-		if err != nil {
-			continue
+		_, err := p.index.GetRequestKey(ctx, ek)
+		if err == nil {
+			named = append(named, ek)
+		} else if !errors.Is(err, kvblock.ErrNoRequestKey) {
+			readErr = err
 		}
-		if _, ok := seen[rk]; !ok {
-			seen[rk] = struct{}{}
-			resolvedKeys = append(resolvedKeys, rk)
+	}
+	groups, err := p.index.GetRequestKeys(ctx, named)
+	if err != nil {
+		readErr = err
+	}
+	seen := make(map[kvblock.BlockHash]struct{})
+	var storedKeys, resolvedKeys []kvblock.BlockHash
+	for i, requestKeys := range groups {
+		for _, rk := range requestKeys {
+			if _, ok := seen[rk]; !ok {
+				seen[rk] = struct{}{}
+				storedKeys = append(storedKeys, named[i])
+				resolvedKeys = append(resolvedKeys, rk)
+			}
 		}
 	}
 
 	if len(resolvedKeys) == 0 {
-		// An anchored block is known, although no request key maps to it.
-		if !p.anchors.hasAny(podIdentifier, engineKeys) {
-			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reasonUnresolvedBlocks).Inc()
+		// An anchored block is known, although no request key maps to it. If a read
+		// failed, a later block of the same store may have one.
+		if readErr != nil || !p.anchors.hasAny(podIdentifier, engineKeys) {
+			metrics.KVEventStoresSkipped.WithLabelValues(
+				cacheKindLabel(specKind), skipReason(readErr, reasonUnresolvedBlocks)).Inc()
 		}
 		debugLogger.Info("no indexed engine keys found for device-tier update, skipping",
-			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys))
+			"podIdentifier", podIdentifier, "engineKeyCount", len(engineKeys), "readError", readErr)
 		return false
 	}
 
-	if err := p.indexFor(ctx).Add(ctx, nil, resolvedKeys, podEntries); err != nil {
+	// The engine removes the block from the tier by the same engine keys.
+	if err := p.indexFor(ctx).Add(ctx, storedKeys, resolvedKeys, podEntries); err != nil {
 		debugLogger.Error(err, "Failed to add device-tier update to index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
 		return false
@@ -1195,11 +1306,11 @@ func (p *Pool) addToMappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, scope blockScope, format kvblock.CacheFormat,
 ) bool {
-	requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
+	storedKeys, requestKeys := p.mappedRequestKeys(ctx, ev, engineKeys, format.BlockSize)
 	if requestKeys == nil {
 		return false
 	}
-	if err := p.indexFor(ctx).Add(ctx, nil, requestKeys, podEntries); err != nil {
+	if err := p.indexFor(ctx).Add(ctx, storedKeys, requestKeys, podEntries); err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
@@ -1212,36 +1323,37 @@ func (p *Pool) addToMappedRequestKeys(
 // mappedRequestKeys returns the request keys the index maps engineKeys to, for
 // the canonical blocks ev holds every token of. An engine block smaller than
 // the canonical block holds part of one, and its request key counts only when
-// ev carries the rest of that block. The result is nil unless those keys
-// account for every whole canonical block in ev's tokens.
+// ev carries the rest of that block. storedKeys holds the engine key that
+// completes each of them. The results are nil unless the request keys account
+// for every whole canonical block in ev's tokens.
 func (p *Pool) mappedRequestKeys(
 	ctx context.Context, ev *BlockStoredEvent, engineKeys []kvblock.BlockHash, canonicalBlockSize int,
-) []kvblock.BlockHash {
+) (storedKeys, requestKeys []kvblock.BlockHash) {
 	want := len(ev.Tokens) / canonicalBlockSize
 	size := engineBlockSize(ev)
 	if want == 0 || size <= 0 {
-		return nil
+		return nil, nil
 	}
 	groups, err := p.index.GetRequestKeys(ctx, engineKeys)
 	if err != nil {
 		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
-		return nil
+		return nil, nil
 	}
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
-	var requestKeys []kvblock.BlockHash
-	for _, rks := range groups {
+	for i, rks := range groups {
 		for _, rk := range rks {
 			before := held[rk]
 			held[rk] = before + size/len(rks)
 			if before < canonicalBlockSize && held[rk] >= canonicalBlockSize {
+				storedKeys = append(storedKeys, engineKeys[i])
 				requestKeys = append(requestKeys, rk)
 			}
 		}
 	}
 	if len(requestKeys) != want {
-		return nil
+		return nil, nil
 	}
-	return requestKeys
+	return storedKeys, requestKeys
 }
 
 // windowStore is a sliding-window store that processEventBatch holds for
@@ -1265,10 +1377,14 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 	for _, s := range stores {
 		var hashes []uint64
 		var engineKeys, requestKeys []kvblock.BlockHash
+		var readErr error
 		for _, hash := range s.hashes {
 			engineKey := namespacedEngineKey(modelSeed, hash)
 			rk, err := p.index.GetRequestKey(ctx, engineKey)
 			if err != nil {
+				if !errors.Is(err, kvblock.ErrNoRequestKey) {
+					readErr = err
+				}
 				continue
 			}
 			hashes = append(hashes, hash)
@@ -1276,7 +1392,8 @@ func (p *Pool) addWindowStores(ctx context.Context, stores []windowStore, podIde
 			requestKeys = append(requestKeys, rk)
 		}
 		if len(requestKeys) == 0 {
-			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(s.kind), "unresolved_window_blocks").Inc()
+			metrics.KVEventStoresSkipped.WithLabelValues(
+				cacheKindLabel(s.kind), skipReason(readErr, "unresolved_window_blocks")).Inc()
 			continue
 		}
 		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
@@ -1398,16 +1515,16 @@ func (p *Pool) anchoredStore(
 		// Short auxiliary streams must not probe the backing index.
 		allowIndex := ev.GroupIdx == nil || len(ev.Tokens) >= canonical ||
 			(groupMeta.Kind == string(specKind) && groupMeta.BlockSize == size)
-		var resolved bool
-		head, resolved = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
-		if !resolved {
-			metrics.KVEventStoresSkipped.WithLabelValues(
-				cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+		var err error
+		head, err = p.resumeParent(ctx, scope, namespacedEngineKey(modelSeed, ev.ParentHash), size, canonical, allowIndex)
+		if err != nil {
+			reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
+			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
 			log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 				"podIdentifier", podIdentifier,
 				"groupIdx", ev.GroupIdx,
 				"cacheKind", specKind,
-				"reason", reasonUnresolvedSubCanonicalParent,
+				"reason", reason,
 				"parentHash", ev.ParentHash,
 				"numTokens", len(ev.Tokens),
 				"numBlockHashes", len(ev.BlockHashes),
@@ -1482,30 +1599,31 @@ func (p *Pool) anchoredStore(
 
 // resumeParent returns the residual a store of engine block size size chains
 // from when its parent is parentKey. A persisted index can supply a parent
-// without an anchor only at a canonical block boundary.
+// without an anchor only at a canonical block boundary. The error wraps
+// kvblock.ErrNoRequestKey unless the index could not be read.
 func (p *Pool) resumeParent(
 	ctx context.Context, scope blockScope, parentKey kvblock.BlockHash, size, canonical int, allowIndex bool,
-) (residual, bool) {
+) (residual, error) {
 	if parent, found := p.anchors.lookup(scope.podIdentifier, parentKey); found {
 		if parent.node.blockSize != size {
-			return residual{}, false
+			return residual{}, kvblock.ErrNoRequestKey
 		}
 		head := parent.resume(canonical)
 		// Anchors are shared across groups and can outlive a page in one group.
 		if scope.groupIdx != noGroupIdx && scope.deviceTier == defaultEventSourceDeviceTier &&
 			len(head.pageHashes) > 0 && !p.dedup.holds(scope, head.pageHashes) {
-			return residual{}, false
+			return residual{}, kvblock.ErrNoRequestKey
 		}
-		return head, true
+		return head, nil
 	}
 	if !allowIndex {
-		return residual{}, false
+		return residual{}, kvblock.ErrNoRequestKey
 	}
 	key, err := p.index.GetRequestKey(ctx, parentKey)
 	if err != nil {
-		return residual{}, false
+		return residual{}, err
 	}
-	return residual{key: key}, true
+	return residual{key: key}, nil
 }
 
 // processEventBatch processes a batch of events using type switches.
@@ -1662,13 +1780,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// canonical block yield no request key, so their hashes stay
 					// unmapped and a child naming one as parent cannot resolve it.
 					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
-						metrics.KVEventStoresSkipped.WithLabelValues(
-							cacheKindLabel(specKind), reasonUnresolvedSubCanonicalParent).Inc()
+						reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
+						metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
 						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
 							"cacheKind", specKind,
-							"reason", reasonUnresolvedSubCanonicalParent,
+							"reason", reason,
 							"parentHash", ev.ParentHash,
 							"parentEngineKey", parentEngineKey,
 							"numTokens", len(ev.Tokens),
@@ -1677,7 +1795,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 						continue
 					}
 					metrics.KVEventStoresSkipped.WithLabelValues(
-						cacheKindLabel(specKind), reasonUnresolvedParent).Inc()
+						cacheKindLabel(specKind), skipReason(err, reasonUnresolvedParent)).Inc()
 					debugLogger.Error(err, "Failed to get request key for parent block",
 						"parentHash", ev.ParentHash,
 						"parentEngineKey", parentEngineKey,
@@ -1721,7 +1839,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					// Tokens don't fill a complete canonical block; no realignment needed
 					// since TokensToKVBlockKeys will produce zero keys anyway.
 					extraFeatures = nil
-				} else if len(extraFeatures) != canonicalBlockCount {
+				} else {
 					extraFeatures = realignExtraFeatures(extraFeatures, p.tokenProcessor.BlockSize(), len(ev.Tokens))
 				}
 			}

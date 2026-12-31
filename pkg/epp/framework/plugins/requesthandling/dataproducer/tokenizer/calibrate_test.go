@@ -423,7 +423,10 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 			body: fwkrequest.InferenceRequestBody{
 				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
 					{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: reqcommon.PartTypeText, Text: longText}}}},
-					{Role: "assistant", ToolCalls: []any{map[string]any{"function": map[string]any{"name": "search", "arguments": `{"q":"go"}`}}}},
+					{Role: "assistant", ToolCalls: []json.RawMessage{
+						json.RawMessage(`{"function":{"name":"search","arguments":"{\"q\":\"go\"}"}}`),
+						json.RawMessage(`{"function":{"name":"ping","arguments":null}}`),
+					}},
 				}),
 			},
 		},
@@ -438,15 +441,12 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "anthropic_messages_text_and_tool_result",
 			body: fwkrequest.InferenceRequestBody{
-				Messages: &fwkrequest.MessagesRequest{
-					System: fwkrequest.AnthropicContent{Raw: "be helpful"},
-					Messages: []fwkrequest.AnthropicMessage{
-						{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-							{Type: reqcommon.PartTypeText, Text: longText},
-							{Type: reqcommon.BlockTypeToolResult, Content: json.RawMessage(`"ok"`)},
-						}}},
-					},
-				},
+				Messages: (&fwkrequest.MessagesRequest{}).WithSystem(fwkrequest.AnthropicContent{Raw: "be helpful"}).WithMessages([]fwkrequest.AnthropicMessage{
+					{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+						{Type: reqcommon.PartTypeText, Text: longText},
+						{Type: reqcommon.BlockTypeToolResult, Content: json.RawMessage(`"ok"`)},
+					}}},
+				}),
 			},
 		},
 		{
@@ -466,6 +466,14 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 					map[string]any{"type": "function_call_output", "output": "done"},
 					map[string]any{"type": "reasoning", "encrypted_content": "", "content": []any{}, "summary": []any{map[string]any{"type": "summary_text", "text": "brief"}}},
 				}),
+			},
+		},
+		{
+			name: "chat_with_nil_raw_tool",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
+					Tools: []json.RawMessage{nil},
+				}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
 			},
 		},
 		{
@@ -604,6 +612,54 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 			},
 		},
 		{
+			name: "chat_with_non_object_tool_call",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ToolCalls: []json.RawMessage{json.RawMessage(`"bad"`)}},
+				}),
+			},
+		},
+		{
+			name: "chat_with_missing_function_tool_call",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ToolCalls: []json.RawMessage{json.RawMessage(`{"id":"call_1"}`)}},
+				}),
+			},
+		},
+		{
+			name: "chat_with_array_tool_call_arguments",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+					{Role: "assistant", Content: fwkrequest.Content{Raw: longText}, ToolCalls: []json.RawMessage{json.RawMessage(`{"function":{"name":"f","arguments":[1]}}`)}},
+				}),
+			},
+		},
+		{
+			name: "chat_with_empty_raw_tool",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
+					Tools: []json.RawMessage{json.RawMessage("")},
+				}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
+			},
+		},
+		{
+			name: "chat_with_whitespace_raw_tool",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
+					Tools: []json.RawMessage{json.RawMessage(" \t\n ")},
+				}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
+			},
+		},
+		{
+			name: "chat_with_unterminated_raw_tool",
+			body: fwkrequest.InferenceRequestBody{
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
+					Tools: []json.RawMessage{json.RawMessage(`{"a":"open`)},
+				}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: longText}}}),
+			},
+		},
+		{
 			name: "chat_with_documents",
 			body: fwkrequest.InferenceRequestBody{
 				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{
@@ -639,23 +695,29 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "messages_with_document_block",
 			body: fwkrequest.InferenceRequestBody{
-				Messages: &fwkrequest.MessagesRequest{
-					Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				Messages: (&fwkrequest.MessagesRequest{}).
+					WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
 						{Type: reqcommon.PartTypeText, Text: longText},
 						{Type: "document"},
-					}}}},
-				},
+					}}}}),
 			},
 		},
 		{
 			name: "messages_with_image_in_tool_result",
 			body: fwkrequest.InferenceRequestBody{
-				Messages: &fwkrequest.MessagesRequest{
-					Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				Messages: (&fwkrequest.MessagesRequest{}).
+					WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
 						{Type: reqcommon.PartTypeText, Text: longText},
 						{Type: reqcommon.BlockTypeToolResult, Content: json.RawMessage(`[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]`)},
-					}}}},
-				},
+					}}}}),
+			},
+		},
+		{
+			name: "responses_with_unterminated_raw_tools",
+			body: fwkrequest.InferenceRequestBody{
+				Responses: (&fwkrequest.ResponsesRequest{
+					Tools: json.RawMessage(`[{"name":"open`),
+				}).WithInput(longText),
 			},
 		},
 		{

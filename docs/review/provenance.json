@@ -146,14 +146,14 @@
         "pkg/kvevents/**",
         "pkg/kvcache/**"
       ],
-      "consequence": "Purging on unrecovered forward PUB/SUB gaps wipes warm prefix indexes and shared consumers, lastSeq+1 overflows uint64, failing to purge before snapshot load leaves stale blocks if snapshot fails, and dropping whole batches on unknown msgpack tags breaks forward compatibility.",
+      "consequence": "Purging on a forward PUB/SUB gap before a snapshot loads wipes warm prefix indexes and shared consumers if the load fails, keeping pod state after an epoch reset scores blocks of the old process, lastSeq+1 overflows uint64, and dropping whole batches on unknown msgpack tags breaks forward compatibility.",
       "observed_prs": 33,
       "examples": [
         {
-          "id": "pr-4982-r4814143159",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4982#discussion_r4814143159",
-          "author": "human:vito-lin-dev",
-          "last_modified": "2026-12-06T11:31:00Z"
+          "id": "pr-6188-ic-8149194798",
+          "url": "https://github.com/llm-d/llm-d-router/pull/6188#issuecomment-8149194798",
+          "author": "human:ahg-g",
+          "last_modified": "2026-12-28T11:47:06Z"
         },
         {
           "id": "pr-4942-r4810516528",

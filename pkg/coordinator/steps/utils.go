@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/go-logr/logr"
 
@@ -68,6 +70,71 @@ func gatewayHeaders(reqCtx *pipeline.RequestContext, phase string) map[string]st
 	headers[reqcommon.RequestIDHeaderKey] = reqCtx.RequestID
 	headers[reqcommon.EPPProfileHeaderKey] = phase
 	return headers
+}
+
+// maxMMPlaceholderSpansBytes caps what the placeholder spans add to the request
+// headers: x-llm-d-mm-placeholder-spans itself and, when the gateway client
+// signs, the routing proof that repeats it URL-encoded. That is about 190 items
+// with SHA-256 hashes. A proxy in front of the EPP limits the size of all
+// headers (Envoy: 60 KiB by default), and the rest of it is for the others.
+const maxMMPlaceholderSpansBytes = 32 << 10
+
+// setMMPlaceholderSpans adds the header that tells the EPP what the collapsed
+// token_ids of a content_parts body stand for. The EPP honors the header only
+// from a trusted caller, so the value also joins the routing metadata when the
+// gateway client signs that. Without the header the EPP routes on the collapsed
+// prompt, so spans that do not fit are left out and the other metadata stays.
+func setMMPlaceholderSpans(logger logr.Logger, gwClient *gateway.Client, headers map[string]string, spans []reqcommon.MMPlaceholderSpan) {
+	signing := gwClient.SignsRoutingHeaders()
+	routing := ""
+	prefixLen := 0
+	maxValueLen := maxMMPlaceholderSpansBytes
+	if signing {
+		routing = headers[reqcommon.TrustedRoutingAuthHeaderKey]
+		prefixLen = len(reqcommon.MMPlaceholderSpansHeaderKey) + 1
+		if routing != "" {
+			prefixLen += len(routing) + 1
+		}
+		// The proof repeats the value, and escaping never makes it shorter.
+		maxValueLen = (maxMMPlaceholderSpansBytes - prefixLen) / 2
+	}
+	value, err := reqcommon.FormatMMPlaceholderSpans(spans, maxValueLen)
+	if err == nil && signing {
+		signedLen := prefixLen + queryEscapedLen(value)
+		if size := len(value) + signedLen; size > maxMMPlaceholderSpansBytes {
+			err = fmt.Errorf("%d spans need %d bytes with the routing proof, more than %d", len(spans), size, maxMMPlaceholderSpansBytes)
+		} else {
+			var signed strings.Builder
+			signed.Grow(signedLen)
+			if routing != "" {
+				signed.WriteString(routing)
+				signed.WriteByte('&')
+			}
+			signed.WriteString(reqcommon.MMPlaceholderSpansHeaderKey)
+			signed.WriteByte('=')
+			signed.WriteString(url.QueryEscape(value))
+			headers[reqcommon.TrustedRoutingAuthHeaderKey] = signed.String()
+		}
+	}
+	if err != nil {
+		logger.V(logutil.DEFAULT).Info("sending no "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
+		return
+	}
+	headers[reqcommon.MMPlaceholderSpansHeaderKey] = value
+}
+
+// queryEscapedLen returns the length of url.QueryEscape(s) without allocating it.
+func queryEscapedLen(s string) int {
+	n := len(s)
+	for i := range len(s) {
+		c := s[i]
+		unescaped := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || c == ' '
+		if !unescaped {
+			n += 2
+		}
+	}
+	return n
 }
 
 // checkStatus returns a pipeline.UpstreamError tagged with step when the status
@@ -220,10 +287,7 @@ func buildPrefillMMFeatures(entries []pipeline.MultimodalEntry, ecTransferParams
 	for _, entry := range entries {
 		mod := entry.Modality
 		hashesByMod[mod] = append(hashesByMod[mod], entry.Hash)
-		placeholdersByMod[mod] = append(placeholdersByMod[mod], map[string]any{
-			"offset": entry.Placeholder.Offset,
-			"length": entry.Placeholder.Length,
-		})
+		placeholdersByMod[mod] = append(placeholdersByMod[mod], placeholderWire(entry.Placeholder.Offset, entry.Placeholder))
 		if _, ok := reqcommon.ECDescriptor(ecTransferParams, entry.Hash); ok && entry.MMMetadata != "" {
 			kwargsByMod[mod] = append(kwargsByMod[mod], nil)
 			metadataByMod[mod] = append(metadataByMod[mod], kwargsSentinel(entry.MMMetadata))
@@ -537,27 +601,37 @@ func checkUniformSpan(tokenIDs []uint32, span pipeline.PlaceholderRange) error {
 // collapsePlaceholders shrinks every entry's placeholder span in tokenIDs to
 // its first token. A generate request that carries content_parts takes an
 // unexpanded prompt: the worker's multimodal processor expands each
-// placeholder itself, so every span must pass checkUniformSpan.
-func collapsePlaceholders(tokenIDs []uint32, entries []pipeline.MultimodalEntry) ([]uint32, error) {
-	ranges := make([]pipeline.PlaceholderRange, len(entries))
-	for i, entry := range entries {
-		ranges[i] = entry.Placeholder
+// placeholder itself, so every span must pass checkUniformSpan. The returned
+// spans are in prompt order, with offsets into the collapsed prompt.
+func collapsePlaceholders(tokenIDs []uint32, entries []pipeline.MultimodalEntry) ([]uint32, []reqcommon.MMPlaceholderSpan, error) {
+	spans := make([]reqcommon.MMPlaceholderSpan, len(entries))
+	for i := range entries {
+		entry := &entries[i]
+		spans[i] = reqcommon.MMPlaceholderSpan{
+			CollapsedOffset: entry.Placeholder.Offset, // in tokenIDs until the loop below
+			ExpandedLength:  entry.Placeholder.Length,
+			Modality:        entry.Modality,
+			Hash:            entry.Hash,
+		}
 	}
-	slices.SortFunc(ranges, func(a, b pipeline.PlaceholderRange) int { return a.Offset - b.Offset })
+	slices.SortFunc(spans, func(a, b reqcommon.MMPlaceholderSpan) int { return a.CollapsedOffset - b.CollapsedOffset })
 	collapsed := make([]uint32, 0, len(tokenIDs))
 	pos := 0
-	for _, r := range ranges {
+	for i := range spans {
+		r := pipeline.PlaceholderRange{Offset: spans[i].CollapsedOffset, Length: spans[i].ExpandedLength}
 		if r.Offset < pos {
-			return nil, fmt.Errorf("placeholder (offset %d, length %d) overlaps another placeholder",
+			return nil, nil, fmt.Errorf("placeholder (offset %d, length %d) overlaps another placeholder",
 				r.Offset, r.Length)
 		}
 		if err := checkUniformSpan(tokenIDs, r); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		collapsed = append(collapsed, tokenIDs[pos:r.Offset+1]...)
+		collapsed = append(collapsed, tokenIDs[pos:r.Offset]...)
+		spans[i].CollapsedOffset = len(collapsed)
+		collapsed = append(collapsed, tokenIDs[r.Offset])
 		pos = r.Offset + r.Length
 	}
-	return append(collapsed, tokenIDs[pos:]...), nil
+	return append(collapsed, tokenIDs[pos:]...), spans, nil
 }
 
 // singleEntryKwargs builds a kwargs_data value for one entry: each encode
@@ -674,12 +748,12 @@ func modalitiesInFeatures(features map[string]any, field string) ([]reqcommon.Mo
 	return out, nil
 }
 
-// checkModalitiesHashed reports an error when mm_placeholders or kwargs_data
+// CheckModalitiesHashed reports an error when mm_placeholders or kwargs_data
 // carries a modality hashed does not name. Only modalities mm_hashes names
 // become entries, so skipping the extra key would drop the item from the
 // prefill and decode bodies while its placeholder tokens stay in token_ids,
 // leaving the engine placeholders with nothing behind them.
-func checkModalitiesHashed(features map[string]any, hashed []reqcommon.Modality) error {
+func CheckModalitiesHashed(features map[string]any, hashed []reqcommon.Modality) error {
 	known := make(map[reqcommon.Modality]struct{}, len(hashed))
 	for _, mod := range hashed {
 		known[mod] = struct{}{}
@@ -705,7 +779,7 @@ func checkModalitiesHashed(features map[string]any, hashed []reqcommon.Modality)
 // a text-only request.
 //
 // mm_hashes names the modality set, so a modality only the other fields carry is
-// ErrBadRequest (see checkModalitiesHashed). Per modality, mm_hashes and
+// ErrBadRequest (see CheckModalitiesHashed). Per modality, mm_hashes and
 // mm_placeholders are required and of equal length; kwargs_data is optional, and
 // an absent field or null item means "resolve from the encoder cache by hash".
 // A wrong type, length mismatch, or unexpected element is ErrBadRequest.
@@ -717,7 +791,7 @@ func extractMultimodalEntries(features map[string]any) ([]pipeline.MultimodalEnt
 	if err != nil {
 		return nil, err
 	}
-	if err := checkModalitiesHashed(features, modalities); err != nil {
+	if err := CheckModalitiesHashed(features, modalities); err != nil {
 		return nil, err
 	}
 	if len(modalities) == 0 {
@@ -780,6 +854,11 @@ func extractMultimodalEntries(features map[string]any) ([]pipeline.MultimodalEnt
 				return nil, fmt.Errorf("mm_placeholders[%s][%d].length: %v: %w", mod, i, err, pipeline.ErrBadRequest)
 			}
 
+			isEmbed, err := reqcommon.PlaceholderIsEmbed(pMap["is_embed"], length)
+			if err != nil {
+				return nil, fmt.Errorf("mm_placeholders[%s][%d].is_embed: %v: %w", mod, i, err, pipeline.ErrBadRequest)
+			}
+
 			// Empty KwargsData is the "resolve from cache" sentinel: either the
 			// whole kwargs_data field is absent or this item is null.
 			var kwarg string
@@ -798,13 +877,25 @@ func extractMultimodalEntries(features map[string]any) ([]pipeline.MultimodalEnt
 				Hash:       hash,
 				KwargsData: kwarg,
 				Placeholder: pipeline.PlaceholderRange{
-					Offset: offset,
-					Length: length,
+					Offset:  offset,
+					Length:  length,
+					IsEmbed: isEmbed,
 				},
 			})
 		}
 	}
 	return entries, nil
+}
+
+// placeholderWire is the JSON form of a placeholder sent to a worker at the
+// given offset. is_embed is sent only when set: vLLM reads its absence as
+// "every position", so an unmasked span serializes as offset and length only.
+func placeholderWire(offset int, p pipeline.PlaceholderRange) map[string]any {
+	m := map[string]any{"offset": offset, "length": p.Length}
+	if p.IsEmbed != nil {
+		m["is_embed"] = p.IsEmbed
+	}
+	return m
 }
 
 // validatePlaceholderBounds checks that every placeholder span [offset,

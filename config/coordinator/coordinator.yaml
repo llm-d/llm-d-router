@@ -46,11 +46,12 @@ server:
   # Both addresses must use 127.0.0.1
   # and distinct ports reserved for the frontend and generation callback.
   # env: COORDINATOR_SERVER_LOOPBACK_ENGINE, COORDINATOR_SERVER_LOOPBACK_FRONTEND_ADDR,
-  #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR
+  #      COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR, COORDINATOR_SERVER_LOOPBACK_MAX_INFLIGHT
   # loopback:
   #   engine: vllm
   #   frontend_addr: "127.0.0.1:8000"
   #   callback_addr: "127.0.0.1:8081"
+  #   max_inflight: 0  # requests that the frontend renders at once; 0 sets no limit
 
   # metrics_port is the port for the Prometheus /metrics endpoint. Default 9090.
   # Non-positive disables the endpoint entirely. The --metrics-port CLI flag
@@ -240,9 +241,11 @@ pipeline:
   # worker_protocol selects the upstream protocol for HTTP /inference/v1/generate.
   #   http (default) - forward HTTP JSON to /inference/v1/generate on workers.
   #   grpc           - translate HTTP /inference/v1/generate to vllm.Inference gRPC.
+  # vLLM gRPC rejects kv-sglang on both prefill and decode.
   # With grpc, the coordinator still requires a render step when worker_format
   # is tokens for requests that run directly through the pipeline.
   # Native gRPC paths always use gRPC upstream regardless of this setting.
+  # For native SGLang gRPC, use kv-sglang on both steps for a KV handoff.
   # env: COORDINATOR_PIPELINE_WORKER_PROTOCOL
   # worker_protocol: http
 
@@ -398,6 +401,17 @@ pipeline:
     #     # fetch or wait. Zero deletes the result on a delivered fetch; a
     #     # wait delivery keeps it for 5s.
     #     # fetch_grace_seconds: 60
+
+    # -------------------------------------------------------------------
+    # epp-split: optional, and when enabled it must run first (or right
+    # after async-broker). Sends a share of sessions to a canary EPP by
+    # setting x-llm-d-epp-version on every gateway hop; the gateway routes
+    # on it. See docs/coordinator_architecture.md (EPP rollout).
+    # -------------------------------------------------------------------
+    # - type: epp-split
+    #   params:
+    #     percent: {canary: 5}
+    #     # routes: [{values: [team-dev], to: canary}]
 
     # -------------------------------------------------------------------
     # replace-media-urls: an optional step executed prior to request
@@ -659,7 +673,8 @@ pipeline:
         # worker_format: passthrough
 
         # ec_connector overrides pipeline.ec_connector for this step only.
-        # Rarely needed.
+        # Rarely needed. With ec-nixl here, prefill (decode, if there is no
+        # prefill) must also use ec-nixl.
         # ec_connector: ec-nixl
 
     # -------------------------------------------------------------------
@@ -672,7 +687,12 @@ pipeline:
       #   step override the wire format independently.
       #   worker_format: passthrough
       #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
-      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector.
+      #                             # Pair kv-nixl with kv-nixl.
+      #                             # Pair kv-offloading with kv-offloading.
+      #                             # With HTTP workers, kv-sglang decode
+      #                             # also accepts kv-nixl prefill params.
+      #                             # See worker_protocol for gRPC routes.
       #   forward_prompt_token_ids: false   # same as on the decode step;
       #                                     # rejected with
       #                                     # worker_format: tokens
@@ -682,7 +702,8 @@ pipeline:
     # -------------------------------------------------------------------
     - type: decode
       # params:
-      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector
+      #   kv_connector: kv-nixl     # overrides pipeline.kv_connector; see
+      #                             # the prefill step for valid pairs
       #   ec_connector: ec-nixl     # overrides pipeline.ec_connector
       #
       #   prompt_token_parity compares the prompt token count the decode
