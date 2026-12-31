@@ -714,7 +714,7 @@ func TestLiveLegacyDiscoveryProbesUnobserved(t *testing.T) {
 			if surface == "messages" {
 				nativePath = messagesRenderPath
 				backend.legacyMessages = &legacyMessagesMode{discovery: make(chan struct{}, 1)}
-				body.Messages = &fwkrequest.MessagesRequest{Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}}}}
+				body.Messages = (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}}})
 				body.Payload = fwkrequest.PayloadMap{"messages": []any{map[string]any{"role": "user", "content": "hi"}}}
 			} else {
 				nativePath = responsesRenderPath

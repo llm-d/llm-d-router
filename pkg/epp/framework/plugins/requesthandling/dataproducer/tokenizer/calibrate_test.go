@@ -441,15 +441,12 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "anthropic_messages_text_and_tool_result",
 			body: fwkrequest.InferenceRequestBody{
-				Messages: &fwkrequest.MessagesRequest{
-					System: fwkrequest.AnthropicContent{Raw: "be helpful"},
-					Messages: []fwkrequest.AnthropicMessage{
-						{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-							{Type: reqcommon.PartTypeText, Text: longText},
-							{Type: reqcommon.BlockTypeToolResult, Content: json.RawMessage(`"ok"`)},
-						}}},
-					},
-				},
+				Messages: (&fwkrequest.MessagesRequest{}).WithSystem(fwkrequest.AnthropicContent{Raw: "be helpful"}).WithMessages([]fwkrequest.AnthropicMessage{
+					{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+						{Type: reqcommon.PartTypeText, Text: longText},
+						{Type: reqcommon.BlockTypeToolResult, Content: json.RawMessage(`"ok"`)},
+					}}},
+				}),
 			},
 		},
 		{
@@ -698,23 +695,21 @@ func TestCalibratingPlugin_BodyEligibilityMatrix(t *testing.T) {
 		{
 			name: "messages_with_document_block",
 			body: fwkrequest.InferenceRequestBody{
-				Messages: &fwkrequest.MessagesRequest{
-					Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				Messages: (&fwkrequest.MessagesRequest{}).
+					WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
 						{Type: reqcommon.PartTypeText, Text: longText},
 						{Type: "document"},
-					}}}},
-				},
+					}}}}),
 			},
 		},
 		{
 			name: "messages_with_image_in_tool_result",
 			body: fwkrequest.InferenceRequestBody{
-				Messages: &fwkrequest.MessagesRequest{
-					Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				Messages: (&fwkrequest.MessagesRequest{}).
+					WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
 						{Type: reqcommon.PartTypeText, Text: longText},
 						{Type: reqcommon.BlockTypeToolResult, Content: json.RawMessage(`[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]`)},
-					}}}},
-				},
+					}}}}),
 			},
 		},
 		{
