@@ -28,9 +28,15 @@ PROTOC_GEN_GO_GRPC_VERSION ?= v1.5.1
 .PHONY: sync-upstream-versions
 sync-upstream-versions: ## Update upstream CRD version references to match go.mod once version bumped run this target
 	@echo "Syncing GIE version to $(GIE_VERSION)"
-	@sed -i.bak 's|gateway-api-inference-extension/releases/download/.*/v1-manifests.yaml|gateway-api-inference-extension/releases/download/$(GIE_VERSION)/v1-manifests.yaml|' test/e2e/artifacts/components/crds-gie/kustomization.yaml && rm -f test/e2e/artifacts/components/crds-gie/kustomization.yaml.bak
+	@f=test/e2e/artifacts/components/crds-gie/kustomization.yaml; \
+	tmp=$$(mktemp "$$f.XXXXXX") && cp -p "$$f" "$$tmp" && \
+	sed 's|gateway-api-inference-extension/releases/download/.*/v1-manifests.yaml|gateway-api-inference-extension/releases/download/$(GIE_VERSION)/v1-manifests.yaml|' "$$f" > "$$tmp" && \
+	mv -f "$$tmp" "$$f"
 	@echo "Syncing Gateway API version to $(GATEWAY_API_VERSION)"
-	@sed -i.bak 's|gateway-api/config/crd?ref=.*|gateway-api/config/crd?ref=$(GATEWAY_API_VERSION)|' test/e2e/artifacts/components/crds-gateway-api/kustomization.yaml && rm -f test/e2e/artifacts/components/crds-gateway-api/kustomization.yaml.bak
+	@f=test/e2e/artifacts/components/crds-gateway-api/kustomization.yaml; \
+	tmp=$$(mktemp "$$f.XXXXXX") && cp -p "$$f" "$$tmp" && \
+	sed 's|gateway-api/config/crd?ref=.*|gateway-api/config/crd?ref=$(GATEWAY_API_VERSION)|' "$$f" > "$$tmp" && \
+	mv -f "$$tmp" "$$f"
 
 .PHONY: generate
 generate: controller-gen code-generator yq tidy sync-upstream-versions ## Generate WebhookConfiguration, ClusterRole, CustomResourceDefinition objects, code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
