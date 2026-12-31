@@ -375,6 +375,9 @@ func TestServer_BeamSearchGoesToDecoderAlone(t *testing.T) {
 		beamWithIDs     = `{"kv_transfer_params":{"prompt_token_ids":[1,2]},` + imageChat + `,"use_beam_search":true}`
 		beamWithSource  = `{"kv_transfer_params":{"prompt_token_ids":[1,2],"remote_kv_source":{"kv_request_id":"k","remote_host":"10.0.0.9","remote_port":7777}},` + imageChat + `,"use_beam_search":true}`
 		beamCompletions = `{"model":"m","prompt":"a","use_beam_search":true}`
+		beamNumber      = `{"model":"m","prompt":"a","use_beam_search":1}`
+		beamZeroWithIDs = `{"kv_transfer_params":{"prompt_token_ids":[1,2]},"model":"m","prompt":"a","use_beam_search":0}`
+		responses       = `{"input":"a","kv_transfer_params":{"prompt_token_ids":[1,2]},"model":"m","use_beam_search":true}`
 	)
 	prefill := []string{routing.PrefillEndpointHeader}
 	encode := []string{routing.EncoderEndpointsHeader}
@@ -389,7 +392,12 @@ func TestServer_BeamSearchGoesToDecoderAlone(t *testing.T) {
 	}{
 		{name: "nixlv2", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathChatCompletions, headers: prefill, body: beam, wantBody: beam},
 		{name: "nixlv2_completions", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathCompletions, headers: prefill, body: beamCompletions, wantBody: beamCompletions},
+		{name: "nixlv2_number", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathCompletions, headers: prefill, body: beamNumber, wantBody: beamNumber},
 		{name: "nixlv2_with_caller_token_ids", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathChatCompletions, headers: prefill, body: beamWithIDs, wantBody: beam},
+		{name: "no_prefill_target", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathChatCompletions, body: beamWithIDs, wantBody: beam},
+		{name: "ignored_pull_source", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathChatCompletions, headers: []string{routing.KVCacheSourceHeader}, body: beamWithSource, wantBody: beam},
+		{name: "zero_keeps_kv_transfer_params", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathCompletions, body: beamZeroWithIDs, wantBody: beamZeroWithIDs},
+		{name: "responses_api_without_beam_search", cfg: Config{KVConnector: constants.KVConnectorNIXLV2}, path: reqcommon.PathResponses, body: responses, wantBody: responses},
 		{name: "mooncake", cfg: Config{KVConnector: constants.KVConnectorMooncake}, path: reqcommon.PathChatCompletions, headers: prefill, body: beam, wantBody: beam},
 		{name: "offloading", cfg: Config{KVConnector: constants.KVConnectorOffloading}, path: reqcommon.PathChatCompletions, headers: prefill, body: beam, wantBody: beam},
 		{name: "pull_source_for_prefill", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, EnableP2PPull: true}, path: reqcommon.PathChatCompletions, headers: []string{routing.PrefillEndpointHeader, routing.KVCacheSourceHeader}, body: beamWithSource, wantBody: beam},
@@ -413,6 +421,8 @@ func TestServer_StagesThatBeamSearchKeeps(t *testing.T) {
 		beam      = `{` + imageChat + `,"use_beam_search":true}`
 		beamOff   = `{` + imageChat + `,"use_beam_search":false}`
 		beamNull  = `{` + imageChat + `,"use_beam_search":null}`
+		beamZero  = `{` + imageChat + `,"use_beam_search":0}`
+		beamFalse = `{` + imageChat + `,"use_beam_search":"false"}`
 	)
 	tests := []struct {
 		name string
@@ -425,6 +435,8 @@ func TestServer_StagesThatBeamSearchKeeps(t *testing.T) {
 		{name: "ec_example_keeps_encode", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECExampleConnector}, body: beam, want: []string{"decode", "encode"}},
 		{name: "beam_search_off_keeps_both", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, body: beamOff, want: []string{"decode", "encode", "prefill"}},
 		{name: "beam_search_null_keeps_both", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, body: beamNull, want: []string{"decode", "encode", "prefill"}},
+		{name: "beam_search_zero_keeps_both", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, body: beamZero, want: []string{"decode", "encode", "prefill"}},
+		{name: "beam_search_string_false_keeps_both", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorNIXL}, body: beamFalse, want: []string{"decode", "encode", "prefill"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -439,6 +451,37 @@ func TestServer_StagesThatBeamSearchKeeps(t *testing.T) {
 				slices.Sort(stages)
 				assert.Equal(c, tt.want, slices.Compact(stages))
 			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestServer_BeamSearchStagesGetNoKVTransferParams(t *testing.T) {
+	const beam = `"kv_transfer_params":{"prompt_token_ids":[1,2]},"messages":[{"content":[{"image_url":{"url":"http://images.test/a.png"},"type":"image_url"}],"role":"user"}],"model":"m","use_beam_search":true}`
+	encode := []string{routing.EncoderEndpointsHeader}
+	prefill := []string{routing.PrefillEndpointHeader}
+	encodePrefill := []string{routing.EncoderEndpointsHeader, routing.PrefillEndpointHeader}
+	tests := []struct {
+		name    string
+		cfg     Config
+		headers []string
+		body    string
+		want    []string
+	}{
+		{name: "shared_storage", cfg: Config{KVConnector: constants.KVConnectorSharedStorage}, headers: prefill, body: `{` + beam, want: []string{"prefill", "decode"}},
+		{name: "shared_storage_decode_first", cfg: Config{KVConnector: constants.KVConnectorSharedStorage}, headers: prefill, body: `{"cache_hit_threshold":0.5,` + beam, want: []string{"decode"}},
+		{name: "shared_storage_ec_nixl", cfg: Config{KVConnector: constants.KVConnectorSharedStorage, ECConnector: constants.ECConnectorNIXL}, headers: encodePrefill, body: `{` + beam, want: []string{"prefill", "decode"}},
+		{name: "ec_example_without_prefiller", cfg: Config{KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECExampleConnector}, headers: encode, body: `{` + beam, want: []string{"encode", "decode"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := sendThroughSidecar(t, tt.cfg, reqcommon.PathChatCompletions, tt.headers, tt.body)()
+
+			var stages []string
+			for _, call := range calls {
+				stages = append(stages, call.stage)
+				assert.NotContains(t, call.body, reqcommon.FieldKVTransferParams, call.stage)
+			}
+			assert.Equal(t, tt.want, stages)
 		})
 	}
 }
@@ -1626,7 +1669,7 @@ func TestDeleteCallerPDFlagsDecodedSamplingParams(t *testing.T) {
 		},
 	}}
 
-	assert.True(t, deleteCallerPDFlags(body))
+	assert.True(t, deleteCallerPDFlags(body, reqcommon.APITypeVLLMGenerate))
 	assert.Equal(t, map[string]any{reqcommon.FieldSamplingParams: map[string]any{
 		reqcommon.FieldExtraArgs: map[string]any{reqcommon.FieldKVTransferParams: map[string]any{"other": 1}},
 	}}, body)

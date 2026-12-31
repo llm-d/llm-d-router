@@ -1185,6 +1185,38 @@ func TestBoolFieldEnabled(t *testing.T) {
 	}
 }
 
+func TestBeamSearchEnabled(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+		want  bool
+	}{
+		{name: "null", value: json.RawMessage(`null`), want: false},
+		{name: "false", value: json.RawMessage(`false`), want: false},
+		{name: "true", value: json.RawMessage(`true`), want: true},
+		{name: "zero", value: json.RawMessage(`0`), want: false},
+		{name: "zero_decimal", value: json.RawMessage(`0.0`), want: false},
+		{name: "one", value: json.RawMessage(`1`), want: true},
+		{name: "string_false", value: json.RawMessage(`"false"`), want: false},
+		{name: "string_off_upper", value: json.RawMessage(`"OFF"`), want: false},
+		{name: "string_true", value: json.RawMessage(`"true"`), want: true},
+		{name: "unknown_string", value: json.RawMessage(`"maybe"`), want: true},
+		{name: "object", value: json.RawMessage(`{}`), want: true},
+		{name: "decoded_false", value: false, want: false},
+		{name: "decoded_zero", value: float64(0), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := BeamSearchEnabled(map[string]any{FieldUseBeamSearch: tt.value}); got != tt.want {
+				t.Errorf("BeamSearchEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	if BeamSearchEnabled(map[string]any{}) {
+		t.Error("BeamSearchEnabled() = true for a body without the field")
+	}
+}
+
 func TestSkipsPrefixCache(t *testing.T) {
 	tests := []struct {
 		name string

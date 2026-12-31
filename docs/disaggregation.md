@@ -720,7 +720,8 @@ sidecar sends a `/v1/completions` request with several prompts to the decoder on
 vLLM's beam search uses no transfer params, and vLLM's Rust frontend, which serves beam
 search from v0.36.0 on, answers 400 to a request that has them. For a request with
 `use_beam_search`, the sidecar skips prefill with `nixlv2`, `mooncake` and `offloading`,
-skips encode with `ec-nixl` and `ec-mooncake`, and drops a KV cache pull source.
+skips encode with `ec-nixl` and `ec-mooncake`, and removes `kv_transfer_params` together
+with any KV cache pull source in it.
 
 With `offloading`, the sidecar dispatches prefill and decode concurrently. It
 injects role-keyed `kv_transfer_params`, each key named for the remote party it

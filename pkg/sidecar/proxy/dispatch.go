@@ -228,24 +228,11 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			if !ok {
 				return
 			}
-			beamSearch := reqcommon.BoolFieldEnabled(parsed, reqcommon.FieldUseBeamSearch)
-			if _, ok := parsed[reqcommon.FieldKVTransferParams]; ok && beamSearch {
-				// The connectors replace a caller's kv_transfer_params, so
-				// skipping them must not let the field through.
-				delete(parsed, reqcommon.FieldKVTransferParams)
-				var err error
-				if raw, err = json.Marshal(parsed); err != nil {
-					if err := errorJSONInvalid(w, r, err); err != nil {
-						logger.Error(err, "failed to send error response to client")
-					}
-					return
-				}
-			}
 			p2p.raw, p2p.body = raw, parsed
 			r = cloneRequestWithBody(r.Context(), r, raw)
 
 			skipReason := ""
-			if beamSearch {
+			if reqcommon.BeamSearchEnabled(parsed) {
 				// vLLM's beam search ignores transfer params or rejects the request.
 				logger.V(logging.DEBUG).Info("skip disaggregation for beam search", "prefill", sendsKVParams, "encode", sendsECParams)
 				p2p.source = nil

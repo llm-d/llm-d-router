@@ -24,6 +24,7 @@ import (
 	"maps"
 	"math"
 	"strconv"
+	"strings"
 )
 
 // CapSingleToken rewrites body into a synthetic, non-streaming,
@@ -435,6 +436,38 @@ func BoolFieldEnabled(body map[string]any, field string) bool {
 	}
 	enabled, isBool := v.(bool)
 	return !isBool || enabled
+}
+
+// ParseBool parses a boolean string with the values the model servers' request
+// parsing (pydantic) accepts, in any letter case.
+func ParseBool(value string) (bool, error) {
+	switch strings.ToLower(value) {
+	case "1", "on", "t", "true", "y", "yes":
+		return true, nil
+	case "0", "off", "f", "false", "n", "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid boolean %q", value)
+}
+
+// BeamSearchEnabled reports whether vLLM runs beam search for body. Its Python
+// frontend also reads 0, 1, and the strings ParseBool accepts. A value vLLM
+// rejects counts as enabled.
+func BeamSearchEnabled(body map[string]any) bool {
+	v, set := FieldValue(body, FieldUseBeamSearch)
+	if !set {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		enabled, err := ParseBool(b)
+		return err != nil || enabled
+	default:
+		n, err := NonNegativeInt(v)
+		return err != nil || n != 0
+	}
 }
 
 // arrayFromAny coerces a JSON-decoded value, or the json.RawMessage a caller

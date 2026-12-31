@@ -45,6 +45,15 @@ func (s *Server) handleSharedStorage(w http.ResponseWriter, r *http.Request, pre
 	if !ok {
 		return
 	}
+	if deleteBeamSearchKVParams(body, apiType) {
+		var err error
+		if original, err = json.Marshal(body); err != nil {
+			if err := errorJSONInvalid(w, r, err); err != nil {
+				logger.Error(err, "failed to send error response to client")
+			}
+			return
+		}
+	}
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 	defer toolFields.report(r.Context())
 
