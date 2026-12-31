@@ -14,8 +14,14 @@ Captures the current real-time load of an endpoint as tracked by the EPP.
   - `CompletionsPerSecond`: Requests per second that finished on this endpoint, over the last 30 s, or over the last 120 s when the last 30 s hold fewer than 5 completions.
   - `KVGrowthTokens`: Most KV cache tokens the requests running on this endpoint will need beyond what they hold, if each sequence decodes to its output limit. Zero unless the producer sets `kvGrowthMaxOutputTokens`.
 
+## `ActiveRequests`
+
+`InFlightLoad.Requests` as a `ScalarMetricValue`, including the requests of other EPP replicas when `InFlightLoad` includes them.
+
+- **Key**: `ActiveRequestsDataKey`
+
 ## Producers
 
-The following plugins produce this attribute:
+The following plugins produce these attributes:
 
 - **`inflight-load-producer`** (Request Control): Tracks real-time token and request counters as they are dispatched and completed by the EPP.

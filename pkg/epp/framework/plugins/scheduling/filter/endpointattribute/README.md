@@ -52,10 +52,13 @@ These policies apply to all four algorithms:
 
 Choose `onMissing` by what a missing attribute means:
 
-- **Load metrics** (`WaitingQueueSize`, `RunningRequestsSize`, `KVCacheUsagePercent`) are published only after an endpoint's first successful scrape, so an endpoint without the attribute has unknown load. Use `Fail` with `fallbackOnEmpty: true`, which still routes requests before any endpoint has been scraped. With `Pass`, an unscraped endpoint stays in while loaded endpoints are dropped, and can receive all of the traffic.
+- **Load metrics** (`WaitingQueueSize`, `EffectiveWaitingQueueSize`, `RunningRequestsSize`, `KVCacheUsagePercent`) are published only after an endpoint's first successful scrape, so an endpoint without the attribute has unknown load. Use `Fail` with `fallbackOnEmpty: true`, which still routes requests before any endpoint has been scraped. With `Pass`, an unscraped endpoint stays in while loaded endpoints are dropped, and can receive all of the traffic.
 - **Attributes that some endpoints do not publish by design**: use `Pass` to keep those endpoints.
 
-The attribute is a numeric `ScalarMetricValue` endpoint attribute. With `producer` unset it reads a built-in scalar metric (`WaitingQueueSize`, `RunningRequestsSize`, `KVCacheUsagePercent`) or a `customMetrics` entry of the core metrics extractor (see the [metrics extractor](../../../datalayer/extractor/metrics/README.md)); set `producer` to read the attribute of another plugin, such as the [DCGM extractor](../../../datalayer/extractor/dcgm/README.md).
+> [!WARNING]
+> `ActiveRequests` is published by the [`inflight-load-producer`](../../../requesthandling/dataproducer/inflightload/README.md). If that producer is not running, no endpoint has the attribute and the filter keeps every endpoint, with the default `onMissing: Pass` and also with `onMissing: Fail` and `fallbackOnEmpty: true`. With `onMissing: Fail` alone it drops every endpoint. The configuration is still valid: when the filter keeps every endpoint, the only sign is the startup log message `optional data key has no producer`. The EPP can create the producer for other plugins, such as `active-request-scorer`, but not for this filter. List `inflight-load-producer` under `plugins` and set the filter's `producer` to its name.
+
+The attribute is a numeric `ScalarMetricValue` endpoint attribute. With `producer` unset it reads a built-in scalar metric (`WaitingQueueSize`, `EffectiveWaitingQueueSize`, `RunningRequestsSize`, `KVCacheUsagePercent`) or a `customMetrics` entry of the core metrics extractor (see the [metrics extractor](../../../datalayer/extractor/metrics/README.md)); set `producer` to read the attribute of another plugin, such as `ActiveRequests` of the [in-flight load producer](../../../requesthandling/dataproducer/inflightload/README.md) or `GPUUtilization` of the [DCGM extractor](../../../datalayer/extractor/dcgm/README.md).
 
 ## Inputs consumed
 
@@ -119,6 +122,27 @@ schedulingProfiles:
   - name: default
     plugins:
       - pluginRef: drop-loaded-endpoints
+```
+
+**Configuration Example (threshold on in-flight requests):**
+```yaml
+plugins:
+  - type: inflight-load-producer
+  - type: endpoint-attribute-filter
+    name: drop-busy-endpoints
+    parameters:
+      attributeKey: "ActiveRequests"
+      producer: "inflight-load-producer"
+      fallbackOnEmpty: true
+      algorithm:
+        type: "threshold"
+        threshold:
+          operator: "LessThanOrEqual"
+          value: 40
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: drop-busy-endpoints
 ```
 
 **Configuration Example (range):**

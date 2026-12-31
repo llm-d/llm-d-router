@@ -31,6 +31,10 @@ import (
 // injected dynamically and never overwritten during a scheduling cycle.
 var InFlightLoadDataKey = plugin.NewDataKey("InFlightLoadDataKey", inflightloadconstants.InFlightLoadProducerType)
 
+// ActiveRequestsDataKey carries InFlightLoad.Requests as a ScalarMetricValue,
+// for plugins that read one configured scalar attribute.
+var ActiveRequestsDataKey = plugin.NewDataKey("ActiveRequests", inflightloadconstants.InFlightLoadProducerType)
+
 // UncachedRequestTokensDataKey carries the projected impact of the current request
 // on a specific endpoint. Populated statically during scheduling.
 var UncachedRequestTokensDataKey = plugin.NewDataKey("UncachedRequestTokensDataKey", inflightloadconstants.InFlightLoadProducerType)

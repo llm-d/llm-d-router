@@ -1918,7 +1918,7 @@ func TestExtractorProducesBuiltinScalarAttributes(t *testing.T) {
 		t.Fatalf("newCoreMetricsExtractorPlugin() unexpected error: %v", err)
 	}
 	produced := ext.Produces()
-	for _, key := range []string{WaitingQueueSizeKey, attrmetrics.DeferredQueueSizeKey, RunningRequestsSizeKey, KVCacheUsagePercentKey} {
+	for _, key := range []string{WaitingQueueSizeKey, attrmetrics.DeferredQueueSizeKey, "EffectiveWaitingQueueSize", RunningRequestsSizeKey, KVCacheUsagePercentKey} {
 		dk := attrmetrics.ScalarMetricDataKey(key)
 		got, ok := produced[dk]
 		if !ok {

@@ -201,6 +201,8 @@ func TestImportedScrapeReadsAsALocalOne(t *testing.T) {
 			assert.Equal(t, wantValue, gotValue, key)
 		}
 
+		assertScalarMetric(t, peer.endpoint, "EffectiveWaitingQueueSize", 5)
+
 		// The next local scrape continues the imported samples, and publishes only
 		// what this replica scraped.
 		peer.scrape(t, 8)

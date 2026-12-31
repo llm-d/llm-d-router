@@ -27,6 +27,11 @@ const DeferredQueueSizeKey = "DeferredQueueSize"
 
 var DeferredQueueSizeDataKey = ScalarMetricDataKey(DeferredQueueSizeKey)
 
+// EffectiveWaitingQueueSizeKey holds the result of EffectiveWaitingQueueSize.
+// The core metrics extractor publishes it once the waiting queue was scraped,
+// for engine configs with and without a deferredRequestsSpec.
+const EffectiveWaitingQueueSizeKey = "EffectiveWaitingQueueSize"
+
 // EffectiveWaitingQueueSize returns the waiting queue less the
 // DeferredQueueSize attribute. An endpoint without the attribute keeps the
 // full waiting queue, and so does one with a count that is negative or above

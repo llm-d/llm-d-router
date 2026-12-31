@@ -359,7 +359,7 @@ func TestExtractorUnchangedScrapeFreshness(t *testing.T) {
 		}
 		require.NoError(t, extractor.Extract(t.Context(), in))
 		first := ep.GetMetrics()
-		require.Equal(t, 4, ep.writes)
+		require.Equal(t, 5, ep.writes)
 		assertScalarMetric(t, ep, sampleCustomKey, 0)
 
 		<-time.After(2 * time.Second)

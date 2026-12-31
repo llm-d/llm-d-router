@@ -60,6 +60,7 @@ const (
 var builtinScalarKeys = [...]string{
 	WaitingQueueSizeKey,
 	attrmetrics.DeferredQueueSizeKey,
+	attrmetrics.EffectiveWaitingQueueSizeKey,
 	RunningRequestsSizeKey,
 	KVCacheUsagePercentKey,
 }
@@ -429,6 +430,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	// A mapping change discards the samples even when the scrape observed
 	// nothing, so they never describe the metrics of another mapping.
 	clone.ScalarSamples = samples.Result()
+	ext.putEffectiveWaitingQueueSize(ep, mapping, &clone)
 	if updated {
 		// A new observation keeps an endpoint fresh even when its values match.
 		clone.UpdateTime = scrapeTime
@@ -506,6 +508,17 @@ func (ext *Extractor) putBuiltinScalarAttribute(ep fwkdl.Endpoint, mapping *Mapp
 		return
 	}
 	ext.putScalarAttribute(ep, key, value)
+}
+
+// putEffectiveWaitingQueueSize derives the attribute from m and the published
+// DeferredQueueSize, so call it after both are up to date. It writes nothing
+// until the current mapping has observed the waiting queue.
+func (ext *Extractor) putEffectiveWaitingQueueSize(ep fwkdl.Endpoint, mapping *Mapping, m *fwkdl.Metrics) {
+	if _, observed := m.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize); !observed {
+		return
+	}
+	ext.putBuiltinScalarAttribute(ep, mapping, attrmetrics.EffectiveWaitingQueueSizeKey,
+		attrmetrics.EffectiveWaitingQueueSize(m.WaitingQueueSize, ep.GetAttributes()))
 }
 
 func (ext *Extractor) putScalarAttribute(ep fwkdl.Endpoint, key string, value float64) {

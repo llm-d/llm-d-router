@@ -8,6 +8,8 @@ Tracks real-time in-flight request and token counts per endpoint by hooking into
 - `concurrency-detector`: Provides admission control based on in-flight requests/tokens.
 - `prefix-cache-affinity-filter`: Uses in-flight tokens and the completion rate as a load gate to break stickiness.
 
+It also publishes the request count, `InFlightLoad.Requests`, as the scalar attribute `ActiveRequests`, which `endpoint-attribute-filter` and `endpoint-attribute-scorer` read when their `producer` parameter names this plugin. The EPP does not create this producer for those two plugins, so list it under `plugins`.
+
 ## Behavior
 
 - **Prefix Cache Discounting** uses `PrefixCacheMatchInfo` to subtract cached tokens from the prompt length. Cached blocks in CPU and GPU memory count equally. When `token-producer` publishes a calibrated `TokenizedRequest.PromptTokenScale` (via `estimate.calibratePromptTokens`), the producer applies it once after any prefix subtraction, including for `KVGrowthTokens`.

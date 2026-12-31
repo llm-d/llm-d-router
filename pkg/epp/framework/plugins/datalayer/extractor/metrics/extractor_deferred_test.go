@@ -34,8 +34,9 @@ import (
 
 // TestExtractorPublishesDeferredWaitingRequests covers a deferredRequestsSpec
 // that selects one stage of vllm:num_requests_kv_fetch_by_stage: that stage is
-// published as its own attribute, WaitingQueueSize stays the queue total, and
-// a scrape without the series reports 0 deferred requests.
+// published as its own attribute, WaitingQueueSize stays the queue total,
+// EffectiveWaitingQueueSize is the total less that stage, and a scrape without
+// the series reports 0 deferred requests.
 func TestExtractorPublishesDeferredWaitingRequests(t *testing.T) {
 	ctx := context.Background()
 	config := `{"engineConfigs": [{
@@ -70,35 +71,40 @@ func TestExtractorPublishesDeferredWaitingRequests(t *testing.T) {
 	tests := []struct {
 		name string
 		// previous, when set, is extracted first so the test can check what a later scrape leaves.
-		previous     sourcemetrics.PrometheusMetricMap
-		data         sourcemetrics.PrometheusMetricMap
-		wantWaiting  int
-		wantDeferred float64
+		previous      sourcemetrics.PrometheusMetricMap
+		data          sourcemetrics.PrometheusMetricMap
+		wantWaiting   int
+		wantDeferred  float64
+		wantEffective float64
 	}{
 		{
-			name:         "stage series present",
-			data:         scrape(stages, labeledGauge(6)),
-			wantWaiting:  6,
-			wantDeferred: 2,
+			name:          "stage series present",
+			data:          scrape(stages, labeledGauge(6)),
+			wantWaiting:   6,
+			wantDeferred:  2,
+			wantEffective: 4,
 		},
 		{
-			name:         "stage series absent",
-			data:         scrape(nil, labeledGauge(6)),
-			wantWaiting:  6,
-			wantDeferred: 0,
+			name:          "stage series absent",
+			data:          scrape(nil, labeledGauge(6)),
+			wantWaiting:   6,
+			wantDeferred:  0,
+			wantEffective: 6,
 		},
 		{
-			name:         "stage series absent after a scrape that had it",
-			previous:     scrape(stages, labeledGauge(6)),
-			data:         scrape(nil, labeledGauge(6)),
-			wantWaiting:  6,
-			wantDeferred: 0,
+			name:          "stage series absent after a scrape that had it",
+			previous:      scrape(stages, labeledGauge(6)),
+			data:          scrape(nil, labeledGauge(6)),
+			wantWaiting:   6,
+			wantDeferred:  0,
+			wantEffective: 6,
 		},
 		{
-			name:         "non-finite deferred series counts as not reported",
-			data:         scrape(familyOf(labeledGauge(math.NaN(), "stage", "in_progress"), labeledGauge(3, "stage", "completed_waiting")), labeledGauge(6)),
-			wantWaiting:  6,
-			wantDeferred: 0,
+			name:          "non-finite deferred series counts as not reported",
+			data:          scrape(familyOf(labeledGauge(math.NaN(), "stage", "in_progress"), labeledGauge(3, "stage", "completed_waiting")), labeledGauge(6)),
+			wantWaiting:   6,
+			wantDeferred:  0,
+			wantEffective: 6,
 		},
 		{
 			name: "deferred series per engine of a data-parallel pod",
@@ -106,8 +112,24 @@ func TestExtractorPublishesDeferredWaitingRequests(t *testing.T) {
 				labeledGauge(4, "engine", "0", "stage", "in_progress"), labeledGauge(1, "engine", "0", "stage", "completed_waiting"),
 				labeledGauge(0, "engine", "1", "stage", "in_progress"), labeledGauge(2, "engine", "1", "stage", "completed_waiting")),
 				labeledGauge(5, "engine", "0"), labeledGauge(3, "engine", "1")),
-			wantWaiting:  8,
-			wantDeferred: 4,
+			wantWaiting:   8,
+			wantDeferred:  4,
+			wantEffective: 4,
+		},
+		{
+			name:          "deferred above the waiting queue comes from series scraped out of step",
+			data:          scrape(stages, labeledGauge(1)),
+			wantWaiting:   1,
+			wantDeferred:  2,
+			wantEffective: 1,
+		},
+		{
+			name:          "both counts change between scrapes",
+			previous:      scrape(stages, labeledGauge(6)),
+			data:          scrape(familyOf(labeledGauge(3, "stage", "in_progress")), labeledGauge(4)),
+			wantWaiting:   4,
+			wantDeferred:  3,
+			wantEffective: 1,
 		},
 	}
 
@@ -127,6 +149,7 @@ func TestExtractorPublishesDeferredWaitingRequests(t *testing.T) {
 			}
 			assertScalarMetric(t, ep, "WaitingQueueSize", float64(tt.wantWaiting))
 			assertScalarMetric(t, ep, "DeferredQueueSize", tt.wantDeferred)
+			assertScalarMetric(t, ep, "EffectiveWaitingQueueSize", tt.wantEffective)
 		})
 	}
 }
@@ -150,6 +173,7 @@ func TestExtractorSkipsDeferredWithoutWaitingFamily(t *testing.T) {
 	}
 	assertNoScalarMetric(t, ep, "WaitingQueueSize")
 	assertNoScalarMetric(t, ep, "DeferredQueueSize")
+	assertNoScalarMetric(t, ep, "EffectiveWaitingQueueSize")
 }
 
 // TestExtractorWithoutDeferredSpecLeavesAttributeUnset pins the engines that
@@ -179,6 +203,49 @@ func TestExtractorWithoutDeferredSpecLeavesAttributeUnset(t *testing.T) {
 	assertScalarMetric(t, ep, "WaitingQueueSize", 6)
 	if val, ok := ep.GetAttributes().Get(attrmetrics.ScalarMetricDataKey("DeferredQueueSize")); ok {
 		t.Errorf("DeferredQueueSize: want no attribute, got %v", val)
+	}
+	assertScalarMetric(t, ep, "EffectiveWaitingQueueSize", 6)
+}
+
+// TestEffectiveWaitingQueueSizeWithCustomMetrics: a customMetrics entry for
+// DeferredQueueSize is what the effective queue subtracts, and an entry for
+// EffectiveWaitingQueueSize itself owns the attribute.
+func TestEffectiveWaitingQueueSizeWithCustomMetrics(t *testing.T) {
+	tests := []struct {
+		name         string
+		attributeKey string
+		want         float64
+	}{
+		{name: "custom_deferred_is_subtracted", attributeKey: "DeferredQueueSize", want: 4},
+		{name: "custom_effective_owns_attribute", attributeKey: "EffectiveWaitingQueueSize", want: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mapping, err := NewMappingFromConfig(MappingConfig{
+				Queue:         defaultTotalQueuedRequestsMetric,
+				CustomMetrics: []CustomMetric{{AttributeKey: tt.attributeKey, Spec: mustSpec(t, "custom:value")}},
+			})
+			if err != nil {
+				t.Fatalf("new mapping: %v", err)
+			}
+			registry := NewMappingRegistry()
+			if err := registry.Register(DefaultEngineType, mapping); err != nil {
+				t.Fatalf("register mapping: %v", err)
+			}
+			ext, err := NewCoreMetricsExtractor(registry, "")
+			if err != nil {
+				t.Fatalf("new extractor: %v", err)
+			}
+			ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, nil)
+			data := sourcemetrics.PrometheusMetricMap{
+				defaultTotalQueuedRequestsMetric: gaugeFamily(6),
+				"custom:value":                   gaugeFamily(2),
+			}
+			if err := ext.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: data, Endpoint: ep}); err != nil {
+				t.Fatalf("Extract: %v", err)
+			}
+			assertScalarMetric(t, ep, "EffectiveWaitingQueueSize", tt.want)
+		})
 	}
 }
 
