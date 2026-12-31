@@ -307,7 +307,7 @@ func TestHandleRequest_CapturesEstimatesOfProducersNoPluginReads(t *testing.T) {
 	require.InDelta(t, reqCtx.FirstTokenTimestamp.Sub(records[0].Time).Seconds()*1000, *records[0].TTFTMs, 0.001)
 }
 
-func TestHandleResponseBody_CapturesTTFTOnEachProfile(t *testing.T) {
+func TestHandleResponseBody_CapturesTTFTOnPrefillRecord(t *testing.T) {
 	var recorder capture.Recorder
 	session, err := recorder.Start(capture.Config{})
 	require.NoError(t, err)
@@ -322,6 +322,7 @@ func TestHandleResponseBody_CapturesTTFTOnEachProfile(t *testing.T) {
 	prefill.Put(key.WithNonEmptyProducerName("inf"), ttftInfo(math.Inf(1)))
 	prefill.Put(key.WithNonEmptyProducerName("nan"), ttftInfo(math.NaN()))
 	result := singleProfileResult(decode, decode)
+	result.PrefillProfileName = "prefill"
 	result.ProfileResults["prefill"] = &fwksched.ProfileRunResult{
 		TargetEndpoints:  []fwksched.Endpoint{prefill},
 		ScoredCandidates: []fwksched.ScoredEndpoint{{Endpoint: other}, {Endpoint: prefill}},
@@ -337,10 +338,10 @@ func TestHandleResponseBody_CapturesTTFTOnEachProfile(t *testing.T) {
 	require.Len(t, records, 2)
 	require.Equal(t, "default", records[0].Profile)
 	require.Nil(t, records[0].TTFTEstimatesMs)
+	require.Nil(t, records[0].TTFTMs)
 	require.Equal(t, "prefill", records[1].Profile)
 	require.Equal(t, map[string]float64{"predicted-latency-producer": 250}, records[1].TTFTEstimatesMs)
 	require.NotNil(t, records[1].TTFTMs)
-	require.Equal(t, records[0].TTFTMs, records[1].TTFTMs)
 }
 
 func TestHandleResponseBody_CapturesTTFTOfStreamedSuccess(t *testing.T) {

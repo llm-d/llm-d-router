@@ -17,7 +17,7 @@ limitations under the License.
 // Command doctor analyzes router profiler captures offline.
 //
 //	doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
-//	doctor ttft [--profile NAME] [--pair-window 1s] CAPTURE.ndjson [CAPTURE.ndjson ...]
+//	doctor ttft [--pair-window 1s] CAPTURE.ndjson [CAPTURE.ndjson ...]
 //
 // analyze merges the captures of all router replicas in time order and prints
 // the prefix-cache hit-rate ladder: the reuse the workload allows, what the
@@ -28,11 +28,13 @@ limitations under the License.
 // capture with several profiles, such as prefill and decode, needs --profile.
 //
 // ttft compares the time to first token that each latency producer predicted
-// for the picked endpoint with the one measured. All producers are compared on
-// the same requests, those that every one of them has an estimate for. When
-// the same prompt went to two endpoints at about the same time, the two
-// requests also measure the difference between the endpoints, which a single
-// request cannot, and ttft prints how often each producer ranked them right.
+// for the picked endpoint with the one measured. In disaggregated serving that
+// is the endpoint that ran prefill, or decode when prefill was skipped. All
+// producers are compared on the same requests, those that every one of them has
+// an estimate for. When the same prompt went to two endpoints at about the same
+// time, the two requests also measure the difference between the endpoints,
+// which a single request cannot, and ttft prints how often each producer ranked
+// them right.
 package main
 
 import (
@@ -52,7 +54,7 @@ import (
 
 const usage = `usage:
   doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
-  doctor ttft [--profile NAME] [--pair-window 1s] CAPTURE.ndjson [CAPTURE.ndjson ...]`
+  doctor ttft [--pair-window 1s] CAPTURE.ndjson [CAPTURE.ndjson ...]`
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {

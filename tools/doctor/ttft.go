@@ -36,7 +36,6 @@ import (
 func ttft(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("ttft", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	profile := fs.String("profile", "", "scheduling profile whose endpoint computes the first token; required when the captures hold more than one")
 	window := fs.Duration("pair-window", time.Second, "longest time between two requests with the same prompt that are compared as a pair")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w\n%s", err, usage)
@@ -48,15 +47,35 @@ func ttft(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	records, err = profileRecords(records, *profile)
-	if err != nil {
-		return err
-	}
-	c, err := compareTTFT(records, *window)
+	c, err := compareTTFT(firstTokenRecords(records), *window)
 	if err != nil {
 		return err
 	}
 	return c.write(out)
+}
+
+// firstTokenRecords returns one record per request: the record with the
+// measured TTFT, which is the one of the profile whose endpoint computed the
+// first token, or the request's first record when none has it.
+func firstTokenRecords(records []capture.Record) []capture.Record {
+	type decision struct {
+		requestID string
+		time      int64
+	}
+	var requests []capture.Record
+	index := map[decision]int{}
+	for _, r := range records {
+		key := decision{r.RequestID, r.Time.UnixNano()}
+		i, ok := index[key]
+		switch {
+		case !ok:
+			index[key] = len(requests)
+			requests = append(requests, r)
+		case r.TTFTMs != nil:
+			requests[i] = r
+		}
+	}
+	return requests
 }
 
 // ttftComparison holds, per producer, its errors on the same requests: those
@@ -64,7 +83,7 @@ func ttft(args []string, out io.Writer) error {
 type ttftComparison struct {
 	producers []producerErrors
 	compared  int
-	untimed   int // no endpoint, or no measured TTFT
+	untimed   int // no measured TTFT
 	partial   int // timed, but a producer has no estimate
 
 	window time.Duration
@@ -151,13 +170,13 @@ func compareTTFT(records []capture.Record, window time.Duration) (ttftComparison
 	return c, nil
 }
 
-// pairPrompts pairs requests that sent the same prompt to two endpoints
-// within window of each other. records are in time order, and each is in at
-// most one pair, with the nearest earlier request that is not in one yet.
+// pairPrompts pairs requests that sent the same prompt to two endpoints of one
+// profile within window of each other. records are in time order, and each is in
+// at most one pair, with the nearest earlier request that is not in one yet.
 func pairPrompts(records []capture.Record, window time.Duration) [][2]capture.Record {
 	// The last hash names the whole prompt: each hash covers the blocks before it.
 	type prompt struct {
-		scheme            string
+		profile, scheme   string
 		blockSize, blocks int
 		last              uint64
 	}
@@ -168,7 +187,7 @@ func pairPrompts(records []capture.Record, window time.Duration) [][2]capture.Re
 		if n == 0 {
 			continue
 		}
-		key := prompt{r.HashScheme, r.BlockSize, n, r.BlockHashes[n-1]}
+		key := prompt{r.Profile, r.HashScheme, r.BlockSize, n, r.BlockHashes[n-1]}
 		waiting := slices.DeleteFunc(unpaired[key], func(w capture.Record) bool { return r.Time.Sub(w.Time) > window })
 		i := len(waiting) - 1
 		for i >= 0 && waiting[i].Endpoint == r.Endpoint {
@@ -196,7 +215,7 @@ func (c ttftComparison) write(w io.Writer) error {
 				fmt.Sprintf("%.2f", percentile(p.ratio, 50)),
 			}
 		})
-	fmt.Fprintf(&b, "records: %d (%d compared, %d without a measured TTFT, %d without an estimate from every producer)\n",
+	fmt.Fprintf(&b, "requests: %d (%d compared, %d without a measured TTFT, %d without an estimate from every producer)\n",
 		c.compared+c.untimed+c.partial, c.compared, c.untimed, c.partial)
 
 	fmt.Fprintf(&b, "\nENDPOINT DIFFERENCES (the same prompt on two endpoints within %s)\n", c.window)

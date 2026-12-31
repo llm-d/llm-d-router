@@ -59,6 +59,7 @@ type Record struct {
 	TTFTEstimatesMs map[string]float64 `json:"ttftEstimatesMs,omitempty"`
 	// TTFTMs is the time, in milliseconds, from the decision to the first
 	// bytes of the streamed response. Nil when the response was not streamed
-	// or carried an error status.
+	// or carried an error status. When the request ran prefill, only the
+	// prefill profile's record holds it.
 	TTFTMs *float64 `json:"ttftMs,omitempty"`
 }

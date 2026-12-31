@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -94,8 +95,9 @@ func TestPairPrompts(t *testing.T) {
 		r.Time = start.Add(time.Duration(ms) * time.Millisecond)
 		return r
 	}
-	other := at(20, "e2", 1, 2)
-	other.BlockSize = 8
+	otherBlockSize, otherProfile := at(20, "e2", 1, 2), at(20, "e2", 1, 2)
+	otherBlockSize.BlockSize = 8
+	otherProfile.Profile = "decode"
 
 	for _, tc := range []struct {
 		name    string
@@ -107,7 +109,8 @@ func TestPairPrompts(t *testing.T) {
 		{"same_endpoint", []capture.Record{at(0, "e1", 1, 2), at(1, "e1", 1, 2)}, nil},
 		{"prefix_of_the_prompt", []capture.Record{at(0, "e1", 1), at(1, "e2", 1, 2)}, nil},
 		{"no_hashes", []capture.Record{at(0, "e1"), at(1, "e2")}, nil},
-		{"other_block_size", []capture.Record{at(0, "e1", 1, 2), other}, nil},
+		{"other_block_size", []capture.Record{at(0, "e1", 1, 2), otherBlockSize}, nil},
+		{"other_profile", []capture.Record{at(0, "e1", 1, 2), otherProfile}, nil},
 		{"nearest_first", []capture.Record{at(0, "e1", 1), at(1, "e1", 1), at(2, "e2", 1)}, [][2]int{{1, 2}}},
 		{"past_the_same_endpoint", []capture.Record{at(0, "e1", 1), at(1, "e2", 1), at(2, "e2", 1), at(3, "e1", 1)}, [][2]int{{0, 1}, {2, 3}}},
 		{"each_request_once", []capture.Record{at(0, "e1", 1), at(1, "e2", 1), at(2, "e1", 1)}, [][2]int{{0, 1}}},
@@ -140,6 +143,7 @@ func TestRunTTFTReadsRecorderCapture(t *testing.T) {
 	for i, r := range []capture.Record{
 		record(0, "e1", both, 1, 2), record(0, "e2", both, 1, 2), record(3, "e1", both, 3),
 	} {
+		r.RequestID = strconv.Itoa(i)
 		r.TTFTEstimatesMs = map[string]float64{"model": []float64{110, 380, 60}[i], "steps": []float64{100, 90, 80}[i]}
 		pending := session.Hold([]capture.Record{r}, r.Profile)
 		pending.SetFirstToken(r.Time.Add([]time.Duration{100 * time.Millisecond, 400 * time.Millisecond, 50 * time.Millisecond}[i]))
@@ -158,7 +162,7 @@ func TestRunTTFTReadsRecorderCapture(t *testing.T) {
   producer  estimated  error p50       p90  error p50    p90  predicted/measured p50
   model             3    10.0 ms   20.0 ms      10.0%  20.0%                    1.10
   steps             3    30.0 ms  310.0 ms      60.0%  77.5%                    1.00
-records: 3 (3 compared, 0 without a measured TTFT, 0 without an estimate from every producer)
+requests: 3 (3 compared, 0 without a measured TTFT, 0 without an estimate from every producer)
 
 ENDPOINT DIFFERENCES (the same prompt on two endpoints within 1s)
   producer  right sign  error p50       p90
@@ -168,10 +172,38 @@ pairs: 1
 `, out.String())
 }
 
+// A request that ran prefill has a record per profile, and only the prefill one
+// holds the TTFT. A request that skipped prefill is compared on its decode
+// endpoint.
+func TestRunTTFTOfDisaggregatedRequests(t *testing.T) {
+	inProfile := func(profile string, r capture.Record) capture.Record {
+		r.Profile = profile
+		return r
+	}
+	failed := record(2, "e1", both, 3)
+	failed.TTFTEstimatesMs = map[string]float64{"model": 9000}
+	decodeOfFirst := record(0, "e1", both, 1)
+	decodeOfFirst.TTFTEstimatesMs = map[string]float64{"model": 9000}
+
+	var out bytes.Buffer
+	require.NoError(t, run([]string{"ttft", writeCapture(t,
+		inProfile("decode", decodeOfFirst),
+		inProfile("prefill", timed(0, "e2", 100, map[string]float64{"model": 110}, 1)),
+		inProfile("decode", timed(1, "e1", 200, map[string]float64{"model": 180}, 2)),
+		inProfile("decode", failed), inProfile("prefill", failed),
+	)}, &out))
+	require.Equal(t, `TTFT ESTIMATES (predicted for the picked endpoint, against measured)
+  producer  estimated  error p50      p90  error p50    p90  predicted/measured p50
+  model             2    10.0 ms  20.0 ms      10.0%  10.0%                    0.90
+requests: 3 (2 compared, 1 without a measured TTFT, 0 without an estimate from every producer)
+
+ENDPOINT DIFFERENCES (the same prompt on two endpoints within 1s)
+  no pair: send each prompt twice to measure how well the producers rank endpoints
+`, out.String())
+}
+
 func TestRunTTFTErrors(t *testing.T) {
 	estimate := map[string]float64{"model": 1}
-	decode, prefill := timed(0, "e1", 1, estimate, 1), timed(0, "e2", 1, estimate, 1)
-	decode.Profile, prefill.Profile = "decode", "prefill"
 	untimed := record(0, "e1", both, 1)
 	untimed.TTFTEstimatesMs = estimate
 	newer := timed(0, "e1", 1, estimate, 1)
@@ -184,8 +216,7 @@ func TestRunTTFTErrors(t *testing.T) {
 		want    string
 	}{
 		{"no_capture", nil, nil, "usage:"},
-		{"negative_window", []string{"--pair-window", "-1s"}, []capture.Record{decode}, "usage:"},
-		{"two_profiles", nil, []capture.Record{decode, prefill}, `["decode" "prefill"]`},
+		{"negative_window", []string{"--pair-window", "-1s"}, []capture.Record{untimed}, "usage:"},
 		{"no_producer", nil, []capture.Record{timed(0, "e1", 1, nil, 1)}, "no latency producer ran"},
 		{"no_measured_ttft", nil, []capture.Record{untimed}, "1 without a measured TTFT"},
 		{"other_version", nil, []capture.Record{newer}, "schema version 2"},
@@ -200,8 +231,4 @@ func TestRunTTFTErrors(t *testing.T) {
 			require.Empty(t, out.String())
 		})
 	}
-
-	var out bytes.Buffer
-	require.NoError(t, run([]string{"ttft", "--profile", "prefill", writeCapture(t, decode, prefill)}, &out))
-	require.Contains(t, out.String(), "no pair: send each prompt twice")
 }

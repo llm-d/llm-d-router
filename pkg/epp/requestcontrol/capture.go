@@ -51,14 +51,15 @@ func (d *Director) captureDecision(ctx context.Context, request *fwksched.Infere
 	}
 	matchKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(session.PrefixProducer())
 	records := decisionRecords(ctx, request, result, session.BlockSize(), matchKey, time.Now())
-	return session.Hold(records, cachedTokensProfile(result))
+	return session.Hold(records, measuredProfile(result))
 }
 
-// cachedTokensProfile names the profile whose pick the response's cached
-// tokens describe. When the request ran prefill, that is the prefill profile:
-// decode's own count would include the blocks it received, so the response
-// carries prefill's. Otherwise it is the primary profile.
-func cachedTokensProfile(result *fwksched.SchedulingResult) string {
+// measuredProfile names the profile whose pick the response's cached tokens
+// and TTFT describe. When the request ran prefill, that is the prefill
+// profile: its endpoint computes the first token, and decode's own cached
+// tokens would include the blocks it received, so the response carries
+// prefill's. Otherwise it is the primary profile.
+func measuredProfile(result *fwksched.SchedulingResult) string {
 	if result.PrefillProfile().FirstEndpoint() != nil {
 		return result.PrefillProfileName
 	}

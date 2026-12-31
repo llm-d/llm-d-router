@@ -268,7 +268,7 @@ func (s *Session) Done() <-chan struct{} {
 
 // Hold returns the records of a sampled decision, for Finish to write when
 // the response ends. measuredProfile names the profile whose pick the
-// response's cached tokens describe.
+// response's cached tokens and TTFT describe.
 func (s *Session) Hold(records []Record, measuredProfile string) *Pending {
 	return &Pending{session: s, records: records, measured: measuredProfile}
 }
@@ -425,21 +425,21 @@ func (s *Session) stop(reason string) {
 type Pending struct {
 	session *Session
 	records []Record
-	// measured is the profile that EngineCachedTokens belongs to.
+	// measured is the profile that EngineCachedTokens and TTFTMs belong to.
 	measured string
 }
 
-// SetFirstToken puts the time from the decision to the first token on every
-// record: the profile whose endpoint computes the first token, such as
-// prefill in disaggregated serving, need not be the primary one. A zero
-// firstToken leaves the records without it.
+// SetFirstToken puts the time from the decision to the first token on the
+// record of the measured profile. A zero firstToken leaves it without one.
 func (p *Pending) SetFirstToken(firstToken time.Time) {
 	if firstToken.IsZero() {
 		return
 	}
 	for i := range p.records {
-		ms := float64(firstToken.Sub(p.records[i].Time)) / float64(time.Millisecond)
-		p.records[i].TTFTMs = &ms
+		if p.records[i].Profile == p.measured {
+			ms := float64(firstToken.Sub(p.records[i].Time)) / float64(time.Millisecond)
+			p.records[i].TTFTMs = &ms
+		}
 	}
 }
 
