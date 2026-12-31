@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,8 +57,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/proxy"
@@ -78,6 +81,7 @@ const (
 	envoyExtProcConnWindow   = 1 << 20
 
 	benchModelName      = "bench-multimodal-model"
+	benchTrustToken     = "in-process"
 	benchMaxBodyMB      = 128
 	benchMaxBodyBytes   = benchMaxBodyMB << 20
 	benchMemoryLimit    = 1 << 30
@@ -265,7 +269,23 @@ func startMockRenderer(tb testing.TB, stats *mockWorkerStats) (url string) {
 	return srv.URL
 }
 
-func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engine.Engine {
+// newBenchPlugins returns the plugins of an EPP that routes on tokens. The linked
+// EPP looks at them to decide whether it can reuse the request that the
+// Coordinator has parsed. The mock directors run none of them.
+func newBenchPlugins(tb testing.TB) fwkplugin.HandlePlugins {
+	tb.Helper()
+	handle := fwkplugin.NewEppHandle(tb.Context(), nil)
+	params := json.NewDecoder(strings.NewReader(`{"modelName":"` + benchModelName + `","vllm":{"url":"http://render"}}`))
+	producer, err := tokenizer.PluginFactory(tokenizer.PluginType, params, handle)
+	if err != nil {
+		tb.Fatalf("new token-producer: %v", err)
+	}
+	handle.AddPlugin(tokenizer.PluginType, producer)
+	return handle
+}
+
+func newBenchEngine(tb testing.TB, pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engine.Engine {
+	tb.Helper()
 	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
 	cfg := engine.DefaultConfig()
 	cfg.MaxRequestBodySize = benchMaxBodyBytes
@@ -273,6 +293,7 @@ func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engin
 	return engine.NewWithDependencies(engine.Dependencies{
 		Director:       &benchDirector{pod: pod},
 		ParserRegistry: registry,
+		PluginHandle:   newBenchPlugins(tb),
 		SpanKind:       spanKind,
 		Config:         cfg,
 	})
@@ -586,7 +607,7 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 	if topo == topologyLinked {
 		spanKind = trace.SpanKindInternal
 	}
-	eng := newBenchEngine(pod, spanKind)
+	eng := newBenchEngine(tb, pod, spanKind)
 
 	var gwClient *gateway.Client
 	switch topo {
@@ -603,8 +624,10 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 			PodTransport:  podTransport,
 			BackendScheme: "http",
 			HeaderTimeout: benchRequestTimeout,
+			TrustToken:    benchTrustToken,
 		})
-		gwClient = gateway.NewWithRoundTripper(rt, "http://in-process")
+		// The EPP reuses what a trusted caller has rendered, parsed and scanned.
+		gwClient = gateway.NewWithRoundTripper(rt, "http://in-process", gateway.WithInProcessTrustToken(benchTrustToken))
 	default:
 		tb.Fatalf("unknown topology %q", topo)
 	}

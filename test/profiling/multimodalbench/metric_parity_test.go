@@ -220,6 +220,7 @@ func startParityHarness(t *testing.T, topo topologyKind, forceStream bool) *pari
 	eng := engine.NewWithDependencies(engine.Dependencies{
 		Director:       &parityDirector{benchDirector: benchDirector{pod: &fwkdl.EndpointMetadata{Address: host, Port: port}}, h: h},
 		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard()),
+		PluginHandle:   newBenchPlugins(t),
 		SpanKind:       trace.SpanKindServer,
 		Config:         engine.DefaultConfig(),
 	})
@@ -230,10 +231,8 @@ func startParityHarness(t *testing.T, topo topologyKind, forceStream bool) *pari
 		gw := startExtProcGateway(t, eng, podTransport)
 		gwClient = gateway.New(config.GatewayConfig{Address: gw.httpServer.URL, Timeout: benchRequestTimeout})
 	} else {
-		// The EPP uses the scan of a trusted caller only, as in cmd/router.
-		const trustToken = "in-process"
-		rt := proxy.NewRoundTripper(eng, proxy.Config{PodTransport: podTransport, HeaderTimeout: benchRequestTimeout, TrustToken: trustToken})
-		gwClient = gateway.NewWithRoundTripper(rt, "http://in-process", gateway.WithInProcessTrustToken(trustToken))
+		rt := proxy.NewRoundTripper(eng, proxy.Config{PodTransport: podTransport, HeaderTimeout: benchRequestTimeout, TrustToken: benchTrustToken})
+		gwClient = gateway.NewWithRoundTripper(rt, "http://in-process", gateway.WithInProcessTrustToken(benchTrustToken))
 	}
 	h.baseURL = startCoordinator(t, &config.Config{
 		Server: config.ServerConfig{MaxRequestBodySize: benchMaxBodyMB},
