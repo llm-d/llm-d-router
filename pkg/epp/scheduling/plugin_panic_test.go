@@ -27,6 +27,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
 // TestSchedulePluginPanicFailsTheCycle covers a plugin that panics in each
@@ -128,4 +129,33 @@ func (h *panicProfileHandler) ProcessResults(_ context.Context, _ *fwksched.Infe
 	profileResults map[string]*fwksched.ProfileRunResult) (*fwksched.SchedulingResult, error) {
 	h.plugin.hook(processProfilesResultsExtensionPoint)
 	return &fwksched.SchedulingResult{ProfileResults: profileResults, PrimaryProfileName: "default"}, nil
+}
+
+func TestScheduleNonPluginPanicRecordsFailure(t *testing.T) {
+	resetSchedulerMetrics(t)
+	recorder := decisionhistory.NewRecorder(4, 1)
+	scheduler := NewSchedulerWithConfig(NewSchedulerConfig(
+		&panicProfileHandler{plugin: &panicPlugin{}},
+		map[string]fwksched.SchedulerProfile{"default": panicProfile{}},
+	)).WithDecisionRecorder(recorder)
+	req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "any-model"}
+
+	require.PanicsWithValue(t, "unexpected boom", func() {
+		_, _ = scheduler.Schedule(t.Context(), req, newMetricsTestEndpoints("pod1"))
+	})
+	assert.Equal(t,
+		map[string]float64{"endpoint_name=,namespace=,port=,status=failure,target_model_name=any-model": 1},
+		counterSeries(t, attemptsMetric))
+	assert.Equal(t, map[string]float64{"reason=internal_panic": 1}, counterSeries(t, failuresMetric))
+	assert.Empty(t, counterSeries(t, "llm_d_epp_plugin_panics_total"))
+	decisions := recorder.Snapshot()
+	require.Len(t, decisions, 1)
+	assert.Empty(t, decisions[0].TargetEndpoint)
+	assert.Equal(t, "internal_panic", decisions[0].FailureReason)
+}
+
+type panicProfile struct{}
+
+func (panicProfile) Run(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) (*fwksched.ProfileRunResult, error) {
+	panic("unexpected boom")
 }

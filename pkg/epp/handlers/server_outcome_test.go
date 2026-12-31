@@ -471,10 +471,15 @@ type panickingDirector struct {
 	mockDirector
 	panicOnRequest     bool
 	panicOnResponseEnd bool
+	budget             *engine.RequestBodyBudget
+	usedAtRequestPanic int64
 }
 
 func (d *panickingDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	if d.panicOnRequest {
+		if d.budget != nil {
+			d.usedAtRequestPanic = d.budget.UsedBytes()
+		}
 		panic("director request boom")
 	}
 	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
@@ -520,13 +525,15 @@ func TestProcessRecordsFailedOutcomeOnPanic(t *testing.T) {
 				ctx:  logutil.NewTestLoggerIntoContext(context.Background()),
 				reqs: tt.reqs,
 			}
-			server := newTestStreamingServer(engine.Dependencies{
-				Director:       tt.director,
-				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
-			})
+			server := newBudgetTestServer(tt.director, int64(len(outcomeTestBody)))
+			tt.director.budget = server.requestBodyBudget
 
 			// Process does not recover panics itself; it records Internal before Session.Close unwinds.
 			require.Panics(t, func() { _ = server.Process(srv) })
+			if tt.director.panicOnRequest {
+				require.EqualValues(t, len(outcomeTestBody), tt.director.usedAtRequestPanic)
+			}
+			require.Zero(t, server.requestBodyBudget.UsedBytes())
 
 			require.Equal(t, map[[2]string]float64{{"failed", errcommon.Internal}: 1}, requestOutcomes(t))
 			require.InDelta(t, 1.0, requestErrorCount(t, errcommon.Internal), 1e-9)
