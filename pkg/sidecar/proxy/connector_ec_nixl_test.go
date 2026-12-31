@@ -1089,7 +1089,9 @@ func runECNIXLMetadataOnly(t *testing.T, path string, apiType reqcommon.APIType,
 }
 
 func TestHandleECNIXLMetadataOnly(t *testing.T) {
-	const img, img2, audio, video = "https://example.com/a.jpg", "https://example.com/b.jpg", "https://example.com/a.wav", "https://example.com/a.mp4"
+	const img, img2 = "data:image/png;base64,YQ==", "data:image/png;base64,Yg=="
+	const audio, video = "data:audio/wav;base64,YQ==", "data:video/mp4;base64,YQ=="
+	const remote = "https://example.com/camera.jpg"
 	const metadata = `"metadata":{"image_grid_thw":[[1,4,6]]}`
 	const published = `"peer_host":"10.0.0.1","peer_port":5500`
 	withUUID := func(part map[string]any) map[string]any {
@@ -1129,7 +1131,8 @@ func TestHandleECNIXLMetadataOnly(t *testing.T) {
 			},
 		},
 		{
-			name:    "unavailable_embedding_keeps_media_as_sent",
+			// vLLM rejects a request with both raw images and image_embeds parts.
+			name:    "one_unavailable_embedding_keeps_all_images",
 			content: `{"type":"image_url","image_url":{"url":"` + img + `"}},{"type":"image_url","image_url":{"url":"` + img2 + `"}}`,
 			respond: func(url, uuid string) string {
 				if url == img {
@@ -1137,13 +1140,44 @@ func TestHandleECNIXLMetadataOnly(t *testing.T) {
 				}
 				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
 			},
-			wantContent: []any{imageURLItem(img), embeds(ecContentUUID(imageURLItem(img2)))},
+			wantContent: []any{withUUID(imageURLItem(img)), withUUID(imageURLItem(img2))},
 		},
 		{
 			name:        "embedding_without_metadata_keeps_media_with_uuid",
 			content:     `{"type":"image_url","image_url":{"url":"` + img + `"}}`,
 			respond:     func(_, uuid string) string { return `{"` + uuid + `":{"metadata":{},` + published + `}}` },
 			wantContent: []any{withUUID(imageURLItem(img))},
+		},
+		{
+			// What a remote URL serves can change, so both sides hash the content.
+			name:    "remote_url_keeps_all_images",
+			content: `{"type":"image_url","image_url":{"url":"` + remote + `"}},{"type":"image_url","image_url":{"url":"` + img + `"}}`,
+			respond: func(url, uuid string) string {
+				if url == remote {
+					return `{"content-hash":{` + metadata + `,` + published + `}}`
+				}
+				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{imageURLItem(remote), withUUID(imageURLItem(img))},
+		},
+		{
+			name:    "remote_url_with_client_uuid_is_replaced",
+			content: `{"type":"image_url","image_url":{"url":"` + remote + `"},"uuid":"client-uuid"}`,
+			respond: func(_, uuid string) string {
+				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{embeds("client-uuid")},
+		},
+		{
+			name:    "a_kept_video_leaves_images_replaced",
+			content: `{"type":"image_url","image_url":{"url":"` + img + `"}},{"type":"video_url","video_url":{"url":"` + video + `"}}`,
+			respond: func(url, uuid string) string {
+				if url == video {
+					return `{"` + uuid + `":{"metadata":{},` + published + `}}`
+				}
+				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
+			},
+			wantContent: []any{embeds(ecContentUUID(imageURLItem(img))), withUUID(videoItem)},
 		},
 		{
 			name:    "audio_and_a_missing_item_keep_all_media",
@@ -1161,7 +1195,7 @@ func TestHandleECNIXLMetadataOnly(t *testing.T) {
 			content: `{"type":"image_url","image_url":{"url":"` + img + `"}},{"type":"video_url","video_url":{"url":"` + video + `"}}`,
 			respond: func(url, uuid string) string {
 				if url == video {
-					return `{"v":{"metadata":{"video_grid_thw":[[2,4,6]]},` + published + `},"a":{"metadata":{"audio_num_tokens":[5]},` + published + `}}`
+					return `{"` + uuid + `":{"metadata":{"video_grid_thw":[[2,4,6]]},` + published + `},"a":{"metadata":{"audio_num_tokens":[5]},` + published + `}}`
 				}
 				return `{"` + uuid + `":{` + metadata + `,` + published + `}}`
 			},
@@ -1176,7 +1210,9 @@ func TestHandleECNIXLMetadataOnly(t *testing.T) {
 				`{"model":"m","messages":[{"role":"user","content":[`+tt.content+`]}]}`,
 				func(part map[string]any) string {
 					uuid, _ := part[reqcommon.FieldUUID].(string)
-					assert.NotEmpty(t, uuid, "the encoder keys the item by the uuid")
+					if reqcommon.MediaPartURL(part) != remote {
+						assert.NotEmpty(t, uuid, "the encoder keys the item by the uuid")
+					}
 					params := tt.respond(reqcommon.MediaPartURL(part), uuid)
 					mu.Lock()
 					defer mu.Unlock()
@@ -1215,12 +1251,14 @@ func TestRewriteECNIXLMessagesRepeatedImage(t *testing.T) {
 		{partType: "image_url", uuid: "u", mmHash: "u", metadata: metadata},
 		{partType: "image_url", uuid: "u", mmHash: "u"},
 	}
-	before, err := json.Marshal(body)
-	require.NoError(t, err)
 	rewritten, err := rewriteECNIXLMessages(body, map[string]any{"u": map[string]any{"unavailable": true}}, items)
 	require.NoError(t, err)
 	assert.Zero(t, rewritten)
-	after, err := json.Marshal(body)
+	b, err := json.Marshal(body)
 	require.NoError(t, err)
-	assert.JSONEq(t, string(before), string(after))
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(b, &got))
+	raw := imageURLItem(img)
+	raw[reqcommon.FieldUUID] = "u"
+	assert.Equal(t, []any{raw, raw}, prefillContent(t, got))
 }

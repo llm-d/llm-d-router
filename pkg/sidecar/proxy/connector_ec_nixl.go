@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,17 +55,26 @@ type ecNIXLItem struct {
 // engine may fold processing options into the hash, so a single entry is the
 // item's under any key.
 func (it *ecNIXLItem) setReported(params map[string]any) {
-	it.mmHash = it.uuid
-	if _, ok := params[it.uuid]; !ok {
-		if it.split = len(params) != 1; it.split {
-			return
-		}
-		for key := range params {
-			it.mmHash = key
-		}
+	if it.split = len(params) != 1; it.split {
+		return
 	}
-	desc, _ := params[it.mmHash].(map[string]any)
-	it.metadata, _ = desc[reqcommon.FieldECDescriptorMetadata].(map[string]any)
+	for key, value := range params {
+		it.mmHash = key
+		desc, _ := value.(map[string]any)
+		it.metadata, _ = desc[reqcommon.FieldECDescriptorMetadata].(map[string]any)
+	}
+}
+
+// ecNIXLReplaceable reports whether the media of part may be replaced by
+// metadata. The uuid that keys the embedding is derived from the part, and what
+// a remote URL serves can change. So a part with a remote URL keeps its media,
+// which both sides hash, unless the client gave it a uuid.
+func ecNIXLReplaceable(part map[string]any) bool {
+	if id, _ := part[reqcommon.FieldUUID].(string); id != "" {
+		return true
+	}
+	url := reqcommon.MediaPartURL(part)
+	return url == "" || strings.HasPrefix(url, "data:")
 }
 
 // fanoutEncoderCollect fans out per-image encoder requests and merges
@@ -90,7 +100,7 @@ func (s *Server) fanoutEncoderCollect(
 	items := make([]ecNIXLItem, len(parts))
 	for idx, part := range parts {
 		items[idx].partType, _ = part[reqcommon.FieldType].(string)
-		if s.config.ECNIXLMetadataOnly {
+		if s.config.ECNIXLMetadataOnly && ecNIXLReplaceable(part) {
 			items[idx].uuid = ecPartUUID(part, apiType)
 		}
 	}
@@ -153,31 +163,40 @@ func (s *Server) fanoutEncoderCollect(
 
 // rewriteECNIXLMessages replaces the media of each item whose embedding the
 // consumer can load with a metadata-only embeds part, and returns the number of
-// replaced parts. A part that keeps its media gets the uuid its embedding is
-// keyed by, so the consumer still finds it. Audio processors may consume
-// placeholders from other modalities, so when a request has audio and any item
-// lacks an embedding or metadata, every part keeps its media.
+// replaced parts.
+//
+// vLLM rejects a request that has both raw media and embeds parts of one
+// modality, so an item that cannot be replaced keeps the media of its whole
+// modality. Audio processors may consume placeholders from other modalities, so
+// in a request with audio it keeps the media of every part. A part that keeps
+// its media is tagged with the uuid the encoder got: the consumer finds the
+// embedding by it, and the blocks of an earlier turn that sent the same media as
+// an embeds part.
 func rewriteECNIXLMessages(body, params map[string]any, items []ecNIXLItem) (int, error) {
 	published := func(it *ecNIXLItem) bool {
 		desc, _ := params[it.mmHash].(map[string]any)
 		host, _ := desc[ecNIXLFieldPeerHost].(string)
 		return host != ""
 	}
-	hasAudio, anyMissing := false, false
+	keepMedia := make(map[reqcommon.Modality]bool)
+	hasAudio := false
 	for i := range items {
-		modality, _ := reqcommon.PartModality(items[i].partType)
-		hasAudio = hasAudio || items[i].split || modality == reqcommon.ModalityAudio
-		anyMissing = anyMissing || !published(&items[i]) || len(items[i].metadata) == 0
+		it := &items[i]
+		modality, _ := reqcommon.PartModality(it.partType)
+		hasAudio = hasAudio || it.split || modality == reqcommon.ModalityAudio
+		if it.uuid == "" || !published(it) || len(it.metadata) == 0 {
+			keepMedia[modality] = true
+		}
 	}
-	keepMedia := hasAudio && anyMissing
+	keepAll := hasAudio && len(keepMedia) > 0
 
 	rewritten := 0
 	err := replaceMediaParts(body, len(items), func(idx int, part map[string]any) map[string]any {
 		it := &items[idx]
-		switch {
-		case it.uuid == "" || !it.split && !published(it):
+		if it.uuid == "" {
 			return nil
-		case keepMedia || len(it.metadata) == 0:
+		}
+		if modality, _ := reqcommon.PartModality(it.partType); keepAll || keepMedia[modality] {
 			part[reqcommon.FieldUUID] = it.uuid
 			return part
 		}
