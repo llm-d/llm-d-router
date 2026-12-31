@@ -177,6 +177,7 @@ func newProducerWithIndexer(ctx context.Context, idx kvCacheIndexer) *Producer {
 		kvCacheIndexer:  idx,
 		kvEventsConfig:  &kvevents.Config{},
 		dk:              attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("test"),
+		promptHashesDK:  attrprefix.PromptBlockHashesDataKey.WithNonEmptyProducerName("test"),
 		pluginState:     plugin.NewPluginState(ctx),
 		blockSizeTokens: testBlockSize,
 	}

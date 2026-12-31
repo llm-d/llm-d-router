@@ -34,7 +34,6 @@ import (
 
 // Input item "type" discriminators the legacy translation converts.
 const (
-	responsesItemTypeFunctionCall       = "function_call"
 	responsesItemTypeFunctionCallOutput = "function_call_output"
 	responsesItemTypeReasoning          = "reasoning"
 )
@@ -306,7 +305,7 @@ func appendResponsesItem(conversation []tokenizerTypes.Conversation, item any) (
 		prev = &conversation[n-1]
 	}
 	switch t, _ := m["type"].(string); t {
-	case responsesItemTypeFunctionCall:
+	case reqcommon.ResponsesItemTypeFunctionCall:
 		call, err := responsesToolCall(m)
 		if err != nil {
 			return nil, err
@@ -353,13 +352,13 @@ func appendResponsesItem(conversation []tokenizerTypes.Conversation, item any) (
 // "namespace": null on every call it returns, so null is not a namespace.
 func responsesToolCall(m map[string]any) (map[string]any, error) {
 	if ns, ok := m["namespace"]; ok && ns != nil {
-		return nil, fmt.Errorf("responses input item type %q with a namespace is not supported by legacy translation", responsesItemTypeFunctionCall)
+		return nil, fmt.Errorf("responses input item type %q with a namespace is not supported by legacy translation", reqcommon.ResponsesItemTypeFunctionCall)
 	}
 	callID, _ := m["call_id"].(string)
 	name, _ := m["name"].(string)
 	arguments, hasArguments := m["arguments"].(string)
 	if callID == "" || name == "" || !hasArguments {
-		return nil, fmt.Errorf("responses input item type %q needs call_id, name and arguments", responsesItemTypeFunctionCall)
+		return nil, fmt.Errorf("responses input item type %q needs call_id, name and arguments", reqcommon.ResponsesItemTypeFunctionCall)
 	}
 	return map[string]any{
 		"id":       callID,

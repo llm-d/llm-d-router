@@ -57,11 +57,13 @@ func (p *countingResponseParser) ParseResponse(ctx context.Context, responseByte
 
 type responseRecordingDirector struct {
 	noopDirector
-	endOfStreamOK bool
-	finalUsage    int
-	finalEvents   int
-	finalErrCode  int
-	finalCause    fwkrh.TerminationCause
+	endOfStreamOK     bool
+	finalUsage        int
+	finalEvents       int
+	finalErrCode      int
+	finalCause        fwkrh.TerminationCause
+	finalFinishReason string
+	finalHasToolCalls bool
 }
 
 func (d *responseRecordingDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
@@ -71,6 +73,10 @@ func (d *responseRecordingDirector) HandleResponseBody(_ context.Context, reqCtx
 		d.finalEvents = reqCtx.StreamedEvents
 		d.finalErrCode = reqCtx.ResponseStreamErrorStatus
 		d.finalCause = reqCtx.TerminationCause
+		if reqCtx.ResponseSignals != nil {
+			d.finalFinishReason = reqCtx.ResponseSignals.FinishReason
+			d.finalHasToolCalls = reqCtx.ResponseSignals.HasToolCalls
+		}
 	}
 	return reqCtx
 }
@@ -81,11 +87,15 @@ func newTestSSEParserRegistry(t *testing.T, parser fwkrh.Parser) *parsing.Parser
 }
 
 func TestSession_SSEResponseObserver_Parity(t *testing.T) {
+	rewrittenCached := 77
 	cases := []struct {
-		name   string
-		path   string
-		parser fwkrh.Parser
-		chunks []string
+		name             string
+		path             string
+		parser           fwkrh.Parser
+		writerOpts       usage.Options
+		chunks           []string
+		wantFinishReason string
+		wantHasToolCalls bool
 	}{
 		{
 			name:   "openai_chat_completions",
@@ -97,6 +107,31 @@ func TestSession_SSEResponseObserver_Parity(t *testing.T) {
 				"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"total_tokens\":125,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n",
 				"data: [DONE]\n\n",
 			},
+		},
+		{
+			name:   "openai_chat_completions_tool_calls",
+			path:   "/v1/chat/completions",
+			parser: openai.NewOpenAIParser(),
+			chunks: []string{
+				"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]},\"finish_reason\":null}]}\n\n",
+				"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+				"data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10,\"total_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n",
+				"data: [DONE]\n\n",
+			},
+			wantFinishReason: reqcommon.FinishReasonToolCalls,
+			wantHasToolCalls: true,
+		},
+		{
+			name:       "openai_chat_completions_cached_token_rewrite_with_finish_reason",
+			path:       "/v1/chat/completions",
+			parser:     openai.NewOpenAIParser(),
+			writerOpts: usage.Options{CachedTokens: &rewrittenCached},
+			chunks: []string{
+				"data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110,\"prompt_tokens_details\":{\"cached_tokens\":30}}}\n\n",
+				"data: [DONE]\n\n",
+			},
+			wantFinishReason: reqcommon.FinishReasonStop,
+			wantHasToolCalls: false,
 		},
 		{
 			name:   "openai_explicit_zero_cached_tokens",
@@ -118,6 +153,17 @@ func TestSession_SSEResponseObserver_Parity(t *testing.T) {
 			},
 		},
 		{
+			name:   "openai_responses_function_call",
+			path:   "/v1/responses",
+			parser: openai.NewOpenAIParser(),
+			chunks: []string{
+				"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"search\"}}\n\n",
+				"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\"}],\"usage\":{\"input_tokens\":80,\"output_tokens\":15,\"total_tokens\":95,\"input_tokens_details\":{\"cached_tokens\":30}}}}\n\n",
+			},
+			wantFinishReason: reqcommon.FinishReasonToolCalls,
+			wantHasToolCalls: true,
+		},
+		{
 			name:   "messages_api",
 			path:   "/v1/messages",
 			parser: anthropic.NewAnthropicParser(),
@@ -126,6 +172,18 @@ func TestSession_SSEResponseObserver_Parity(t *testing.T) {
 				"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok\"}}\n\n",
 				"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":19}}\n\n",
 			},
+		},
+		{
+			name:   "messages_api_tool_use",
+			path:   "/v1/messages",
+			parser: anthropic.NewAnthropicParser(),
+			chunks: []string{
+				"data: {\"type\":\"message_start\",\"message\":{\"stop_reason\":null,\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":8,\"output_tokens\":1}}}\n\n",
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\"}}\n\n",
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":19}}\n\n",
+			},
+			wantFinishReason: reqcommon.StopReasonToolUse,
+			wantHasToolCalls: true,
 		},
 		{
 			name:   "vllm_generate",
@@ -163,7 +221,9 @@ func TestSession_SSEResponseObserver_Parity(t *testing.T) {
 					obs = usage.NewSSEResponseObserver()
 					ctx = usage.WithSSEResponseObserver(ctx, obs)
 					rec = httptest.NewRecorder()
-					rw, finalize = usage.NewResponseWriter(rec, usage.Options{SSEObserver: obs}, true)
+					opts := tc.writerOpts
+					opts.SSEObserver = obs
+					rw, finalize = usage.NewResponseWriter(rec, opts, true)
 				}
 
 				sess := NewSession(ctx, SessionDeps{
@@ -215,11 +275,14 @@ func TestSession_SSEResponseObserver_Parity(t *testing.T) {
 			require.Equal(t, base.ResponseStreamErrorStatus, dedup.ResponseStreamErrorStatus)
 			require.Equal(t, base.responseStatusCode, dedup.responseStatusCode)
 			require.Equal(t, base.ResponseSize, dedup.ResponseSize)
+			require.Equal(t, base.ResponseSignals, dedup.ResponseSignals)
 			require.False(t, dedup.FirstTokenTimestamp.IsZero())
 			require.True(t, dedupDir.endOfStreamOK)
 			require.Equal(t, baseDir.finalUsage, dedupDir.finalUsage)
 			require.Equal(t, baseDir.finalEvents, dedupDir.finalEvents)
 			require.Equal(t, baseDir.finalErrCode, dedupDir.finalErrCode)
+			require.Equal(t, tc.wantFinishReason, dedupDir.finalFinishReason)
+			require.Equal(t, tc.wantHasToolCalls, dedupDir.finalHasToolCalls)
 		})
 	}
 }

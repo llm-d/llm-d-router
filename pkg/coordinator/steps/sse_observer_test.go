@@ -269,6 +269,8 @@ func TestForceStream_SSEObserver(t *testing.T) {
 			CachedTokens:     4,
 			HasCachedTokens:  true,
 		}, snap.Usage)
+		require.Equal(t, reqcommon.FinishReasonStop, snap.FinishReason)
+		require.False(t, snap.HasToolCalls)
 	})
 
 	t.Run("responses_terminal_event_populates_usage", func(t *testing.T) {
@@ -315,6 +317,44 @@ func TestForceStream_SSEObserver(t *testing.T) {
 			CachedTokens:     4,
 			HasCachedTokens:  true,
 		}, snap.Usage)
+		require.Equal(t, reqcommon.FinishReasonStop, snap.FinishReason)
+		require.False(t, snap.HasToolCalls)
+	})
+
+	t.Run("responses_terminal_event_records_function_call_signals", func(t *testing.T) {
+		stream := strings.Join([]string{
+			`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`,
+			``,
+			`data: {"type":"response.completed","response":{"id":"resp-2","object":"response","model":"m","status":"completed","output":[{"type":"function_call","name":"lookup"}],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}}`,
+			``,
+		}, "\n")
+
+		var gotObs *usage.SSEResponseObserver
+		gwClient := gateway.NewWithRoundTripper(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			gotObs = usage.SSEResponseObserverFromContext(r.Context())
+			return sseHTTPResponse(stream), nil
+		}), "http://epp.local")
+
+		step, err := NewDecodeStep(gwClient, map[string]any{ParamPromptTokenParity: promptTokenParityOff})
+		require.NoError(t, err)
+		require.NoError(t, EnableForceStream([]pipeline.Step{step}, "1MiB", "256KiB", string(forceStreamDeliveryBuffered)))
+
+		rec := httptest.NewRecorder()
+		reqCtx := &pipeline.RequestContext{
+			OriginalPath:    reqcommon.PathResponses,
+			Model:           "m",
+			Stream:          false,
+			Body:            map[string]any{"model": "m", "stream": false, "input": "hi"},
+			OriginalHeaders: http.Header{},
+			ResponseWriter:  rec,
+		}
+
+		require.NoError(t, step.Execute(t.Context(), reqCtx))
+		require.NotNil(t, gotObs)
+		require.False(t, gotObs.Aborted())
+		snap := gotObs.Snapshot()
+		require.Equal(t, reqcommon.FinishReasonToolCalls, snap.FinishReason)
+		require.True(t, snap.HasToolCalls)
 	})
 
 	t.Run("messages_events_populate_usage", func(t *testing.T) {
@@ -378,6 +418,8 @@ func TestForceStream_SSEObserver(t *testing.T) {
 			CachedTokens:     4,
 			HasCachedTokens:  true,
 		}, snap.Usage)
+		require.Equal(t, "end_turn", snap.FinishReason)
+		require.False(t, snap.HasToolCalls)
 	})
 
 	t.Run("mid_stream_error_records_error_status", func(t *testing.T) {

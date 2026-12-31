@@ -304,7 +304,7 @@ func appendAnthropicMessage(conversation []tokenizerTypes.Conversation, m fwkreq
 		case blockTypeThinking:
 			reasoning.WriteString(b.Thinking)
 		case "redacted_thinking":
-		case blockTypeToolUse:
+		case reqcommon.BlockTypeToolUse:
 			toolCalls = append(toolCalls, anthropicToolCall(b))
 		case reqcommon.BlockTypeToolResult:
 			if m.Role == "user" {
