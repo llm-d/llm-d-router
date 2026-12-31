@@ -21,6 +21,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,6 +320,29 @@ func TestIndexConsumerReportsFailedRemovals(t *testing.T) {
 			require.True(t, residentBlock(t, p, source.Endpoint, 200), "events after a failed removal are still applied")
 		})
 	}
+}
+
+// A clear sends the queued removals of earlier events first, and it can succeed
+// where they were refused.
+func TestIndexConsumerReportsRemovalRefusedBeforeClear(t *testing.T) {
+	p, server := newRedisIndexConsumer(t)
+	source := EventSource{Endpoint: "serving:8000", ModelName: removalTestModel}
+	require.NoError(t, p.ProcessEvents(t.Context(), source, EventBatch{Events: []GenericEvent{storedBlock(100, 1)}}))
+	var refused atomic.Bool
+	server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, _ ...string) bool {
+		if command != "HDEL" || !refused.CompareAndSwap(false, true) {
+			return false
+		}
+		peer.WriteError("MISCONF Errors writing to the AOF file")
+		return true
+	})
+
+	err := p.ProcessEvents(t.Context(), source, EventBatch{Events: []GenericEvent{
+		&BlockRemovedEvent{BlockHashes: []uint64{100}}, &AllBlocksClearedEvent{DeviceTier: "cpu"},
+	}})
+	require.True(t, refused.Load())
+	require.ErrorIs(t, err, ErrIndexWrite)
+	require.True(t, residentBlock(t, p, source.Endpoint, 100), "clearing another tier leaves the block")
 }
 
 func TestIndexConsumerRemovalOfUnknownBlockIsNoError(t *testing.T) {
