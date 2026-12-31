@@ -17,6 +17,7 @@ limitations under the License.
 package multimodalbench
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,24 +47,19 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/proxy"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
-const (
-	// parityPromptTokens is the prompt length that the mock render service reports.
-	parityPromptTokens = 8
-
-	// parityWriteInterval separates the writes of the worker, and the last one
-	// from the end of the response. The EPP records no TPOT sample for a response
-	// that reaches it in one piece.
-	parityWriteInterval = time.Millisecond
-)
+// parityPromptTokens is the prompt length that the mock render service reports.
+const parityPromptTokens = 8
 
 // TestMetricParity sends random SSE streams through both topologies and compares
 // what the EPP records for each of them in the llm_d_epp_* metrics. In its two
@@ -118,6 +115,38 @@ type parityHarness struct {
 	baseURL     string
 	client      *http.Client
 	stream      atomic.Pointer[sseStream]
+	call        atomic.Pointer[parityCall]
+}
+
+// parityCall is one call of the EPP to the worker.
+type parityCall struct {
+	reqCtx   *requestcontrol.RequestContext
+	read     chan struct{} // closed when the EPP has read the whole stream
+	readOnce sync.Once
+}
+
+// parityDirector lets the worker end its response after the EPP has read the
+// stream. The end could otherwise arrive together with the first token, and the
+// EPP records no TPOT sample then.
+type parityDirector struct {
+	benchDirector
+	h *parityHarness
+}
+
+func (d *parityDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	d.h.call.Store(&parityCall{reqCtx: reqCtx, read: make(chan struct{})})
+	return d.benchDirector.HandleRequest(ctx, reqCtx, body)
+}
+
+func (d *parityDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, _ bool) *requestcontrol.RequestContext {
+	size := 0
+	for _, write := range d.h.stream.Load().writes {
+		size += len(write)
+	}
+	if call := d.h.call.Load(); call.reqCtx == reqCtx && reqCtx.ResponseSize >= size {
+		call.readOnce.Do(func() { close(call.read) })
+	}
+	return reqCtx
 }
 
 // send posts a request that the worker answers with stream, and returns what the
@@ -168,7 +197,10 @@ func startParityHarness(t *testing.T, topo topologyKind, forceStream bool) *pari
 		for _, chunk := range h.stream.Load().writes {
 			_, _ = io.WriteString(w, chunk)
 			w.(http.Flusher).Flush()
-			time.Sleep(parityWriteInterval)
+		}
+		select {
+		case <-h.call.Load().read:
+		case <-r.Context().Done():
 		}
 	}))
 	t.Cleanup(worker.Close)
@@ -186,7 +218,7 @@ func startParityHarness(t *testing.T, topo topologyKind, forceStream bool) *pari
 	host, port, err := net.SplitHostPort(worker.Listener.Addr().String())
 	require.NoError(t, err)
 	eng := engine.NewWithDependencies(engine.Dependencies{
-		Director:       &benchDirector{pod: &fwkdl.EndpointMetadata{Address: host, Port: port}},
+		Director:       &parityDirector{benchDirector: benchDirector{pod: &fwkdl.EndpointMetadata{Address: host, Port: port}}, h: h},
 		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser(), anthropic.NewAnthropicParser()}, logr.Discard()),
 		SpanKind:       trace.SpanKindServer,
 		Config:         engine.DefaultConfig(),
