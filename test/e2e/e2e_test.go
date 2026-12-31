@@ -57,13 +57,14 @@ const (
 	simplePrompt = "Hello my name is Andrew, I have a doctorate in Rocket Science, and I like interplanetary space exploration"
 	extraPrompt  = "Why is the sky sometimes blue and sometimes red close to sunset?"
 
-	// echoOutputTokens is the shared cap for the request bodies whose own output
-	// limit would otherwise sit below their prompt length. The decode simulator
-	// runs in echo mode, which returns the prompt as the response and rejects
-	// such a request. Bodies that set no limit, and bodies whose limit already
-	// clears their prompt, keep what they have. One value above every prompt in
-	// the suite keeps the cap off each spec's critical path; echo stops at the
-	// prompt, so a generous cap does not lengthen any response.
+	// echoOutputTokens is the shared cap for the request bodies whose output limit
+	// would otherwise sit below their prompt length. That includes text completions
+	// that set no limit, which vLLM caps at 16 tokens. The decode simulator runs in
+	// echo mode, which returns the prompt as the response and cuts it at the limit.
+	// Other bodies that set no limit, and bodies whose limit already clears their
+	// prompt, keep what they have. One value above every prompt in the suite keeps
+	// the cap off each spec's critical path; echo stops at the prompt, so a
+	// generous cap does not lengthen any response.
 	echoOutputTokens = 512
 
 	// testImageURL and testImageURL2 are architecture diagrams stored in docs/images/ and served via GitHub raw content.

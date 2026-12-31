@@ -204,7 +204,8 @@ func doCompletion(prompt string, theModel openai.CompletionNewParamsModel) *http
 		Prompt: openai.CompletionNewParamsPromptUnion{
 			OfString: openai.String(prompt),
 		},
-		Model: theModel,
+		Model:     theModel,
+		MaxTokens: openai.Int(echoOutputTokens),
 	}
 
 	ginkgo.By(fmt.Sprintf("Sending Completion Request: (port %d) %#v", getPort(), completionParams))
@@ -247,8 +248,9 @@ func runCompletionWithModelRewrite(prompt, incomingModel, targetModel string) st
 func tryCompletion(prompt string, theModel openai.CompletionNewParamsModel) (string, string, error) {
 	var httpResp *http.Response
 	completionParams := openai.CompletionNewParams{
-		Prompt: openai.CompletionNewParamsPromptUnion{OfString: openai.String(prompt)},
-		Model:  theModel,
+		Prompt:    openai.CompletionNewParamsPromptUnion{OfString: openai.String(prompt)},
+		Model:     theModel,
+		MaxTokens: openai.Int(echoOutputTokens),
 	}
 	resp, err := newOpenAIClient().Completions.New(
 		testConfig.Context,
