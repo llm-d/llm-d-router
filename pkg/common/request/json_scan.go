@@ -45,37 +45,121 @@ const maxJSONNestingDepth = 10000
 // fits.
 const maxFloat64SafeDigits = 300
 
-// knownFields holds the names of common top-level request fields for InternKey.
-var knownFields = func() map[string]string {
-	fields := make(map[string]string)
-	for _, name := range []string{
-		FieldModel, FieldMessages, FieldInput, FieldPrompt, FieldTools, FieldToolChoice, FieldResponseFormat,
-		FieldStream, FieldStreamOptions, FieldMaxTokens, FieldMaxCompletionTokens, FieldTruncatePromptTokens,
-		FieldN, FieldCacheSalt, FieldPriority, FieldLogprobs, FieldTopLogprobs, FieldSamplingParams, FieldKVTransferParams,
-		"temperature", "top_p", "stop", "seed", "user", "presence_penalty", "frequency_penalty", "parallel_tool_calls",
-		// Chat completions.
-		FieldChatTemplateKwargs, FieldContinueFinalMessage, FieldAddGenerationPrompt,
-		"chat_template", "return_assistant_tokens_mask", "modalities", "documents",
-		// Responses.
-		FieldInstructions, FieldMaxOutputTokens, FieldPreviousResponseID, FieldConversation, FieldBackground, FieldStore,
-		"reasoning", "truncation",
-		// Anthropic messages.
-		FieldSystem, FieldThinking, "top_k", "stop_sequences", "metadata", "output_config",
-		// The generate APIs of vLLM and SGLang.
-		FieldText, "token_ids", "input_ids", "features",
-	} {
-		fields[name] = name
-	}
-	return fields
-}()
-
 // InternKey returns key as a string. It does not allocate for common request
 // fields.
 func InternKey(key []byte) string {
-	if name, ok := knownFields[string(key)]; ok {
-		return name
+	switch string(key) {
+	case FieldModel:
+		return FieldModel
+	case FieldMessages:
+		return FieldMessages
+	case FieldInput:
+		return FieldInput
+	case FieldPrompt:
+		return FieldPrompt
+	case FieldTools:
+		return FieldTools
+	case FieldToolChoice:
+		return FieldToolChoice
+	case FieldResponseFormat:
+		return FieldResponseFormat
+	case FieldStream:
+		return FieldStream
+	case FieldStreamOptions:
+		return FieldStreamOptions
+	case FieldMaxTokens:
+		return FieldMaxTokens
+	case FieldMaxCompletionTokens:
+		return FieldMaxCompletionTokens
+	case FieldTruncatePromptTokens:
+		return FieldTruncatePromptTokens
+	case FieldN:
+		return FieldN
+	case FieldCacheSalt:
+		return FieldCacheSalt
+	case FieldPriority:
+		return FieldPriority
+	case FieldLogprobs:
+		return FieldLogprobs
+	case FieldTopLogprobs:
+		return FieldTopLogprobs
+	case FieldSamplingParams:
+		return FieldSamplingParams
+	case FieldKVTransferParams:
+		return FieldKVTransferParams
+	case "temperature":
+		return "temperature"
+	case "top_p":
+		return "top_p"
+	case "stop":
+		return "stop"
+	case "seed":
+		return "seed"
+	case "user":
+		return "user"
+	case "presence_penalty":
+		return "presence_penalty"
+	case "frequency_penalty":
+		return "frequency_penalty"
+	case "parallel_tool_calls":
+		return "parallel_tool_calls"
+	// Chat completions.
+	case FieldChatTemplateKwargs:
+		return FieldChatTemplateKwargs
+	case FieldContinueFinalMessage:
+		return FieldContinueFinalMessage
+	case FieldAddGenerationPrompt:
+		return FieldAddGenerationPrompt
+	case "chat_template":
+		return "chat_template"
+	case "return_assistant_tokens_mask":
+		return "return_assistant_tokens_mask"
+	case "modalities":
+		return "modalities"
+	case "documents":
+		return "documents"
+	// Responses.
+	case FieldInstructions:
+		return FieldInstructions
+	case FieldMaxOutputTokens:
+		return FieldMaxOutputTokens
+	case FieldPreviousResponseID:
+		return FieldPreviousResponseID
+	case FieldConversation:
+		return FieldConversation
+	case FieldBackground:
+		return FieldBackground
+	case FieldStore:
+		return FieldStore
+	case "reasoning":
+		return "reasoning"
+	case "truncation":
+		return "truncation"
+	// Anthropic messages.
+	case FieldSystem:
+		return FieldSystem
+	case FieldThinking:
+		return FieldThinking
+	case "top_k":
+		return "top_k"
+	case "stop_sequences":
+		return "stop_sequences"
+	case "metadata":
+		return "metadata"
+	case "output_config":
+		return "output_config"
+	// The generate APIs of vLLM and SGLang.
+	case FieldText:
+		return FieldText
+	case FieldInputIDs:
+		return FieldInputIDs
+	case "token_ids":
+		return "token_ids"
+	case "features":
+		return "features"
+	default:
+		return string(key)
 	}
-	return string(key)
 }
 
 // FieldScanner reads the value of an object member in place of the generic
