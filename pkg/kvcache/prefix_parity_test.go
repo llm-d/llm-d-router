@@ -179,7 +179,7 @@ func entry(pod, tier string) kvblock.PodEntry {
 }
 
 func grouped(pod, tier string, group int) kvblock.PodEntry {
-	return kvblock.PodEntry{PodIdentifier: pod, DeviceTier: tier, HasGroup: true, GroupIdx: kvblock.GroupID(group)}
+	return kvblock.PodEntry{PodIdentifier: pod, DeviceTier: tier, EntryAttrs: kvblock.EntryAttrs{HasGroup: true, GroupIdx: kvblock.GroupID(group)}}
 }
 
 // TestPrefixParityScenarios pins the scripted parity cases: each edge the
@@ -291,7 +291,7 @@ func TestPrefixParityScenarios(t *testing.T) {
 				k := keys(4)
 				return []workload.Op{
 					addOp(k, k, grouped("pod-a", "gpu", 1), entry("pod-a", "gpu")),
-					addOp(nil, []kvblock.BlockHash{k[2]}, kvblock.PodEntry{PodIdentifier: "pod-b", Speculative: true}),
+					addOp(nil, []kvblock.BlockHash{k[2]}, kvblock.PodEntry{PodIdentifier: "pod-b", EntryAttrs: kvblock.EntryAttrs{Speculative: true}}),
 					matchOp(k...),
 					evictRequestOp(k[0], grouped("pod-a", "gpu", 1)),
 					matchOp(k...),
@@ -320,7 +320,7 @@ func TestPrefixParityScenarios(t *testing.T) {
 			ops: func() []workload.Op {
 				k := keys(3)
 				return []workload.Op{
-					addOp(k, k, entry("pod-a", "speculative"), kvblock.PodEntry{PodIdentifier: "pod-a", Speculative: true}),
+					addOp(k, k, entry("pod-a", "speculative"), kvblock.PodEntry{PodIdentifier: "pod-a", EntryAttrs: kvblock.EntryAttrs{Speculative: true}}),
 					matchOp(k...),
 					addOp(k, k, entry("pod-b", "speculative")),
 					matchOp(k...),

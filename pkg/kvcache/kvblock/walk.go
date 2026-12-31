@@ -19,6 +19,7 @@ package kvblock
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // EntryRef is one indexed entry with the ordinals the index assigned to its
@@ -31,11 +32,26 @@ import (
 // assigned range, so consumers key request-local tables by ordinals and
 // never size state by them.
 type EntryRef struct {
-	PodEntry
+	EntryAttrs
 	PodOrdinal  uint32
 	TierOrdinal uint32
 	// mapping is the engine mapping the entry is stored under, or nil.
 	mapping *engineMapping
+}
+
+// sameEntry reports whether e and other identify the same indexed entry.
+// mapping is storage bookkeeping and is not part of entry identity.
+func (e EntryRef) sameEntry(other EntryRef) bool {
+	return e.PodOrdinal == other.PodOrdinal &&
+		e.TierOrdinal == other.TierOrdinal &&
+		e.EntryAttrs == other.EntryAttrs
+}
+
+// OrdinalResolver maps the pod and device-tier ordinals carried by EntryRef
+// back to the names the index assigned them.
+type OrdinalResolver interface {
+	PodName(ordinal uint32) string
+	TierName(ordinal uint32) string
 }
 
 // KeyWalker is an optional Index capability: visit requestKeys in input
@@ -73,7 +89,11 @@ type EntryRef struct {
 //     Recency is approximate: the mark does not record when or in which
 //     position order the keys were read.
 //     Lookup marks keys the same way.
+//
+// PodName and TierName return the name an ordinal of a visited entry was
+// assigned to. They may be called from visit.
 type KeyWalker interface {
+	OrdinalResolver
 	WalkKeys(ctx context.Context, requestKeys []BlockHash,
 		visit func(pos int, found bool, entries []EntryRef) bool) error
 }
@@ -119,17 +139,50 @@ func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	return ctx.Err()
 }
 
+// PodName implements KeyWalker.
+func (m *InMemoryIndex) PodName(ordinal uint32) string {
+	return m.pods.name(ordinal)
+}
+
+// TierName implements KeyWalker.
+func (m *InMemoryIndex) TierName(ordinal uint32) string {
+	return m.tiers.name(ordinal)
+}
+
 // interner assigns dense uint32 ordinals to strings, stable for its lifetime
 // and never reused, up to a fixed number of distinct strings. Callers hold mu
 // across a whole batch so a batch is assigned all or nothing.
 type interner struct {
-	mu    sync.Mutex
-	ids   map[string]uint32
+	mu  sync.Mutex
+	ids map[string]uint32
+	// names maps each ordinal to its string. It is only appended to, so
+	// readers index it without taking mu.
+	names atomic.Pointer[[]string]
 	limit int
 }
 
 func newInterner(limit int) *interner {
-	return &interner{ids: make(map[string]uint32), limit: limit}
+	in := &interner{ids: make(map[string]uint32), limit: limit}
+	in.names.Store(&[]string{})
+	return in
+}
+
+// name returns the string assigned ordinal id.
+func (in *interner) name(id uint32) string {
+	return (*in.names.Load())[id]
+}
+
+// lookup returns the ordinal assigned to s, if any.
+func (in *interner) lookup(s string) (uint32, bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.lookupLocked(s)
+}
+
+// lookupLocked returns the ordinal assigned to s, if any. Called with mu held.
+func (in *interner) lookupLocked(s string) (uint32, bool) {
+	id, ok := in.ids[s]
+	return id, ok
 }
 
 // fitsLocked reports whether the names not yet interned fit under the
@@ -158,5 +211,7 @@ func (in *interner) internLocked(s string) uint32 {
 	}
 	id := uint32(len(in.ids)) //#nosec G115 -- fitsLocked caps len(in.ids) at the interner limit, at most 1<<20
 	in.ids[s] = id
+	names := append(*in.names.Load(), s)
+	in.names.Store(&names)
 	return id
 }

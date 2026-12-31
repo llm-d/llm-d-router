@@ -68,7 +68,7 @@ func BenchmarkScoreTokensMultiRank(b *testing.B) {
 		for r := 0; r < ranks; r++ {
 			entries = append(entries, kvblock.PodEntry{
 				PodIdentifier: fmt.Sprintf("10.0.%d.%d:8200", p/256, p%256), DeviceTier: "gpu",
-				HasGroup: true, GroupIdx: kvblock.GroupID(r),
+				EntryAttrs: kvblock.EntryAttrs{HasGroup: true, GroupIdx: kvblock.GroupID(r)},
 			})
 		}
 	}
