@@ -50,7 +50,7 @@ fi
 image="${repository}:v${version}"
 EXPECT_VERSION="${version}" hack/engine-capture/capture.sh "${engine}" "${image}"
 # Gemma 3 has sliding-window groups. 300 tokens fill blocks that such a group does not keep.
-EXPECT_VERSION="${version}" VARIANT=window MAX_TOKENS=300 \
+EXPECT_VERSION="${version}" VARIANT=window MAX_TOKENS=300 MAX_BATCHES=64 MAX_SECONDS=180 \
   hack/engine-capture/capture.sh "${engine}" "${image}" unsloth/gemma-3-270m
 
 cat >"${PR_BODY_FILE:-/dev/stdout}" <<EOF

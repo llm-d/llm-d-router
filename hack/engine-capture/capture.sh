@@ -24,7 +24,8 @@
 # "--gpus all"), ENGINE_ARGS (extra engine flags), EXPECT_VERSION (stop when the
 # image reports another version), HF_HOME (model cache, default ~/.cache/huggingface),
 # VARIANT (records the KV events of a further model into v<version>-<VARIANT>, without
-# /metrics), MAX_TOKENS (generated tokens per request, default 8).
+# /metrics), MAX_TOKENS (generated tokens per request, default 8), MAX_BATCHES and
+# MAX_SECONDS (limits of the recording, default 8 and 60; it fails when it reaches one).
 
 set -euo pipefail
 
@@ -38,6 +39,7 @@ name="engine-capture-${engine}-$$"
 work=$(mktemp -d)
 topic="kv@capture:8000@${model}"
 variant=${VARIANT:-} max_tokens=${MAX_TOKENS:-8}
+max_batches=${MAX_BATCHES:-8} max_seconds=${MAX_SECONDS:-60}
 kv_publisher="\"publisher\": \"zmq\", \"endpoint\": \"tcp://*:5557\", \"topic\": \"${topic}\""
 
 cleanup() { docker rm -f "${name}" >/dev/null 2>&1 || true; rm -rf "${work}"; }
@@ -78,7 +80,7 @@ if [[ -n ${EXPECT_VERSION:-} && ${version} != "${EXPECT_VERSION}" ]]; then
   exit 1
 fi
 
-docker exec "${name}" python3 /kit/subscribe.py tcp://127.0.0.1:5557 /capture/kv 8 60 \
+docker exec "${name}" python3 /kit/subscribe.py tcp://127.0.0.1:5557 /capture/kv "${max_batches}" "${max_seconds}" \
   >"${work}/subscribe.log" 2>&1 &
 sub_pid=$!
 sleep 3
@@ -88,9 +90,15 @@ for _ in 1 2; do
   curl -sf "${url}/v1/completions" -H 'Content-Type: application/json' \
     -d "{\"model\": \"${model}\", \"prompt\": \"${prompt}\", \"max_tokens\": ${max_tokens}, \"ignore_eos\": true}" >/dev/null
 done
+# A subscriber that is gone by now missed the end of the last request.
+kill -0 "${sub_pid}" 2>/dev/null || { cat "${work}/subscribe.log" >&2; echo "the recording is cut off: raise MAX_BATCHES or MAX_SECONDS" >&2; exit 1; }
 wait "${sub_pid}" || { cat "${work}/subscribe.log" >&2; exit 1; }
 docker exec "${name}" chmod -R a+rwX /capture
 ls "${work}"/kv/*.msgpack >/dev/null 2>&1 || { echo "no KV event batch received" >&2; exit 1; }
+if (($(ls "${work}"/kv/*.msgpack | wc -l) >= max_batches)); then
+  echo "the recording reached its limit of ${max_batches} batches: raise MAX_BATCHES" >&2
+  exit 1
+fi
 # The topic on the wire: SGLang appends /owner/<sha256> to the configured one.
 wire_topic=$(<"${work}/kv/topic")
 

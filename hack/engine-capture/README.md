@@ -4,7 +4,7 @@
 and records two things into testdata:
 
 - `/metrics` to `pkg/epp/framework/plugins/datalayer/extractor/metrics/testdata/releases/<engine>/v<version>/metrics.prom`
-- up to 8 ZMQ KV event batches, as the engine publishes them, to
+- the ZMQ KV event batches, as the engine publishes them, to
   `pkg/kvevents/engineadapter/testdata/releases/<engine>/v<version>/NNN.msgpack`,
   with `capture.json` (engine, version, image digest, model, topic on the wire, time)
 
@@ -20,6 +20,10 @@ further model of the same release. `v<version>-window` holds those of
 group. `TestWindowModelCapture` in `pkg/kvevents` replays them: of the generated
 tokens, only the blocks of the full-attention group may reach the index.
 
+A recording takes 60 seconds and at most 8 batches. The script fails when the
+requests need longer or the batches reach the limit, since the recording would
+be cut off. `MAX_SECONDS` and `MAX_BATCHES` raise the limits.
+
 Requires Docker, `curl`, and network access to the image registry and
 Hugging Face. The default model is `Qwen/Qwen3-0.6B`.
 
@@ -33,7 +37,7 @@ version. To capture a release on your own host:
 ```sh
 ENGINE_ARGS="--dtype float32" EXPECT_VERSION=0.35.0 \
   hack/engine-capture/capture.sh vllm vllm/vllm-openai-cpu:v0.35.0-arm64
-ENGINE_ARGS="--dtype float32" EXPECT_VERSION=0.35.0 VARIANT=window MAX_TOKENS=300 \
+ENGINE_ARGS="--dtype float32" EXPECT_VERSION=0.35.0 VARIANT=window MAX_TOKENS=300 MAX_BATCHES=64 MAX_SECONDS=180 \
   hack/engine-capture/capture.sh vllm vllm/vllm-openai-cpu:v0.35.0-arm64 unsloth/gemma-3-270m
 ```
 

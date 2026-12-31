@@ -84,17 +84,20 @@ func TestReleaseCaptures(t *testing.T) {
 							continue
 						}
 						switch s.KVCacheSpecKind {
-						case kvevents.KVCacheSpecKindFullAttention, kvevents.KVCacheSpecKindMlaAttention, kvevents.KVCacheSpecKindSinkFull:
-							assert.NotEmpty(t, s.BlockHashes, path)
-							assert.Len(t, s.Tokens, len(s.BlockHashes)*s.BlockSize, path)
-							indexable++
-						case kvevents.KVCacheSpecKindSlidingWindow:
+						case kvevents.KVCacheSpecKindSlidingWindow, kvevents.KVCacheSpecKindSlidingWindowMla:
 							// The tokens cover every block, the hashes only those that a
 							// later hit can need, which can be none.
 							assert.LessOrEqual(t, len(s.BlockHashes)*s.BlockSize, len(s.Tokens), path)
 							if assert.NotNil(t, s.KVCacheSpecSlidingWindowSize, path) {
 								assert.Positive(t, *s.KVCacheSpecSlidingWindowSize, path)
 							}
+						case kvevents.KVCacheSpecKindFullAttention, kvevents.KVCacheSpecKindMlaAttention, kvevents.KVCacheSpecKindSinkFull:
+							indexable++
+							fallthrough
+						default:
+							// A kind that no recording had before fails here if it leaves out blocks.
+							assert.NotEmpty(t, s.BlockHashes, path)
+							assert.Len(t, s.Tokens, len(s.BlockHashes)*s.BlockSize, path)
 						}
 					}
 				}
