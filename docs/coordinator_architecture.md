@@ -362,9 +362,10 @@ draining.
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx` and the message from its JSON error
      envelope, if present;
-   - a media download response of `404` or `503` from the media host returns
-     `422 Unprocessable Entity`; other non-`200` media responses return `502 Bad Gateway`.
-     Neither response includes the host's error message, and error metrics use the host's status;
+   - a media download whose final response is `404` returns `422 Unprocessable Entity`; any
+     other final non-`200` response returns `502 Bad Gateway`. Neither includes the media
+     host's error message. Error metrics record a host `4xx` as `upstream_4xx`, a `5xx` as
+     `upstream_5xx` and any other status as `internal`;
    - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
      the render service, or an HTTP `prefill` leg got `503` or, with `kv-nixl`, finished as
      `abort` without a KV handoff; see [Step re-runs](#step-re-runs)) returns

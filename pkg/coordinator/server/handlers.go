@@ -446,7 +446,7 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400 and ErrServiceUnavailable is 503.
-// Media download responses of 404 or 503 become 422 without the response body.
+// A media download response of 404 becomes 422 without the response body.
 // A render or worker 4xx is forwarded with its status and message. Other
 // failures are 502.
 func classifyPipelineError(err error, requestID string) (int, string) {
@@ -459,8 +459,7 @@ func classifyPipelineError(err error, requestID string) (int, string) {
 	}
 	if errors.As(err, &upstream) {
 		if upstream.Step == steps.ReplaceMediaURLsStepName {
-			switch upstream.StatusCode {
-			case http.StatusNotFound, http.StatusServiceUnavailable:
+			if upstream.StatusCode == http.StatusNotFound {
 				return http.StatusUnprocessableEntity, reqcommon.WithRequestID("failed to download media", requestID)
 			}
 		} else if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
