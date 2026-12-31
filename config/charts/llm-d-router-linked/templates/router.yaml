@@ -80,7 +80,7 @@ spec:
             - --config
             - /etc/router/router.yaml
           {{- range $linked.extraArgs }}
-            - {{ . | quote }}
+            - {{ include "llm-d-router.quote" . }}
           {{- end }}
           env:
             {{- include "llm-d-router.engineEnv" (dict "root" . "env" $linked.env "resources" $linked.resources) | nindent 12 }}

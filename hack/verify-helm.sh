@@ -3782,9 +3782,14 @@ router:
   modelServers:
     matchLabels:
       build: 20261223
+  linked:
+    image:
+      tag: 20261224
+    extraArgs: [1000000]
 EOF
 render_linked number-label "${linked_args[@]}" -f "${linked_number_label_values}"
 expect_linked "endpoint selector with a large number label" "$(linked_router_config '.epp.endpoint_selector')" "app=llm-instance-gateway,build=20261223"
+expect_linked "image and extraArgs with a large number" "$("${YQ}" -N "${linked_router} | (.image | sub(\".*:\", \"\")) + \" \" + (.args[-1] | @json)" "${linked_output}")" '20261224 "1000000"'
 
 render_linked config-override "${linked_disaggregated_args[@]}" --set router.coordinator.roles.encode.enabled=true \
   --set router.linked.config.pipeline.kv_connector=kv-shared-storage --set 'router.linked.config.pipeline.steps[0].type=encode' \
@@ -3965,3 +3970,59 @@ epp.endpoint_target_ports epp.endpoint_target_ports[0]=1
 EOF_LINKED_OWNED
 expect_reject "${linked_chart}" "EPP_REDIS_PASSWORD is reserved" "${linked_args[@]}" --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis --set router.epp.crossReplica.redis.address=redis:6379 --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set 'router.linked.env[0].name=EPP_REDIS_PASSWORD' --set 'router.linked.env[0].value=x'
 expect_reject "${linked_chart}" "EPP_STARTUP_CONFIG_REVISION is reserved" "${linked_args[@]}" --set router.epp.watchConfigFile=true --set 'router.linked.env[0].name=EPP_STARTUP_CONFIG_REVISION' --set 'router.linked.env[0].value=x'
+
+echo "Verifying whole numbers from a values file..."
+large_numbers_values="${TEMP_DIR}/large-numbers-values.yaml"
+cat > "${large_numbers_values}" <<'EOF'
+httpRoute:
+  create: true
+  headerMatches: {x-tenant: 12345678}
+router:
+  modelServers:
+    matchLabels: {app: 20261226, build: 20261224}
+  epp:
+    image: {registry: example.com, repository: epp, tag: 20261224}
+    flags: {pprof-block-profile-rate: 1000000, small: 999999, fraction: 0.00001, exact: 9007199254740991, rounded: 9007199254740993, negative: -9007199254740993, build: 20261224.10}
+  latencyPredictor:
+    trainingServer:
+      config: {TRAINING_LIMIT: 2000000, TRAINING_NONE: null}
+    predictionServers:
+      config: {PREDICTION_LIMIT: 3000000}
+    eppEnv: {EPP_LIMIT: -4000000}
+  coordinator:
+    extraArgs: [5000000]
+EOF
+# Ignore YAML indentation and trailing whitespace when comparing lines.
+expect_large_numbers() {
+  local chart="$1" output="${TEMP_DIR}/large-numbers.yaml" line
+  "${HELM}" template "${SCRIPT_ROOT}/config/charts/${chart}" -f "${large_numbers_values}" "${@:2}" > "${output}" || exit 1
+  sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//' "${output}" > "${output}.lines"
+  while IFS= read -r line; do
+    if ! grep -Fxq -- "${line}" "${output}.lines"; then
+      echo "${chart}: expected '${line}' in ${output}"
+      exit 1
+    fi
+  done
+}
+
+expect_large_numbers llm-d-router-gateway --set router.latencyPredictor.enabled=true <<'EOF'
+image: example.com/epp:20261224
+value: "12345678"
+build: "20261224"
+- "--pprof-block-profile-rate=1000000"
+- "--small=999999"
+- "--fraction=1e-05"
+- "--exact=9007199254740991"
+- "--rounded=9.007199254740992e+15"
+- "--negative=-9.007199254740992e+15"
+- "--build=2.02612241e+07"
+TRAINING_LIMIT: "2000000"
+TRAINING_NONE:
+PREDICTION_LIMIT: "3000000"
+value: "-4000000"
+EOF
+expect_large_numbers llm-d-router-gateway ${coordinator_gateway_flags} <<< '- "5000000"'
+for proxy_mode in sidecar service; do
+  expect_large_numbers llm-d-router-standalone --set-json 'router.proxy.args=[6000000]' --set router.proxy.mode="${proxy_mode}" <<< '- "6000000"'
+done
+expect_large_numbers llm-d-router-standalone --set router.proxy.proxyType=agentgateway --set router.inferencePool.create=false --namespace default <<< 'name: "default/20261226"'

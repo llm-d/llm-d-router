@@ -24,7 +24,7 @@ spec:
     matchLabels:
       {{- if $modelServers.matchLabels }}
       {{- range $key, $value := $modelServers.matchLabels }}
-      {{ $key }}: {{ quote $value }}
+      {{ $key }}: {{ include "llm-d-router.quote" $value }}
       {{- end }}
       {{- end }}
   endpointPickerRef:

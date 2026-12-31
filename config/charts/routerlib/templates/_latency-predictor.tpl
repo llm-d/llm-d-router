@@ -76,7 +76,7 @@ Latency Predictor Env
   value: {{ include "llm-d-router.latencyPredictor.trainingURL" . | quote }}
 {{- range $key, $value := .Values.router.latencyPredictor.eppEnv }}
 - name: {{ $key }}
-  value: {{ $value | quote }}
+  value: {{ include "llm-d-router.quote" $value }}
 {{- end }}
 {{- end }}
 {{- end }}

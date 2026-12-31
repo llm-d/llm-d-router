@@ -94,7 +94,7 @@ spec:
         {{- with $proxy.args }}
           args:
           {{- range . }}
-            - {{ . | quote }}
+            - {{ include "llm-d-router.quote" . }}
           {{- end }}
         {{- end }}
         {{- with $proxy.env }}
