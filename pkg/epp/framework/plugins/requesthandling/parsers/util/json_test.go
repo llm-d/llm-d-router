@@ -25,6 +25,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestUnmarshalUsesNumber(t *testing.T) {
@@ -99,6 +101,37 @@ func TestUnmarshalStrictEnvelope(t *testing.T) {
 	}
 }
 
+// A field scanner must not change the envelope, whatever type its value has.
+func TestUnmarshalStrictEnvelopeFunc(t *testing.T) {
+	for _, value := range []string{`[{"a":1}]`, `{"a":1}`, `"a\nb"`, `1.50`, `true`, `null`} {
+		data := []byte(`{"model":"m","heavy":` + value + `,"prompt":"p"}`)
+		var scanned string
+		scan := func(key []byte, i int) (int, bool) {
+			if string(key) != "heavy" {
+				return i, true
+			}
+			end, _, ok := reqcommon.ScanJSONValue(data, i, 1)
+			scanned = string(data[i:end])
+			return end, ok
+		}
+		for _, rawFields := range [][]string{{"prompt"}, {"prompt", "heavy"}} {
+			want, _ := UnmarshalStrictEnvelope(data, rawFields...)
+			got, ok := UnmarshalStrictEnvelopeFunc(data, scan, rawFields...)
+			if diff := cmp.Diff(want, got); !ok || diff != "" {
+				t.Errorf("%s: ok = %v, envelope mismatch (-want +got):\n%s", value, ok, diff)
+			}
+			if scanned != value {
+				t.Errorf("scanner read %s, want %s", scanned, value)
+			}
+		}
+	}
+
+	refuse := func([]byte, int) (int, bool) { return 0, false }
+	if _, ok := UnmarshalStrictEnvelopeFunc([]byte(`{"model":"m"}`), refuse); ok {
+		t.Error("accepted a value that the scanner refused")
+	}
+}
+
 func FuzzJSONMapAcceptance(f *testing.F) {
 	for _, input := range []string{
 		`{}`, `null`, `[]`, `true`, `"text"`, `{`,
@@ -163,6 +196,25 @@ func TestUnmarshalEnvelopeStringAllocations(t *testing.T) {
 	small, large := allocations(1024), allocations(240*1024)
 	if large > small+2 {
 		t.Fatalf("string decoding allocations grow with input size: 1 KiB = %.0f, 240 KiB = %.0f", small, large)
+	}
+}
+
+func TestUnmarshalStrictEnvelopeKeyAllocations(t *testing.T) {
+	// The values are booleans and the maps have the same size, so only the keys
+	// can make a difference.
+	allocations := func(keys ...string) float64 {
+		data := []byte(`{"` + strings.Join(keys, `":true,"`) + `":true}`)
+		return testing.AllocsPerRun(100, func() {
+			if result, ok := UnmarshalStrictEnvelope(data); !ok || len(result) != len(keys) {
+				t.Fatalf("UnmarshalStrictEnvelope(%s) = (%v, %v)", data, result, ok)
+			}
+		})
+	}
+	known := allocations("model", "messages", "tools", "stream", "seed", "stop", "user", "n")
+	chat := allocations("cache_salt", "chat_template_kwargs", "continue_final_message", "add_generation_prompt",
+		"chat_template", "return_assistant_tokens_mask", "modalities", "documents")
+	if chat != known {
+		t.Errorf("chat request fields allocate %.0f times, other known fields %.0f times", chat, known)
 	}
 }
 

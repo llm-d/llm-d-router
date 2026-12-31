@@ -173,19 +173,16 @@ func TestProduce_KVPromptTokenIDsRenderedWithMedia(t *testing.T) {
 	tests := map[string]*fwkrequest.InferenceRequestBody{
 		"chat image part":          {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{image}}}})},
 		"chat part without a type": {ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Structured: []fwkrequest.ContentBlock{untypedImage}}}})},
-		"messages image block": {Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.BlockTypeImage}},
-			}}},
-		}},
-		"messages image in tool result": {Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+		"messages image block": {Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.BlockTypeImage}},
+		}}})},
+		"messages image in tool result": {Messages: (&fwkrequest.MessagesRequest{}).
+			WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
 				Structured: []fwkrequest.AnthropicContentBlock{{
 					Type:    reqcommon.BlockTypeToolResult,
 					Content: json.RawMessage(`[{"type":"image","source":{"type":"url","url":"http://img"}}]`),
 				}},
-			}}},
-		}},
+			}}})},
 		"responses input image": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
 			map[string]any{"type": reqcommon.PartTypeInputImage, "image_url": "http://img"},
 		}}})},
@@ -238,11 +235,9 @@ func TestProduce_KVPromptTokenIDsWithTextOnlyParts(t *testing.T) {
 			{Type: reqcommon.PartTypeOutputText, Text: "a"},
 			{Type: blockTypeThinking},
 		}}}})},
-		"messages text block": {Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
-				Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
-			}}},
-		}},
+		"messages text block": {Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{
+			Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: "hi"}},
+		}}})},
 		"responses input text": {Responses: (&fwkrequest.ResponsesRequest{}).WithInput([]any{map[string]any{"role": "user", "content": []any{
 			map[string]any{"type": reqcommon.PartTypeInputText, "text": "hi"},
 		}}})},
@@ -577,6 +572,8 @@ func TestProduce_ExpandsPlaceholderSpans(t *testing.T) {
 	for name, payload := range map[string]fwkrequest.RequestPayload{
 		"vllm_token_ids":      fwkrequest.PayloadMap{"token_ids": []any{1.0, 9.0, 7.0, 8.0, 2.0}},
 		"empty_content_parts": fwkrequest.PayloadMap{"content_parts": []any{}},
+		"empty_raw_parts":     fwkrequest.PayloadMap{"content_parts": json.RawMessage(`[ ]`)},
+		"raw_parts_not_array": fwkrequest.PayloadMap{"content_parts": json.RawMessage(`{"type":"image_url"}`)},
 		"sglang_input_ids":    fwkrequest.RawPayload(`{"input_ids":[1,9,7,8,2]}`),
 	} {
 		t.Run(name+"_ignores_the_header", func(t *testing.T) {
@@ -585,6 +582,11 @@ func TestProduce_ExpandsPlaceholderSpans(t *testing.T) {
 			assert.Empty(t, got.Prompts[0].MultiModalFeatures)
 		})
 	}
+	t.Run("raw_content_parts", func(t *testing.T) {
+		raw := fwkrequest.PayloadMap{"content_parts": json.RawMessage(` [{"type":"image_url"},{"type":"audio_url"}]`)}
+		got := produceWithPayload(t, p, raw, "1:3:image:h-img,3:2:audio:h-aud", collapsed, nil)
+		assert.Equal(t, produce(t, p, "", expanded, features), got)
+	})
 	t.Run("wire_features_win", func(t *testing.T) {
 		assert.Equal(t, produce(t, p, "", expanded, features), produce(t, p, "1:3:image:other", expanded, features))
 	})

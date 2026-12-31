@@ -120,6 +120,15 @@ var (
 		},
 		[]string{"reason"},
 	)
+
+	renderInflight = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "render_inflight",
+			Help:      metricsutil.HelpMsgWithStability("Requests that hold a render slot of the loopback frontend.", compbasemetrics.ALPHA),
+		},
+		[]string{},
+	)
 )
 
 // Pipeline step family. Recorded by the pipeline executor around every
@@ -380,5 +389,17 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Mirrored shadow requests currently queued or in flight for shadow submission.", compbasemetrics.ALPHA),
 		},
 		[]string{},
+	)
+)
+
+// EPP split, recorded by the epp-split step.
+var (
+	eppSplitTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterCoordinatorSubsystem,
+			Name:      "epp_split_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of requests the epp-split step sent to each EPP version, by what keyed the pick (route, session, prefix, random, single).", compbasemetrics.ALPHA),
+		},
+		[]string{"model_name", "version", "source"},
 	)
 )

@@ -47,6 +47,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -1179,6 +1180,12 @@ func TestCertWatcherHotReloadAndCleanStop(t *testing.T) {
 }
 
 func TestMTLSClientCertHotReloadAndSyncAfterReconnect(t *testing.T) {
+	for _, protocolVersion := range protocolVersions {
+		t.Run(protocolVersion, func(t *testing.T) { testClientCertHotReload(t, protocolVersion) })
+	}
+}
+
+func testClientCertHotReload(t *testing.T, protocolVersion string) {
 	t.Setenv("NAMESPACE", testNamespace)
 	ca := primaryTestCA()
 	caPath := ca.writeCAPEM(t)
@@ -1186,11 +1193,11 @@ func TestMTLSClientCertHotReloadAndSyncAfterReconnect(t *testing.T) {
 	bCertPath, bKeyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-b"))
 	cCertPath, cKeyPath, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-c"))
 
-	a := newTLSReplica(t, "epp-a", &p2pTLSConfig{
+	a := newTLSReplicaWithProtocol(t, "epp-a", protocolVersion, &p2pTLSConfig{
 		CertPath: aCertPath, KeyPath: aKeyPath, CACertPath: caPath,
 		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
 	})
-	b := newTLSReplica(t, "epp-b", &p2pTLSConfig{
+	b := newTLSReplicaWithProtocol(t, "epp-b", protocolVersion, &p2pTLSConfig{
 		CertPath: bCertPath, KeyPath: bKeyPath, CACertPath: caPath,
 		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
 	})
@@ -1247,7 +1254,7 @@ func TestMTLSClientCertHotReloadAndSyncAfterReconnect(t *testing.T) {
 
 	assert.Equal(t, 0, cliSerial2.Cmp(probeClientSerial()))
 
-	c := newTLSReplica(t, "epp-c", &p2pTLSConfig{
+	c := newTLSReplicaWithProtocol(t, "epp-c", protocolVersion, &p2pTLSConfig{
 		CertPath: cCertPath, KeyPath: cKeyPath, CACertPath: caPath,
 		MTLS: true, SPIFFETrustDomain: "cluster.local", Namespace: testNamespace,
 	})
@@ -1257,6 +1264,7 @@ func TestMTLSClientCertHotReloadAndSyncAfterReconnect(t *testing.T) {
 	publishUntil(t, func() bool {
 		return a.link("epp-c") != nil && c.requests(testEndpointID) == 21
 	}, a, c)
+	require.Equal(t, protocolVersion, a.linkProtocol("epp-c"))
 }
 
 func newTLSReplicaWithProtocol(t *testing.T, name, protocolVersion string, cfg *p2pTLSConfig) *replica {
@@ -1470,6 +1478,115 @@ func TestV2MTLSSpoofedHelloAndMidStreamHello(t *testing.T) {
 		assert.Equal(t, "epp-prod-1", srv.syncer.peers[origReplica].pod)
 		srv.syncer.recvMu.Unlock()
 	})
+}
+
+// v2Hello opens a v2 stream to srv with creds, sends a Hello as pod, and returns the stream and the
+// error of the reply. A failed handshake ends the stream with codes.Unavailable.
+func v2Hello(t *testing.T, srv *replica, creds credentials.TransportCredentials, pod string) (v2pb.PeerSync_SyncClient, error) {
+	t.Helper()
+	conn, err := grpc.NewClient(srv.address(), grpc.WithTransportCredentials(creds))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), eventually)
+	t.Cleanup(cancel)
+	stream, err := v2pb.NewPeerSyncClient(conn).Sync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The reply below reports why a send fails.
+	_ = stream.Send(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Hello{Hello: &v2pb.Hello{
+		ReplicaId:     pod + "-" + uuid.NewString(),
+		PodName:       pod,
+		MaxFrameBytes: uint32(maxV2MessageBytes),
+		Capabilities:  []v2pb.Capability{v2pb.Capability_CAPABILITY_SNAPSHOTS},
+	}}})
+	reply, err := stream.Recv()
+	if err != nil {
+		return stream, err
+	}
+	require.NotNil(t, reply.GetHelloAck())
+	return stream, nil
+}
+
+func TestV2MTLSRejectsInvalidCertificates(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
+	ca := primaryTestCA()
+	caPath := ca.writeCAPEM(t)
+	other := otherTestCA()
+	expired := func(pod string) leafSpec {
+		spec := spiffeSpec(t, "cluster.local", testNamespace, pod)
+		spec.notBefore, spec.notAfter = time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+		return spec
+	}
+	valid := func(pod string) leafSpec { return spiffeSpec(t, "cluster.local", testNamespace, pod) }
+	config := func(issuer *testCA, spec leafSpec) *p2pTLSConfig {
+		certPath, keyPath, _ := issuer.issueFiles(t, spec)
+		return &p2pTLSConfig{CertPath: certPath, KeyPath: keyPath, CACertPath: caPath, MTLS: true, SPIFFETrustDomain: "cluster.local"}
+	}
+	withoutClientCert := config(ca, valid("epp-client"))
+	withoutClientCert.MTLS = false
+
+	for _, tc := range []struct {
+		name           string
+		server, client *p2pTLSConfig
+		want           codes.Code
+	}{
+		{name: "valid", server: config(ca, valid("epp-server")), client: config(ca, valid("epp-client")), want: codes.OK},
+		{name: "expired_server", server: config(ca, expired("epp-server")), client: config(ca, valid("epp-client")), want: codes.Unavailable},
+		{name: "untrusted_server", server: config(other, valid("epp-server")), client: config(ca, valid("epp-client")), want: codes.Unavailable},
+		{name: "expired_client", server: config(ca, valid("epp-server")), client: config(ca, expired("epp-client")), want: codes.Unavailable},
+		{name: "untrusted_client", server: config(ca, valid("epp-server")), client: config(other, valid("epp-client")), want: codes.Unavailable},
+		{name: "client_without_certificate", server: config(ca, valid("epp-server")), client: withoutClientCert, want: codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTLSReplicaWithProtocol(t, "epp-server", protocolVersionV2, tc.server)
+			allowLoopbackClient(t, srv)
+			client, err := newP2PTLS(tc.client)
+			require.NoError(t, err)
+
+			_, err = v2Hello(t, srv, client.clientCredentials(types.NamespacedName{Namespace: testNamespace, Name: "epp-server"}), "epp-client")
+
+			require.Equal(t, tc.want, status.Code(err), "%v", err)
+		})
+	}
+}
+
+// A resumed session carries no certificate, so the server must take the identity from the first
+// handshake and still bind the Hello to it.
+func TestV2MTLSResumedSessionKeepsIdentity(t *testing.T) {
+	t.Setenv("NAMESPACE", testNamespace)
+	ca := primaryTestCA()
+	caPath := ca.writeCAPEM(t)
+	srvCert, srvKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-server"))
+	cliCert, cliKey, _ := ca.issueFiles(t, spiffeSpec(t, "cluster.local", testNamespace, "epp-client"))
+	srv := newTLSReplicaWithProtocol(t, "epp-server", protocolVersionV2, &p2pTLSConfig{
+		CertPath: srvCert, KeyPath: srvKey, CACertPath: caPath,
+		MTLS: true, MinVersion: "VersionTLS13", SPIFFETrustDomain: "cluster.local",
+	})
+	allowLoopbackClient(t, srv)
+	client, err := newP2PTLS(&p2pTLSConfig{
+		CertPath: cliCert, KeyPath: cliKey, CACertPath: caPath,
+		MTLS: true, SPIFFETrustDomain: "cluster.local",
+	})
+	require.NoError(t, err)
+	cfg := client.clientTLSConfigWithCustomVerification(types.NamespacedName{Namespace: testNamespace, Name: "epp-server"})
+	cfg.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+	creds := credentials.NewTLS(cfg)
+	resumed := func(stream v2pb.PeerSync_SyncClient) bool {
+		p, ok := peer.FromContext(stream.Context())
+		require.True(t, ok)
+		return p.AuthInfo.(credentials.TLSInfo).State.DidResume
+	}
+
+	first, err := v2Hello(t, srv, creds, "epp-client")
+	require.NoError(t, err)
+	require.False(t, resumed(first))
+	second, err := v2Hello(t, srv, creds, "epp-client")
+	require.NoError(t, err)
+	require.True(t, resumed(second))
+	third, err := v2Hello(t, srv, creds, "epp-other")
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	require.True(t, resumed(third))
 }
 
 func TestV2ToV1FallbackOverMTLS(t *testing.T) {

@@ -53,19 +53,20 @@ three: what this page does not list is on EPP's endpoint (see [Metrics](metrics.
 
 The `step` and `upstream` labels carry the same values, but measure different boundaries: a step is a pipeline stage, while an upstream is a single outbound call. They diverge where a stage is not one call: the `encode` step fans out one concurrent sub-request per multimodal entry, so a request with six images records one `step="encode"` observation and six `upstream="encode"` observations. async-broker diverges the other way: it makes many Redis calls per request but counts only the enqueue, so its held-wait poll loop does not inflate the counter.
 
-- **`step`**: A stage of the internal pipeline, observed once per request per stage. Covers local work and all outbound calls made by that stage. The label value is the step's registered `Name()` (see `pipeline.Register`), so its cardinality is bounded by the set of registered pipeline steps. Values in the built-in registry: `async-broker`, `render`, `replace-media-urls`, `encode`, `prefill`, `conditional-decode`, `decode`, and `omni-stage/<profile>`. The omni-stage step names itself per configured stage (for example `omni-stage/thinker`), so its cardinality is bounded by the stages configured in the pipeline rather than by a single registered value. See [Coordinator Architecture](coordinator_architecture.md).
+- **`step`**: A stage of the internal pipeline, observed once per request per stage. Covers local work and all outbound calls made by that stage. The label value is the step's registered `Name()` (see `pipeline.Register`), so its cardinality is bounded by the set of registered pipeline steps. Values in the built-in registry: `async-broker`, `epp-split`, `render`, `replace-media-urls`, `encode`, `prefill`, `conditional-decode`, `decode`, and `omni-stage/<profile>`. The omni-stage step names itself per configured stage (for example `omni-stage/thinker`), so its cardinality is bounded by the stages configured in the pipeline rather than by a single registered value. See [Coordinator Architecture](coordinator_architecture.md).
 - **`upstream`**: A single outbound call, whatever its destination. Values: `async-broker`, `render`, `replace-media-urls`, `encode`, `prefill`, `conditional-decode`, `decode`, `omni-stage`. A step that gains an outbound call gains a value here. async-broker names its enqueue call to Redis; its result lookups are not counted.
 - **`path`**: The sequence of disaggregation phases a request actually executed. Values: `decode-only`, `prefill-decode`, `encode-prefill-decode`. `encode-decode` is intentionally unreachable because encode implies prefill.
 
 ## Error classes
 
-The `error_code` label on `request_error_total` and `step_errors_total` uses six values:
+The `error_code` label on `request_error_total` and `step_errors_total` uses seven values:
 
 - **`bad_request`**: Client-side errors (e.g., malformed body).
 - **`upstream_4xx`**: 4xx errors from upstream (e.g., render, prefill, encode).
 - **`upstream_5xx`**: 5xx errors from upstream.
 - **`upstream_transport`**: The round trip failed before a response arrived (connection refused, timeout, TCP reset), so no status code was received.
 - **`internal`**: All other coordinator-internal faults. Not used for reachability failures, which are `upstream_transport`.
+- **`overloaded`**: Recorded on `request_error_total` only, for a request answered with HTTP 503 at `server.loopback.max_inflight`.
 - **`prompt_token_mismatch`**: Recorded on `step_errors_total` only, by the decode and conditional-decode steps with `prompt_token_parity: error`, when the worker's prompt token count differed from the expected count. The request itself succeeds. See `prompt_token_mismatch_total`.
 
 **Key behaviors:**
@@ -110,11 +111,16 @@ error, 413, invalid JSON) count as `bad_request` with `model_name=unknown`.
 *   The first body byte stands for the first token, as it does for `llm_d_epp_request_ttft_seconds`, and the stream is not parsed. A worker that sends a frame ahead of its first generated token is timed at that frame.
 *   It is observed when the request ends, together with `request_duration_seconds`.
 
-### Loopback callbacks
+### Loopback frontend
+
+#### `render_inflight` (Gauge)
+*   **Labels:** none
+*   **Description:** Client requests that hold a render slot of the loopback frontend. Recorded with or without `server.loopback.max_inflight`. See [Loopback in-flight limit](coordinator_architecture.md#loopback-in-flight-limit).
+
+#### `callback_unmatched_total` (Counter)
 
 Recorded by the SGLang loopback callback listener. With `engine: vllm`, callbacks are not joined to client requests and are not counted.
 
-#### `callback_unmatched_total` (Counter)
 *   **Labels:** `reason` (`missing_id` when the callback has no `x-request-id`, or `unknown_id`)
 *   **Description:** `POST /generate` callbacks that match no open client request and are answered with HTTP 403. See [Loopback callback join](coordinator_architecture.md#loopback-callback-join).
 
@@ -189,6 +195,14 @@ Recorded by the decode and conditional-decode steps when `pipeline.force_stream`
 #### `force_stream_buffered_bytes` (Gauge)
 *   **Labels:** `step` (`decode` or `conditional-decode`)
 *   **Description:** Bytes currently reserved against the shared `force_stream_buffer_size` budget by in-flight forced requests of each step. Both steps reserve from one budget, so the sum over `step` is what the budget bounds. A request reserves for its generated reply and, on the Responses API, also its own body size, since the reply echoes the request fields. Under incremental delivery (`pipeline.force_stream_delivery: incremental`), a single-choice chat, completions or generate reply, or a Messages reply, sends its first content as soon as it folds and each further 16KiB as it accumulates, so it reserves one frame and its envelope instead. It returns to 0 when no forced request is in flight. It counts wire bytes, not process memory.
+
+### EPP split
+
+Recorded by the `epp-split` step.
+
+#### `epp_split_total` (Counter)
+*   **Labels:** `model_name`, `version`, `source`
+*   **Description:** Requests the step sent to each EPP version. `source` is what decided the pick: `route`, `session`, `prefix`, `random`, or `single` (only one version has a share). `version` is bounded by the configured versions.
 
 ## Relationship to EPP metrics
 

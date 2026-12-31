@@ -71,6 +71,10 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if gwClient == nil {
 		return nil, errors.New("prefill: gateway client is required")
 	}
+	if err := rejectUnknownParams(PrefillStepName, params, ParamForwardPromptTokenIDs, ParamKVConnector,
+		ParamKVConnectorParams, ParamECConnector, config.ParamWorkerFormat, config.ParamUseOpenAIFormat); err != nil {
+		return nil, err
+	}
 	workerFormat, err := parseWorkerFormat(params)
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
@@ -155,6 +159,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		body:     bodySegments,
 		headers:  headers,
 	})
+	if rerun := rerunOnCallFailure(ctx, s.gwClient, PrefillStepName, reqCtx, err); rerun != nil {
+		return rerun
+	}
 	if err != nil {
 		var upstream *pipeline.UpstreamError
 		if errors.As(err, &upstream) && upstream.StatusCode == http.StatusServiceUnavailable {
@@ -185,6 +192,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, reqcommon.FieldKVTransferParams)
 	reqCtx.PrefillRan = true
+	// A re-run of this step must not keep the counts of the earlier attempt.
+	reqCtx.PrefillCachedTokens = nil
+	reqCtx.PrefillCreatedCacheTokens = nil
 	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
@@ -448,6 +458,10 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
 		copyCompletionsPromptFields(body, reqCtx.Body)
+		// Rendered IDs already include the suffix. vLLM rejects suffix with a token prompt.
+		if suffix, ok := reqCtx.Body[reqcommon.FieldSuffix]; ok && len(reqCtx.TokenIDs) == 0 {
+			body[reqcommon.FieldSuffix] = suffix
+		}
 		reqcommon.CapSingleToken(body, format)
 		// Completions never carries multimodal entries (see render.executeCompletions).
 		if len(ecParams) > 0 {

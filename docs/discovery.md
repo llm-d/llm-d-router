@@ -496,9 +496,9 @@ endpoints:
     zmqPort: 7002
 ```
 
-`kvEventsConfig.eventRecordingPath` appends every event message the
-subscribers hand to the pool to that file as a length-delimited record.
-Control messages are not captured. The recording is what
+`kvEventsConfig.eventRecordingPath` appends every event message the pool
+queues to that file as a length-delimited record. Control messages, and events
+refused at `kvEventsConfig.maxQueueDepth`, are not captured. The recording is what
 `Pool.ReplayFile` feeds back through a pool, so a captured session can be
 replayed against an index change; set it only for a capture session, since
 it writes every event to disk. `Pool.Shutdown` flushes the final buffered

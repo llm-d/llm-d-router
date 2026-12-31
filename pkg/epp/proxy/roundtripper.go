@@ -140,7 +140,10 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.sess = rt.engine.NewSession(ctx)
 	c.callCtx = ctx
 
+	returned := false
+	defer c.endOnPanic(&returned, nil)
 	resp, err := c.run()
+	returned = true
 	if err != nil || resp.Body == nil || isReply(resp) {
 		c.end()
 	}
@@ -268,8 +271,8 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 	}()
 	select {
 	case r := <-done:
-		c.closeReqBody()
 		c.body, c.reserved = r.body, r.reserved
+		c.closeReqBody()
 		return r.engineErr, r.readErr, nil
 	case <-c.ctx.Done():
 		// An HTTP/1 server body blocks Close behind a pending Read.
@@ -392,14 +395,30 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	}
 	c.body = nil
 
+	// A transport panic can leave even a retry reader open. Once the
+	// transport returns, the upload may still be running over HTTP/2.
+	var upstream io.ReadCloser
+	defer func() {
+		if up != nil {
+			up.abort()
+		}
+		if upstream != nil {
+			_ = upstream.Close()
+		}
+	}()
 	c.sess.MarkRequestSent()
 	sentAt := time.Now()
 	resp, err := c.rt.cfg.PodTransport.RoundTrip(out)
+	if err == nil {
+		upstream = resp.Body
+	}
 	if up != nil {
 		up.roundTripDone()
+		up = nil
 	}
 	timerStopped := c.stopTimer()
 	if err == nil && !timerStopped {
+		upstream = nil
 		_ = resp.Body.Close()
 		err = ErrResponseHeaderTimeout
 	}
@@ -432,6 +451,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 
 	if d.SkipResponseProcessing {
 		resp.Body = newSkipBody(c, resp)
+		upstream = nil
 		return resp, nil
 	}
 
@@ -462,6 +482,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		resp.Header.Del("Content-Length")
 	}
 	resp.Body = newResponseBody(c, resp, action)
+	upstream = nil
 	return resp, nil
 }
 
@@ -546,10 +567,21 @@ func (c *call) fail(err error) (*http.Response, error) {
 
 // timeoutError records the header timeout on the session and returns it.
 func (c *call) timeoutError() error {
-	err := fmt.Errorf("%w after %s", ErrResponseHeaderTimeout, c.rt.cfg.HeaderTimeout)
+	err := headerTimeoutError{after: c.rt.cfg.HeaderTimeout}
 	c.sess.RecordError(errcommon.Error{Code: errcommon.RequestTimeout, Msg: err.Error()})
 	return err
 }
+
+// headerTimeoutError is ErrResponseHeaderTimeout with the time that ran out.
+// Timeout reports true, as it does for the header timeout of net/http.
+type headerTimeoutError struct{ after time.Duration }
+
+func (e headerTimeoutError) Error() string {
+	return fmt.Sprintf("%v after %s", ErrResponseHeaderTimeout, e.after)
+}
+
+func (headerTimeoutError) Unwrap() error { return ErrResponseHeaderTimeout }
+func (headerTimeoutError) Timeout() bool { return true }
 
 // replyBody marks a synthetic response so RoundTrip ends the call at once.
 type replyBody struct{ io.Reader }
@@ -629,16 +661,48 @@ func (c *call) setCorrelationHeaders(h http.Header) {
 	}
 }
 
-// end closes the session, then frees the buffered body and the call context.
-// Session cleanup hooks run while the body is still reserved. The session sees
-// the caller context, so a timeout or drain cancel of c.ctx does not read as a
-// client disconnect.
+// end ends a call whose response finished or failed. The session sees the
+// caller context, so a header timeout of c.ctx does not read as a client
+// disconnect.
 func (c *call) end() {
+	c.endWith(false, nil)
+}
+
+// abandon ends a call whose caller stopped reading before the response ended. The session sees a cancelled
+// context, as in cmd/epp when the client of the gateway goes away.
+func (c *call) abandon() {
+	c.endWith(true, nil)
+}
+
+// A panic during a body read can also unwind through the caller's deferred
+// Close. End the session first so Close cannot drain or abandon the response.
+func (c *call) endOnPanic(returned *bool, body io.Closer) {
+	if *returned {
+		return
+	}
+	if body != nil {
+		defer body.Close()
+	}
+	c.endWith(false, errcommon.Error{Code: errcommon.Internal, Msg: "internal error"})
+}
+
+// endWith closes the session, then frees the buffered body and the call context.
+// Session cleanup hooks run while the body is still reserved.
+func (c *call) endWith(abandoned bool, failure error) {
 	c.endOnce.Do(func() {
+		defer c.cancel(nil)
+		defer c.releaseBody()
 		c.stopTimer()
-		c.sess.Close(c.req.Context())
-		c.releaseBody()
-		c.cancel(nil)
+		ctx := c.req.Context()
+		if abandoned {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			cancel()
+		}
+		defer c.sess.Close(ctx)
+		if failure != nil {
+			c.sess.RecordError(failure)
+		}
 	})
 }
 
