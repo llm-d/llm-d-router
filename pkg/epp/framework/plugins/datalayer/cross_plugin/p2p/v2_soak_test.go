@@ -95,11 +95,14 @@ func TestV2SoakOverFaultyNetwork(t *testing.T) {
 	t.Log("a replica leaves, and one peer does not hear it")
 	n.proxies[[2]string{"e", "a"}].hold()
 	e := n.leave(t, "e")
+	a := n.node("a")
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.True(c, a.link("e") == nil, "a removes e after discovery drops it")
 		for _, r := range n.nodes {
-			assert.False(c, r.name != "a" && r.holds(e), "%s holds state of e", r.name)
+			assert.False(c, r != a && r.holds(e), "%s holds state of e", r.name)
 		}
 	}, soakStateTTL/2, tick, "only a has to wait for the TTL")
+	require.True(t, a.holds(e), "a keeps state of e after discovery removal until TTL")
 	n.join(t, "g", defaultMaxEntriesPerKey)
 	n.keepUp(t, partition...)
 
@@ -211,8 +214,9 @@ func (n *soakNet) listPeers() {
 	}
 }
 
-// keepUp waits until every replica receives prompts that the others publish
-// after the call. The pairs in except must not deliver any.
+// keepUp waits until every replica receives prompts published after the call
+// and nonzero in-flight load from the others. The pairs in except must not
+// deliver any prompts.
 func (n *soakNet) keepUp(t *testing.T, except ...[2]string) {
 	t.Helper()
 	before, after := map[*soakNode]map[string]*attrprefix.PrefixHashSet{}, map[*soakNode]map[string]*attrprefix.PrefixHashSet{}
@@ -239,6 +243,7 @@ func (n *soakNet) keepUp(t *testing.T, except ...[2]string) {
 				for id, window := range got {
 					assert.GreaterOrEqual(c, window.SequenceTip(), after[from][id].SequenceTip(), "window of %s from %s on %s", id, from.name, to.name)
 				}
+				assert.Positive(c, to.receivedLoad(from), "in-flight load from %s on %s", from.name, to.name)
 			}
 		}
 	}, soakWait, tick)
@@ -525,6 +530,19 @@ func (r *soakNode) received(peer *soakNode) map[string]*attrprefix.PrefixHashSet
 		}
 	}
 	return windows
+}
+
+// receivedLoad returns the total in-flight requests that r holds from peer.
+func (r *soakNode) receivedLoad(peer *soakNode) int64 {
+	r.syncer.recvMu.Lock()
+	defer r.syncer.recvMu.Unlock()
+	var total int64
+	for _, ep := range r.syncer.received[r.loadSpec().StateKey] {
+		if rv := ep.byReplica[peer.syncer.replicaID]; rv != nil && rv.value != nil {
+			total += rv.value.(*attrconcurrency.InFlightLoad).Requests
+		}
+	}
+	return total
 }
 
 // holds reports whether r holds any state from peer.
