@@ -67,7 +67,8 @@ func VisitJSONObject(data []byte, fn func(key string, raw json.RawMessage, plain
 // scan, so that a caller that checks or decodes the value reads it only once.
 // The value starts at index i of the scanned data. A FieldScanner returns the
 // index after the value, or i to leave the value to the generic scan. It returns
-// false if the value is invalid or has the wrong type.
+// false if the value is invalid or has the wrong type. An index before i or past
+// the end of the data also makes the value invalid.
 type FieldScanner func(key []byte, i int) (end int, ok bool)
 
 // VisitJSONObjectNumbers is VisitJSONObjectBytes for callers that decode values
@@ -134,7 +135,7 @@ func visitJSONObject(data []byte, scan FieldScanner, unsafeNumber *bool,
 		if ok && valueEnd == i {
 			valueEnd, valPlain, ok = scanJSONValue(data, i, 1, unsafeNumber)
 		}
-		if !ok {
+		if !ok || valueEnd < i || valueEnd > len(data) {
 			return false, nil
 		}
 		if err := fn(key, json.RawMessage(data[i:valueEnd:valueEnd]), valPlain); err != nil {
