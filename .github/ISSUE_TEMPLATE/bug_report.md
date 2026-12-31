@@ -7,17 +7,12 @@ assignees: ''
 
 ---
 
-<!-- Please use this template while reporting a bug and provide as much info as possible. Not doing so may result in your bug not being addressed in a timely manner. Thanks!
+**Which workload and router configuration are affected?**
 
--->
+**What did you observe, and what should have happened?**
 
-**What happened**:
-
-**What you expected to happen**:
-
-**How to reproduce it (as minimally and precisely as possible)**:
-
-**Anything else we need to know?**:
+**How can we reproduce it?**
+<!-- Include a minimal input and the observable result. Remove sensitive data. -->
 
 **Environment**:
 - Kubernetes version (use `kubectl version`):

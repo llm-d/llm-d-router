@@ -6,6 +6,8 @@ llm-d Router. Go service that routes inference requests to model-serving pods vi
 
 ## Agent operating rules
 
+Before implementing or reviewing non-trivial work, check the [tracking issue](docs/issue_triage.md#before-implementation-or-review) on GitHub. Stop if acceptance is missing, unverifiable or narrower than the proposed change. You can still reproduce the problem, identify related work and provide evidence for triage. Recheck before requesting review or approving a change.
+
 **Allowed.** Edit code, run `make` targets, read the codebase and GitHub state.
 
 **Ask first.** Pushing commits to any branch (including feature branches), rewriting pushed history, edits under `.github/` or to `OWNERS`, dependency upgrades. When asking, propose the specific change and the reason in one message; do not start the work in the same turn.
@@ -51,7 +53,7 @@ llm-d Router. Go service that routes inference requests to model-serving pods vi
 ## Pull requests
 
 - Minimalism: smallest correct change inside the smallest scope.
-- Non-trivial work must be tracked in an issue. If there isn't one, ask the user to file or link it.
+- Link each accepted issue and describe which part of it the PR addresses.
 - The PR addresses that issue and nothing else: no renames, reformatting, refactors, new abstractions, or pattern changes beyond what the issue requires.
 - Unrelated improvements belong in their own issue and PR, not folded into this PR. If you spot dead code or unrelated bugs in passing, mention them; don't fix them.
 - Self-check on the way out: if the change grew larger than expected or the fix feels hacky, rewrite the clean version before opening the PR.
