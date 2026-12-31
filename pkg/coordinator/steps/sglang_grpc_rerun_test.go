@@ -380,9 +380,13 @@ func TestSGLangGRPCRerun_PrefillRetryableErrorBeforeDecodeHeaders(t *testing.T) 
 		prefills := gw.requests(gateway.PhasePrefill)
 		decodes := gw.requests(gateway.PhaseDecode)
 		require.Len(t, prefills, 2)
-		require.NotEmpty(t, decodes)
 		require.NotEqual(t, sglangBootstrapRoom(t, prefills[0]), sglangBootstrapRoom(t, prefills[1]))
-		require.Equal(t, "prefill-2", sglangBootstrapHost(t, decodes[len(decodes)-1]))
+		// The canceled decode request of the first attempt can arrive after the second one.
+		decodeHosts := make([]string, len(decodes))
+		for i, decode := range decodes {
+			decodeHosts[i] = sglangBootstrapHost(t, decode)
+		}
+		require.Contains(t, decodeHosts, "prefill-2")
 
 		items := readSGLangStreamItems(t, rec.Body.Bytes())
 		require.Len(t, items, 1)
