@@ -1183,7 +1183,7 @@ router:
             name: my-hf-token-secret
             key: token
       - name: HF_HOME
-          value: /models
+        value: /models
     resources:
       requests:
         cpu: "4"
@@ -1410,7 +1410,7 @@ Configures EPP to run with a proxy (Envoy proxy or Agentgateway proxy) that inte
 | `router.proxy.resources` | Sidecar container resource requests and limits. | `{}` |
 | `router.proxy.volumeMounts` | Sidecar container volume mounts. | `[]` |
 | `router.proxy.volumes` | Sidecar container volumes. | `[]` |
-| `router.proxy.configMapData` | Key-value pairs to include in a ConfigMap created for the sidecar. | `{}` |
+| `router.proxy.configMap.data` | Key-value pairs to include in a ConfigMap created for the sidecar. | `{}` |
 #### Complete Standalone Example with Agentgateway Proxy
 
 To deploy EPP in standalone mode with an Agentgateway sidecar routing traffic directly to model servers matching the label `app=my-model-service` (bypassing `InferencePool` creation):
