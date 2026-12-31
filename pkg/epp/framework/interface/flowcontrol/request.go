@@ -52,6 +52,11 @@ type FlowControlRequest interface {
 	// applied.
 	InitialEffectiveTTL() time.Duration
 
+	// Resumed reports whether this request is continuing previously started work (for example, after an
+	// in-flight eviction). Within its flow queue, a resumed request is ordered ahead of fresh requests
+	// while preserving priority-band boundaries, cross-flow fairness, and intra-tier ordering.
+	Resumed() bool
+
 	// ID returns an optional, user-facing unique identifier for this specific request. It is intended for logging,
 	// tracing, and observability. The `controller.FlowController` does not use this ID for dispatching decisions; it uses
 	// the internal, opaque `QueueItemHandle`.

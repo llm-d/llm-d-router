@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -178,7 +179,7 @@ func newRoomCheck(maxQueue, maxWait float64) (*roomCheck, error) {
 		return nil, fmt.Errorf("invalid parameters of the '%s' filter - maxQueue and maxWaitSeconds must be finite numbers > 0",
 			MultiClusterFilterType)
 	}
-	params := fmt.Sprintf(`{"attribute":%q,"producer":"","onMissing":"Fail",
+	params := fmt.Sprintf(`{"attributeKey":%q,"producer":"","onMissing":"Fail",
 		"algorithm":{"type":"threshold","threshold":{"operator":"LessThan","value":%v}}}`,
 		attrmetrics.MultiClusterQueueSizeKey, maxQueue)
 	queue, err := endpointattribute.EndpointAttributeFilterFactory(defaultGuardName+"-queue",
@@ -408,7 +409,7 @@ func (f *Filter) Filter(ctx context.Context, request *scheduling.InferenceReques
 
 	chosen, why := pinned(request, endpoints), "pin"
 	if chosen == "" {
-		chosen, why = rendezvousutil.Pick(shares, key), string(source)
+		chosen, why = trafficsplit.Pick(shares, key), string(source)
 	}
 	if chosen == "" {
 		return f.withRoom(endpoints, hasRoom, alive)
@@ -440,7 +441,7 @@ func (f *Filter) Filter(ctx context.Context, request *scheduling.InferenceReques
 				candidates[name] = share
 			}
 		}
-		if next := rendezvousutil.Pick(candidates, key); next != "" {
+		if next := trafficsplit.Pick(candidates, key); next != "" {
 			final = next
 		}
 	}

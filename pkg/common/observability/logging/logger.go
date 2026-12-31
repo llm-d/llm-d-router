@@ -34,6 +34,11 @@ import (
 // level can be adjusted after the controller-runtime delegation is fulfilled.
 var atomicLevel = uberzap.NewAtomicLevelAt(zapcore.InfoLevel)
 
+// AtomicLevel returns the shared process-wide atomic log level.
+func AtomicLevel() uberzap.AtomicLevel {
+	return atomicLevel
+}
+
 // LevelEncoder maps zap / logr verbosity levels to OTel severity_text.
 func LevelEncoder(l zapcore.Level, enc zapcore.PrimitiveArrayEncoder) {
 	enc.AppendString(SeverityText(l))

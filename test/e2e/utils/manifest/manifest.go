@@ -33,15 +33,35 @@ import (
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
+// Kustomize components fetch remote resources from GitHub, so a failed
+// download is retried before failing the suite.
+const (
+	kustomizeAttempts   = 3
+	kustomizeRetryDelay = 10 * time.Second
+)
+
 func RunKustomize(kustomizeDir string) []string {
-	// Use "kubectl kustomize" rather than the standalone "kustomize" binary.
-	// CI/dev environments guarantee kubectl but may not have kustomize installed
-	// (see Makefile.tools.mk check-kustomize target).
-	// #nosec G204 -- Fixed kubectl executable; the kustomize directory is a test-controlled constant passed as a separate argv, without a shell.
-	command := exec.Command("kubectl", "kustomize", kustomizeDir)
-	session, err := gexec.Start(command, nil, ginkgo.GinkgoWriter)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	gomega.Eventually(session).WithTimeout(600 * time.Second).Should(gexec.Exit(0))
+	var session *gexec.Session
+	for attempt := 1; attempt <= kustomizeAttempts; attempt++ {
+		// Use "kubectl kustomize" rather than the standalone "kustomize" binary.
+		// CI/dev environments guarantee kubectl but may not have kustomize installed
+		// (see Makefile.tools.mk check-kustomize target).
+		// #nosec G204 -- Fixed kubectl executable; the kustomize directory is a test-controlled constant passed as a separate argv, without a shell.
+		command := exec.Command("kubectl", "kustomize", kustomizeDir)
+		var err error
+		session, err = gexec.Start(command, nil, ginkgo.GinkgoWriter)
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		session.Wait(600 * time.Second)
+		if session.ExitCode() == 0 {
+			break
+		}
+		if attempt < kustomizeAttempts {
+			_, _ = fmt.Fprintf(ginkgo.GinkgoWriter, "kubectl kustomize %s exited with code %d, retrying (attempt %d of %d)\n",
+				kustomizeDir, session.ExitCode(), attempt, kustomizeAttempts)
+			time.Sleep(kustomizeRetryDelay)
+		}
+	}
+	gomega.Expect(session).Should(gexec.Exit(0))
 	return strings.Split(string(session.Out.Contents()), "\n---")
 }
 

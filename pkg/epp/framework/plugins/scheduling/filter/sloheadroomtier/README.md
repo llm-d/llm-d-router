@@ -29,6 +29,7 @@ so their state is re-evaluated.
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `epsilonExploreNeg` | `0.01` | Probability of selecting negative tier when both exist |
+| `latencyPredictionInfoProducerName` | `predicted-latency-producer` | Instance name of the `predicted-latency-producer` plugin to read `LatencyPredictionInfo` from. |
 
 ## Inputs
 

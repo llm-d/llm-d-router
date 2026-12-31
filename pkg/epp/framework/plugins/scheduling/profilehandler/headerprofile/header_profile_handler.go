@@ -80,11 +80,20 @@ type parameters struct {
 }
 
 // HeaderProfileHandlerFactory defines the factory function for HeaderProfileHandler.
-func HeaderProfileHandlerFactory(name string, rawParameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+func HeaderProfileHandlerFactory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	params := parameters{}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&params); err != nil {
 			return nil, fmt.Errorf("failed to parse the parameters of the '%s' profile handler - %w", HeaderProfileHandlerType, err)
+		}
+	}
+	for _, p := range []struct{ param, profile string }{
+		{"defaultProfile", params.DefaultProfile},
+		{"prefillProfile", params.PrefillProfile},
+		{"prefillProfileName", params.PrefillProfileName},
+	} {
+		if err := fwkplugin.ValidateProfileName(handle, strings.TrimSpace(p.profile)); err != nil {
+			return nil, fmt.Errorf("invalid %s of the '%s' profile handler - %w", p.param, HeaderProfileHandlerType, err)
 		}
 	}
 

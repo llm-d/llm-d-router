@@ -115,7 +115,7 @@ func (f *fakeKVBlockIndex) GetRequestKeys(_ context.Context, _ []kvblock.BlockHa
 	return nil, nil
 }
 
-func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string) error {
+func (f *fakeKVBlockIndex) Clear(ctx context.Context, podIdentifier string, _ ...string) error {
 	if f.clearFn != nil {
 		return f.clearFn(ctx, podIdentifier)
 	}
@@ -1802,6 +1802,18 @@ func TestPluginFactory_NullKVEventsConfigUsesDefaults(t *testing.T) {
 	require.Equal(t, kvevents.DefaultConfig(), p.kvEventsConfig)
 }
 
+// A config that still sets the deprecated replaySocketPort loads.
+func TestPluginFactory_AcceptsDeprecatedReplaySocketPort(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	handle := plugin.NewEppHandle(ctx, nil)
+	raw := json.RawMessage(`{"kvEventsConfig":{"discoverPods":true,"podDiscoveryConfig":{"socketPort":5557,"replaySocketPort":5558}}}`)
+
+	result, err := PluginFactory("test", plugin.StrictDecoder(raw), handle)
+	require.NoError(t, err)
+	p := result.(*Producer)
+	defer p.subscribersManager.Shutdown(ctx)
+}
+
 // A non-positive kvEventsConfig.concurrency fails plugin creation with a
 // config error naming the field.
 func TestPluginFactory_RejectsNonPositiveKVEventsConcurrency(t *testing.T) {
@@ -1840,6 +1852,44 @@ func TestPluginFactory_GlobalZMQEndpointGuard(t *testing.T) {
 	require.True(t, p.kvEventsConfig.AllowUntrustedPublishers)
 }
 
+// A configured kvCacheBackendConfigs list replaces the defaults: an entry
+// without a weight scores 0 whatever default sits at the same index.
+func TestConfigParser_KVCacheBackendConfigsReplaceDefaults(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want []*kvcache.KVCacheBackendConfig
+	}{
+		{
+			name: "entry_without_weight_after_gpu",
+			raw:  `{"indexerConfig":{"kvCacheBackendConfigs":[{"name":"gpu","weight":1.0},{"name":"storage","tailOnly":true}]}}`,
+			want: []*kvcache.KVCacheBackendConfig{
+				{Name: "gpu", Weight: 1.0},
+				{Name: "storage", TailOnly: true},
+			},
+		},
+		{
+			name: "single_entry_without_weight",
+			raw:  `{"indexerConfig":{"kvCacheBackendConfigs":[{"name":"cpu_pinned"}]}}`,
+			want: []*kvcache.KVCacheBackendConfig{
+				{Name: "cpu_pinned"},
+			},
+		},
+		{
+			name: "field_absent_keeps_defaults",
+			raw:  `{"indexerConfig":{"kvBlockIndexConfig":{"enableMetrics":true}}}`,
+			want: kvcache.DefaultKVCacheBackendConfig(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ConfigParser(plugin.StrictDecoder(json.RawMessage(tt.raw)), nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.(PluginConfig).IndexerConfig.BackendConfigs)
+		})
+	}
+}
+
 // Key built from string literals so an upstream rename trips the test.
 func TestProduces_DeclaresPrefixCacheMatchInfo(t *testing.T) {
 	p := &Producer{
@@ -1850,6 +1900,60 @@ func TestProduces_DeclaresPrefixCacheMatchInfo(t *testing.T) {
 		WithNonEmptyProducerName("x")
 	_, ok := p.Produces()[expected]
 	require.True(t, ok)
+}
+
+// With a default key alias, every endpoint carries the match info under both keys,
+// whether the endpoints share one cache format or not.
+func TestProduce_DefaultKeyAlias(t *testing.T) {
+	defaultKey := attrprefix.PrefixCacheMatchInfoDataKey
+	for name, second := range map[string]kvblock.CacheFormat{
+		"one cache format":  {BlockSize: testBlockSize},
+		"two cache formats": {BlockSize: testBlockSize, Bigram: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			p := newProducerWithIndexer(ctx, &fakeKVCacheIndexer{
+				cacheFormat: func(podID string) kvblock.CacheFormat {
+					if podID == "10.0.0.2:8080" {
+						return second
+					}
+					return kvblock.CacheFormat{BlockSize: testBlockSize}
+				},
+				computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return []kvblock.BlockHash{1, 2}, nil
+				},
+				matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						"10.0.0.1:8080": {WeightedScore: 1, MatchedBlocks: 1, BlocksByTier: map[string]int{"gpu": 1}},
+					}, nil
+				},
+			})
+			p.EnableDefaultKeyAlias(defaultKey)
+			require.Contains(t, p.Produces(), p.dk)
+			require.Contains(t, p.Produces(), defaultKey)
+
+			endpoints := freshEndpoints()
+			require.NoError(t, p.Produce(ctx, tokenizedRequest("alias", 2*testBlockSize+1), endpoints))
+			for _, endpoint := range endpoints {
+				own, ok := endpoint.Get(p.dk)
+				require.True(t, ok)
+				alias, ok := endpoint.Get(defaultKey)
+				require.True(t, ok)
+				require.Equal(t, own, alias)
+			}
+
+			p.EnableDefaultKeyAlias(plugin.DataKey{})
+			require.NotContains(t, p.Produces(), defaultKey)
+			endpoints = freshEndpoints()
+			require.NoError(t, p.Produce(ctx, tokenizedRequest("no-alias", 2*testBlockSize+1), endpoints))
+			for _, endpoint := range endpoints {
+				_, ok := endpoint.Get(p.dk)
+				require.True(t, ok)
+				_, ok = endpoint.Get(defaultKey)
+				require.False(t, ok)
+			}
+		})
+	}
 }
 
 func TestConsumes_DeclaresTokenizedRequest(t *testing.T) {
@@ -1956,20 +2060,57 @@ func TestNewAcceptsRegisteredKVEventEngineType(t *testing.T) {
 	assert.Equal(t, 1, built, "New builds the pool's adapter from the registry")
 }
 
+func TestNewWindowIndexDefaultsToPrefixIndexSize(t *testing.T) {
+	ctx, cancel := context.WithCancel(utils.NewTestContext(t))
+	t.Cleanup(cancel)
+
+	idxCfg, err := kvcache.NewDefaultConfig()
+	require.NoError(t, err)
+	idxCfg.KVBlockIndexConfig.InMemoryConfig.Size = 1000
+	kvEventsCfg := kvevents.DefaultConfig()
+	kvEventsCfg.IndexSlidingWindowGroups = true
+
+	p, err := New(ctx, "window-index", PluginConfig{
+		IndexerConfig:  idxCfg,
+		KVEventsConfig: kvEventsCfg,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, idxCfg.KVBlockIndexConfig.InMemoryConfig, p.kvEventsConfig.WindowIndexConfig)
+}
+
 type fakeSubscriberManager struct {
-	ids             []string
-	sourceEndpoints []string
-	endpoints       []string
-	replayEndpoints []string
+	ids               []string
+	sourceEndpoints   []string
+	endpoints         []string
+	snapshotEndpoints []string
+}
+
+func (*fakeSubscriberManager) StartLookup(ctx context.Context, _ string) context.Context {
+	return ctx
+}
+
+func (f *fakeSubscriberManager) FinishLookup(
+	ctx, lookupCtx context.Context,
+	id, source, endpoint, snapshot, topic string,
+	publishes bool,
+) error {
+	if lookupCtx.Err() != nil {
+		return nil
+	}
+	if !publishes {
+		f.RemoveSubscriber(ctx, id)
+		return nil
+	}
+	return f.EnsureSubscriber(ctx, id, source, endpoint, snapshot, topic, true)
 }
 
 func (f *fakeSubscriberManager) EnsureSubscriber(
 	_ context.Context,
-	id, sourceEndpoint, endpoint, replayEndpoint, _, _ string,
+	id, sourceEndpoint, endpoint, snapshotEndpoint, _ string,
 	_ bool,
 ) error {
 	f.ids = append(f.ids, id)
-	f.replayEndpoints = append(f.replayEndpoints, replayEndpoint)
+	f.snapshotEndpoints = append(f.snapshotEndpoints, snapshotEndpoint)
 	f.sourceEndpoints = append(f.sourceEndpoints, sourceEndpoint)
 	f.endpoints = append(f.endpoints, endpoint)
 	return nil

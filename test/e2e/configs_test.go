@@ -19,6 +19,7 @@ package e2e
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 )
 
 // Simple EPP configuration for running without P/D.
@@ -73,6 +74,12 @@ var pdConfig string
 //go:embed testdata/configs/decode-only.yaml
 var decodeOnlyConfig string
 
+// decodeOnlySGLangConfig is decodeOnlyConfig for SGLang's native /generate.
+func decodeOnlySGLangConfig() string {
+	return strings.Replace(decodeOnlyConfig, "plugins:\n", "plugins:\n- type: sglanghttp-parser\n", 1) +
+		"requestHandler:\n  parsers:\n  - pluginRef: sglanghttp-parser\n"
+}
+
 // renderURL is the vllm-render Service URL for the token-producer plugin. The
 // renderer is shared across parallel processes and lives in the base namespace,
 // so the URL has to be fully qualified: a bare hostname resolves against the
@@ -91,14 +98,15 @@ plugins:
     modelName: Qwen/Qwen2.5-1.5B-Instruct
     vllm:
       url: %s
+- type: endpoint-notification-source
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:
       blockSizeTokens: 16
       hashSeed: "42"
     kvEventsConfig:
-      zmqEndpoint: tcp://0.0.0.0:5557
-      allowUntrustedPublishers: true  # simulator pods publish to the EPP's bound socket
+      podDiscoveryConfig:
+        socketPort: 5557 # each simulator pod binds it (--zmq-endpoint=tcp://*:5557)
     indexerConfig:
       kvBlockIndexConfig:
         enableMetrics: false                  # enable kv-block index metrics (prometheus)
@@ -109,6 +117,11 @@ plugins:
 - type: decode-filter
 - type: max-score-picker
 - type: disagg-profile-handler
+dataLayer:
+  sources:
+  - pluginRef: endpoint-notification-source
+    extractors:
+    - pluginRef: precise-prefix-cache-producer
 schedulingProfiles:
 - name: decode
   plugins:
@@ -130,14 +143,15 @@ plugins:
     modelName: Qwen/Qwen2.5-1.5B-Instruct
     vllm:
       url: %s
+- type: endpoint-notification-source
 - type: precise-prefix-cache-producer
   parameters:
     tokenProcessorConfig:
       blockSizeTokens: 16
       hashSeed: "42"
     kvEventsConfig:
-      zmqEndpoint: tcp://0.0.0.0:5557
-      allowUntrustedPublishers: true  # simulator pods publish to the EPP's bound socket
+      podDiscoveryConfig:
+        socketPort: 5557 # each simulator pod binds it (--zmq-endpoint=tcp://*:5557)
     indexerConfig:
       kvBlockIndexConfig:
         enableMetrics: false
@@ -147,6 +161,11 @@ plugins:
 - type: decode-filter
 - type: max-score-picker
 - type: disagg-profile-handler
+dataLayer:
+  sources:
+  - pluginRef: endpoint-notification-source
+    extractors:
+    - pluginRef: precise-prefix-cache-producer
 schedulingProfiles:
 - name: decode
   plugins:
@@ -157,6 +176,11 @@ schedulingProfiles:
 `, renderURL())
 }
 
+// EPP configuration for precise prefix scoring with the KV events of SGLang.
+//
+//go:embed testdata/configs/sglang-kv.yaml
+var sglangKVConfig string
+
 // EPP configuration for running scale model server test.
 //
 //go:embed testdata/configs/scale.yaml
@@ -166,3 +190,15 @@ var scaleConfig string
 //
 //go:embed testdata/configs/data-parallel.yaml
 var dataParallelConfig string
+
+// stallBurstConfig turns flow control on with queueDepthThreshold at half of
+// the simulators' waiting queue.
+//
+//go:embed testdata/configs/stall-burst.yaml
+var stallBurstConfig string
+
+// pdEndpointHealthConfig runs prefill for every request and puts
+// endpoint-health-filter into the decode profile.
+//
+//go:embed testdata/configs/pd-endpoint-health.yaml
+var pdEndpointHealthConfig string

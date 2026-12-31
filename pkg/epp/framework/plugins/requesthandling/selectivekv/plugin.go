@@ -409,7 +409,7 @@ func selectedEndpoint(result *scheduling.SchedulingResult) scheduling.Endpoint {
 }
 
 func (p *Plugin) externalReusableTokens(endpoint scheduling.Endpoint) (int, bool) {
-	raw, ok := endpoint.Get(p.prefixMatchInfoDataKey)
+	raw, ok := attrprefix.PeekAttribute(endpoint, p.prefixMatchInfoDataKey)
 	if !ok {
 		return 0, false
 	}
@@ -417,18 +417,17 @@ func (p *Plugin) externalReusableTokens(endpoint scheduling.Endpoint) (int, bool
 	if !ok || info == nil || info.BlockSizeTokens() <= 0 {
 		return 0, false
 	}
-	byTier := info.CachedBlocksByTier()
-	if byTier == nil {
+	if !info.HasTierData() {
 		return 0, false
 	}
 
-	gpuBlocks := byTier[kvcache.GPUTier]
+	gpuBlocks, _ := info.CachedBlocksForTier(kvcache.GPUTier)
 	maxExternalBlocks := 0
-	for tier, blocks := range byTier {
+	info.RangeCachedBlocksByTier(func(tier string, blocks int) {
 		if tier == kvcache.GPUTier || tier == attrprefix.SpeculativeTierKey {
-			continue
+			return
 		}
 		maxExternalBlocks = max(maxExternalBlocks, blocks)
-	}
+	})
 	return max(0, maxExternalBlocks-gpuBlocks) * info.BlockSizeTokens(), true
 }

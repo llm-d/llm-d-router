@@ -66,6 +66,7 @@ var (
 	_ fwkrh.DataProducer                = &dataProducer{}
 	_ fwkrh.PreRequest                  = &dataProducer{}
 	_ fwkrh.ResponseBodyProcessor       = &dataProducer{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &dataProducer{}
 	_ plugin.StateDumper                = &dataProducer{}
 	_ datalayer.EndpointExtractor       = (*dataProducer)(nil)
 	_ datalayer.Registrant              = &dataProducer{}
@@ -73,9 +74,7 @@ var (
 	_ datalayer.CrossReplicaImporter    = (*dataProducer)(nil)
 )
 
-// indexUpdateStateKey identifies the per-request record of indexer entries
-// PreRequest added. The record lives until the response arrives so a failed
-// response can remove the entries.
+// indexUpdateStateKey identifies the optimistic index update for a request.
 const indexUpdateStateKey plugin.StateKey = "indexUpdate"
 
 // errEndpointNotReady is returned by ImportCrossReplica for an endpoint whose
@@ -94,13 +93,20 @@ type dataProducer struct {
 	syncHashDK            plugin.DataKey
 	syncCrossReplicaState bool
 	recent                *recentWindow
-	// registeredEndpoints maps endpointID to the Endpoint pointer last seen on
+	// registeredEndpoints maps endpointID to the registeredEndpoint last seen on
 	// AddOrUpdate so Extract can ignore stale deletes for a replaced object.
 	registeredEndpoints sync.Map
+	// epoch counts registrations of a new Endpoint object. Produce records it as
+	// the request's ScheduledEpoch, and index writes for the request skip an
+	// endpoint that is absent or was registered after that. It stays 0 until
+	// Extract registers an endpoint, and then writes are not checked.
+	epoch atomic.Uint64
 	// lifecycleMu orders Extract's registration changes with
 	// CleanUpInactivePods, so the cleanup never removes an endpoint that was
-	// registered after it checked.
-	lifecycleMu sync.Mutex
+	// registered after it checked. Index writes for a scheduled request hold it
+	// for reading, so a delete cannot land between their registration check and
+	// the write.
+	lifecycleMu sync.RWMutex
 	// peerMerged tracks peer prompt keys already folded into the indexer per
 	// endpoint so a stable peer window does not re-Add (and LRU-touch) on every
 	// request. Each merge replaces the set with the active peer-only window so
@@ -181,7 +187,10 @@ func (p *dataProducer) snapshotState() prefixIndexState {
 
 // Produces returns the data produced by the plugin.
 func (p *dataProducer) Produces() map[plugin.DataKey]any {
-	out := map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	out := map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
 	if p.syncCrossReplicaState {
 		out[p.syncHashDK] = attrprefix.PrefixHashSet{}
 	}
@@ -358,6 +367,27 @@ func (p *dataProducer) removeInactivePods(ctx context.Context, podNames []k8styp
 	}
 }
 
+// registeredEndpoint is the Endpoint object registered for an endpointID and
+// the epoch it was registered at.
+type registeredEndpoint struct {
+	endpoint  datalayer.Endpoint
+	bornEpoch uint64
+}
+
+// isRegisteredAt reports whether a write for a request scheduled at
+// scheduledEpoch may index id: id is still registered and its Endpoint was not
+// registered after the request was scheduled. An endpoint that returns under
+// the same name may have restarted with an empty KV cache, and its delete
+// already cleared what the request indexed before it. Until Extract registers
+// an endpoint (epoch 0), every write may run. Callers hold lifecycleMu.
+func (p *dataProducer) isRegisteredAt(id ServerID, scheduledEpoch uint64) bool {
+	if p.epoch.Load() == 0 {
+		return true
+	}
+	cur, ok := p.registeredEndpoints.Load(id.String())
+	return ok && cur.(registeredEndpoint).bornEpoch <= scheduledEpoch
+}
+
 // indexer returns the shared indexer.
 func (p *dataProducer) indexer() indexerInterface {
 	return p.indexerInst
@@ -368,6 +398,8 @@ func (p *dataProducer) PluginState() *plugin.PluginState {
 	return p.pluginState
 }
 
+const stackCandidateLimit = 128
+
 // Produce is called by the director before scheduling requests.
 func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, pods []fwksched.Endpoint) error {
 	if !p.peerImportOffPath() {
@@ -377,23 +409,83 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 	blockSize := p.GetBlockSize(pods)
 	perPromptHashes, perPromptTokens := prefixhash.GetBlockHashesWithPromptTokens(ctx, request, blockSize, p.resolveMaxBlocks(blockSize))
 
-	candidates := make([]ServerID, len(pods))
-	for i, pod := range pods {
-		candidates[i] = ServerID(pod.GetMetadata().ID)
+	var stackCandidates [stackCandidateLimit]ServerID
+	candidates := stackCandidates[:0]
+	if len(pods) > len(stackCandidates) {
+		candidates = make([]ServerID, 0, len(pods))
 	}
-	prefixCacheServers := make(map[ServerID]int)
-	predictedCachedTokens := make(map[ServerID]int)
+	for _, pod := range pods {
+		candidates = append(candidates, ServerID(pod.GetMetadata().ID))
+	}
+
+	var stackMatchBlocks [stackCandidateLimit]int
+	var stackCachedTokens [stackCandidateLimit]int
+	var stackPromptLens [stackCandidateLimit]int
+	var matchBlocks, cachedTokens, promptLens []int
+	if len(pods) <= stackCandidateLimit {
+		matchBlocks = stackMatchBlocks[:len(pods)]
+		cachedTokens = stackCachedTokens[:len(pods)]
+		promptLens = stackPromptLens[:len(pods)]
+	} else {
+		matchBlocks = make([]int, len(pods))
+		cachedTokens = make([]int, len(pods))
+		promptLens = make([]int, len(pods))
+	}
+
+	concreteIdx, isConcreteIdx := p.indexerInst.(*indexer)
+	var fallbackCandidates []ServerID
+	if !isConcreteIdx && len(perPromptHashes) > 0 {
+		// Copy once for non-concrete test indexers so candidates stays stack-allocated on the hot path.
+		fallbackCandidates = append([]ServerID(nil), candidates...)
+	}
 	totalBlocks := 0
 	for i, hashes := range perPromptHashes {
-		for j, matchLen := range p.indexerInst.MatchLongestPrefix(hashes, candidates) {
+		var lens []int
+		if isConcreteIdx {
+			concreteIdx.matchLongestPrefixInto(hashes, candidates, promptLens)
+			lens = promptLens
+		} else {
+			lens = p.indexerInst.MatchLongestPrefix(hashes, fallbackCandidates)
+		}
+		for j, matchLen := range lens {
 			if matchLen == 0 {
 				continue
 			}
-			prefixCacheServers[candidates[j]] += matchLen
-			predictedCachedTokens[candidates[j]] += min(matchLen*blockSize, perPromptTokens[i])
+			matchBlocks[j] += matchLen
+			cachedTokens[j] += min(matchLen*blockSize, perPromptTokens[i])
 		}
 		totalBlocks += len(hashes)
 	}
+
+	var scratch attrprefix.PrefixCacheMatchInfo
+	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
+	matchedCount := 0
+	bestAvailable := 0
+	for j, pod := range pods {
+		mb := matchBlocks[j]
+		if mb > 0 {
+			matchedCount++
+			bestAvailable = max(bestAvailable, cachedTokens[j])
+		}
+		scratch.Reset(mb, totalBlocks, blockSize).WithCachedTokens(cachedTokens[j])
+		slot.Put(pod, &scratch)
+	}
+
+	var prefixCacheServers map[ServerID]int
+	var predictedCachedTokens map[ServerID]int
+	if matchedCount > 0 {
+		prefixCacheServers = make(map[ServerID]int, matchedCount)
+		predictedCachedTokens = make(map[ServerID]int, matchedCount)
+		for j, mb := range matchBlocks {
+			if mb == 0 {
+				continue
+			}
+			id := candidates[j]
+			prefixCacheServers[id] = mb
+			predictedCachedTokens[id] = cachedTokens[j]
+		}
+	}
+
 	if v := log.FromContext(ctx).V(logutil.TRACE); v.Enabled() {
 		matched := make(map[string]int, len(prefixCacheServers))
 		for server, blocks := range prefixCacheServers {
@@ -402,20 +494,13 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		v.Info("Prefix cache match", "matchedBlocks", matched, "totalBlocks", totalBlocks)
 	}
 
-	bestAvailable := 0
-	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
-	for _, pod := range pods {
-		id := ServerID(pod.GetMetadata().ID)
-		slot.Put(pod, attrprefix.NewPrefixCacheMatchInfo(prefixCacheServers[id], totalBlocks, blockSize))
-		bestAvailable = max(bestAvailable, predictedCachedTokens[id])
-	}
-
 	state := &SchedulingContextState{
 		PerPromptHashes:           perPromptHashes,
 		PrefixCacheServers:        prefixCacheServers,
 		PredictedCachedTokens:     predictedCachedTokens,
 		BestAvailableCachedTokens: bestAvailable,
 		BlockSize:                 blockSize,
+		ScheduledEpoch:            p.epoch.Load(),
 	}
 
 	p.pluginState.Write(request.RequestID, plugin.StateKey(p.typedName.Name), state)
@@ -466,9 +551,9 @@ func (p *dataProducer) ImportCrossReplica(ctx context.Context, endpointID string
 	if !ok {
 		return errEndpointNotReady
 	}
-	endpoint, ok := registered.(endpointCapacity)
+	endpoint, ok := registered.(registeredEndpoint).endpoint.(endpointCapacity)
 	if !ok {
-		return fmt.Errorf("approx-prefix: endpoint %s has unexpected type %T", endpointID, registered)
+		return fmt.Errorf("approx-prefix: endpoint %s has unexpected type %T", endpointID, registered.(registeredEndpoint).endpoint)
 	}
 	set, ok := peer.(*attrprefix.PrefixHashSet)
 	if !ok && peer != nil {
@@ -572,16 +657,7 @@ func (s *mergedKeySet) record(ctx context.Context, key string) bool {
 // peekPrefixHashSet returns the sync attribute without cloning when the
 // endpoint supports Peek. The result must not be mutated.
 func peekPrefixHashSet(pod fwksched.Endpoint, key plugin.DataKey) (*attrprefix.PrefixHashSet, bool) {
-	type peeker interface {
-		Peek(plugin.DataKey) (datalayer.Cloneable, bool)
-	}
-	var val datalayer.Cloneable
-	var ok bool
-	if p, okp := pod.(peeker); okp {
-		val, ok = p.Peek(key)
-	} else {
-		val, ok = pod.Get(key)
-	}
+	val, ok := attrprefix.PeekAttribute(pod, key)
 	if !ok {
 		return nil, false
 	}
@@ -616,12 +692,11 @@ func (p *dataProducer) forgetPeerMerged(endpointID string) {
 
 // PreRequest records in the shared indexer the result of the scheduling selection.
 // It updates the indexer with the prefix hashes for the selected endpoint(s).
-// The entries are optimistic: ResponseBody removes them when the response
-// reports the request never ran, so a retry is not routed as cached.
+// RequestAbandoned and ResponseBody roll back the optimistic entries when
+// the director rejects the request or the response indicates it never ran.
 // See https://github.com/llm-d/llm-d-router/issues/3919.
 func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.InferenceRequest, schedulingResult *fwksched.SchedulingResult) error {
-	// Release the scheduling state; the index-update record and continuation
-	// state written below are kept until the response arrives.
+	// Keep the index update and continuation state until abandonment or end of stream.
 	defer p.pluginState.DeleteKey(request.RequestID, plugin.StateKey(p.typedName.Name))
 	primaryProfileResult := schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]
 	if len(primaryProfileResult.TargetEndpoints) == 0 {
@@ -651,7 +726,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		p.pluginState.Delete(request.RequestID)
 		return nil
 	}
-	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize)
+	promptIndexed := p.trackContinuation(ctx, request, primaryProfileResult.TargetEndpoints, decode, state.BlockSize, state.ScheduledEpoch)
 
 	record := &indexUpdateRecord{
 		servers:         servers,
@@ -664,7 +739,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 	// Update indexer asynchronously to avoid blocking the request path. The
 	// cell guards against a rollback that lands before this goroutine runs.
 	p.wg.Go(func() {
-		var decodeEntry []blockHash
+		var decodeEntry []uint64
 		if promptIndexed != nil {
 			defer func() { promptIndexed <- decodeEntry }()
 		}
@@ -674,15 +749,19 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			return
 		}
 		for i, s := range servers {
-			for _, hashes := range state.PerPromptHashes {
-				record.inserted[s.ServerID] = append(record.inserted[s.ServerID], p.indexerInst.Add(hashes, s))
-				if p.syncerActive() {
-					entry := p.recent.record(s.String(), hashes)
-					if i == 0 && decode != nil {
-						decodeEntry = entry
+			p.lifecycleMu.RLock()
+			if p.isRegisteredAt(s.ServerID, state.ScheduledEpoch) {
+				for _, hashes := range state.PerPromptHashes {
+					record.inserted[s.ServerID] = append(record.inserted[s.ServerID], p.indexerInst.Add(hashes, s))
+					if p.syncerActive() {
+						entry := p.recent.record(s.String(), hashes)
+						if i == 0 && decode != nil {
+							decodeEntry = entry
+						}
 					}
 				}
 			}
+			p.lifecycleMu.RUnlock()
 		}
 	})
 
@@ -692,7 +771,7 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 		total += len(hashes)
 	}
 	matchLen := state.PrefixCacheServers[ServerID(targetEndpoint.GetMetadata().ID)]
-	blockSize := p.GetBlockSize(primaryProfileResult.TargetEndpoints)
+	blockSize := state.BlockSize
 	recordPrefixCacheMatch(p.typedName.Name, p.typedName.Type, matchLen*blockSize*fwkrequest.BytesPerToken, total*blockSize*fwkrequest.BytesPerToken)
 	if request.Body != nil {
 		predictionProfile, role := prefixmetrics.PredictionTarget(schedulingResult)
@@ -707,14 +786,27 @@ func (p *dataProducer) PreRequest(ctx context.Context, request *fwksched.Inferen
 			bestAvailable = state.BestAvailableCachedTokens
 		}
 		modality, _ := mmobs.Summary(request)
-		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prefixmetrics.Prediction{
+		prediction := prefixmetrics.Prediction{
 			Selected:      selected,
 			BestPredicted: bestPredicted,
 			BestAvailable: bestAvailable,
 			PromptTokens:  request.Body.TokenizedRequest.TokenCount(),
-		})
+		}
+		prefixmetrics.RecordPrediction(p.typedName.Name, p.typedName.Type, role, modality, prediction)
+		o := prefixmetrics.Outcome{Prediction: prediction, BlockSize: blockSize}
+		if bestPredicted < bestAvailable {
+			for id, tokens := range state.PredictedCachedTokens {
+				o.AddHolder(datalayer.ID(id), tokens)
+			}
+		}
+		request.PutAttribute(prefixmetrics.OutcomeKey(p.typedName.Name), o)
 	}
 	return nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *dataProducer) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody releases the index-update record when the response stream ends,
@@ -729,7 +821,7 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 	}
 	record, err := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	if err != nil {
-		// PreRequest never ran, or the staleness janitor already reaped the record.
+		// PreRequest never ran or the record was already released.
 		return
 	}
 	continuation, _ := plugin.ReadPluginStateKey[*continuationState](p.pluginState, request.RequestID, continuationStateKey)
@@ -739,6 +831,12 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 		return
 	}
 
+	p.rollbackIndexUpdate(record)
+	log.FromContext(ctx).V(logutil.DEFAULT).Info("Removed prefix index entries for failed request",
+		"requestID", request.RequestID, "terminationCause", response.TerminationCause)
+}
+
+func (p *dataProducer) rollbackIndexUpdate(record *indexUpdateRecord) {
 	record.cell.mu.Lock()
 	defer record.cell.mu.Unlock()
 	if record.cell.rolledBack {
@@ -759,8 +857,6 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 			}
 		}
 	}
-	log.FromContext(ctx).V(logutil.DEFAULT).Info("Removed prefix index entries for failed request",
-		"requestID", request.RequestID, "terminationCause", response.TerminationCause)
 }
 
 // responseFailed reports whether the response says the request did not run to
@@ -768,12 +864,12 @@ func (p *dataProducer) ResponseBody(ctx context.Context, request *fwksched.Infer
 // the stream ended before the model server produced a chunk: the director sets
 // StartOfStream on the final call only when no body chunk preceded it, and
 // once output exists the pod keeps the prefilled blocks, so the entries stay.
-// A response delivered in full can still carry an error status, which
-// TerminationCauseNatural does not distinguish, so the status header is read
-// as well.
+// An error status counts however the stream ended, including the status of an
+// error event or error item that followed output: the request failed, and a
+// retry of it is not routed as cached.
 func responseFailed(response *fwkrh.Response) bool {
-	if response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
-		return response.StartOfStream
+	if response.StartOfStream && response.TerminationCause != "" && response.TerminationCause != fwkrh.TerminationCauseNatural {
+		return true
 	}
 	status := response.Headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {
@@ -823,36 +919,83 @@ func (p *dataProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 		SyncDisabled: !p.syncCrossReplicaState,
 		StateTTL:     p.crossReplicaStateTTL(),
 		Read: func(endpointID string) datalayer.Cloneable {
-			return &attrprefix.PrefixHashSet{Prompts: promptsToUint64(p.recent.snapshot(endpointID))}
+			return p.recent.sequenced(endpointID)
 		},
-		Aggregate: func(values []any) any {
-			// Each input is already capped by the publishing replica's
-			// maxSyncedTokens. Do not re-trim the union: redis-syncer orders
-			// peer fields by replica ID, so a global cap would drop whole
-			// replicas rather than oldest prompts.
-			seen := make(map[string]struct{})
-			var out [][]blockHash
-			for _, v := range values {
-				set, ok := v.(*attrprefix.PrefixHashSet)
-				if !ok || set == nil {
-					continue
-				}
-				for _, prompt := range set.Prompts {
-					if len(prompt) == 0 {
-						continue
-					}
-					hashes := uint64sToBlockHashes(prompt)
-					key := promptKey(hashes)
-					if _, ok := seen[key]; ok {
-						continue
-					}
-					seen[key] = struct{}{}
-					out = append(out, hashes)
-				}
-			}
-			return &attrprefix.PrefixHashSet{Prompts: promptsToUint64(out)}
-		},
+		Aggregate: p.aggregatePrompts,
 	}
+}
+
+func (p *dataProducer) aggregatePrompts(values []any) any {
+	windows := make([][][]uint64, 0, len(values))
+	for _, v := range values {
+		if set, ok := v.(*attrprefix.PrefixHashSet); ok && set != nil && len(set.Prompts) > 0 {
+			windows = append(windows, set.Prompts)
+		}
+	}
+
+	remaining := syncedHashBudget(p.config)
+	firstByHash := make(map[uint64]int)
+	var seen aggregatePromptSet
+	// Walk each window newest first. A prompt that cannot fit ends that
+	// replica's turn for all remaining rounds, even if it is a duplicate.
+	for len(windows) > 0 && remaining > 0 {
+		next := windows[:0]
+		for _, window := range windows {
+			last := len(window) - 1
+			for last >= 0 && len(window[last]) == 0 {
+				last--
+			}
+			if last < 0 || len(window[last]) > remaining {
+				continue
+			}
+			if last > 0 {
+				next = append(next, window[:last])
+			}
+			prompt := window[last]
+			if !seen.add(firstByHash, prompt) {
+				continue
+			}
+			remaining -= len(prompt)
+			if remaining == 0 {
+				break
+			}
+		}
+		windows = next
+	}
+
+	// The importer inserts prompts into the LRU in slice order.
+	slices.Reverse(seen.prompts)
+	return &attrprefix.PrefixHashSet{Prompts: seen.prompts}
+}
+
+// The final block hash includes the preceding blocks. Check exact equality
+// on a match and encode only distinct prompts that share a final hash.
+type aggregatePromptSet struct {
+	collisions map[string]struct{}
+	scratch    []byte
+	prompts    [][]uint64
+}
+
+func (s *aggregatePromptSet) add(firstByHash map[uint64]int, prompt []uint64) bool {
+	last := prompt[len(prompt)-1]
+	if first, ok := firstByHash[last]; ok {
+		if slices.Equal(s.prompts[first], prompt) {
+			return false
+		}
+		s.scratch = slices.Grow(s.scratch[:0], 8+8*len(prompt))
+		s.scratch = appendPromptKeyUint64(s.scratch, prompt)
+		if _, ok := s.collisions[string(s.scratch)]; ok {
+			return false
+		}
+		if s.collisions == nil {
+			s.collisions = make(map[string]struct{})
+		}
+		s.collisions[string(s.scratch)] = struct{}{}
+	} else {
+		firstByHash[last] = len(s.prompts)
+	}
+	s.prompts = append(s.prompts, slices.Clone(prompt))
+	return true
 }
 
 // Extract installs a local placeholder for the sync attribute. The cross-replica
@@ -868,7 +1011,7 @@ func (p *dataProducer) Extract(ctx context.Context, event datalayer.EndpointEven
 		defer p.lifecycleMu.Unlock()
 		// Same pointer-identity guard as inflightload: an out-of-order delete for
 		// a replaced endpoint must not clear the live recent window.
-		if registered, ok := p.registeredEndpoints.Load(endpointID); ok && registered != event.Endpoint {
+		if registered, ok := p.registeredEndpoints.Load(endpointID); ok && registered.(registeredEndpoint).endpoint != event.Endpoint {
 			log.FromContext(ctx).V(logutil.DEFAULT).Info("Ignoring stale delete for replaced endpoint", "endpoint", endpointID)
 			return nil
 		}
@@ -885,7 +1028,12 @@ func (p *dataProducer) Extract(ctx context.Context, event datalayer.EndpointEven
 		return nil
 	case datalayer.EventAddOrUpdate:
 		p.lifecycleMu.Lock()
-		p.registeredEndpoints.Store(endpointID, event.Endpoint)
+		// A routine update for the same Endpoint object keeps its epoch; a new
+		// object (a replacement or a return after a delete) gets a new one, so
+		// writes for requests scheduled before it are dropped.
+		if cur, ok := p.registeredEndpoints.Load(endpointID); !ok || cur.(registeredEndpoint).endpoint != event.Endpoint {
+			p.registeredEndpoints.Store(endpointID, registeredEndpoint{endpoint: event.Endpoint, bornEpoch: p.epoch.Add(1)})
+		}
 		p.lifecycleMu.Unlock()
 		// Placeholder for the sync attribute only when a syncer will publish.
 		// Without a syncer, installing a local-only DynamicAttribute would make
@@ -969,10 +1117,19 @@ func (p *dataProducer) makeserver(targetEndpoint endpointCapacity) server {
 // coarser granularity than the model server's true block size; a startup
 // warning is logged in newDataProducer when a configured value triggers the
 // override. See #1158.
+//
+// With autoTune, the block size comes from the first endpoint that reports
+// one, so an endpoint whose metrics have not been scraped yet does not decide
+// the block size for the request.
 func (p *dataProducer) GetBlockSize(endpoints []fwksched.Endpoint) int {
 	var m *datalayer.Metrics
-	if len(endpoints) > 0 {
-		m = endpoints[0].GetMetrics()
+	if p.config.AutoTune {
+		for _, ep := range endpoints {
+			if em := ep.GetMetrics(); reportedBlockSize(em) > 0 {
+				m = em
+				break
+			}
+		}
 	}
 	return p.blockSizeFor(m)
 }
@@ -980,17 +1137,27 @@ func (p *dataProducer) GetBlockSize(endpoints []fwksched.Endpoint) int {
 // blockSizeFor is GetBlockSize for one endpoint's metrics, which may be nil.
 func (p *dataProducer) blockSizeFor(m *datalayer.Metrics) int {
 	blockSize := p.config.BlockSizeTokens
-	if p.config.AutoTune && m != nil {
-		if pmu := m.CachePrefixMatchUnit; pmu > 0 {
-			blockSize = pmu
-		} else if bs := m.CacheBlockSize; bs > 0 {
-			blockSize = bs
+	if p.config.AutoTune {
+		if r := reportedBlockSize(m); r > 0 {
+			blockSize = r
 		}
 	}
 	if blockSize < minBlockSizeTokens {
 		return minBlockSizeTokens
 	}
 	return blockSize
+}
+
+// reportedBlockSize returns the block size in tokens that m reports, or 0 if
+// it reports none.
+func reportedBlockSize(m *datalayer.Metrics) int {
+	if m == nil {
+		return 0
+	}
+	if m.CachePrefixMatchUnit > 0 {
+		return m.CachePrefixMatchUnit
+	}
+	return max(m.CacheBlockSize, 0)
 }
 
 // resolveMaxBlocks returns the per-request cap on hashed prefix blocks.
@@ -1044,8 +1211,12 @@ func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle p
 	return p, nil
 }
 
-// RequestAbandoned releases the per-request state when the request is abandoned
-// before reaching PreRequest.
+// RequestAbandoned releases per-request state and rolls back any optimistic
+// index update if PreRequest ran before the director rejected the request.
 func (p *dataProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	record, _ := plugin.ReadPluginStateKey[*indexUpdateRecord](p.pluginState, request.RequestID, indexUpdateStateKey)
 	p.pluginState.Delete(request.RequestID)
+	if record != nil {
+		p.rollbackIndexUpdate(record)
+	}
 }

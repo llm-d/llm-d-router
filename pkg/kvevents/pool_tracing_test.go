@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,9 +30,11 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
 
@@ -62,6 +65,11 @@ func findEventSpan(t *testing.T, recorder *tracetest.SpanRecorder, name string) 
 // every test in this file exercises. Config.Tracing is off by default.
 func newTracingPool(t *testing.T) *Pool {
 	t.Helper()
+	return newBoundedTracingPool(t, 0)
+}
+
+func newBoundedTracingPool(t *testing.T, maxQueueDepth int) *Pool {
+	t.Helper()
 
 	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
 	require.NoError(t, err)
@@ -73,6 +81,7 @@ func newTracingPool(t *testing.T) *Pool {
 
 	cfg := DefaultConfig()
 	cfg.Tracing = true
+	cfg.MaxQueueDepth = maxQueueDepth
 	pool, err := NewPool(cfg, idx, tp, nil)
 	require.NoError(t, err)
 	return pool
@@ -247,12 +256,89 @@ func TestPool_NoEventSpansUnlessConfigured(t *testing.T) {
 
 	pool, err := NewPool(DefaultConfig(), idx, tp, &sourceEndpointAdapter{})
 	require.NoError(t, err)
-	z := newZMQSubscriber(pool, "pod-1", "", "tcp://x", "", "", "kv@", false)
+	z := newZMQSubscriber(pool, "pod-1", "", "tcp://x", "", "kv@", false)
 
 	z.addTask(context.Background(), "kv@10.0.0.1:8000@test-model", 1, []byte{1})
 	pool.processRawMessage(ctx, drainOne(t, pool))
 
 	assert.Empty(t, recorder.Ended(), "no event spans when Config.Tracing is false")
+}
+
+// newIndexSpanPool builds a pool over a traced index, as the precise prefix
+// cache producer does, with event tracing set to tracing.
+func newIndexSpanPool(t *testing.T, tracing bool) *Pool {
+	t.Helper()
+
+	idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+	require.NoError(t, err)
+	tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+		BlockSizeTokens: 16, HashSeed: "test",
+	})
+	require.NoError(t, err)
+
+	cfg := DefaultConfig()
+	cfg.Tracing = tracing
+	pool, err := NewPool(cfg, kvblock.NewTracedIndex(idx), tp, &sourceEndpointAdapter{})
+	require.NoError(t, err)
+	return pool
+}
+
+// KV events arrive at many times the request rate, so the index writes they
+// cause are traced only with event tracing on.
+func TestPool_IndexSpansFollowEventTracing(t *testing.T) {
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	msg := func() *RawMessage {
+		return &RawMessage{Topic: "kv@10.0.0.1:8000@test-model", Payload: []byte{1}}
+	}
+
+	t.Run("off", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		newIndexSpanPool(t, false).processRawMessage(ctx, msg())
+		assert.Empty(t, recorder.Ended(), "no index spans when Config.Tracing is false")
+	})
+
+	t.Run("on", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		newIndexSpanPool(t, true).processRawMessage(ctx, msg())
+		process := findEventSpan(t, recorder, "events_process")
+		add := findEventSpan(t, recorder, "index_add")
+		assert.Equal(t, process.SpanContext().SpanID(), add.Parent().SpanID())
+	})
+}
+
+// A kv-events-source hands its batches to an index consumer through
+// ProcessEvents, and the consumer cannot read the source's tracing setting.
+func TestIndexConsumer_IndexSpansFollowCallerSpan(t *testing.T) {
+	newConsumer := func(t *testing.T) *Pool {
+		t.Helper()
+		idx, err := kvblock.NewInMemoryIndex(kvblock.DefaultInMemoryIndexConfig())
+		require.NoError(t, err)
+		tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
+			BlockSizeTokens: 16, HashSeed: "test",
+		})
+		require.NoError(t, err)
+		return NewIndexConsumer(kvblock.NewTracedIndex(idx), tp)
+	}
+	source := EventSource{Endpoint: "10.0.0.1:8000", ModelName: "test-model"}
+	batch := EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)},
+	}}
+
+	t.Run("no caller span", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		ctx := logging.NewTestLoggerIntoContext(context.Background())
+		require.NoError(t, newConsumer(t).ProcessEvents(ctx, source, batch))
+		assert.Empty(t, recorder.Ended(), "no index spans without a caller span")
+	})
+
+	t.Run("caller span", func(t *testing.T) {
+		recorder := setupEventSpanRecorder(t)
+		ctx, parent := otel.Tracer("test").Start(logging.NewTestLoggerIntoContext(context.Background()), "events_process")
+		require.NoError(t, newConsumer(t).ProcessEvents(ctx, source, batch))
+		parent.End()
+		add := findEventSpan(t, recorder, "index_add")
+		assert.Equal(t, parent.SpanContext().SpanID(), add.Parent().SpanID())
+	})
 }
 
 // The default path must not pay for spans it never records.
@@ -293,4 +379,95 @@ func BenchmarkPipelineSpans_Disabled(b *testing.B) {
 		decode.End()
 		process.End()
 	}
+}
+
+// The lag the metric records is also on the span, so a trace shows how stale
+// the blocks this batch added were by the time the index held them.
+func TestProcessRawMessage_ApplyLagAttribute(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	adapter := &timestampAdapter{timestamp: float64(time.Now().Add(-3*time.Second).UnixNano()) / 1e9}
+	pool.adapter = adapter
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	attrs := eventSpanAttrs(findEventSpan(t, recorder, "events_process"))
+	assert.InDelta(t, 3.0, attrs[semconv.LLMDKVCacheEventsApplyLagSecondsKey].AsFloat64(), 1.0)
+}
+
+// A batch the engine stamped from a clock ahead of this host has no lag to
+// report, and a zero would claim the index was current.
+func TestProcessRawMessage_ApplyLagAttributeSkippedOnClockSkew(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(time.Hour).UnixNano()) / 1e9}
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	attrs := eventSpanAttrs(findEventSpan(t, recorder, "events_process"))
+	assert.NotContains(t, attrs, semconv.LLMDKVCacheEventsApplyLagSecondsKey)
+}
+
+// A batch without an engine timestamp carries no lag at all.
+func TestProcessRawMessage_ApplyLagAttributeAbsentWithoutTimestamp(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	pool.adapter = &timestampAdapter{}
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	attrs := eventSpanAttrs(findEventSpan(t, recorder, "events_process"))
+	assert.NotContains(t, attrs, semconv.LLMDKVCacheEventsApplyLagSecondsKey)
+}
+
+// A consumer records freshness for its own index, and the span that applied
+// the batch belongs to the subscribing pool, so the link comes from the
+// caller's span rather than one the consumer opens.
+func TestIndexConsumer_LinksCallerSpan(t *testing.T) {
+	// The recorder installs a sampling provider, and only a sampled span can
+	// be linked to.
+	setupEventSpanRecorder(t)
+	ctx, caller := otel.Tracer("test").Start(
+		logging.NewTestLoggerIntoContext(context.Background()), "events_process")
+	_, idx, tp := newTestPool(t, 16)
+	consumer := NewIndexConsumer(idx, tp)
+
+	freshness := kvcache.NewEventFreshness(0)
+	consumer.SetEventFreshness(freshness)
+
+	source := EventSource{Endpoint: "pod-a", ModelName: "test-model"}
+	batch := EventBatch{
+		Timestamp: float64(time.Now().Add(-time.Second).UnixNano()) / 1e9,
+		Events:    []GenericEvent{&BlockStoredEvent{BlockHashes: []uint64{10}, Tokens: makeTokens(16)}},
+	}
+	require.NoError(t, consumer.ProcessEvents(ctx, source, batch))
+	caller.End()
+
+	obs := freshness.Observe(sets.New("pod-a"))
+	assert.Equal(t, 1, obs.Known)
+	require.Len(t, obs.Links, 1)
+	assert.Equal(t, caller.SpanContext().SpanID(), obs.Links[0].SpanContext.SpanID())
+}
+
+// Scoring links to the span that applied the batch, so the pool records the
+// span context it was processed under.
+func TestProcessRawMessage_RecordsFreshnessSpanContext(t *testing.T) {
+	recorder := setupEventSpanRecorder(t)
+	ctx := logging.NewTestLoggerIntoContext(context.Background())
+	pool := newTracingPool(t)
+	pool.adapter = &timestampAdapter{timestamp: float64(time.Now().Add(-time.Second).UnixNano()) / 1e9}
+
+	freshness := kvcache.NewEventFreshness(0)
+	pool.SetEventFreshness(freshness)
+
+	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
+
+	process := findEventSpan(t, recorder, "events_process")
+	obs := freshness.Observe(sets.New("pod-a"))
+	assert.Equal(t, 1, obs.Known)
+	require.Len(t, obs.Links, 1)
+	assert.Equal(t, process.SpanContext().SpanID(), obs.Links[0].SpanContext.SpanID())
 }

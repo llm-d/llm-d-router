@@ -37,6 +37,7 @@ import (
 const (
 	key100 = "flowcontrol-priorityband-demand:ns/pool:100"
 	key0   = "flowcontrol-priorityband-demand:ns/pool:0"
+	bands  = "flowcontrol-priorityband-snapshot:ns/pool:all"
 )
 
 type fakeBandRegistry struct {
@@ -146,7 +147,7 @@ func (s *fakeBatchDemandSyncer) SetBatch(ctx context.Context, spec fwkdl.CrossRe
 }
 
 func newTestPublisher(syncer fwkdl.CrossReplicaSyncer, registry bandOccupancy, interval time.Duration) *Publisher {
-	return NewPublisher(syncer, registry, "ns/pool", interval, time.Second, clock.RealClock{})
+	return NewPublisher(syncer, registry, "ns/pool", "pool", interval, time.Second, clock.RealClock{})
 }
 
 func TestPublisher_PublishesEveryBandIncludingIdle(t *testing.T) {
@@ -156,7 +157,7 @@ func TestPublisher_PublishesEveryBandIncludingIdle(t *testing.T) {
 
 	p.publishAll(context.Background())
 
-	assert.Equal(t, []string{key0, key100}, syncer.setKeys())
+	assert.Equal(t, []string{key0, key100, bands}, syncer.setKeys())
 	assert.Equal(t, &bandDemand{Requests: 3, Bytes: 300}, syncer.sets[key100])
 	assert.Equal(t, &bandDemand{}, syncer.sets[key0], "an idle band publishes zero")
 }
@@ -168,8 +169,9 @@ func TestPublisher_UsesBatchWhenSupported(t *testing.T) {
 
 	p.publishAll(context.Background())
 
-	require.Len(t, syncer.batches, 1)
+	require.Len(t, syncer.batches, 2, "one batch per source")
 	assert.Equal(t, []string{"100", "0"}, syncer.batches[0])
+	assert.Equal(t, []string{"all"}, syncer.batches[1])
 }
 
 func TestPublisher_StopsPublishingRemovedBands(t *testing.T) {
@@ -181,7 +183,7 @@ func TestPublisher_StopsPublishingRemovedBands(t *testing.T) {
 	registry.removeBand(0)
 	p.publishAll(context.Background())
 
-	assert.Equal(t, []string{key100}, syncer.setKeys())
+	assert.Equal(t, []string{key100, bands}, syncer.setKeys())
 }
 
 func TestPublisher_PublishesEverySource(t *testing.T) {
@@ -205,7 +207,7 @@ func TestPublisher_PublishesEverySource(t *testing.T) {
 
 func TestPublisher_NonPositiveDurationsUseDefaults(t *testing.T) {
 	t.Parallel()
-	p := NewPublisher(newFakeDemandSyncer(), twoBands(), "ns/pool", 0, -time.Second, clock.RealClock{})
+	p := NewPublisher(newFakeDemandSyncer(), twoBands(), "ns/pool", "pool", 0, -time.Second, clock.RealClock{})
 
 	assert.Equal(t, 200*time.Millisecond, p.interval)
 	assert.Equal(t, time.Second, p.publishTimeout)
@@ -225,4 +227,8 @@ func TestPublisher_AggregateSaturates(t *testing.T) {
 		&bandDemand{Requests: 1, Bytes: 2, Dispatching: math.MaxUint64}})
 
 	assert.Equal(t, &bandDemand{Requests: math.MaxUint64, Bytes: math.MaxUint64, Dispatching: math.MaxUint64}, got)
+
+	snapshot := aggregateBandSnapshot([]any{&bandSnapshot{Bands: []bandState{{Requests: math.MaxUint64, WaitCount: 1}}},
+		&bandSnapshot{Bands: []bandState{{Requests: 1, WaitCount: math.MaxUint64}}}})
+	assert.Equal(t, &bandSnapshot{Bands: []bandState{{Requests: math.MaxUint64, WaitCount: math.MaxUint64}}}, snapshot)
 }

@@ -51,6 +51,19 @@ var (
 		},
 		[]string{"plugin_name"},
 	)
+
+	// LlmdNixlHealthDeclinedCount records remote prefill declined by nixl-health-pd-decider because
+	// the decode endpoint's NIXL transfers are failing.
+	LlmdNixlHealthDeclinedCount = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "nixl_health_prefill_declined_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Total number of requests served decode-only because the decode endpoint's NIXL transfers were failing",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"plugin_name"},
+	)
 )
 
 func registerMetrics(registerer prometheus.Registerer) error {
@@ -60,6 +73,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 	for _, collector := range []prometheus.Collector{
 		LlmdDisaggDecisionCount,
 		LlmdKVCompatDeclinedCount,
+		LlmdNixlHealthDeclinedCount,
 	} {
 		if err := registerer.Register(collector); err != nil {
 			var alreadyRegistered prometheus.AlreadyRegisteredError
@@ -107,4 +121,9 @@ func DisaggDecisionType(encodeUsed, prefillUsed bool) string {
 // recordKVCompatDeclined increments the counter of remote prefill declined for KV compatibility.
 func recordKVCompatDeclined(pluginName string) {
 	LlmdKVCompatDeclinedCount.WithLabelValues(pluginName).Inc()
+}
+
+// recordNixlHealthDeclined increments the counter of remote prefill declined for failing NIXL transfers.
+func recordNixlHealthDeclined(pluginName string) {
+	LlmdNixlHealthDeclinedCount.WithLabelValues(pluginName).Inc()
 }

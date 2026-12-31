@@ -45,6 +45,18 @@ func NewTracedIndex(next Index) Index {
 	return t
 }
 
+// WithoutTracing returns the index NewTracedIndex wrapped, or index itself
+// when it is not a traced index.
+func WithoutTracing(index Index) Index {
+	switch t := index.(type) {
+	case *tracedWalker:
+		return t.next
+	case *tracedIndex:
+		return t.next
+	}
+	return index
+}
+
 // WalkKeys forwards the walk under a span reporting the keys requested and
 // the keys present.
 func (t *tracedWalker) WalkKeys(ctx context.Context, requestKeys []BlockHash,
@@ -165,8 +177,8 @@ func (t *tracedIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHash
 	return t.next.GetRequestKeys(ctx, engineKeys)
 }
 
-func (t *tracedIndex) Clear(ctx context.Context, podIdentifier string) error {
-	return t.next.Clear(ctx, podIdentifier)
+func (t *tracedIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
+	return t.next.Clear(ctx, podIdentifier, deviceTiers...)
 }
 
 func keyTypeLabel(keyType KeyType) string {

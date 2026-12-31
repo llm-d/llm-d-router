@@ -26,8 +26,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
+	"sync"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -40,6 +42,9 @@ import (
 const (
 	// MaxScorePickerType is the registered name of the max score picker plugin.
 	MaxScorePickerType = "max-score-picker"
+
+	// maxTieCounters caps the per-pool state as pods come and go.
+	maxTieCounters = 1024
 )
 
 // compile-time type validation
@@ -73,6 +78,9 @@ func NewMaxScorePicker(maxNumOfEndpoints int) *MaxScorePicker {
 type MaxScorePicker struct {
 	typedName         fwkplugin.TypedName
 	maxNumOfEndpoints int // maximum number of endpoints to pick
+
+	mu       sync.Mutex
+	counters map[uint64]int // round-robin position per candidate pool
 }
 
 // WithName sets the picker's name
@@ -108,7 +116,7 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	// RotateScoredEndpoints provides deterministic round-robin tie-breaking
 	// for equal-score candidates. Rotating within each equal-score tier ensures
 	// traffic is distributed evenly without distortion from lower-scoring endpoints.
-	counter := picker.PickerRand.NextCounter(picker.PoolKey(scoredEndpoints))
+	counter := p.nextCounter(picker.PoolKey(scoredEndpoints))
 	for start := 0; start < len(scoredEndpoints) && start < p.maxNumOfEndpoints; {
 		end := start + 1
 		for end < len(scoredEndpoints) && scoredEndpoints[end].Score == scoredEndpoints[start].Score {
@@ -131,4 +139,19 @@ func (p *MaxScorePicker) Pick(ctx context.Context, scoredEndpoints []*fwksched.S
 	}
 
 	return &fwksched.ProfileRunResult{TargetEndpoints: targetEndpoints}
+}
+
+// nextCounter returns the next round-robin position for the candidate pool poolKey.
+// The position belongs to this picker, so another picker instance does not move it.
+// Prefill and decode share one picker but rotate independently unless they see the same pods.
+func (p *MaxScorePicker) nextCounter(poolKey uint64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.counters == nil || len(p.counters) >= maxTieCounters {
+		p.counters = make(map[uint64]int)
+	}
+	c := p.counters[poolKey]
+	p.counters[poolKey] = (c + 1) % math.MaxInt
+	return c
 }

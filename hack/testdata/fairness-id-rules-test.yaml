@@ -97,6 +97,31 @@ tests:
         exp_samples:
           - labels: 'llm_d:epp_named_fairness_ids:incomplete5m{namespace="ns",inference_pool="pool-a"}'
             value: 1
+  # Edge C2: TenantKey IDs count as named IDs; an ID seen from both header and tenant_key
+  # counts once; overflow from tenant_key marks the count incomplete.
+  - interval: 1m
+    input_series:
+      - series: 'llm_d_epp_fairness_id_resolved_total{namespace="ns",inference_pool="pool-a",pod="a1",fairness_id="team-k",source="tenant_key"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10'
+      - series: 'llm_d_epp_fairness_id_resolved_total{namespace="ns",inference_pool="pool-a",pod="a1",fairness_id="team-h",source="header"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10'
+      - series: 'llm_d_epp_fairness_id_resolved_total{namespace="ns",inference_pool="pool-a",pod="a2",fairness_id="team-h",source="tenant_key"}'
+        values: '0 1 2 3 4 5 6 7 8 9 10'
+      - series: 'llm_d_epp_fairness_id_overflow_total{namespace="ns",inference_pool="pool-a",pod="a1",source="header"}'
+        values: '0x10'
+      - series: 'llm_d_epp_fairness_id_overflow_total{namespace="ns",inference_pool="pool-a",pod="a1",source="tenant_key"}'
+        values: '0 0 0 0 0 0 0 1 1 1 1'
+    promql_expr_test:
+      - expr: 'llm_d:epp_named_fairness_ids:count5m'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'llm_d:epp_named_fairness_ids:count5m{namespace="ns",inference_pool="pool-a"}'
+            value: 2
+      - expr: 'llm_d:epp_named_fairness_ids:incomplete5m'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'llm_d:epp_named_fairness_ids:incomplete5m{namespace="ns",inference_pool="pool-a"}'
+            value: 1
   # Edge D: no overflow, pre-created series -> complete (0)
   - interval: 1m
     input_series:

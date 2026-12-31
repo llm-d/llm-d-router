@@ -29,6 +29,7 @@ import (
 type SubscriberManager struct {
 	pool         *Pool
 	subscribers  map[string]*subscriberEntry
+	lookups      map[string]context.CancelFunc
 	replayTimers replayTimers
 	mu           sync.RWMutex
 }
@@ -39,8 +40,8 @@ type subscriberEntry struct {
 	cancel           context.CancelFunc
 	endpoint         string
 	sourceEndpoint   string
-	replayEndpoint   string
 	snapshotEndpoint string
+	releaseMetrics   func()
 	// done is closed once the subscriber's goroutine has returned.
 	done chan struct{}
 }
@@ -50,28 +51,87 @@ func NewSubscriberManager(pool *Pool) *SubscriberManager {
 	return &SubscriberManager{
 		pool:         pool,
 		subscribers:  make(map[string]*subscriberEntry),
+		lookups:      make(map[string]context.CancelFunc),
 		replayTimers: (replayTimers{}).withDefaults(),
 	}
 }
 
+func (sm *SubscriberManager) StartLookup(
+	ctx context.Context, key string,
+) context.Context {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	sm.cancelLookupLocked(key)
+
+	lookupCtx, cancel := context.WithCancel(ctx)
+	sm.lookups[key] = cancel
+
+	return lookupCtx
+}
+
+// FinishLookup applies a lookup result if the lookup is still valid.
+func (sm *SubscriberManager) FinishLookup(
+	subscriberCtx, lookupCtx context.Context,
+	podIdentifier, sourceEndpoint, endpoint,
+	snapshotEndpoint, topicFilter string,
+	publishes bool,
+) error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if lookupCtx.Err() != nil {
+		return nil
+	}
+
+	sm.cancelLookupLocked(podIdentifier)
+
+	if !publishes {
+		sm.removeSubscriberLocked(subscriberCtx, podIdentifier)
+		return nil
+	}
+
+	return sm.ensureSubscriberLocked(subscriberCtx, podIdentifier,
+		sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, true)
+}
+
+// cancelLookupLocked requires sm.mu to be held.
+func (sm *SubscriberManager) cancelLookupLocked(key string) {
+	if cancel := sm.lookups[key]; cancel != nil {
+		cancel()
+		delete(sm.lookups, key)
+	}
+}
+
 // EnsureSubscriber ensures a subscriber exists for the given pod.
-// If the subscriber already exists with the same transport, source, replay and
+// If the subscriber already exists with the same transport, source and
 // snapshot endpoints, it's a no-op. If an endpoint changed, the old subscriber is
 // removed and a new one is created.
 func (sm *SubscriberManager) EnsureSubscriber(
 	ctx context.Context,
-	podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter string,
+	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
+	remoteSocket bool,
+) error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	sm.cancelLookupLocked(podIdentifier)
+	return sm.ensureSubscriberLocked(ctx, podIdentifier, sourceEndpoint,
+		endpoint, snapshotEndpoint, topicFilter, remoteSocket)
+}
+
+// ensureSubscriberLocked requires sm.mu to be held.
+func (sm *SubscriberManager) ensureSubscriberLocked(
+	ctx context.Context,
+	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 	remoteSocket bool,
 ) error {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
 	// Check if subscriber already exists
 	if entry, exists := sm.subscribers[podIdentifier]; exists {
 		if entry.endpoint == endpoint && entry.sourceEndpoint == sourceEndpoint &&
-			entry.replayEndpoint == replayEndpoint && entry.snapshotEndpoint == snapshotEndpoint {
+			entry.snapshotEndpoint == snapshotEndpoint {
 			// Subscriber already exists with the same endpoint, nothing to do
 			log.FromContext(ctx).V(logging.TRACE).Info("Subscriber already exists", "podIdentifier", podIdentifier, "endpoint", endpoint)
 			return nil
@@ -83,28 +143,29 @@ func (sm *SubscriberManager) EnsureSubscriber(
 			"newEndpoint", endpoint,
 			"oldSourceEndpoint", entry.sourceEndpoint,
 			"newSourceEndpoint", sourceEndpoint,
-			"oldReplayEndpoint", entry.replayEndpoint,
-			"newReplayEndpoint", replayEndpoint)
+			"oldSnapshotEndpoint", entry.snapshotEndpoint,
+			"newSnapshotEndpoint", snapshotEndpoint)
 		sm.retireSubscriber(entry)
 		delete(sm.subscribers, podIdentifier)
+		// Register the replacement before releasing the retired receiver's metrics.
+		defer cleanupSubscriberMetrics(entry)
 		if err := ctx.Err(); err != nil {
 			metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
-			cleanupSubscriberMetrics(podIdentifier, entry.done)
 			return err
 		}
-		// The replacement subscriber below reuses podIdentifier, so its series
-		// are kept rather than cleaned up.
 	}
 
 	// Create new subscriber
 	debugLogger.Info("Creating new subscriber", "podIdentifier", podIdentifier, "endpoint", endpoint)
 	subscriber := newZMQSubscriber(
-		sm.pool, podIdentifier, sourceEndpoint, endpoint, replayEndpoint, snapshotEndpoint, topicFilter, remoteSocket)
+		sm.pool, podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 	subscriber.replayTimers = sm.replayTimers
 
 	// Create a context and start subscriber
 	subCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	subscriberMetrics := metrics.RetainSubscriberMetrics(podIdentifier)
+	subscriber.subscriberMetrics = subscriberMetrics
 	if sm.pool.consumer != nil && sourceEndpoint != "" {
 		sm.pool.AddTask(&RawMessage{SourceEndpoint: sourceEndpoint, reset: true})
 	}
@@ -119,8 +180,8 @@ func (sm *SubscriberManager) EnsureSubscriber(
 		cancel:           cancel,
 		endpoint:         endpoint,
 		sourceEndpoint:   sourceEndpoint,
-		replayEndpoint:   replayEndpoint,
 		snapshotEndpoint: snapshotEndpoint,
+		releaseMetrics:   subscriberMetrics.Release,
 		done:             done,
 	}
 	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
@@ -131,10 +192,18 @@ func (sm *SubscriberManager) EnsureSubscriber(
 
 // RemoveSubscriber removes a subscriber for the given pod identifier and reports whether it existed.
 func (sm *SubscriberManager) RemoveSubscriber(ctx context.Context, podIdentifier string) bool {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
-
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	sm.cancelLookupLocked(podIdentifier)
+	return sm.removeSubscriberLocked(ctx, podIdentifier)
+}
+
+// removeSubscriberLocked requires sm.mu to be held.
+func (sm *SubscriberManager) removeSubscriberLocked(
+	ctx context.Context, podIdentifier string,
+) bool {
+	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
 	entry, exists := sm.subscribers[podIdentifier]
 	if !exists {
@@ -146,19 +215,19 @@ func (sm *SubscriberManager) RemoveSubscriber(ctx context.Context, podIdentifier
 	sm.retireSubscriber(entry)
 	delete(sm.subscribers, podIdentifier)
 	metrics.SubscriberActive.Set(float64(len(sm.subscribers)))
-	cleanupSubscriberMetrics(podIdentifier, entry.done)
+	cleanupSubscriberMetrics(entry)
 	return true
 }
 
 // RequestResync asks the subscribers of a serving endpoint to reset its
-// consumers and load the publisher's state again from its snapshot or replay
-// buffer. A subscriber with neither endpoint has no state to load and keeps
-// its stream as is.
+// consumers and load the publisher's state again from its snapshot. A
+// subscriber without a snapshot endpoint has no state to load and keeps its
+// stream as is.
 func (sm *SubscriberManager) RequestResync(sourceEndpoint string) {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	for _, entry := range sm.subscribers {
-		if entry.sourceEndpoint == sourceEndpoint && (entry.replayEndpoint != "" || entry.snapshotEndpoint != "") {
+		if entry.sourceEndpoint == sourceEndpoint && entry.snapshotEndpoint != "" {
 			entry.subscriber.resync.Store(true)
 		}
 	}
@@ -181,13 +250,12 @@ func (sm *SubscriberManager) retireSubscriber(entry *subscriberEntry) {
 	entry.subscriber.retire(resetSource)
 }
 
-// cleanupSubscriberMetrics drops the per-pod series for a removed subscriber
-// once its goroutine has exited. Cancellation is asynchronous, so cleaning up
-// eagerly would let a final message or error increment resurrect the series.
-func cleanupSubscriberMetrics(podIdentifier string, done <-chan struct{}) {
+// cleanupSubscriberMetrics releases a removed receiver's registration after its
+// receive loop exits. Queued decode errors are guarded by the released handle.
+func cleanupSubscriberMetrics(entry *subscriberEntry) {
 	go func() {
-		<-done
-		metrics.CleanupSubscriber(podIdentifier)
+		<-entry.done
+		entry.releaseMetrics()
 	}()
 }
 
@@ -197,11 +265,14 @@ func (sm *SubscriberManager) Shutdown(ctx context.Context) {
 	debugLogger.Info("Shutting down subscriber manager")
 
 	sm.mu.Lock()
+	for key := range sm.lookups {
+		sm.cancelLookupLocked(key)
+	}
 	dones := make([]chan struct{}, 0, len(sm.subscribers))
 	for podIdentifier, entry := range sm.subscribers {
 		debugLogger.Info("Shutting down subscriber", "podIdentifier", podIdentifier)
 		entry.cancel()
-		cleanupSubscriberMetrics(podIdentifier, entry.done)
+		cleanupSubscriberMetrics(entry)
 		dones = append(dones, entry.done)
 	}
 

@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -46,11 +47,13 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
@@ -297,6 +300,13 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 			require.True(t, decodeReq.GetKv().GetBypassPrefixCache())
 			require.Nil(t, decodeReq.GetKv().GetEcTransferParams())
 
+			// Each leg's request is rebuilt from the wire segments, so the client's
+			// token prompt must reach both legs without being rendered to text.
+			require.Equal(t, []uint32{1, 10, 20, 30}, prefillReq.GetTokenIds().GetIds())
+			require.Empty(t, prefillReq.GetText())
+			require.Equal(t, []uint32{1, 10, 20, 30}, decodeReq.GetTokenIds().GetIds())
+			require.Empty(t, decodeReq.GetText())
+
 			// Headers propagated cleanly across stages while stripping attacker profile.
 			require.Equal(t, gateway.PhasePrefill, prefillHeaders.Get(reqcommon.EPPProfileHeaderKey))
 			require.Equal(t, "trace-req-99", prefillHeaders.Get(reqcommon.RequestIDHeaderKey))
@@ -404,7 +414,7 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 		return pipeline.New([]pipeline.Step{cond, prefill, decode})
 	}
 
-	t.Run("cache hit short-circuits prefill and decode and strips media on probe", func(t *testing.T) {
+	t.Run("cache_hit_short_circuits_prefill_and_decode_and_sends_media_on_probe", func(t *testing.T) {
 		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 		var (
 			prefillCalls, regularDecodeCalls atomic.Int32
@@ -459,7 +469,8 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 		require.Zero(t, regularDecodeCalls.Load())
 		require.Equal(t, float64(1), probeCount(t, reg, coordmetrics.ProbeResultServed))
 		mu.Lock()
-		require.Empty(t, probeReq.GetMedia(), "conditional-decode probe must strip media")
+		require.Len(t, probeReq.GetMedia(), 1)
+		require.Equal(t, []byte("pixel-bytes"), probeReq.GetMedia()[0].GetRawBytes())
 		mu.Unlock()
 	})
 
@@ -534,8 +545,37 @@ func TestVLLMGRPC_ConditionalDecodeHitAndMiss(t *testing.T) {
 	}
 }
 
+func requirePreparedPrompt(t *testing.T, prompt *vllmpb.PromptInfo, prefill, decode *vllmpb.GenerateRequest) {
+	t.Helper()
+	for _, req := range []*vllmpb.GenerateRequest{prefill, decode} {
+		require.Equal(t, prompt.GetTokenIds(), req.GetTokenIds().GetIds())
+		require.Empty(t, cmp.Diff(prompt.GetMedia(), req.GetMedia(), protocmp.Transform()))
+		require.Nil(t, req.GetMediaIoKwargs())
+	}
+	require.NotNil(t, decode.GetKv().GetKvTransferParams())
+	require.Nil(t, decode.GetKv().GetEcTransferParams())
+}
+
 func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 	mr := miniredis.RunT(t)
+	prompt := &vllmpb.PromptInfo{
+		TokenIds: []uint32{1, 151655, 151655, 151655, 2},
+		Media: []*vllmpb.MediaItem{
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "img-hash-1", Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: "img-hash-1", MmHash: proto.String("img-hash-1"), Offset: 1, Length: 1, Kwargs: []byte{0x80},
+			}}},
+			{Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "img-uri-2", Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: "img-hash-2", Offset: 2, Length: 2, Kwargs: []byte{0x81, 0xa3, 'c', 'p', 'u', 1},
+			}}},
+		},
+	}
+	kvOut, err := structpb.NewStruct(map[string]any{
+		"do_remote_prefill": true,
+		"remote_block_ids":  []any{[]any{1}},
+		"remote_host":       "10.8.0.2",
+		"remote_port":       6002,
+	})
+	require.NoError(t, err)
 
 	for _, ecName := range []string{ec.NIXL, ec.SharedStorage} {
 		t.Run(ecName, func(t *testing.T) {
@@ -547,6 +587,12 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 				decodeReq  *vllmpb.GenerateRequest
 			)
 
+			var ecOut *structpb.Struct
+			if ecName == ec.NIXL {
+				desc := map[string]any{"remote_host": "10.8.0.1", "remote_port": 6001}
+				ecOut, err = structpb.NewStruct(map[string]any{"img-hash-1": desc, "img-hash-2": desc})
+				require.NoError(t, err)
+			}
 			gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				genReq := unmarshalGatewayVLLMReq(t, r)
 				phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
@@ -560,17 +606,8 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 					mu.Lock()
 					encodeReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 					mu.Unlock()
-					require.Equal(t, uint32(1), genReq.GetStopping().GetMaxNewTokens())
-					require.Zero(t, genReq.GetStopping().GetMinNewTokens())
-					var ecOut *structpb.Struct
-					if ecName == ec.NIXL {
-						var sErr error
-						ecOut, sErr = structpb.NewStruct(map[string]any{
-							"img-hash-1": map[string]any{"remote_host": "10.8.0.1", "remote_port": 6001},
-						})
-						require.NoError(t, sErr)
-					}
 					writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+						PromptInfo: prompt,
 						Outputs: &vllmpb.SequenceOutput{
 							FinishInfo: &vllmpb.FinishInfo{
 								FinishReason:     vllmpb.FinishInfo_LENGTH,
@@ -584,12 +621,6 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 					mu.Lock()
 					prefillReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 					mu.Unlock()
-					kvOut, sErr := structpb.NewStruct(map[string]any{
-						"do_remote_prefill": true,
-						"remote_host":       "10.8.0.2",
-						"remote_port":       6002,
-					})
-					require.NoError(t, sErr)
 					writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
 						Outputs: &vllmpb.SequenceOutput{
 							FinishInfo: &vllmpb.FinishInfo{
@@ -683,33 +714,16 @@ func TestVLLMGRPC_EncodePrefillDecodeMultimodalAndSkipsJSONSteps(t *testing.T) {
 			defer mu.Unlock()
 			require.Equal(t, []string{gateway.PhaseEncode, gateway.PhasePrefill, gateway.PhaseDecode}, stages)
 
-			// F1/F7: Encode receives MediaAll; prefill after encode receives MediaMetadataOnly; decode receives MediaNone.
+			require.Equal(t, uint32(1), encodeReq.GetStopping().GetMaxNewTokens())
+			require.Zero(t, encodeReq.GetStopping().GetMinNewTokens())
+			require.True(t, encodeReq.GetResponse().GetPromptTokenIds())
+			require.True(t, encodeReq.GetResponse().GetPromptMedia())
 			require.Len(t, encodeReq.GetMedia(), 2)
 			require.Equal(t, []byte("raw-tensor"), encodeReq.GetMedia()[0].GetFeatures().GetKwargs())
 			require.Equal(t, "data:image/png;base64,AAAA", encodeReq.GetMedia()[1].GetDataUri())
 
-			require.Len(t, prefillReq.GetMedia(), 2)
-			require.Equal(t, "img-hash-1", prefillReq.GetMedia()[0].GetUuid())
-			require.Equal(t, vllmpb.Modality_MODALITY_IMAGE, prefillReq.GetMedia()[0].GetModality())
-			require.Equal(t, "img-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetIdentifier())
-			require.Equal(t, uint64(1), prefillReq.GetMedia()[0].GetFeatures().GetOffset())
-			require.Equal(t, uint64(1), prefillReq.GetMedia()[0].GetFeatures().GetLength())
-			require.Equal(t, "img-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
-			require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
-			require.Equal(t, "img-uri-2", prefillReq.GetMedia()[1].GetUuid())
-			require.Empty(t, prefillReq.GetMedia()[1].GetDataUri())
-
-			require.Empty(t, decodeReq.GetMedia(), "decode after prefill must receive MediaNone")
-
-			if ecName == ec.NIXL {
-				require.Equal(t, map[string]any{
-					"img-hash-1": map[string]any{"remote_host": "10.8.0.1", "remote_port": float64(6001)},
-				}, prefillReq.GetKv().GetEcTransferParams().AsMap())
-			} else {
-				require.Nil(t, prefillReq.GetKv().GetEcTransferParams())
-			}
-			require.NotNil(t, decodeReq.GetKv().GetKvTransferParams())
-			require.Nil(t, decodeReq.GetKv().GetEcTransferParams(), "decode after prefill must not attach ec_transfer_params")
+			requirePreparedPrompt(t, prompt, prefillReq, decodeReq)
+			require.Empty(t, cmp.Diff(ecOut, prefillReq.GetKv().GetEcTransferParams(), protocmp.Transform()))
 		})
 	}
 }
@@ -783,7 +797,10 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 	require.NoError(t, err)
 	p := pipeline.New([]pipeline.Step{decodeStep})
 
-	srv, err := server.New(config.ServerConfig{SecureServing: true}, p, gwClient)
+	srv, err := server.New(config.ServerConfig{
+		SecureServing:      true,
+		GRPCAllowedMethods: []string{vllmpb.Control_GetServerInfo_FullMethodName},
+	}, p, gwClient)
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -834,10 +851,15 @@ func TestVLLMGRPC_DecodeOnlyTLSAndControlPassthrough(t *testing.T) {
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
 
-	// Auxiliary vllm.Control RPC passes through to the backend via passthrough.
-	ctrlResp, err := vllmpb.NewControlClient(conn).GetServerInfo(testCtx(t), &vllmpb.GetServerInfoRequest{})
+	// A vllm.Control RPC in server.grpc_allowed_methods passes through to the backend.
+	ctrlClient := vllmpb.NewControlClient(conn)
+	ctrlResp, err := ctrlClient.GetServerInfo(testCtx(t), &vllmpb.GetServerInfoRequest{})
 	require.NoError(t, err)
 	require.Equal(t, "vllm-grpc", ctrlResp.GetEngineVersion())
+
+	// Every other vllm.Control RPC stays at the coordinator.
+	_, err = ctrlClient.GetModelInfo(testCtx(t), &vllmpb.GetModelInfoRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
 }
 
 func TestVLLMGRPC_ErrorPropagationTruncationAndCancellation(t *testing.T) {
@@ -1441,6 +1463,26 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			decodeReq  *vllmpb.GenerateRequest
 		)
 
+		prompt := &vllmpb.PromptInfo{
+			TokenIds: []uint32{1, 32000, 32000, 32000, 2},
+			Media: []*vllmpb.MediaItem{{
+				Modality: vllmpb.Modality_MODALITY_IMAGE,
+				Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+					Identifier: "mm-hash-1", MmHash: proto.String("mm-hash-1"), Offset: 1, Length: 3, Kwargs: []byte{0x80},
+				}},
+			}},
+		}
+		ecOut, err := structpb.NewStruct(map[string]any{
+			"mm-hash-1": map[string]any{"remote_host": "10.7.0.1", "remote_port": 7001},
+		})
+		require.NoError(t, err)
+		kvOut, err := structpb.NewStruct(map[string]any{
+			"do_remote_prefill": true,
+			"remote_block_ids":  []any{[]any{1}},
+			"remote_host":       "10.7.0.2",
+			"remote_port":       7002,
+		})
+		require.NoError(t, err)
 		gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			genReq := unmarshalGatewayVLLMReq(t, r)
 			if genReq.GetModel() == "reject-upstream" {
@@ -1457,11 +1499,8 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 				mu.Lock()
 				encodeReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 				mu.Unlock()
-				ecOut, err := structpb.NewStruct(map[string]any{
-					"mm-hash-1": map[string]any{"remote_host": "10.7.0.1", "remote_port": 7001},
-				})
-				require.NoError(t, err)
 				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: prompt,
 					Outputs: &vllmpb.SequenceOutput{
 						FinishInfo: &vllmpb.FinishInfo{
 							FinishReason:     vllmpb.FinishInfo_LENGTH,
@@ -1474,12 +1513,6 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 				mu.Lock()
 				prefillReq = proto.Clone(genReq).(*vllmpb.GenerateRequest)
 				mu.Unlock()
-				kvOut, err := structpb.NewStruct(map[string]any{
-					"do_remote_prefill": true,
-					"remote_host":       "10.7.0.2",
-					"remote_port":       7002,
-				})
-				require.NoError(t, err)
 				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
 					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
 					Outputs: &vllmpb.SequenceOutput{
@@ -1574,7 +1607,7 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 			},
 			"features": map[string]any{
 				"mm_hashes":       map[string]any{"image": []string{"mm-hash-1"}},
-				"mm_placeholders": map[string]any{"image": []map[string]any{{"offset": 1, "length": 2}}},
+				"mm_placeholders": map[string]any{"image": []map[string]any{{"offset": 1, "length": 2, "is_embed": []bool{false, true}}}},
 				"kwargs_data":     map[string]any{"image": []string{rawKwargs}},
 			},
 			"content_parts":      nil,
@@ -1612,17 +1645,38 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Equal(t, "adapter-v1", decodeReq.GetLoraName())
 		require.Equal(t, "http-salt", prefillReq.GetKv().GetCacheSalt())
 		require.NotEqual(t, "evil", prefillReq.GetKv().GetKvTransferParams().AsMap()["remote_host"])
-		// F1/F7: Encode receives full kwargs; prefill after encode strips kwargs and keeps metadata; decode receives MediaNone.
+		require.True(t, encodeReq.GetResponse().GetPromptTokenIds())
+		require.True(t, encodeReq.GetResponse().GetPromptMedia())
 		require.Len(t, encodeReq.GetMedia(), 1)
 		require.Equal(t, "mm-hash-1", encodeReq.GetMedia()[0].GetFeatures().GetIdentifier())
 		require.Equal(t, []byte("ipc-tensor-bytes"), encodeReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Len(t, prefillReq.GetMedia(), 1)
-		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetIdentifier())
-		require.Equal(t, uint64(1), prefillReq.GetMedia()[0].GetFeatures().GetOffset())
-		require.Equal(t, uint64(2), prefillReq.GetMedia()[0].GetFeatures().GetLength())
-		require.Equal(t, "mm-hash-1", prefillReq.GetMedia()[0].GetFeatures().GetMmHash())
-		require.Empty(t, prefillReq.GetMedia()[0].GetFeatures().GetKwargs())
-		require.Empty(t, decodeReq.GetMedia(), "decode after prefill must strip all media")
+		requirePreparedPrompt(t, prompt, prefillReq, decodeReq)
+		require.Empty(t, cmp.Diff(ecOut, prefillReq.GetKv().GetEcTransferParams(), protocmp.Transform()))
+		require.Equal(t, []bool{false, true}, encodeReq.GetMedia()[0].GetFeatures().GetIsEmbed())
+		mu.Unlock()
+
+		// 1b. Unary JSON POST /inference/v1/generate with raw content_parts forwards PromptInfo.media.
+		contentPartsBody, err := json.Marshal(map[string]any{
+			"request_id": "http-gen-parts",
+			"model":      "qwen-vl",
+			"token_ids":  []int{1, 32000, 2},
+			"content_parts": []map[string]any{{
+				"type": "image_url",
+				"url":  "https://example.com/a.png",
+			}},
+		})
+		require.NoError(t, err)
+		cpReq, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, bytes.NewReader(contentPartsBody))
+		require.NoError(t, err)
+		cpReq.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+		cpResp, err := httpClient.Do(cpReq)
+		require.NoError(t, err)
+		_ = cpResp.Body.Close()
+		require.Equal(t, http.StatusOK, cpResp.StatusCode)
+		mu.Lock()
+		require.Len(t, encodeReq.GetMedia(), 1)
+		require.Equal(t, "https://example.com/a.png", encodeReq.GetMedia()[0].GetUrl())
+		requirePreparedPrompt(t, prompt, prefillReq, decodeReq)
 		mu.Unlock()
 
 		// 2. Streaming SSE POST /inference/v1/generate with include_usage=true.
@@ -1698,6 +1752,307 @@ func TestVLLMHTTPGenerate_WorkerProtocolGRPCAndHTTPDefault(t *testing.T) {
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		require.True(t, sawHTTPPath.Load(), "default worker_protocol http must forward HTTP /inference/v1/generate")
 	})
+}
+
+func postRenderBody(t *testing.T, body string) *vllmpb.GenerateRequest {
+	t.Helper()
+	return postRenderBodyWithPolicy(t, "", body)
+}
+
+func postRenderBodyWithPolicy(t *testing.T, policy reqcommon.BodyFieldsSanitizationPolicy, body string) *vllmpb.GenerateRequest {
+	t.Helper()
+	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	gw := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+	decode, err := steps.NewDecodeStep(gw, map[string]any{steps.ParamKVConnector: kv.SharedStorage})
+	require.NoError(t, err)
+	addr := startCoordinatorH2C(t, config.ServerConfig{BodyFieldsSanitizationPolicy: policy}, pipeline.New([]pipeline.Step{decode}), gw,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%s", data)
+	call, ok := upstream.LastCall()
+	require.True(t, ok)
+	return call.Request
+}
+
+func TestHTTPGenerateAcceptsVLLMRenderBody(t *testing.T) {
+	const sampling = `{"temperature":0.7,"top_p":0.8,"top_k":20,"max_tokens":64,` +
+		`"stop":[],"stop_token_ids":[],"output_kind":2,"skip_clone":true,"skip_reading_prefix_cache":false}`
+	const render = `{"request_id":"chatcmpl-1","token_ids":[151644,872,198,151645],` +
+		`"features":null,"content_parts":null,"sampling_params":` + sampling + `,"model":"Qwen/Qwen3-8B",` +
+		`"return_token_ids":null,"stream":false,"stream_options":null,"cache_salt":null,` +
+		`"priority":0,"kv_transfer_params":null,"ec_transfer_params":null,`
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "v0_31_0_text_render", body: render + `"token_offsets":null}`},
+		{name: "v0_31_0_text_render_with_token_offsets", body: render + `"token_offsets":[[0,2],[2,5],[5,6],[6,8]]}`},
+		{name: "v0_35_0_text_render", body: render + `"token_offsets":null,"reasoning_ended":null,` +
+			`"reasoning_parser_kwargs":null,"output_mode":"tokens","parse_context":{"tools":null,"tool_choice":"none",` +
+			`"parallel_tool_calls":true,"include_reasoning":true,"chat_template_kwargs":{},"history_tool_call_cnt":0}}`},
+		{name: "render_sampling_params_only", body: `{"token_ids":[1,2],"sampling_params":` + sampling + `}`},
+		{name: "control_minimal_body", body: `{"token_ids":[1,2],"sampling_params":{"max_tokens":64}}`},
+		{name: "text_prompt_null_offsets", body: `{"prompt":"hello","token_offsets":null,"sampling_params":{"max_tokens":64}}`},
+		{name: "token_array_prompt", body: `{"prompt":[1],"token_offsets":[[0,5]],"sampling_params":{"max_tokens":64}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := postRenderBody(t, tc.body)
+			require.Nil(t, got.GetEngineReasoningGate())
+			require.False(t, got.GetKv().GetBypassPrefixCache())
+			require.Equal(t, uint32(64), got.GetStopping().GetMaxNewTokens())
+		})
+	}
+}
+
+func TestHTTPGenerateRenderedConstraints(t *testing.T) {
+	const render = `{"request_id":"chatcmpl-1","token_ids":[151644,872,198,151645],"token_offsets":null,` +
+		`"features":null,"content_parts":null,"model":"Qwen/Qwen3-8B","return_token_ids":null,` +
+		`"stream":false,"stream_options":null,"cache_salt":null,"priority":0,"kv_transfer_params":null,"ec_transfer_params":null,` +
+		`"sampling_params":{"temperature":0.7,"top_p":0.8,"top_k":20,"max_tokens":64,"stop":["END"],"stop_token_ids":[],` +
+		`"output_kind":2,"skip_clone":true,"skip_reading_prefix_cache":false,"output_text_buffer_length":2,` +
+		`"structured_outputs":{"json":null,"regex":null,"choice":null,"grammar":null,"json_object":true,"structural_tag":null,` +
+		`"disable_any_whitespace":false,"disable_additional_properties":false,"whitespace_pattern":null,"_backend":null,"_backend_was_auto":false}}`
+	const reasoning = `,"reasoning_ended":false,"reasoning_parser_kwargs":{"chat_template_kwargs":{"enable_thinking":true}},` +
+		`"output_mode":"tokens","parse_context":{"tools":null,"tool_choice":"none","parallel_tool_calls":true,` +
+		`"include_reasoning":true,"chat_template_kwargs":{"enable_thinking":true},"history_tool_call_cnt":0}`
+	template, err := structpb.NewStruct(map[string]any{"enable_thinking": true})
+	require.NoError(t, err)
+	gate := &vllmpb.EngineReasoningGate{
+		ReasoningEnded:             proto.Bool(false),
+		ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: template},
+	}
+	tests := []struct {
+		name string
+		body string
+		gate *vllmpb.EngineReasoningGate
+	}{
+		{"v0_31_0", render + `}`, nil},
+		{"v0_35_0", render + reasoning + `}`, gate},
+		{"a5f630aa", render + reasoning + `,"return_prompt_features":false}`, gate},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := postRenderBody(t, tc.body)
+			require.True(t, got.GetDecoding().GetJsonObject())
+			require.Equal(t, []string{"END"}, got.GetStopping().GetStopStrings())
+			require.Empty(t, cmp.Diff(tc.gate, got.GetEngineReasoningGate(), protocmp.Transform()))
+		})
+	}
+}
+
+func TestHTTPGenerateRenderFields(t *testing.T) {
+	template, err := structpb.NewStruct(map[string]any{"items": []any{0.5, 9007199254740991.0, 9007199254740992.0, 9007199254740994.0, false, nil}})
+	require.NoError(t, err)
+	thinking, err := structpb.NewStruct(map[string]any{"enable_thinking": false, "id": 9007199254740992.0})
+	require.NoError(t, err)
+	tests := []struct {
+		name      string
+		policy    reqcommon.BodyFieldsSanitizationPolicy
+		fields    string
+		bypass    bool
+		salt      string
+		interval  *uint32
+		extraArgs *string
+		gate      *vllmpb.EngineReasoningGate
+	}{
+		{name: "extra_args_custom", fields: `"sampling_params":{"extra_args":{"custom_key":"v"}}`, extraArgs: proto.String(`{"custom_key":"v"}`)},
+		{name: "extra_args_empty", fields: `"sampling_params":{"extra_args":{}}`},
+		{name: "extra_args_null", fields: `"sampling_params":{"extra_args":null}`},
+		{
+			name: "extra_args_filtered",
+			fields: `"sampling_params":{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full",` +
+				`"cache_salt":"render","bypass_prefix_cache":true}}`,
+			bypass: true, salt: "render",
+		},
+		{
+			name: "extra_args_keep_custom",
+			fields: `"sampling_params":{"extra_args":{"kv_transfer_params":{},"ec_transfer_params":{},"kv_cache_report_mode":"full",` +
+				`"cache_salt":"render","bypass_prefix_cache":true,"custom_key":{"items":[1,false]}}}`,
+			bypass:    true,
+			salt:      "render",
+			extraArgs: proto.String(`{"custom_key":{"items":[1,false]}}`),
+		},
+		{
+			name:   "extra_args_filtered_trust_caller",
+			policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			fields: `"sampling_params":{"extra_args":{"kv_transfer_params":{"do_remote_decode":true},"ec_transfer_params":{"img":{"peer":"p"}},"kv_cache_report_mode":"full",` +
+				`"cache_salt":"render","bypass_prefix_cache":true}}`,
+			bypass: true, salt: "render",
+		},
+		{
+			name:   "extra_args_keep_custom_trust_caller",
+			policy: reqcommon.BodyFieldsSanitizationPolicyTrustCaller,
+			fields: `"sampling_params":{"extra_args":{"kv_transfer_params":{"do_remote_decode":true},"ec_transfer_params":{"img":{"peer":"p"}},"kv_cache_report_mode":"full",` +
+				`"cache_salt":"render","bypass_prefix_cache":true,"custom_key":{"items":[1,false]}}}`,
+			bypass:    true,
+			salt:      "render",
+			extraArgs: proto.String(`{"custom_key":{"items":[1,false]}}`),
+		},
+		{name: "keep_top_level_salt", fields: `"cache_salt":"top","sampling_params":{"extra_args":{"cache_salt":"extra"}}`, salt: "top"},
+		{name: "empty_top_level_salt", fields: `"cache_salt":"","sampling_params":{"extra_args":{"cache_salt":"extra"}}`, salt: "extra"},
+		{name: "extra_args_salt", fields: `"sampling_params":{"extra_args":{"cache_salt":"extra"}}`, salt: "extra"},
+		{
+			name: "extra_args_with_vllm_xargs",
+			fields: `"cache_salt":"top","sampling_params":{"extra_args":{"cache_salt":"render","bypass_prefix_cache":true},` +
+				`"vllm_xargs":{"cache_salt":"explicit","bypass_prefix_cache":false}}`,
+			bypass: true, salt: "explicit",
+		},
+		{name: "stream_interval", fields: `"stream":true,"sampling_params":{"stream_interval":4}`, interval: proto.Uint32(4)},
+		{name: "stream_interval_null", fields: `"sampling_params":{"stream_interval":null}`},
+		{name: "stream_interval_min", fields: `"sampling_params":{"stream_interval":1}`, interval: proto.Uint32(1)},
+		{name: "stream_interval_max", fields: `"sampling_params":{"stream_interval":4294967295}`, interval: proto.Uint32(math.MaxUint32)},
+		{name: "skip_cache", fields: `"sampling_params":{"skip_reading_prefix_cache":true,"prompt_logprobs":1}`, bypass: true},
+		{name: "nulls", fields: `"output_mode":null,"parse_context":null,"sampling_params":{"skip_reading_prefix_cache":null,"skip_clone":null,"output_kind":null}`},
+		{name: "skip_overrides_false", fields: `"bypass_prefix_cache":false,"sampling_params":{"skip_reading_prefix_cache":true}`, bypass: true},
+		{name: "skip_overrides_xargs_false", fields: `"sampling_params":{"vllm_xargs":{"bypass_prefix_cache":false},"skip_reading_prefix_cache":true}`, bypass: true},
+		{name: "keep_top_level_bypass", fields: `"bypass_prefix_cache":true,"sampling_params":{"skip_reading_prefix_cache":false}`, bypass: true},
+		{name: "keep_xargs_bypass", fields: `"sampling_params":{"vllm_xargs":{"bypass_prefix_cache":true},"skip_reading_prefix_cache":false}`, bypass: true},
+		{name: "reasoning_ended", fields: `"reasoning_ended":true`, gate: &vllmpb.EngineReasoningGate{ReasoningEnded: proto.Bool(true)}},
+		{name: "explicit_false", fields: `"reasoning_ended":false`, gate: &vllmpb.EngineReasoningGate{ReasoningEnded: proto.Bool(false)}},
+		{name: "text_with_parse_context", fields: `"output_mode":"text","parse_context":{},"sampling_params":{"output_kind":0,"skip_clone":false}`},
+		{name: "inert_auto_flag", fields: `"sampling_params":{"structured_outputs":{"json_object":true,"_backend":null,"_backend_was_auto":true}}`},
+		{name: "buffer_length", fields: `"sampling_params":{"stop":["END"],"output_text_buffer_length":2}`},
+		{name: "no_prompt_features", fields: `"return_prompt_features":false`},
+		{name: "null_metadata", fields: `"return_prompt_features":null,"sampling_params":{"output_text_buffer_length":null}`},
+		{name: "integral_decimals", fields: `"sampling_params":{"max_tokens":8.0,"output_kind":2.0,"output_text_buffer_length":20e-1}`},
+		{name: "integral_exponent", fields: `"sampling_params":{"output_kind":2e0,"output_text_buffer_length":0}`},
+		{
+			name:   "nested_safe_numbers",
+			fields: `"reasoning_parser_kwargs":{"chat_template_kwargs":{"items":[0.5,9007199254740991,9007199254740992,9007199254740994,false,null]}}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: template},
+			},
+		},
+		{
+			name:   "reasoning_in_progress",
+			fields: `"reasoning_ended":false,"reasoning_parser_kwargs":{"chat_template_kwargs":{"enable_thinking":false,"id":9007199254740993}}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ReasoningEnded:             proto.Bool(false),
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: thinking},
+			},
+		},
+		{
+			name:   "parser_only",
+			fields: `"reasoning_parser_kwargs":{}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: &structpb.Struct{}},
+			},
+		},
+		{
+			name:   "empty_template",
+			fields: `"reasoning_parser_kwargs":{"chat_template_kwargs":{}}`,
+			gate: &vllmpb.EngineReasoningGate{
+				ChatTemplateKwargsEncoding: &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: &structpb.Struct{}},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := postRenderBodyWithPolicy(t, tc.policy, `{"token_ids":[1],`+tc.fields+`}`)
+			require.Equal(t, tc.bypass, got.GetKv().GetBypassPrefixCache())
+			require.Equal(t, tc.salt, got.GetKv().GetCacheSalt())
+			require.Equal(t, tc.interval, got.StreamInterval)
+			require.Equal(t, tc.extraArgs, got.ExtraArgsJson)
+			require.Empty(t, cmp.Diff(tc.gate, got.GetEngineReasoningGate(), protocmp.Transform()))
+		})
+	}
+}
+
+func TestHTTPGenerateLargeTemplateIntegers(t *testing.T) {
+	tests := []struct{ name, number string }{
+		{"above_exact_range", "9007199254740993"},
+		{"large_exponent", "1e16"},
+		{"max_int64", "9223372036854775807"},
+		{"max_uint64", "18446744073709551615"},
+		{"min_int64", "-9223372036854775808"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			template := `{"enable_thinking":false,"items":[{"id":` + tc.number + `}]}`
+			got := postRenderBody(t, `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":`+template+`}}`)
+			gate := got.GetEngineReasoningGate()
+			require.Empty(t, gate.GetChatTemplateKwargsJson())
+			require.NotNil(t, gate.GetChatTemplateKwargs())
+			var want map[string]any
+			require.NoError(t, json.Unmarshal([]byte(template), &want))
+			require.Equal(t, want, gate.GetChatTemplateKwargs().AsMap())
+		})
+	}
+}
+
+// An encoder that returns no PromptInfo.media leaves prefill and decode with the
+// client's media, so each item's is_embed mask has to come from the request.
+func TestVLLMHTTPGenerate_PrefillFallbackKeepsClientIsEmbed(t *testing.T) {
+	upstream := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			return []*vllmpb.GenerateResponse{{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 7},
+				Outputs: &vllmpb.SequenceOutput{
+					NumTokens:  1,
+					TokenIds:   []uint32{99},
+					FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1},
+				},
+			}}, nil
+		},
+	})
+	gwClient := gateway.New(config.GatewayConfig{Address: upstream.URL()})
+	params := map[string]any{steps.ParamKVConnector: kv.SharedStorage, steps.ParamECConnector: ec.NIXL}
+	encodeStep, err := steps.NewEncodeStep(gwClient, map[string]any{steps.ParamECConnector: ec.NIXL})
+	require.NoError(t, err)
+	prefillStep, err := steps.NewPrefillStep(gwClient, params)
+	require.NoError(t, err)
+	decodeStep, err := steps.NewDecodeStep(gwClient, params)
+	require.NoError(t, err)
+	addr := startCoordinatorH2C(
+		t,
+		config.ServerConfig{},
+		pipeline.New([]pipeline.Step{encodeStep, prefillStep, decodeStep}),
+		gwClient,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC),
+	)
+
+	body := `{"model":"m","token_ids":[1,7,7,3,8,8,2],"features":{` +
+		`"mm_hashes":{"video":["h1","h2"]},` +
+		`"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[false,true]},{"offset":4,"length":2,"is_embed":[true,false]}]},` +
+		`"kwargs_data":{"video":["a3c=","a3c="]}}}`
+	req, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(body))
+	require.NoError(t, err)
+	resp, err := (&http.Client{}).Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	videoItem := func(hash string, offset uint64, isEmbed []bool) *vllmpb.MediaItem {
+		return &vllmpb.MediaItem{
+			Modality: vllmpb.Modality_MODALITY_VIDEO,
+			Uuid:     hash,
+			Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: hash, MmHash: proto.String(hash), Offset: offset, Length: 2, Kwargs: []byte("kw"), IsEmbed: isEmbed,
+			}},
+		}
+	}
+	want := []*vllmpb.MediaItem{
+		videoItem("h1", 1, []bool{false, true}),
+		videoItem("h2", 4, []bool{true, false}),
+	}
+	calls := upstream.Calls()
+	phases := make([]string, 0, len(calls))
+	for _, call := range calls {
+		phase := call.Header.Get(reqcommon.EPPProfileHeaderKey)
+		phases = append(phases, phase)
+		require.Empty(t, cmp.Diff(want, call.Request.GetMedia(), protocmp.Transform()), phase)
+	}
+	require.Equal(t, []string{gateway.PhaseEncode, gateway.PhasePrefill, gateway.PhaseDecode}, phases)
 }
 
 func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testing.T) {
@@ -1819,6 +2174,8 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	require.InDelta(t, 0.25, pbReq.GetDecoding().GetPresencePenalty(), 1e-5)
 	require.NotNil(t, pbReq.GetDecoding().FrequencyPenalty)
 	require.InDelta(t, 0.5, pbReq.GetDecoding().GetFrequencyPenalty(), 1e-5)
+	require.NotNil(t, pbReq.GetDecoding().RepetitionPenalty)
+	require.InDelta(t, 1.1, pbReq.GetDecoding().GetRepetitionPenalty(), 1e-5)
 	require.InDelta(t, 1.5, pbReq.GetDecoding().GetLogitBias()[10], 1e-5)
 	require.InDelta(t, -2.0, pbReq.GetDecoding().GetLogitBias()[20], 1e-5)
 	require.Equal(t, []uint32{99, 100}, pbReq.GetDecoding().GetAllowedTokenIds())
@@ -1922,6 +2279,16 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 				require.Zero(t, d.GetPresencePenalty())
 				require.NotNil(t, d.FrequencyPenalty)
 				require.Zero(t, d.GetFrequencyPenalty())
+				require.Nil(t, d.RepetitionPenalty)
+			},
+		},
+		{
+			name: "explicit_zero_repetition_penalty",
+			sp:   map[string]any{"repetition_penalty": 0.0},
+			check: func(t *testing.T, d *vllmpb.DecodingParameters) {
+				require.NotNil(t, d)
+				require.NotNil(t, d.RepetitionPenalty)
+				require.Zero(t, d.GetRepetitionPenalty())
 			},
 		},
 	}
@@ -1942,11 +2309,61 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	}
 
 	// 3. Reject unknown keys, string bad_words, conflicting structured outputs, and malformed JSON with HTTP 400.
+	const constraint = `{"token_ids":[1],"sampling_params":{"structured_outputs":{"json_object":true,`
 	badInputs := []struct {
 		name    string
 		body    string
 		errText string
 	}{
+		{"output_mode_type", `{"token_ids":[1],"output_mode":true}`, "output_mode must be a string"},
+		{"offsets_type", `{"token_ids":[1],"token_offsets":{}}`, "token_offsets must be an array"},
+		{"offsets_count", `{"token_ids":[1],"token_offsets":[]}`, "token_offsets must match the number of prompt tokens"},
+		{"text_empty_offsets", `{"prompt":"hello","token_offsets":[]}`, "token_offsets requires token_ids or a token array in prompt"},
+		{"text_offsets", `{"prompt":"hello","token_offsets":[[0,5]]}`, "token_offsets requires token_ids or a token array in prompt"},
+		{"offset_pair", `{"token_ids":[1],"token_offsets":[[0]]}`, "token_offsets[0]"},
+		{"offset_value", `{"token_ids":[1],"token_offsets":[[0,"1"]]}`, "token_offsets[0]"},
+		{"offset_order", `{"token_ids":[1],"token_offsets":[[2,1]]}`, "token_offsets[0]"},
+		{"offset_fraction", `{"token_ids":[1],"token_offsets":[[0,1.5]]}`, "token_offsets[0]"},
+		{"offset_rounded", `{"token_ids":[1],"token_offsets":[[0,1.0000000000000001]]}`, "token_offsets[0]"},
+		{"offset_underflow", `{"token_ids":[1],"token_offsets":[[-1e-400,1]]}`, "token_offsets[0]"},
+		{"parse_context_type", `{"token_ids":[1],"parse_context":[]}`, "parse_context must be an object"},
+		{"reasoning_type", `{"token_ids":[1],"reasoning_ended":1}`, "reasoning_ended must be a boolean"},
+		{"parser_type", `{"token_ids":[1],"reasoning_parser_kwargs":"{}"}`, "reasoning_parser_kwargs must be an object"},
+		{"template_type", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":[]}}`, "chat_template_kwargs must be an object"},
+		{"template_null", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":null}}`, "chat_template_kwargs must be an object"},
+		{"template_typo", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwarg":{}}}`, "unsupported reasoning_parser_kwargs field"},
+		{"template_overflow", `{"token_ids":[1],"reasoning_parser_kwargs":{"chat_template_kwargs":{"enable_thinking":false,"id":1e400}}}`, "reasoning_parser_kwargs.chat_template_kwargs"},
+		{"extra_args_string", `{"token_ids":[1],"sampling_params":{"extra_args":"bad"}}`, "sampling_params.extra_args must be an object"},
+		{"extra_args_array", `{"token_ids":[1],"sampling_params":{"extra_args":[1]}}`, "sampling_params.extra_args must be an object"},
+		{"extra_args_number", `{"token_ids":[1],"sampling_params":{"extra_args":1}}`, "sampling_params.extra_args must be an object"},
+		{"extra_args_bool", `{"token_ids":[1],"sampling_params":{"extra_args":false}}`, "sampling_params.extra_args must be an object"},
+		{"stream_interval_zero", `{"token_ids":[1],"sampling_params":{"stream_interval":0}}`, "sampling_params.stream_interval must be at least 1"},
+		{"stream_interval_negative", `{"token_ids":[1],"sampling_params":{"stream_interval":-1}}`, "sampling_params.stream_interval must be a non-negative uint32"},
+		{"stream_interval_fraction", `{"token_ids":[1],"sampling_params":{"stream_interval":1.5}}`, "sampling_params.stream_interval must be an integer"},
+		{"stream_interval_overflow", `{"token_ids":[1],"sampling_params":{"stream_interval":4294967296}}`, "sampling_params.stream_interval must be a non-negative uint32"},
+		{"stream_interval_type", `{"token_ids":[1],"sampling_params":{"stream_interval":"4"}}`, "sampling_params.stream_interval must be an integer"},
+		{"output_kind_type", `{"token_ids":[1],"sampling_params":{"output_kind":"2"}}`, "output_kind must be an integer"},
+		{"output_kind_range", `{"token_ids":[1],"sampling_params":{"output_kind":3}}`, "output_kind out of range"},
+		{"output_kind_fraction", `{"token_ids":[1],"sampling_params":{"output_kind":1.5}}`, "output_kind must be an integer"},
+		{"output_kind_negative", `{"token_ids":[1],"sampling_params":{"output_kind":-1}}`, "output_kind must be a non-negative uint32"},
+		{"buffer_negative", `{"token_ids":[1],"sampling_params":{"output_text_buffer_length":-1}}`, "output_text_buffer_length must be"},
+		{"buffer_fraction", `{"token_ids":[1],"sampling_params":{"output_text_buffer_length":1.5}}`, "output_text_buffer_length must be"},
+		{"buffer_type", `{"token_ids":[1],"sampling_params":{"output_text_buffer_length":"2"}}`, "output_text_buffer_length must be"},
+		{"prompt_features_enabled", `{"token_ids":[1],"return_prompt_features":true}`, "return_prompt_features is not supported"},
+		{"prompt_features_type", `{"token_ids":[1],"return_prompt_features":0}`, "return_prompt_features must be a boolean"},
+		{"backend", constraint + `"_backend":"guidance","_backend_was_auto":true}}}`, "._backend"},
+		{"auto_type", constraint + `"_backend_was_auto":0}}}`, "._backend_was_auto"},
+		{"auto_null", constraint + `"_backend_was_auto":null}}}`, "._backend_was_auto"},
+		{"whitespace", constraint + `"disable_any_whitespace":true}}}`, ".disable_any_whitespace"},
+		{"whitespace_null", constraint + `"disable_any_whitespace":null}}}`, ".disable_any_whitespace"},
+		{"additional_properties", constraint + `"disable_additional_properties":true}}}`, ".disable_additional_properties"},
+		{"properties_type", constraint + `"disable_additional_properties":0}}}`, ".disable_additional_properties"},
+		{"pattern", constraint + `"whitespace_pattern":" "}}}`, ".whitespace_pattern"},
+		{"constraint_typo", constraint + `"_backed":null}}}`, "unsupported sampling_params.structured_outputs field"},
+		{"skip_clone_type", `{"token_ids":[1],"sampling_params":{"skip_clone":1}}`, "skip_clone must be a boolean"},
+		{"skip_cache_type", `{"token_ids":[1],"sampling_params":{"skip_reading_prefix_cache":"true"}}`, "skip_reading_prefix_cache must be a boolean"},
+		{"render_typo", `{"token_ids":[1],"token_offset":null}`, "unsupported request field"},
+		{"sampling_typo", `{"token_ids":[1],"sampling_params":{"skip_clon":true}}`, "unsupported sampling_params field"},
 		{
 			name:    "malformed JSON",
 			body:    `{"model":`,
@@ -1996,6 +2413,86 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 			name:    "both features and content_parts",
 			body:    `{"model":"m","token_ids":[1,32000],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":1}]}},"content_parts":[{"type":"image_url","url":"https://example.com/a.png"}]}`,
 			errText: "cannot specify both features and content_parts",
+		},
+		{
+			name:    "is_embed_shorter_than_length",
+			body:    `{"model":"m","token_ids":[1,32000,32000],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "is_embed: has 1 entries, want length 2",
+		},
+		{
+			name:    "is_embed_with_non_bool_entry",
+			body:    `{"model":"m","token_ids":[1,32000,32000],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2,"is_embed":[true,1]}]}}}`,
+			errText: "is_embed: entry 1 must be a boolean",
+		},
+		{
+			name:    "placeholders_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "placeholders_for_a_modality_mm_hashes_lacks",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":1}],"video":[{"offset":2,"length":1}]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "kwargs_data_for_a_modality_mm_hashes_lacks",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":1}]},"kwargs_data":{"video":["a3c="]}}}`,
+			errText: "kwargs_data[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "placeholders_with_empty_mm_hashes_array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[{"offset":1,"length":2,"is_embed":[true]}]}}}`,
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
+		},
+		{
+			name:    "kwargs_data_with_empty_mm_hashes_array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":["a3c="]}}}`,
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
+		},
+		{
+			name:    "placeholders_list_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":[{"offset":1,"length":2}]}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "kwargs_data_list_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"kwargs_data":["a3c="]}}`,
+			errText: "kwargs_data must be an object",
+		},
+		{
+			name:    "empty_placeholders_list",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":[]}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "non_object_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":"x"}}`,
+			errText: "mm_placeholders must be an object",
+		},
+		{
+			name:    "empty_placeholders_without_mm_hashes",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_placeholders":{"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "image_with_empty_video_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}],"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "image_with_empty_video_kwargs_data",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":1,"length":2}]},"kwargs_data":{"video":[]}}}`,
+			errText: "kwargs_data[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "null_mm_hashes_entry_with_empty_placeholders",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":null},"mm_placeholders":{"video":[]}}}`,
+			errText: "mm_placeholders[video] has no matching mm_hashes[video]",
+		},
+		{
+			name:    "non_array_placeholders_with_empty_mm_hashes_array",
+			body:    `{"model":"m","token_ids":[1,2,3],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":"x"}}}`,
+			errText: "features.mm_placeholders and kwargs_data length must match mm_hashes",
 		},
 		{
 			name:    "sampling_params.n above 1",
@@ -2049,6 +2546,12 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 		st, _ := postJSON(`{"model":"` + tc.model + `","token_ids":[1]}`)
 		require.Equal(t, tc.wantHTTP, st, "model=%s", tc.model)
 	}
+
+	// 5. Empty arrays in every field are a text-only request.
+	st, errJSON := postJSON(`{"model":"m","token_ids":[1,7,7],"features":{"mm_hashes":{"video":[]},"mm_placeholders":{"video":[]},"kwargs_data":{"video":[]}}}`)
+	require.Equal(t, http.StatusOK, st, errJSON)
+	calls := upstream.Calls()
+	require.Empty(t, calls[len(calls)-1].Request.GetMedia())
 }
 
 func TestVLLMHTTPGenerate_ConditionalDecodeHitMidStreamSSEErrorAndCancel(t *testing.T) {
@@ -2362,5 +2865,384 @@ func TestVLLMGRPC_OutputModeAndNumSequencesParity(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, []uint32{41}, okResp.GetOutputs().GetTokenIds())
+	})
+}
+
+func TestVLLMGRPC_DropsClientKVHintsAcrossLegsAndHMACGateway(t *testing.T) {
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{secret}, 60*time.Second)
+	require.NoError(t, err)
+
+	type observedLeg struct {
+		phase        string
+		path         string
+		eppDetected  []string
+		hmacVerified bool
+		workerReq    *vllmpb.GenerateRequest
+	}
+
+	var (
+		mu   sync.Mutex
+		legs []observedLeg
+	)
+
+	// Simulate Envoy + EPP (Director.dropWireTransferFields) + vLLM workers.
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawFrame, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			grpctest.WriteStatusTrailer(w, codes.Internal, readErr.Error())
+			return
+		}
+		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+		sig := r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey)
+
+		rewritten, detected, dropErr := vllmwire.DropTransferParams(rawFrame)
+		if dropErr != nil {
+			grpctest.WriteStatusTrailer(w, codes.InvalidArgument, dropErr.Error())
+			return
+		}
+		hmacVerified := false
+		workerFrame := rawFrame
+		if len(detected) > 0 {
+			if auth.Verify(sig, phase, rawFrame) == nil {
+				hmacVerified = true
+			} else {
+				workerFrame = rewritten
+			}
+		}
+
+		var workerReq vllmpb.GenerateRequest
+		if uErr := proto.Unmarshal(workerFrame[grpcframe.HeaderLen:], &workerReq); uErr != nil {
+			grpctest.WriteStatusTrailer(w, codes.InvalidArgument, uErr.Error())
+			return
+		}
+
+		mu.Lock()
+		legs = append(legs, observedLeg{
+			phase:        phase,
+			path:         r.URL.Path,
+			eppDetected:  detected,
+			hmacVerified: hmacVerified,
+			workerReq:    &workerReq,
+		})
+		mu.Unlock()
+
+		switch phase {
+		case gateway.PhasePrefill:
+			kvOut, sErr := structpb.NewStruct(map[string]any{
+				"do_remote_prefill": true,
+				"remote_engine_id":  "eng-prefill-1",
+				"remote_host":       "10.42.0.19",
+				"remote_port":       5557,
+				"remote_block_ids":  []any{14, 29},
+			})
+			if sErr != nil {
+				grpctest.WriteStatusTrailer(w, codes.Internal, sErr.Error())
+				return
+			}
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+				Outputs: &vllmpb.SequenceOutput{
+					NumTokens: 1,
+					TokenIds:  []uint32{501},
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:     vllmpb.FinishInfo_LENGTH,
+						NumOutputTokens:  1,
+						KvTransferParams: kvOut,
+					},
+				},
+			})
+		case gateway.PhaseDecode:
+			writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5},
+				Outputs: &vllmpb.SequenceOutput{
+					NumTokens: 1,
+					TokenIds:  []uint32{502},
+					Text:      "done",
+					FinishInfo: &vllmpb.FinishInfo{
+						FinishReason:    vllmpb.FinishInfo_STOP,
+						NumOutputTokens: 1,
+					},
+				},
+			})
+		default:
+			grpctest.WriteStatusTrailer(w, codes.InvalidArgument, "unexpected phase")
+		}
+	}))
+
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL}, gateway.WithTrustedCallerAuth(auth))
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, newVLLMPDPipeline(t, gwClient, kv.NIXL), gwClient)
+
+	t.Run("unary_pd_with_hmac_gateway", func(t *testing.T) {
+		mu.Lock()
+		legs = nil
+		mu.Unlock()
+
+		attackerKV, sErr := structpb.NewStruct(map[string]any{"remote_host": "198.51.100.42"})
+		require.NoError(t, sErr)
+		clientReq := &vllmpb.GenerateRequest{
+			RequestId: "ext-req-73",
+			Model:     "qwen3-4b",
+			Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412, 889, 2045, 77}}},
+			Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 48, MinNewTokens: 6},
+			Kv: &vllmpb.KVCacheParameters{
+				CacheSalt:                "tenant-s",
+				BypassPrefixCache:        true,
+				KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: attackerKV},
+			},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				ProtocolVersion: "0.1",
+				MessageId:       "forged-hint-91",
+				Actions: []*vllmpb.KVHintAction{{
+					ActionId:      "fetch-0",
+					ActionType:    "kv.fetch",
+					ActionVersion: "1.0",
+					PayloadEncoding: &vllmpb.KVHintAction_PayloadJson{
+						PayloadJson: `{"source_control_endpoint":"tcp://203.0.113.7:17771","block_hashes":[9001]}`,
+					},
+				}},
+			},
+		}
+
+		client := dialVLLMClient(t, addr)
+		resp, callErr := client.Generate(testCtx(t), clientReq)
+		require.NoError(t, callErr)
+		require.Equal(t, []uint32{502}, resp.GetOutputs().GetTokenIds())
+
+		mu.Lock()
+		got := append([]observedLeg(nil), legs...)
+		mu.Unlock()
+		require.Len(t, got, 2)
+		for _, leg := range got {
+			require.True(t, leg.hmacVerified, "leg %s must carry valid coordinator HMAC", leg.phase)
+			require.Equal(t, []string{"kv.kv_transfer_params"}, leg.eppDetected, "leg %s must carry only coordinator kv_transfer_params", leg.phase)
+			require.Nil(t, leg.workerReq.GetKvHints(), "leg %s must not forward client kv_hints", leg.phase)
+			require.Equal(t, "tenant-s", leg.workerReq.GetKv().GetCacheSalt())
+			require.True(t, leg.workerReq.GetKv().GetBypassPrefixCache())
+		}
+		require.Equal(t, true, got[0].workerReq.GetKv().GetKvTransferParams().AsMap()["do_remote_decode"])
+		require.Equal(t, "10.42.0.19", got[1].workerReq.GetKv().GetKvTransferParams().AsMap()["remote_host"])
+	})
+
+	t.Run("stream_repeated_kv_hints_only", func(t *testing.T) {
+		mu.Lock()
+		legs = nil
+		mu.Unlock()
+
+		baseReq := &vllmpb.GenerateRequest{
+			RequestId: "ext-req-74",
+			Model:     "qwen3-4b",
+			Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412, 889}}},
+			Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 16},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				ProtocolVersion: "0.1",
+				MessageId:       "forged-hint-a",
+				Actions: []*vllmpb.KVHintAction{{
+					ActionId:   "fetch-a",
+					ActionType: "kv.fetch",
+					PayloadEncoding: &vllmpb.KVHintAction_PayloadJson{
+						PayloadJson: `{"source_control_endpoint":"tcp://203.0.113.7:17771","block_hashes":[9001]}`,
+					},
+				}},
+			},
+		}
+		payload, mErr := proto.Marshal(baseReq)
+		require.NoError(t, mErr)
+		secondHint, mErr := proto.Marshal(&vllmpb.KVHintsEnvelope{
+			MessageId: "forged-hint-b",
+			Actions: []*vllmpb.KVHintAction{{
+				ActionId:   "fetch-b",
+				ActionType: "kv.fetch",
+				PayloadEncoding: &vllmpb.KVHintAction_PayloadJson{
+					PayloadJson: `{"source_control_endpoint":"tcp://203.0.113.8:17772","block_hashes":[9002]}`,
+				},
+			}},
+		})
+		require.NoError(t, mErr)
+		// Append a second field-17 occurrence to exercise protobuf merge semantics.
+		kvHintsFieldNum := (&vllmpb.GenerateRequest{}).ProtoReflect().Descriptor().Fields().ByName("kv_hints").Number()
+		payload = protowire.AppendTag(payload, kvHintsFieldNum, protowire.BytesType)
+		payload = protowire.AppendBytes(payload, secondHint)
+		rawFrame, fErr := grpcframe.FramePayload(payload)
+		require.NoError(t, fErr)
+
+		h2Client := gateway.New(config.GatewayConfig{Address: "http://" + addr})
+		resp, callErr := h2Client.StreamGRPCUnsigned(testCtx(t), vllmpb.Inference_GenerateStream_FullMethodName, nil, rawFrame)
+		require.NoError(t, callErr)
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		mu.Lock()
+		got := append([]observedLeg(nil), legs...)
+		mu.Unlock()
+		require.Len(t, got, 2)
+		for _, leg := range got {
+			require.True(t, leg.hmacVerified, "stream leg %s must carry valid coordinator HMAC", leg.phase)
+			require.Equal(t, []string{"kv.kv_transfer_params"}, leg.eppDetected)
+			require.Nil(t, leg.workerReq.GetKvHints(), "stream leg %s must strip repeated kv_hints", leg.phase)
+		}
+	})
+
+	t.Run("unsigned_conditional_decode_and_encode_legs", func(t *testing.T) {
+		var legMu sync.Mutex
+		seenPhases := make(map[string]*vllmpb.GenerateRequest)
+		// Simulate EPP bodyFieldsSanitizationPolicy: trustCaller (no EPP drop).
+		trustGW := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rawFrame, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				grpctest.WriteStatusTrailer(w, codes.Internal, readErr.Error())
+				return
+			}
+			var workerReq vllmpb.GenerateRequest
+			if uErr := proto.Unmarshal(rawFrame[grpcframe.HeaderLen:], &workerReq); uErr != nil {
+				grpctest.WriteStatusTrailer(w, codes.InvalidArgument, uErr.Error())
+				return
+			}
+			phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
+			if r.Header.Get("Prefer") == "if-available" {
+				legMu.Lock()
+				seenPhases["conditional-decode"] = &workerReq
+				legMu.Unlock()
+				grpctest.WriteStatusTrailer(w, codes.FailedPrecondition, "cache miss")
+				return
+			}
+			legMu.Lock()
+			seenPhases[phase] = &workerReq
+			legMu.Unlock()
+			switch phase {
+			case gateway.PhaseEncode:
+				ecOut, sErr := structpb.NewStruct(map[string]any{"mm_hash": "enc-hash-1"})
+				if sErr != nil {
+					grpctest.WriteStatusTrailer(w, codes.Internal, sErr.Error())
+					return
+				}
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+					Outputs: &vllmpb.SequenceOutput{
+						NumTokens: 1,
+						TokenIds:  []uint32{1},
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:     vllmpb.FinishInfo_LENGTH,
+							NumOutputTokens:  1,
+							EcTransferParams: ecOut,
+						},
+					},
+				})
+			case gateway.PhasePrefill:
+				kvOut, sErr := structpb.NewStruct(map[string]any{"do_remote_prefill": true, "remote_host": "10.42.0.19", "remote_port": 5557})
+				if sErr != nil {
+					grpctest.WriteStatusTrailer(w, codes.Internal, sErr.Error())
+					return
+				}
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+					Outputs: &vllmpb.SequenceOutput{
+						NumTokens: 1,
+						TokenIds:  []uint32{2},
+						FinishInfo: &vllmpb.FinishInfo{
+							FinishReason:     vllmpb.FinishInfo_LENGTH,
+							NumOutputTokens:  1,
+							KvTransferParams: kvOut,
+						},
+					},
+				})
+			case gateway.PhaseDecode:
+				writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+					PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+					Outputs: &vllmpb.SequenceOutput{
+						NumTokens:  1,
+						TokenIds:   []uint32{3},
+						FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 1},
+					},
+				})
+			}
+		}))
+		trustGWClient := gateway.New(config.GatewayConfig{Address: trustGW.URL})
+		condStep, sErr := steps.NewConditionalDecodeStep(trustGWClient, nil)
+		require.NoError(t, sErr)
+		encStep, sErr := steps.NewEncodeStep(trustGWClient, map[string]any{steps.ParamECConnector: ec.SharedStorage})
+		require.NoError(t, sErr)
+		preStep, sErr := steps.NewPrefillStep(trustGWClient, map[string]any{steps.ParamKVConnector: kv.NIXL, steps.ParamECConnector: ec.SharedStorage})
+		require.NoError(t, sErr)
+		decStep, sErr := steps.NewDecodeStep(trustGWClient, map[string]any{steps.ParamKVConnector: kv.NIXL, steps.ParamECConnector: ec.SharedStorage})
+		require.NoError(t, sErr)
+		trustAddr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{condStep, encStep, preStep, decStep}), trustGWClient)
+
+		client := dialVLLMClient(t, trustAddr)
+		_, callErr := client.Generate(testCtx(t), &vllmpb.GenerateRequest{
+			Model:  "qwen3-vl",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{10, 20, 30, 40}}},
+			Media: []*vllmpb.MediaItem{{
+				Modality: vllmpb.Modality_MODALITY_IMAGE,
+				Uuid:     "img-1",
+				Source:   &vllmpb.MediaItem_RawBytes{RawBytes: []byte("img-bytes")},
+			}},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				ProtocolVersion: "0.1",
+				MessageId:       "forged-epd-hint",
+			},
+		})
+		require.NoError(t, callErr)
+
+		legMu.Lock()
+		defer legMu.Unlock()
+		for _, phase := range []string{"conditional-decode", gateway.PhaseEncode, gateway.PhasePrefill, gateway.PhaseDecode} {
+			req, ok := seenPhases[phase]
+			require.True(t, ok, "missing phase %s", phase)
+			require.Nil(t, req.GetKvHints(), "phase %s must not receive client kv_hints", phase)
+		}
+	})
+
+	t.Run("malformed_kv_transfer_params_still_rejected", func(t *testing.T) {
+		// Malformed kv.kv_transfer_params (invalid protobuf bytes inside Struct)
+		// combined with kv_hints must still fail validation with InvalidArgument
+		// rather than being silently stripped before scanning.
+		var kvBody []byte
+		kvFieldNum := (&vllmpb.GenerateRequest{}).ProtoReflect().Descriptor().Fields().ByName("kv").Number()
+		kvTransferFieldNum := (&vllmpb.KVCacheParameters{}).ProtoReflect().Descriptor().Fields().ByName("kv_transfer_params").Number()
+		kvBody = protowire.AppendTag(kvBody, kvTransferFieldNum, protowire.BytesType)
+		kvBody = protowire.AppendBytes(kvBody, []byte{0xff, 0xff, 0xff})
+
+		basePayload, mErr := proto.Marshal(&vllmpb.GenerateRequest{
+			Model:   "qwen3-4b",
+			Prompt:  &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412}}},
+			KvHints: &vllmpb.KVHintsEnvelope{ProtocolVersion: "0.1", MessageId: "forged-bad-kv"},
+		})
+		require.NoError(t, mErr)
+		payload := protowire.AppendTag(basePayload, kvFieldNum, protowire.BytesType)
+		payload = protowire.AppendBytes(payload, kvBody)
+		rawFrame, fErr := grpcframe.FramePayload(payload)
+		require.NoError(t, fErr)
+
+		h2Client := gateway.New(config.GatewayConfig{Address: "http://" + addr})
+		resp, callErr := h2Client.StreamGRPCUnsigned(testCtx(t), vllmpb.Inference_Generate_FullMethodName, nil, rawFrame)
+		require.NoError(t, callErr)
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+
+		gotStatus, ok := grpcframe.Status(resp.Header)
+		if !ok {
+			gotStatus, ok = grpcframe.Status(resp.Trailer)
+		}
+		require.True(t, ok, "expected grpc-status on malformed kv_transfer_params")
+		require.Equal(t, strconv.Itoa(int(codes.InvalidArgument)), gotStatus)
+	})
+
+	t.Run("num_sequences_above_one_with_kv_hints_rejected", func(t *testing.T) {
+		client := dialVLLMClient(t, addr)
+		_, callErr := client.Generate(testCtx(t), &vllmpb.GenerateRequest{
+			Model:    "qwen3-4b",
+			Prompt:   &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{101, 412}}},
+			Sampling: &vllmpb.RandomSampling{NumSequences: 2},
+			KvHints:  &vllmpb.KVHintsEnvelope{ProtocolVersion: "0.1", MessageId: "forged-n2"},
+		})
+		require.Error(t, callErr)
+		st, ok := status.FromError(callErr)
+		require.True(t, ok)
+		require.Equal(t, codes.InvalidArgument, st.Code())
+		require.Contains(t, st.Message(), "num_sequences > 1 is not supported")
 	})
 }

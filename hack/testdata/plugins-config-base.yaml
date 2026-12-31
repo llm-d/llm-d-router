@@ -14,9 +14,9 @@ router:
       featureGates:
         - flowControl=false
       plugins:
-        - type: queue-scorer
-        - type: kv-cache-utilization-scorer
+        - type: prefix-cache-scorer
+        - type: no-hit-lru-scorer
       schedulingProfiles:
         - name: default
           plugins:
-            - pluginRef: queue-scorer
+            - pluginRef: prefix-cache-scorer

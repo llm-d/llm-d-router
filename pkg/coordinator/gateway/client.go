@@ -51,11 +51,24 @@ func WithTrustedCallerAuth(auth *reqcommon.TrustedCallerAuth) Option {
 	}
 }
 
+// WithInProcessTrustToken stamps token on x-llm-d-trusted-caller-auth of
+// every pipeline request, including StreamGRPCUnsigned, in place of an HMAC
+// signature. An in-process EPP that holds the same token trusts the caller
+// without verifying a signature. Routing-header proofs are still signed only
+// with WithTrustedCallerAuth.
+func WithInProcessTrustToken(token string) Option {
+	return func(c *Client) {
+		c.trustToken = token
+	}
+}
+
 // Client is an HTTP client configured for persistent connections to the Inference Gateway.
 type Client struct {
 	httpClient        *http.Client
 	baseURL           string
 	trustedCallerAuth *reqcommon.TrustedCallerAuth
+	trustToken        string
+	inProcess         bool
 }
 
 // New creates a Client from a GatewayConfig, constructing an http.Transport
@@ -100,9 +113,22 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 		// stays fixed per method: the passthrough forwards arbitrary paths.
 		rt = otelhttp.NewTransport(baseRT)
 	}
+	return newClient(rt, baseURL, false, opts...)
+}
+
+// NewWithRoundTripper creates a Client that sends every request through rt
+// unwrapped: it adds no h2c or otelhttp layer, so rt owns protocol selection,
+// trace injection, connection pooling, and timeouts. A nil interface value
+// selects http.DefaultTransport.
+func NewWithRoundTripper(rt http.RoundTripper, baseURL string, opts ...Option) *Client {
+	return newClient(rt, baseURL, rt != nil, opts...)
+}
+
+func newClient(rt http.RoundTripper, baseURL string, inProcess bool, opts ...Option) *Client {
 	c := &Client{
-		httpClient: &http.Client{Transport: rt},
+		httpClient: &http.Client{Transport: rt, CheckRedirect: reqcommon.RejectRedirect},
 		baseURL:    baseURL,
+		inProcess:  inProcess,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -112,16 +138,64 @@ func NewWithTransport(transport *http.Transport, baseURL string, opts ...Option)
 	return c
 }
 
-// SignRequest sets x-llm-d-trusted-caller-auth on req when trusted caller
-// authentication is configured, binding req's x-llm-d-epp-profile header and
-// wire body bytes. When unconfigured, it removes any pre-existing auth header.
+// IsInProcess reports whether c routes requests through an in-process
+// RoundTripper (created via NewWithRoundTripper with a non-nil transport)
+// rather than a remote HTTP gateway. Callers use this to avoid attaching
+// in-process-only context values on remote gateway calls.
+func (c *Client) IsInProcess() bool {
+	return c != nil && c.inProcess
+}
+
+// SetSegmentedBody installs segments as the body of req. An in-process client
+// uses reqcommon.SetInProcessSegmentedBody, so its RoundTripper can take a
+// single segment without copying; a remote client keeps the
+// reqcommon.SetSegmentedBody body that HTTP/1.1 writes with the headers.
+func (c *Client) SetSegmentedBody(req *http.Request, segments [][]byte) int64 {
+	if c.IsInProcess() {
+		return reqcommon.SetInProcessSegmentedBody(req, segments)
+	}
+	return reqcommon.SetSegmentedBody(req, segments)
+}
+
+// SignRequest authenticates the profile and wire body, and signs captured
+// routing metadata when present. With an in-process trust token it stamps the
+// token instead. Without either it removes both auth headers.
 func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
-	if c.trustedCallerAuth == nil {
-		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+	body := reqcommon.NewBodyDigest(bodySegments...)
+	c.signRoutingHeaders(req, body)
+	if c.trustToken != "" || c.trustedCallerAuth == nil {
+		c.setTrustToken(req)
 		return
 	}
 	profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
-	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.Sign(profile, bodySegments...))
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustedCallerAuth.SignDigest(profile, body))
+}
+
+// SignsRoutingHeaders reports whether c turns the routing metadata of a request
+// into a signed proof. Without it, metadata that a step prepares is discarded.
+func (c *Client) SignsRoutingHeaders() bool {
+	return c != nil && c.trustedCallerAuth != nil
+}
+
+// setTrustToken replaces x-llm-d-trusted-caller-auth with the in-process trust
+// token, or removes it when none is configured.
+func (c *Client) setTrustToken(req *http.Request) {
+	if c.trustToken == "" {
+		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		return
+	}
+	req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, c.trustToken)
+}
+
+func (c *Client) signRoutingHeaders(req *http.Request, body *reqcommon.BodyDigest) {
+	routing := req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey)
+	req.Header.Del(reqcommon.TrustedRoutingAuthHeaderKey)
+	// url.Values.Encode escapes ';', so a ';' marks a caller-supplied proof
+	// rather than routing metadata from PhaseRequestHeaders.
+	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
+		profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
+		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeadersDigest(profile, routing, body))
+	}
 }
 
 // Request sends an HTTP request to the gateway at the given path. The returned
@@ -129,28 +203,52 @@ func (c *Client) SignRequest(req *http.Request, bodySegments ...[]byte) {
 // where it is logged and re-wrapped, and otherwise handed back as the unread
 // stream. The caller owns closing the body.
 func (c *Client) Request(ctx context.Context, method, path string, body []byte, headers map[string]string) (*http.Response, error) {
+	var segments [][]byte
+	if body != nil {
+		segments = [][]byte{body}
+	}
+	return c.RequestSegments(ctx, method, path, segments, headers)
+}
+
+// RequestSegments sends an HTTP request whose body is the concatenation of
+// segments without joining them, so large raw fields can be shared across
+// steps. At TRACE verbosity the segments are joined only to redact and log the
+// request body. The returned response body follows the same contract as Request.
+func (c *Client) RequestSegments(ctx context.Context, method, path string, segments [][]byte, headers map[string]string) (*http.Response, error) {
+	return c.request(ctx, method, path, segments, headers, false)
+}
+
+// PostStreaming sends a POST whose response body must remain unread at TRACE.
+func (c *Client) PostStreaming(ctx context.Context, path string, segments [][]byte, headers map[string]string) (*http.Response, error) {
+	return c.request(ctx, http.MethodPost, path, segments, headers, true)
+}
+
+// GetStreaming sends a GET whose response body must remain unread at TRACE.
+func (c *Client) GetStreaming(ctx context.Context, path string, headers map[string]string) (*http.Response, error) {
+	return c.request(ctx, http.MethodGet, path, nil, headers, true)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, segments [][]byte, headers map[string]string, streaming bool) (*http.Response, error) {
 	url := c.baseURL + path
 
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
+	}
+	if segments != nil {
+		c.SetSegmentedBody(req, segments)
 	}
 
 	req.Header.Set(ContentTypeHeader, reqcommon.ContentTypeJSON)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	c.SignRequest(req, body)
+	c.SignRequest(req, segments...)
 
 	logger := log.FromContext(ctx).WithName("gateway")
-	if body != nil {
+	if segments != nil {
 		if v := logger.V(logutil.TRACE); v.Enabled() {
-			v.Info("request body", "method", method, "path", path, "headers", httplog.RedactedHeaders(req.Header), logutil.HTTPBodyKey, RedactBody(body))
+			v.Info("request body", "method", method, "path", path, "headers", httplog.RedactedHeaders(req.Header), logutil.HTTPBodyKey, RedactBodySegments(segments))
 		}
 	}
 
@@ -159,9 +257,14 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 		return nil, fmt.Errorf("sending request to gateway: %w", err)
 	}
 
+	switch req.Header.Get(reqcommon.EPPProfileHeaderKey) {
+	case PhasePrefill, PhaseEncode:
+		resp.Body = http.MaxBytesReader(nil, resp.Body, reqcommon.MaxPrefillResponseBytes)
+	}
+
 	// Buffer the body only to log it at TRACE; otherwise hand the caller the
 	// unread stream so large prefill/encode responses are not held in memory.
-	if v := logger.V(logutil.TRACE); v.Enabled() {
+	if v := logger.V(logutil.TRACE); !streaming && v.Enabled() {
 		respBody, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		var replay io.Reader = bytes.NewReader(respBody)
@@ -197,21 +300,22 @@ func (c *Client) Post(ctx context.Context, path string, body []byte, headers map
 	return c.Request(ctx, http.MethodPost, path, body, headers)
 }
 
+// PostSegments is a convenience method for segmented POST requests.
+func (c *Client) PostSegments(ctx context.Context, path string, segments [][]byte, headers map[string]string) (*http.Response, error) {
+	return c.RequestSegments(ctx, http.MethodPost, path, segments, headers)
+}
+
 // StreamGRPC sends a signed gRPC POST request to the gateway and returns the
 // streaming response without buffering the body, regardless of log verbosity.
 // The body is sent as the concatenation of segments, which are not joined, so
-// a large segment can be shared between requests. Signing native gRPC legs is
-// forward-looking: EPP does not inspect or verify native gRPC bodies yet, and
-// signing prepares Coordinator rollouts ahead of EPP gRPC transfer-field
-// sanitization.
+// a large segment can be shared between requests.
 func (c *Client) StreamGRPC(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
 	return c.streamGRPC(ctx, path, headers, true, segments...)
 }
 
-// StreamGRPCUnsigned sends a gRPC POST request without computing a trusted
-// caller signature, stripping any pre-existing auth header. Use this for legs
-// that carry no router-owned transfer fields (such as encode with raw media or
-// conditional-decode probes) to avoid hashing large media payloads.
+// StreamGRPCUnsigned skips the body-fields signature for legs without
+// router-owned transfer fields. It still signs any captured routing metadata
+// and stamps the in-process trust token.
 func (c *Client) StreamGRPCUnsigned(ctx context.Context, path string, headers map[string]string, segments ...[]byte) (*http.Response, error) {
 	return c.streamGRPC(ctx, path, headers, false, segments...)
 }
@@ -223,7 +327,7 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 	if err != nil {
 		return nil, fmt.Errorf("creating gRPC request: %w", err)
 	}
-	bodyLen := grpcframe.SetSegmentedBody(req, segments)
+	bodyLen := c.SetSegmentedBody(req, segments)
 	req.Header.Set(ContentTypeHeader, grpcframe.MediaType)
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -231,7 +335,8 @@ func (c *Client) streamGRPC(ctx context.Context, path string, headers map[string
 	if sign {
 		c.SignRequest(req, segments...)
 	} else {
-		req.Header.Del(reqcommon.TrustedCallerAuthHeaderKey)
+		c.setTrustToken(req)
+		c.signRoutingHeaders(req, reqcommon.NewBodyDigest(segments...))
 	}
 
 	req.Header.Set("TE", "trailers")
@@ -314,6 +419,11 @@ func RedactBody(data []byte) any {
 		return string(data)
 	}
 	return redactStrings(v)
+}
+
+// RedactBodySegments joins segments and redacts the JSON body for TRACE logs.
+func RedactBodySegments(segments [][]byte) any {
+	return RedactBody(reqcommon.JoinSegments(segments))
 }
 
 func redactStrings(v any) any {

@@ -28,6 +28,9 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits/softreflectiveceiling"
 )
 
 // buildFlowControlConfig resolves all flow-control policy plugins
@@ -68,6 +71,9 @@ func buildFlowControlConfig(
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve band selection policy: %w", err)
 	}
+	if err := checkPolicyCompatibility(usageLimitPolicy, bandSelectionPolicy); err != nil {
+		return nil, err
+	}
 
 	cfg := flowcontrol.NewConfig(ctrlCfg, registryConfig, usageLimitPolicy, bandSelectionPolicy)
 	if apiConfig != nil && apiConfig.CrossReplica != nil {
@@ -77,6 +83,22 @@ func buildFlowControlConfig(
 		}
 	}
 	return cfg, nil
+}
+
+// checkPolicyCompatibility rejects usage limit and band selection policies that cannot be combined.
+//
+// soft-reflective-ceiling-policy spreads the dispatch opportunities of a gated band across ticks by
+// duty-cycling its ceiling, and cross-band-fairness-policy spreads opportunities across bands by
+// virtual time. Run together, each sees the other's spreading as load it must spread again, and
+// neither delivers the share it was configured for.
+func checkPolicyCompatibility(usageLimitPolicy fwkfc.UsageLimitPolicy, bandSelectionPolicy fwkfc.BandSelectionPolicy) error {
+	if usageLimitPolicy.TypedName().Type == softreflectiveceiling.PolicyType &&
+		bandSelectionPolicy.TypedName().Type == crossbandfairness.PolicyType {
+		return fmt.Errorf("flowControl: usage limit policy %q cannot be combined with band selection policy %q: "+
+			"both spread dispatch opportunities over time; choose one",
+			softreflectiveceiling.PolicyType, crossbandfairness.PolicyType)
+	}
+	return nil
 }
 
 func buildFlowControlCrossReplica(raw *configapiv1.CrossReplicaConfig, handle fwkplugin.Handle) (controller.CrossReplicaConfig, error) {
@@ -123,11 +145,12 @@ func buildRegistryConfig(
 	defaults registry.PriorityBandPolicyDefaults,
 	handle fwkplugin.Handle,
 ) (*registry.Config, error) {
+	declared := declaredPriorityBands(handle)
 	if apiConfig == nil {
-		return registry.NewConfig(defaults)
+		return registry.NewConfig(defaults, declared...)
 	}
 
-	opts := make([]registry.ConfigOption, 0, len(apiConfig.PriorityBands)+3)
+	opts := make([]registry.ConfigOption, 0, len(apiConfig.PriorityBands)+len(declared)+3)
 
 	maxBytes, err := resolveQuantity(apiConfig.MaxBytes, "global MaxBytes")
 	if err != nil {
@@ -170,8 +193,24 @@ func buildRegistryConfig(
 		}
 		opts = append(opts, registry.WithPriorityBand(pb))
 	}
+	opts = append(opts, declared...)
 
 	return registry.NewConfig(defaults, opts...)
+}
+
+// declaredPriorityBands returns a template band option for each priority a plugin declares through
+// requesthandling.PriorityDeclarer. Nothing else provisions a band for such a priority, so without
+// one its requests would fall back to priority 0.
+func declaredPriorityBands(handle fwkplugin.Handle) []registry.ConfigOption {
+	var opts []registry.ConfigOption
+	for _, p := range handle.GetAllPlugins() {
+		if declarer, ok := p.(fwkrh.PriorityDeclarer); ok {
+			for _, priority := range declarer.DeclaredPriorities() {
+				opts = append(opts, registry.WithTemplatePriorityBand(priority))
+			}
+		}
+	}
+	return opts
 }
 
 // buildPriorityBand translates a single API PriorityBandConfig into a registry.PriorityBandConfig,

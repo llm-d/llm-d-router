@@ -17,8 +17,6 @@ limitations under the License.
 package preciseprefixcache
 
 import (
-	"fmt"
-
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -33,14 +31,14 @@ func (p *Producer) indexPodIdentifier(md *fwkdl.EndpointMetadata) string {
 	if p.sharedEvents != nil || (p.kvEventsConfig != nil && p.kvEventsConfig.DiscoverPods && p.kvEventsConfig.ZMQEndpoint == "") {
 		return srckvevents.PodIdentifier(md)
 	}
-	return fmt.Sprintf("%s:%s", md.Address, md.Port)
+	return md.Address + ":" + md.Port
 }
 
 // extractEndpointSet builds the index pod identifier set used to filter
 // kvblock.Index lookups to candidate endpoints. Endpoints without metadata
 // are skipped.
 func extractEndpointSet(endpoints []endpointWithPodID) sets.Set[string] {
-	endpointSet := sets.New[string]()
+	endpointSet := make(sets.Set[string], len(endpoints))
 	for _, ep := range endpoints {
 		if m := ep.endpoint.GetMetadata(); m != nil {
 			endpointSet.Insert(ep.podID)

@@ -948,8 +948,8 @@ func TestRankFilterZeroAllocs(t *testing.T) {
 		allocs := testing.AllocsPerRun(50, func() {
 			aggVal, err = twoRanksSpec.aggregateMetric(families, aggregateSum, filter)
 			latest, _ = twoRanksSpec.getLatestMetric(families, filter)
-			maxVal, maxOK = twoRanksSpec.maxValue(families, "", filter)
-			detected, detectedOK = twoRanksSpec.hasPositiveValue(families, filter)
+			maxVal, maxOK, _ = twoRanksSpec.maxValueReason(families, "", filter)
+			detected, detectedOK, _ = twoRanksSpec.hasPositiveValueReason(families, filter)
 			loraLatest = loraSpec.getLatestMetric(families, filter)
 			unlabeledV, _ = unlabeledSpec.aggregateMetric(families, aggregateSum, filter)
 		})
@@ -1005,11 +1005,11 @@ func TestRankFilterZeroAllocs(t *testing.T) {
 		if _, err := twoRanksSpec.getLatestMetric(families, filter); err == nil {
 			t.Fatal("getLatestMetric error = nil, want non-nil")
 		}
-		if _, ok := twoRanksSpec.maxValue(families, "", filter); ok {
-			t.Fatal("maxValue ok = true, want false")
+		if _, ok, _ := twoRanksSpec.maxValueReason(families, "", filter); ok {
+			t.Fatal("maxValueReason ok = true, want false")
 		}
-		if det, ok := twoRanksSpec.hasPositiveValue(families, filter); det || !ok {
-			t.Fatalf("hasPositiveValue = (%v, %v), want (false, true)", det, ok)
+		if det, ok, _ := twoRanksSpec.hasPositiveValueReason(families, filter); det || !ok {
+			t.Fatalf("hasPositiveValueReason = (%v, %v), want (false, true)", det, ok)
 		}
 		if gotLora := loraSpec.getLatestMetric(families, filter); gotLora != nil {
 			t.Errorf("LoRASpec.getLatestMetric = %v, want nil", gotLora)

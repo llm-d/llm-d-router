@@ -1,0 +1,229 @@
+{{- include "llm-d-router-linked.validations" . }}
+{{- $linked := .Values.router.linked }}
+{{- $name := include "llm-d-router.name" . }}
+{{- $config := include "llm-d-router-linked.config" . }}
+{{- $port := include "llm-d-router-linked.port" . | int }}
+{{- $metricsPort := include "llm-d-router.epp.metricsPort" . | int }}
+{{- $p2pPort := include "llm-d-router-linked.p2pPort" . }}
+{{- $scheme := ternary "HTTPS" "HTTP" (eq (include "llm-d-router-linked.secureServing" .) "true") }}
+{{- $watch := not (empty .Values.router.epp.watchConfigFile) }}
+{{- $startupRevision := "" }}
+{{- if $watch }}
+  {{- $startupRevision = include "llm-d-epp.startup-config-revision" . }}
+{{- end }}
+{{- $eppConfigMap := include "llm-d-epp.router-config-map" (dict "root" . "startupRevision" $startupRevision) }}
+{{ $eppConfigMap }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+data:
+  router.yaml: |
+    {{- $config | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $linked.replicas }}
+  # The replicas are all active, so a new pod can take requests before an old pod stops.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "llm-d-router.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "llm-d-router.labels" . | nindent 8 }}
+        {{- include "llm-d-router.selectorLabels" . | nindent 8 }}
+        {{- with $linked.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # With router.epp.watchConfigFile, the profiles of a structured EPP config reload their plugin
+        # lists without a restart of the pods: the startup revision does not include those lists.
+        checksum/config: {{ print $config (ternary $startupRevision $eppConfigMap $watch) | sha256sum }}
+        {{- with $linked.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      {{- with $linked.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.router.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $linked.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ $linked.terminationGracePeriodSeconds }}
+      containers:
+        - name: router
+          image: {{ include "llm-d-router.image" (dict "image" $linked.image "path" "router.linked.image") }}
+          imagePullPolicy: {{ $linked.image.pullPolicy | default "IfNotPresent" }}
+          args:
+            - --config
+            - /etc/router/router.yaml
+          {{- range $linked.extraArgs }}
+            - {{ . | quote }}
+          {{- end }}
+          env:
+            {{- include "llm-d-router.engineEnv" (dict "root" . "env" $linked.env "resources" $linked.resources) | nindent 12 }}
+            {{- with include "llm-d-router.tracingEnv" (dict "root" . "serviceName" "llm-d-router/router") }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with $linked.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: {{ lower $scheme }}
+              containerPort: {{ $port }}
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+            {{- with $p2pPort }}
+            - name: p2p
+              containerPort: {{ . }}
+            {{- end }}
+          # Startup gets its own budget so liveness cannot restart the container while it initializes.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: {{ $port }}
+              scheme: {{ $scheme }}
+            periodSeconds: 2
+            timeoutSeconds: 2
+          {{- with include "llm-d-router.containerLifecycle" (dict "root" . "lifecycle" $linked.lifecycle "reason" "Give the Service time to drop this pod before SIGTERM.") }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          {{- with $linked.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $linked.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/router
+              readOnly: true
+            - name: plugins-config-volume
+              mountPath: /config
+            {{- with $linked.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+        - name: plugins-config-volume
+          configMap:
+            name: {{ $name }}
+        {{- with $linked.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $linked.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $linked.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $linked.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $linked.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "llm-d-router.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: {{ lower $scheme }}
+      protocol: TCP
+      port: {{ $port }}
+      targetPort: {{ $port }}
+    - name: http-metrics
+      protocol: TCP
+      port: {{ $metricsPort }}
+      targetPort: {{ $metricsPort }}
+---
+{{- if and $p2pPort (dig "enabled" true ($linked.networkPolicy | default dict)) }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "llm-d-router.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ $port }}
+        - protocol: TCP
+          port: {{ $metricsPort }}
+    # The p2p port has no encryption and no authentication.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "llm-d-router.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $p2pPort }}
+    {{- with ($linked.networkPolicy | default dict).extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+{{- end }}
+{{ include "llm-d-router.gke" . }}
+{{ include "llm-d-epp.sa-token-secret" . }}
+{{ include "llm-d-epp.service-monitor" . }}
+{{ include "llm-d-router.rbac" . }}

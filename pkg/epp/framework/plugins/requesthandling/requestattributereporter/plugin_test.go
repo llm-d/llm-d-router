@@ -18,6 +18,7 @@ package requestattributereporter
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -27,6 +28,7 @@ import (
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
@@ -176,6 +178,35 @@ func TestPluginCreation(t *testing.T) {
 			attributeKey := plugin.config.Attributes[0].Key
 			if attributeKey.Namespace != tt.wantNS {
 				t.Errorf("Expected namespace %s, got %s", tt.wantNS, attributeKey.Namespace)
+			}
+		})
+	}
+}
+
+func TestFactoryWithoutParameters(t *testing.T) {
+	tests := []struct {
+		name    string
+		decoder *json.Decoder
+	}{
+		{
+			name:    "nil_decoder",
+			decoder: nil,
+		},
+		{
+			name:    "strict_decoder_nil",
+			decoder: plugin.StrictDecoder(nil),
+		},
+		{
+			name:    "empty_json_object",
+			decoder: plugin.StrictDecoder(json.RawMessage("{}")),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := RequestAttributeReporterPluginFactory("reporter", tt.decoder, plugin.NewEppHandle(t.Context(), nil))
+			if err == nil {
+				t.Fatal("expected an error for missing parameters")
 			}
 		})
 	}
@@ -367,6 +398,38 @@ func TestValueReporting(t *testing.T) {
 							StructValue: &structpb.Struct{
 								Fields: map[string]*structpb.Value{
 									"total_tokens": {Kind: &structpb.Value_NumberValue{NumberValue: 25}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "expression_evaluates_to_negative_one",
+			config: Config{
+				Attributes: []Attribute{
+					{
+						Key: AttributeKey{
+							Name: "token_delta",
+						},
+						Expression: "usage.completion_tokens - usage.prompt_tokens",
+					},
+				},
+			},
+			response: &fwkrh.Response{
+				Usage: fwkrequest.Usage{
+					PromptTokens:     11,
+					CompletionTokens: 10,
+				},
+			},
+			wantResult: &structpb.Struct{
+				Fields: map[string]*structpb.Value{
+					defaultNamespace: {
+						Kind: &structpb.Value_StructValue{
+							StructValue: &structpb.Struct{
+								Fields: map[string]*structpb.Value{
+									"token_delta": {Kind: &structpb.Value_NumberValue{NumberValue: -1}},
 								},
 							},
 						},

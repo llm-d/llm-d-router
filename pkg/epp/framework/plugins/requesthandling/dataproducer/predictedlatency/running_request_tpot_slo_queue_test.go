@@ -84,7 +84,8 @@ func TestPriorityOrdering(t *testing.T) {
 		t.Errorf("Expected high priority item at top, got %+v", peek)
 	}
 
-	// Test removal order
+	// Removing "high" must leave "medium" ahead of the request without a TPOT SLO.
+	pq.Add("unset", 0)
 	expected := []struct {
 		id   string
 		tpot float64
@@ -92,6 +93,7 @@ func TestPriorityOrdering(t *testing.T) {
 		{"high", 1.0},
 		{"medium", 5.0},
 		{"low", 10.0},
+		{"unset", 0},
 	}
 
 	for _, exp := range expected {

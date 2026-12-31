@@ -101,6 +101,13 @@ type ReplaceMediaURLsStep struct {
 }
 
 func NewReplaceMediaURLsStep(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
+	if err := rejectUnknownParams(ReplaceMediaURLsStepName, params, "download_timeout", "max_concurrent_downloads",
+		"max_multimodal_entries", "max_download_size", "max_image_download_size", "max_audio_download_size",
+		"max_video_download_size", "allowed_image_content_types", "allowed_audio_content_types",
+		"allowed_video_content_types", "allow_private_networks", "allowed_domains"); err != nil {
+		return nil, err
+	}
+
 	timeout := 10 * time.Second
 	if v, ok, err := paramDuration(params, "download_timeout"); err != nil {
 		return nil, err
@@ -195,6 +202,11 @@ func (s *ReplaceMediaURLsStep) Execute(ctx context.Context, reqCtx *pipeline.Req
 	// and inline parts would reorder a request mixing audio_url and input_audio.
 	var refs []mediaRef
 	apiType := reqcommon.DetectAPIType(reqCtx.OriginalPath)
+	if apiType == reqcommon.APITypeVLLMGenerate {
+		// A generate body has no prompt items to rewrite, and the render step
+		// records its media count.
+		return nil
+	}
 	if mayContainMedia(reqCtx.Body, apiType) {
 		if items, ok := promptItems(reqCtx.Body, apiType); ok {
 			var err error
@@ -528,6 +540,7 @@ func appendMultimodalEntry(reqCtx *pipeline.RequestContext, modality reqcommon.M
 	reqCtx.MultimodalEntries = append(reqCtx.MultimodalEntries, pipeline.MultimodalEntry{
 		Modality: modality,
 	})
+	reqCtx.PreTokenized = nil
 }
 
 func (s *ReplaceMediaURLsStep) download(ctx context.Context, rawURL string, modality reqcommon.Modality) (data []byte, contentType string, err error) {
@@ -565,7 +578,7 @@ func (s *ReplaceMediaURLsStep) download(ctx context.Context, rawURL string, moda
 	// a hostname check alone would miss.
 	// codeql[go/request-forgery]
 	resp, err := s.client.Do(req)
-	call.Done()
+	call.Done(ctx)
 	if err != nil {
 		return nil, "", err
 	}

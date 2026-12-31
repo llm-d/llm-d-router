@@ -68,15 +68,27 @@ func NewFileWatcher(path string, initial []byte, handler func(FileAttempt)) (*Fi
 		_ = w.Close()
 		return nil, err
 	}
+	watcher := NewPollingFileWatcher(path, initial, handler)
+	watcher.watcher = w
+	watcher.watchEvents = w.Events
+	watcher.watchErrors = w.Errors
+	return watcher, nil
+}
+
+// NewPollingFileWatcher polls a file when filesystem notifications are unavailable.
+// initial is the startup file content.
+func NewPollingFileWatcher(path string, initial []byte, handler func(FileAttempt)) *FileWatcher {
 	return &FileWatcher{
-		path: path, watcher: w, watchEvents: w.Events, watchErrors: w.Errors, handler: handler, lastHash: sha256.Sum256(initial),
+		path: path, handler: handler, lastHash: sha256.Sum256(initial),
 		debounce: configWatchDebounce, poll: configWatchPoll,
-	}, nil
+	}
 }
 
 // Run blocks until ctx is cancelled.
 func (w *FileWatcher) Run(ctx context.Context) {
-	defer w.watcher.Close()
+	if w.watcher != nil {
+		defer w.watcher.Close()
+	}
 	logger := log.FromContext(ctx).WithValues("path", w.path)
 	poll := time.NewTicker(w.poll)
 	defer poll.Stop()

@@ -21,7 +21,29 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 )
+
+// An empty pool reads fully saturated so the flow controller holds queued
+// requests until a pod is Ready; with a pod present the gate stays open.
+func TestSaturation(t *testing.T) {
+	tests := []struct {
+		name      string
+		endpoints []fwkdl.Endpoint
+		want      float64
+	}{
+		{name: "nil_endpoints", endpoints: nil, want: 1.0},
+		{name: "empty_endpoints", endpoints: []fwkdl.Endpoint{}, want: 1.0},
+		{name: "one_endpoint", endpoints: []fwkdl.Endpoint{dlEndpoint("pod-a")}, want: 0.0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestAgent(testConfig())
+			require.Equal(t, tc.want, a.Saturation(t.Context(), tc.endpoints))
+		})
+	}
+}
 
 // When a pod stops being reported, its sessions re-enter as new.
 func TestPodVanishUnbinds(t *testing.T) {

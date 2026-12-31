@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -463,17 +464,20 @@ func (av *AllowlistValidator) onPodAdd(obj interface{}) {
 }
 
 // onPodUpdate handles updated pods. The informer also calls it for every pod
-// on each resync. The allowlist reads only the pod's name, which an update
-// cannot change, and its IP, so an update that keeps the IP is skipped.
+// on each resync. The allowlist reads the pod's name, which an update cannot
+// change, its IP, and whether it is in a terminal phase, so an update that
+// keeps the IP and the terminal state is skipped.
 func (av *AllowlistValidator) onPodUpdate(oldObj, newObj interface{}) {
 	pod := newObj.(*unstructured.Unstructured)
 	podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
+	terminal := podIsTerminal(pod)
 	if oldPod, ok := oldObj.(*unstructured.Unstructured); ok {
-		if oldIP, _, _ := unstructured.NestedString(oldPod.Object, "status", "podIP"); oldIP == podIP {
+		oldIP, _, _ := unstructured.NestedString(oldPod.Object, "status", "podIP")
+		if oldIP == podIP && podIsTerminal(oldPod) == terminal {
 			return
 		}
 	}
-	av.logger.V(logging.DEBUG).Info("Pod updated", "name", pod.GetName(), "ip", podIP)
+	av.logger.V(logging.DEBUG).Info("Pod updated", "name", pod.GetName(), "ip", podIP, "terminal", terminal)
 	av.rebuildAllowlist()
 }
 
@@ -505,11 +509,9 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 		for _, obj := range store.List() {
 			pod := obj.(*unstructured.Unstructured)
 
-			// Get pod phase and IP
 			podIP, _, _ := unstructured.NestedString(pod.Object, "status", "podIP")
 
-			// Only include pods with valid IPs
-			if podIP != "" {
+			if podIP != "" && !podIsTerminal(pod) {
 				// Add both IP and hostname variants
 				av.addPodToAllowlist(pod, poolName, av.poolPorts[poolName])
 			}
@@ -517,6 +519,14 @@ func (av *AllowlistValidator) rebuildAllowlist() {
 	}
 
 	av.logger.V(logging.TRACE).Info("rebuilt allowlist", "targetCount", len(av.allowedTargets), "targets", av.allowedTargets)
+}
+
+// podIsTerminal reports whether the pod has reached a terminal phase. A
+// terminal pod keeps its status.podIP, which the node may reassign, so it must
+// not stay an allowed prefill, P2P or cache-source host.
+func podIsTerminal(pod *unstructured.Unstructured) bool {
+	phase, _, _ := unstructured.NestedString(pod.Object, "status", "phase")
+	return phase == string(corev1.PodFailed) || phase == string(corev1.PodSucceeded)
 }
 
 // addPodToAllowlist adds a host:port entry for each of the pod's addresses on each pool target port

@@ -17,6 +17,8 @@ limitations under the License.
 package metrics
 
 import (
+	"sync"
+
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 )
 
@@ -32,11 +34,6 @@ import (
 const maxModelLabelValues = 1000
 
 var modelLabelLimiter = metricsutil.NewBoundedLabel(maxModelLabelValues)
-
-// boundFairnessID caps the request-derived fairness_id label.
-func boundFairnessID(fairnessID string) string {
-	return metricsutil.BoundFairnessID(fairnessID)
-}
 
 // PreAdmitModelLabels pins the given model names so they always emit their real
 // label value on model-labeled metrics, regardless of how many unconfigured
@@ -70,4 +67,63 @@ func BoundModelNameWithOverflow(modelName string) (string, bool) {
 // boundModels caps the model-name labels shared by request metrics.
 func boundModels(modelName, targetModelName string) (string, string) {
 	return modelLabelLimiter.Bound(modelName), modelLabelLimiter.Bound(targetModelName)
+}
+
+// Individual limits still allow the product of every model, target and fairness
+// ID. Share admissions across recorders so a request keeps the same labels
+// from dispatch through completion.
+type requestCombination struct {
+	model, target, fairnessID string
+}
+
+const maxRequestCombinations = 1023
+
+var requestCombinations = struct {
+	sync.RWMutex
+	seen map[requestCombination]struct{}
+}{seen: make(map[requestCombination]struct{})}
+
+func boundRequestLabels(model, target, fairnessID string) (string, string, string) {
+	model, modelPinned := modelLabelLimiter.BoundWithPinned(model)
+	target, targetPinned := modelLabelLimiter.BoundWithPinned(target)
+	fairnessID, fairnessPinned := metricsutil.BoundFairnessIDWithPinned(fairnessID)
+	key := requestCombination{model, target, fairnessID}
+
+	// A pinned dimension keeps its own value, without exempting any
+	// unconfigured dimensions in the same request from the limit.
+	aggregate := key
+	if model != "" && !modelPinned {
+		aggregate.model = metricsutil.OverflowValue
+	}
+	if target != "" && !targetPinned {
+		aggregate.target = metricsutil.OverflowValue
+	}
+	if fairnessID != "" && !fairnessPinned {
+		aggregate.fairnessID = metricsutil.OverflowValue
+	}
+	if key == aggregate {
+		return model, target, fairnessID
+	}
+
+	l := &requestCombinations
+	l.RLock()
+	_, seen := l.seen[key]
+	full := len(l.seen) >= maxRequestCombinations
+	l.RUnlock()
+	if seen {
+		return model, target, fairnessID
+	}
+	if full {
+		return aggregate.model, aggregate.target, aggregate.fairnessID
+	}
+
+	l.Lock()
+	defer l.Unlock()
+	if _, ok := l.seen[key]; !ok {
+		if len(l.seen) >= maxRequestCombinations {
+			return aggregate.model, aggregate.target, aggregate.fairnessID
+		}
+		l.seen[key] = struct{}{}
+	}
+	return model, target, fairnessID
 }

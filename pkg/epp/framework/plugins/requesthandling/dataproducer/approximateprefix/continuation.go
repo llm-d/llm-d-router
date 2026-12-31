@@ -41,11 +41,13 @@ type continuationState struct {
 	picked    []fwksched.Endpoint
 	server    server
 	blockSize int
+	// scheduledEpoch is SchedulingContextState.ScheduledEpoch.
+	scheduledEpoch uint64
 	// promptIndexed receives once PreRequest has inserted the request's prompt
 	// keys. At LRU capacity, a later prompt insert would evict continuation
 	// blocks with the prompt's zero-padded last block. The value is the prompt's
 	// recent-window entry for the endpoint, or nil when none was recorded.
-	promptIndexed chan []blockHash
+	promptIndexed chan []uint64
 }
 
 func (c *continuationState) Clone() plugin.StateData {
@@ -83,7 +85,7 @@ func continuationPrompt(request *fwksched.InferenceRequest) (string, bool) {
 		prompt = c.Prompt.Strings[0]
 	}
 	tr := request.Body.TokenizedRequest
-	if tr == nil || len(tr.Prompts) != 1 || !slices.Equal(tr.Prompts[0].TokenIDs, tokenproducer.PackBytes([]byte(prompt))) {
+	if tr == nil || len(tr.Prompts) != 1 || !slices.Equal(tr.Prompts[0].TokenIDs, tokenproducer.PackString(prompt)) {
 		return "", false
 	}
 	return prompt, true
@@ -93,7 +95,7 @@ func continuationPrompt(request *fwksched.InferenceRequest) (string, bool) {
 // target is a decode endpoint that is not recorded. For an eligible request it
 // returns the channel PreRequest sends the prompt's recent-window entry on after
 // inserting the prompt keys.
-func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, picked []fwksched.Endpoint, target *server, blockSize int) chan []blockHash {
+func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.InferenceRequest, picked []fwksched.Endpoint, target *server, blockSize int, scheduledEpoch uint64) chan []uint64 {
 	if !p.config.IndexCompletions || target == nil || !p.estimateTokens.Load() {
 		return nil
 	}
@@ -101,8 +103,8 @@ func (p *dataProducer) trackContinuation(ctx context.Context, request *fwksched.
 	if !ok {
 		return nil
 	}
-	promptIndexed := make(chan []blockHash, 1)
-	p.pluginState.Write(request.RequestID, continuationStateKey, &continuationState{prompt: prompt, picked: picked, server: *target, blockSize: blockSize, promptIndexed: promptIndexed})
+	promptIndexed := make(chan []uint64, 1)
+	p.pluginState.Write(request.RequestID, continuationStateKey, &continuationState{prompt: prompt, picked: picked, server: *target, blockSize: blockSize, scheduledEpoch: scheduledEpoch, promptIndexed: promptIndexed})
 	p.pluginState.BindLiveness(ctx, request.RequestID)
 	return promptIndexed
 }
@@ -145,7 +147,7 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 		keyed := &fwksched.InferenceRequest{
 			TargetModel: model,
 			Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
-				Prompts:   []fwkrequest.PromptTokens{{TokenIDs: tokenproducer.PackBytes([]byte(state.prompt + text))}},
+				Prompts:   []fwkrequest.PromptTokens{{TokenIDs: tokenproducer.PackString(state.prompt, text)}},
 				CacheSalt: salt,
 			}},
 		}
@@ -154,14 +156,17 @@ func (p *dataProducer) indexContinuation(request *fwksched.InferenceRequest, res
 			return
 		}
 		promptEntry := <-state.promptIndexed
-		p.indexerInst.Add(hashes[0], target)
-		if !p.syncerActive() {
-			return
+		p.lifecycleMu.RLock()
+		if p.isRegisteredAt(target.ServerID, state.scheduledEpoch) {
+			p.indexerInst.Add(hashes[0], target)
+			if p.syncerActive() {
+				if promptEntry == nil || target.ServerID != state.server.ServerID {
+					p.recent.record(target.String(), hashes[0])
+				} else {
+					p.recent.replace(target.String(), promptEntry, hashes[0])
+				}
+			}
 		}
-		if promptEntry == nil || target.ServerID != state.server.ServerID {
-			p.recent.record(target.String(), hashes[0])
-		} else {
-			p.recent.replace(target.String(), promptEntry, hashes[0])
-		}
+		p.lifecycleMu.RUnlock()
 	})
 }

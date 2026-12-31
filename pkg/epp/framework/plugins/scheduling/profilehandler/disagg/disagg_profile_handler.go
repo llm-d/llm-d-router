@@ -86,11 +86,12 @@ func ParseStageOrder(s string) (StageOrder, error) {
 var PeerEndpointAttributeKey = plugin.NewDataKey("peer-endpoint", DisaggProfileHandlerType)
 
 // prefillDeclinedAttributeKey marks, for decode-first mode, that the PD
-// decider itself chose not to run the prefill profile (or no PD decider is
-// configured). ProcessResults reads this to tell that intentional skip apart
-// from a prefill profile that was picked to run and then failed to find any
-// endpoint: both leave profileResults[prefillProfile] as a nil entry, but
-// only the former is safe to complete decode-only. The value is a bool.
+// decider itself chose not to run the prefill profile, or not to use the
+// endpoint it picked (or no PD decider is configured). ProcessResults reads
+// this to tell that intentional skip apart from a prefill profile that was
+// picked to run and then failed to find any endpoint: both leave
+// profileResults[prefillProfile] as a nil entry, but only the former is safe to
+// complete decode-only. The value is a bool.
 var prefillDeclinedAttributeKey = plugin.NewDataKey("prefill-declined", DisaggProfileHandlerType)
 
 // ── Factory & constructor ────────────────────────────────────────────────────
@@ -171,7 +172,7 @@ func HandlerFactory(name string, rawParameters *json.Decoder, handle plugin.Hand
 	return handler.WithName(name), nil
 }
 
-func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
+func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, handle plugin.Handle) (any, error) {
 	parameters := DisaggProfileHandlerParameters{}
 	if rawParameters != nil {
 		if err := rawParameters.Decode(&parameters); err != nil {
@@ -188,6 +189,18 @@ func DisaggProfileHandlerConfigParser(rawParameters *json.Decoder, _ plugin.Hand
 
 	if parameters.StageOrder == StageOrderPrefillFirst && parameters.Deciders.Prefill != "" {
 		return nil, fmt.Errorf("prefill decider is not supported in %s stage order", StageOrderPrefillFirst)
+	}
+
+	// Only explicit names are checked: the defaults also apply to configs that
+	// leave out the profiles of unused stages.
+	for _, p := range []struct{ param, profile string }{
+		{"profiles.decode", parameters.Profiles.Decode},
+		{"profiles.prefill", parameters.Profiles.Prefill},
+		{"profiles.encode", parameters.Profiles.Encode},
+	} {
+		if err := plugin.ValidateProfileName(handle, p.profile); err != nil {
+			return nil, fmt.Errorf("invalid %s of the '%s' profile handler - %w", p.param, DisaggProfileHandlerType, err)
+		}
 	}
 
 	// Apply profile name defaults for any fields still unset.
@@ -416,7 +429,8 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 
 	// ── Stage 3: Prefill (optional) ────────────────────────────────────────
 	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile {
-		if _, executed := profileResults[h.prefillProfile]; !executed {
+		prefillRes, executed := profileResults[h.prefillProfile]
+		if !executed {
 			if h.pdDecider != nil && hasPDRoute(request) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
 				// Publish the decode pick so plugins in the prefill profile (e.g.
 				// topology affinity) can compare candidates against it.
@@ -424,17 +438,25 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_prefill"))
 				return map[string]scheduling.SchedulerProfile{h.prefillProfile: profiles[h.prefillProfile]}
 			}
-			// Decider rejected prefill - mark as evaluated so we don't re-run the decider,
-			// and record that this is an intentional skip, not a failed run.
-			profileResults[h.prefillProfile] = nil
-			request.PutAttribute(prefillDeclinedAttributeKey, true)
-			span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("skip_prefill"))
+			h.declinePrefill(span, request, profileResults)
+		} else if prefillRes != nil && len(prefillRes.TargetEndpoints) > 0 &&
+			!acceptPrefillPick(ctx, h.pdDecider, decodeRes.TargetEndpoints[0], prefillRes.TargetEndpoints[0]) {
+			h.declinePrefill(span, request, profileResults)
 		}
 	}
 
 	// ── All stages done: record routing decision ───────────────────────────
 	h.recordDecision(span, request, profileResults)
 	return map[string]scheduling.SchedulerProfile{}
+}
+
+// declinePrefill records that the PD decider chose decode-only: the nil result
+// marks the prefill profile as evaluated, so the decider is not asked again, and
+// the attribute tells this intentional skip apart from a failed run.
+func (h *Handler) declinePrefill(span trace.Span, request *scheduling.InferenceRequest, profileResults map[string]*scheduling.ProfileRunResult) {
+	profileResults[h.prefillProfile] = nil
+	request.PutAttribute(prefillDeclinedAttributeKey, true)
+	span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("skip_prefill"))
 }
 
 func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request *scheduling.InferenceRequest,
@@ -495,10 +517,23 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 	return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
 }
 
-// hasPDRoute reports whether the sidecar serves the request's path with
+// hasPDRoute reports whether the request targets a route served with
 // disaggregated prefill.
 func hasPDRoute(request *scheduling.InferenceRequest) bool {
-	return routing.HasPDRoute(fwkrequest.GetRequestPath(request.Headers))
+	return routing.HasPDRoute(inferencePath(request))
+}
+
+// inferencePath returns the inference route of the request. When a parser
+// unwrapped an envelope protocol (such as Vertex AI gRPC PredictionService
+// methods, which a downstream proxy unwraps before reaching the P/D sidecar)
+// onto a standard inference route, Body.ParsedPath wins because the wire :path
+// header keeps the envelope method name for Envoy routing (and an empty :path
+// otherwise defaults to /v1/completions).
+func inferencePath(request *scheduling.InferenceRequest) string {
+	if request.Body != nil && request.Body.ParsedPath != "" {
+		return request.Body.ParsedPath
+	}
+	return fwkrequest.GetRequestPath(request.Headers)
 }
 
 // prefillRequiredButFailed reports whether the prefill profile was picked to
@@ -555,7 +590,8 @@ func (h *Handler) ProcessResults(
 		// decode pod instead of failing the request.
 		return nil, fmt.Errorf("prefill profile %q was required but produced no result", h.prefillProfile)
 	}
-	if prefillRes := profileResults[h.prefillProfile]; prefillRes != nil {
+	prefillRes, prefillEvaluated := profileResults[h.prefillProfile]
+	if prefillRes != nil {
 		updatedResults[h.prefillProfile] = prefillRes
 	}
 
@@ -566,6 +602,7 @@ func (h *Handler) ProcessResults(
 	return &scheduling.SchedulingResult{
 		PrimaryProfileName: h.decodeProfile,
 		PrefillProfileName: h.prefillProfile,
+		PrefillDeclined:    prefillEvaluated && prefillRes == nil,
 		ProfileResults:     updatedResults,
 	}, nil
 }

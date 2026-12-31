@@ -54,6 +54,34 @@ func SSEIsDone(payload []byte) bool {
 	return bytes.Equal(bytes.TrimSpace(payload), []byte(SSEDoneMarker))
 }
 
+// CountSSEDataEvents counts the data lines in chunk, excluding the [DONE]
+// terminator. Lines end in "\n", with an optional "\r" before it. An event
+// split across two chunks is counted with the half that carries the prefix; a
+// split inside the prefix drops the event and a split inside the terminator
+// counts it, both a one-event error.
+func CountSSEDataEvents(chunk []byte) int {
+	count := 0
+	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
+		payload, ok := SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if ok && !SSEIsDone(payload) {
+			count++
+		}
+	}
+	return count
+}
+
+// IsResponsesTerminalEvent reports whether a Responses API stream event ends
+// the stream and carries the final response. The in-progress snapshots carry a
+// usage field too, with no final counts.
+func IsResponsesTerminalEvent(eventType string) bool {
+	switch eventType {
+	case ResponsesEventCompleted, ResponsesEventIncomplete, ResponsesEventFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 // An error frame a model server streams after its 200 headers takes one of two
 // forms. The vLLM and SGLang chat, completions, and generate streams send the
 // OpenAI envelope, an error object holding the HTTP status as code, and then
@@ -61,6 +89,7 @@ func SSEIsDone(payload []byte) bool {
 // event carry type "error" instead.
 var (
 	sseErrorName = []byte(`"error"`)
+	sseAbortName = []byte(`"abort"`)
 	sseTypeName  = []byte(`"type"`)
 )
 
@@ -148,6 +177,96 @@ func SSEChunkErrorStatus(chunk []byte) int {
 			if status := SSEPayloadErrorStatus(payload); status != 0 {
 				return status
 			}
+		}
+	}
+	return 0
+}
+
+// SSEOpening follows the start of an event stream, chunk by chunk, until the
+// stream holds a line that is not a comment line or a blank line. A comment
+// line starts with a colon. The zero value is at the start of a stream.
+type SSEOpening struct {
+	state sseOpeningState
+}
+
+type sseOpeningState uint8
+
+const (
+	sseOpeningLineStart sseOpeningState = iota
+	sseOpeningInComment
+	sseOpeningContent
+)
+
+// sseLineBreaks are the bytes that end an SSE line: CR, LF, or both as CRLF.
+// The check needs no CRLF pair, because the LF of a CRLF reads as a blank line.
+const sseLineBreaks = "\r\n"
+
+// OnlyComments adds the next chunk of the stream, which can end at any byte,
+// and reports whether the stream holds only comment lines and blank lines.
+// A line of any length is classified by its first byte, so the check holds
+// for a line that the response parsing drops for its size.
+func (o *SSEOpening) OnlyComments(chunk []byte) bool {
+	for o.state != sseOpeningContent {
+		if o.state == sseOpeningInComment {
+			end := bytes.IndexAny(chunk, sseLineBreaks)
+			if end < 0 {
+				return true
+			}
+			chunk = chunk[end:]
+			o.state = sseOpeningLineStart
+		}
+		chunk = bytes.TrimLeft(chunk, sseLineBreaks)
+		switch {
+		case len(chunk) == 0:
+			return true
+		case chunk[0] == ':':
+			o.state = sseOpeningInComment
+		default:
+			o.state = sseOpeningContent
+		}
+	}
+	return false
+}
+
+// sglangGenerateChunk is how an SGLang /generate stream chunk reports the end
+// of a request. Only a batched request (n > 1, a list of prompts) sets Index.
+type sglangGenerateChunk struct {
+	Index    *int `json:"index"`
+	MetaInfo struct {
+		FinishReason struct {
+			Type       string `json:"type"`
+			StatusCode int    `json:"status_code"`
+		} `json:"finish_reason"`
+	} `json:"meta_info"`
+}
+
+// SGLangGenerateAbortStatus returns the HTTP status of the first data line in a
+// chunk of whole SSE lines that reports an aborted SGLang /generate request,
+// and 0 when none does. SGLang's /generate stream reports a request its
+// scheduler aborted in a chunk of the usual shape, whose
+// meta_info.finish_reason has type "abort" and the HTTP status as status_code.
+// SGLang answers the same abort without streaming with that status when it is
+// a 4xx or 5xx; an abort with no such status is not an error. The chunks of a
+// batched request report 0: its other samples still stream to the end.
+func SGLangGenerateAbortStatus(chunk []byte) int {
+	if !bytes.Contains(chunk, sseAbortName) {
+		return 0
+	}
+	for len(chunk) > 0 {
+		line, rest, _ := bytes.Cut(chunk, []byte{'\n'})
+		chunk = rest
+		payload, ok := SSEDataPayload(bytes.TrimSuffix(line, []byte{'\r'}))
+		if !ok || !bytes.Contains(payload, sseAbortName) {
+			continue
+		}
+		var data sglangGenerateChunk
+		if err := json.Unmarshal(payload, &data); err != nil {
+			continue
+		}
+		reason := data.MetaInfo.FinishReason
+		if data.Index == nil && reason.Type == "abort" &&
+			reason.StatusCode >= http.StatusBadRequest && reason.StatusCode <= 599 {
+			return reason.StatusCode
 		}
 	}
 	return 0

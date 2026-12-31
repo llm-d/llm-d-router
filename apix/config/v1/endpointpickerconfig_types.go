@@ -457,12 +457,12 @@ type RequestHandlerConfig struct {
 
 	// +optional
 	// RequestStreamUsage, when true, lets the EPP add
-	// stream_options.include_usage to a streamed OpenAI chat completions or
-	// completions request that does not ask for usage, so the model server
-	// reports the token usage that the EPP's token metrics and usage-reading
-	// plugins depend on. The EPP removes the usage-only frame this adds from the
-	// response before it reaches the client. It is off by default: when disabled
-	// the request body is forwarded unchanged.
+	// stream_options.include_usage to a streamed OpenAI chat completions,
+	// completions or vLLM /inference/v1/generate request that does not ask for
+	// usage, so the model server reports the token usage that the EPP's token
+	// metrics and usage-reading plugins depend on. The EPP removes the usage-only
+	// frame this adds from the response before it reaches the client. It is off
+	// by default: when disabled the request body is forwarded unchanged.
 	RequestStreamUsage bool `json:"requestStreamUsage,omitempty"`
 
 	// +optional
@@ -476,10 +476,12 @@ type RequestHandlerConfig struct {
 	// +optional
 	// BodyFieldsSanitizationPolicy controls how the EPP handles caller-supplied
 	// router-owned body fields (prompt_token_ids, prompt_render_fingerprint,
-	// render_fingerprint, kv_transfer_params, ec_transfer_params, and input_ids).
+	// render_fingerprint, kv_transfer_params, ec_transfer_params, input_ids,
+	// bootstrap_host, bootstrap_port, and bootstrap_room).
 	//
 	// - "strip" (default): removes those fields on external text routes and
-	//   removes kv_transfer_params and ec_transfer_params on non-render routes.
+	//   removes kv_transfer_params, ec_transfer_params, bootstrap_host,
+	//   bootstrap_port, and bootstrap_room on non-render routes.
 	// - "reject": rejects external text-route requests carrying any of those
 	//   fields with 400 Bad Request, and strips transfer fields on other
 	//   non-render routes.
@@ -496,6 +498,22 @@ type RequestHandlerConfig struct {
 	// for other callers. Cannot be combined with bodyFieldsSanitizationPolicy:
 	// trustCaller.
 	TrustedCallerAuth *TrustedCallerAuthConfig `json:"trustedCallerAuth,omitempty"`
+
+	// +optional
+	// HTTPAllowedPaths adds exact client HTTP paths to the supported API
+	// paths and the paths claimed by active parsers.
+	HTTPAllowedPaths []string `json:"httpAllowedPaths,omitempty"`
+
+	// +optional
+	// GRPCAllowedMethods names gRPC methods that a client may call in addition
+	// to the methods that a parser claims and the health checks
+	// (/grpc.health.v1.Health/Check, /grpc.health.v1.Health/Watch,
+	// /sglang.api.v1.SglangService/HealthCheck, and
+	// /vllm.grpc.engine.VllmEngine/HealthCheck). The EPP answers a call to any
+	// other gRPC method with PERMISSION_DENIED, because a model server serves
+	// admin RPCs on its generation port. Each entry is a full method name, for
+	// example "/vllm.Control/GetModelInfo".
+	GRPCAllowedMethods []string `json:"grpcAllowedMethods,omitempty"`
 
 	// +optional
 	// DataProducers lists DataProducer plugins that run during request
@@ -547,6 +565,12 @@ func (rhc *RequestHandlerConfig) String() string {
 	}
 	if rhc.TrustedCallerAuth != nil {
 		parts = append(parts, fmt.Sprintf("TrustedCallerAuth: %v", rhc.TrustedCallerAuth))
+	}
+	if len(rhc.HTTPAllowedPaths) > 0 {
+		parts = append(parts, fmt.Sprintf("HTTPAllowedPaths: [%s]", strings.Join(rhc.HTTPAllowedPaths, ", ")))
+	}
+	if len(rhc.GRPCAllowedMethods) > 0 {
+		parts = append(parts, fmt.Sprintf("GRPCAllowedMethods: [%s]", strings.Join(rhc.GRPCAllowedMethods, ", ")))
 	}
 	if len(rhc.DataProducers) > 0 {
 		producerStrs := make([]string, len(rhc.DataProducers))
@@ -627,17 +651,16 @@ type ParserConfig struct {
 // FlowControlConfig configures the Flow Control layer.
 type FlowControlConfig struct {
 	// +optional
-	// MaxBytes defines the global maximum aggregate byte size of all active requests across all priority
-	// levels. If this limit is exceeded, new requests will be rejected even if their specific
-	// priority band has capacity.
+	// MaxBytes defines the global maximum aggregate byte size of all queued requests across all
+	// priority levels. A request that would exceed this limit is rejected even if its priority band
+	// has capacity.
 	// Accepts standard Kubernetes resource quantities (e.g., "1Gi", "500M").
-	// If omitted or "0", no global byte limit is enforced.
+	// If omitted or "0", it defaults to half of the EPP's --request-body-memory-limit.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 
 	// +optional
-	// MaxRequests defines the global maximum number of concurrent requests across all priority
-	// levels. If this limit is exceeded, new requests will be rejected even if their specific
-	// priority band has capacity.
+	// MaxRequests defines the global maximum number of queued requests across all priority levels.
+	// A request that would exceed this limit is rejected even if its priority band has capacity.
 	// Accepts standard Kubernetes resource quantities (e.g., "100", "1k").
 	// If omitted or "0", no global request limit is enforced.
 	MaxRequests *resource.Quantity `json:"maxRequests,omitempty"`
@@ -686,8 +709,7 @@ type FlowControlConfig struct {
 	// strictly below zero. This enables designating negative-priority traffic as sheddable by
 	// setting lower capacity limits (e.g., a small maxRequests, so that under saturation the band
 	// fills quickly and subsequent requests are rejected immediately rather than queued).
-	// Note that a value of "0" is treated as unset and receives the system default, not zero
-	// capacity.
+	// Note that a value of "0" is treated as unset, not as zero capacity.
 	// If not specified, negative priorities fall back to DefaultPriorityBand.
 	DefaultNegativePriorityBand *PriorityBandConfig `json:"defaultNegativePriorityBand,omitempty"`
 
@@ -717,8 +739,8 @@ type FlowControlConfig struct {
 	// +optional
 	// EnableEviction enables demand-driven in-flight eviction. When higher-priority requests are
 	// blocked by pool saturation, lower-priority in-flight requests (priority < 0) may be
-	// terminated to reclaim capacity. Pacing and sizing self-configure from the selected
-	// saturation detector. See docs/flow-control-eviction.md.
+	// terminated to reclaim capacity. This setting does not evict queued requests. Pacing and
+	// sizing self-configure from the selected saturation detector.
 	// Defaults to false.
 	EnableEviction bool `json:"enableEviction,omitempty"`
 
@@ -799,17 +821,18 @@ type PriorityBandConfig struct {
 	Priority int `json:"priority"`
 
 	// +optional
-	// MaxBytes is the maximum number of bytes allowed for this priority band.
+	// MaxBytes is the maximum number of queued request bytes for this priority band.
 	// Accepts standard Kubernetes resource quantities (e.g., "1Gi", "500M").
 	// If omitted or "0", the system default (1G) is used. Per-band limits are always bounded; to
 	// effectively remove the bound, set an explicit large value.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 
 	// +optional
-	// MaxRequests is the maximum number of concurrent requests allowed for this priority band.
+	// MaxRequests is the maximum number of queued requests for this priority band.
 	// Accepts standard Kubernetes resource quantities (e.g., "100", "1k").
-	// If omitted or "0", the system default (5000) is used. Per-band limits are always bounded; to
-	// effectively remove the bound, set an explicit large value.
+	// If omitted or "0", the limit follows the pool's live request capacity reported by the
+	// saturation detector, or is 5000 when no capacity is reported. Per-band limits are always
+	// bounded; to effectively remove the bound, set an explicit large value.
 	MaxRequests *resource.Quantity `json:"maxRequests,omitempty"`
 
 	// +optional

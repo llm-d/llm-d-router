@@ -23,22 +23,77 @@ import (
 	"sync/atomic"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/internal/policyguard"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
 // PriorityQueueName identifies the priority queue implementation (used for benchmark labels).
 //
 // This queue provides a concurrent-safe priority queue whose ordering is maintained by an internal
-// container/heap. Items are ordered by the configured OrderingPolicy, with the highest-priority
-// item (per the policy) at the head.
+// container/heap. Resumed items precede fresh items, and items within each tier are ordered by the
+// configured OrderingPolicy, with the highest-priority item at the head.
 //
 // Each item's position in the heap is tracked on its handle, enabling O(log n) targeted removal.
 const PriorityQueueName = "PriorityQueue"
 
-// New creates a SafeQueue ordered by the given OrderingPolicy. Peek returns the highest-priority
-// item per the policy.
+// orderingExtensionPoint labels the OrderingPolicy in plugin_panics_total.
+const orderingExtensionPoint = "OrderingPolicy"
+
+// New creates a SafeQueue that orders resumed items ahead of fresh items and uses policy within
+// each tier. Passing a policy already wrapped by NewOrderingPolicy unwraps it so resumed status is
+// evaluated once at Add time. Peek returns the highest-priority item.
 func New(policy flowcontrol.OrderingPolicy) contracts.SafeQueue {
 	return newPriorityQueue(policy)
+}
+
+// NewOrderingPolicy wraps policy so resumed items strictly precede fresh items before delegating
+// to policy.Less within each tier. TypedName delegates to policy so cross-flow policy compatibility
+// checks (such as global-strict) verify the configured policy type. Returns nil when policy is nil
+// and returns policy unchanged if it is already wrapped.
+func NewOrderingPolicy(policy flowcontrol.OrderingPolicy) flowcontrol.OrderingPolicy {
+	if policy == nil {
+		return nil
+	}
+	if _, ok := policy.(*resumedFirstOrderingPolicy); ok {
+		return policy
+	}
+	return &resumedFirstOrderingPolicy{inner: policy}
+}
+
+type resumedFirstOrderingPolicy struct {
+	inner flowcontrol.OrderingPolicy
+}
+
+var _ flowcontrol.OrderingPolicy = &resumedFirstOrderingPolicy{}
+
+func (p *resumedFirstOrderingPolicy) TypedName() fwkplugin.TypedName {
+	return p.inner.TypedName()
+}
+
+func (p *resumedFirstOrderingPolicy) Less(a, b flowcontrol.QueueItemAccessor) bool {
+	if a == nil && b == nil {
+		return false
+	}
+	if a == nil {
+		return false
+	}
+	if b == nil {
+		return true
+	}
+	ra, rb := isResumed(a), isResumed(b)
+	if ra != rb {
+		return ra
+	}
+	return p.inner.Less(a, b)
+}
+
+func isResumed(item flowcontrol.QueueItemAccessor) bool {
+	if item == nil {
+		return false
+	}
+	req := item.OriginalRequest()
+	return req != nil && req.Resumed()
 }
 
 // heapItem holds a queued item together with its current position in the heap. It doubles as the
@@ -49,19 +104,25 @@ type heapItem struct {
 	// byteSize is the item's byte size as reported at Add time. Removal paths debit this booked
 	// value rather than re-reading the request, so the queue's byte accounting stays exact even if
 	// a caller-implemented FlowControlRequest.ByteSize() is not stable across calls.
-	byteSize      uint64
-	index         int // position in itemHeap.items; set to -1 once removed.
-	isInvalidated bool
+	byteSize uint64
+	index    int // position in itemHeap.items; set to -1 once removed.
+	// resumed is booked at Add time alongside byteSize so a caller whose FlowControlRequest.Resumed()
+	// changes after admission cannot violate the heap invariant.
+	resumed bool
+	// failed is set on both items of a comparison the policy panicked in. A failed item sorts behind
+	// all others without another policy call. Only Cleanup and Drain remove it.
+	failed        bool
+	isInvalidated atomic.Bool
 }
 
 // Handle returns the heap item itself, which is used as the handle.
 func (h *heapItem) Handle() any { return h }
 
 // Invalidate marks the handle as invalid.
-func (h *heapItem) Invalidate() { h.isInvalidated = true }
+func (h *heapItem) Invalidate() { h.isInvalidated.Store(true) }
 
 // IsInvalidated returns true if the handle has been invalidated.
-func (h *heapItem) IsInvalidated() bool { return h.isInvalidated }
+func (h *heapItem) IsInvalidated() bool { return h.isInvalidated.Load() }
 
 var _ flowcontrol.QueueItemHandle = &heapItem{}
 
@@ -70,15 +131,71 @@ var _ flowcontrol.QueueItemHandle = &heapItem{}
 type itemHeap struct {
 	items  []*heapItem
 	policy flowcontrol.OrderingPolicy
+	// cmpI and cmpJ are the positions policy compares, which are those of the failed pair when it panics.
+	cmpI, cmpJ int
+	// unsettled is set when items fail, because their place in the heap changes.
+	unsettled bool
 }
 
 func (h *itemHeap) Len() int { return len(h.items) }
 
-// Less orders the heap so that the highest-priority item (per the policy) sits at the root.
-// policy.Less(a, b) reports that 'a' has higher priority than 'b', which is exactly the order
-// container/heap uses to select the root.
+// Less orders the heap so that resumed items precede fresh items and, within each tier, the
+// highest-priority item per policy sits at the root.
 func (h *itemHeap) Less(i, j int) bool {
-	return h.policy.Less(h.items[i].item, h.items[j].item)
+	hi, hj := h.items[i], h.items[j]
+	if hi.failed || hj.failed {
+		return !hi.failed
+	}
+	if hi.resumed != hj.resumed {
+		return hi.resumed
+	}
+	h.cmpI, h.cmpJ = i, j
+	return h.policy.Less(hi.item, hj.item)
+}
+
+// pushGuarded, fixGuarded and initGuarded run the container/heap operation up to the first comparison the
+// policy panics in. The heap swaps only between comparisons, so it then still holds every item, but out of
+// order: settle or Cleanup has to follow.
+func (h *itemHeap) pushGuarded(hi *heapItem) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.failCompared(r)
+		}
+	}()
+	heap.Push(h, hi)
+}
+
+func (h *itemHeap) fixGuarded(i int) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.failCompared(r)
+		}
+	}()
+	heap.Fix(h, i)
+}
+
+func (h *itemHeap) initGuarded() {
+	defer func() {
+		if r := recover(); r != nil {
+			h.failCompared(r)
+		}
+	}()
+	heap.Init(h)
+}
+
+// failCompared marks the pair the policy panicked on, whose panic value is r.
+func (h *itemHeap) failCompared(r any) {
+	h.items[h.cmpI].failed, h.items[h.cmpJ].failed, h.unsettled = true, true, true
+	policyguard.Record(r, orderingExtensionPoint, h.policy)
+}
+
+// settle restores the heap order after items failed. More items can fail while it does, so it repeats
+// until none does.
+func (h *itemHeap) settle() {
+	for h.unsettled {
+		h.unsettled = false
+		h.initGuarded()
+	}
 }
 
 func (h *itemHeap) Swap(i, j int) {
@@ -120,6 +237,9 @@ type priorityQueue struct {
 
 // newPriorityQueue creates a new priority queue with the given policy.
 func newPriorityQueue(policy flowcontrol.OrderingPolicy) *priorityQueue {
+	if wrapped, ok := policy.(*resumedFirstOrderingPolicy); ok {
+		policy = wrapped.inner
+	}
 	return &priorityQueue{
 		heap: &itemHeap{
 			items:  make([]*heapItem, 0),
@@ -140,13 +260,14 @@ func (pq *priorityQueue) ByteSize() uint64 {
 	return pq.byteSize.Load()
 }
 
-// Peek returns the highest-priority item without removing it.
+// Peek returns the highest-priority item without removing it, or nil if the queue holds none that the
+// policy could order.
 // Time complexity: O(1).
 func (pq *priorityQueue) Peek() flowcontrol.QueueItemAccessor {
 	pq.mu.RLock()
 	defer pq.mu.RUnlock()
 
-	if len(pq.heap.items) == 0 {
+	if len(pq.heap.items) == 0 || pq.heap.items[0].failed {
 		return nil
 	}
 	return pq.heap.items[0].item
@@ -155,11 +276,27 @@ func (pq *priorityQueue) Peek() flowcontrol.QueueItemAccessor {
 // Add adds an item to the queue.
 // Time complexity: O(log n).
 func (pq *priorityQueue) Add(item flowcontrol.QueueItemAccessor) {
-	hi := &heapItem{item: item, byteSize: item.OriginalRequest().ByteSize()}
-	item.SetHandle(hi)
+	var (
+		byteSize uint64
+		resumed  bool
+	)
+	if req := item.OriginalRequest(); req != nil {
+		byteSize = req.ByteSize()
+		resumed = req.Resumed()
+	}
+	hi := &heapItem{
+		item:     item,
+		byteSize: byteSize,
+		index:    -1,
+		resumed:  resumed,
+	}
 
 	pq.mu.Lock()
-	heap.Push(pq.heap, hi)
+	pq.heap.pushGuarded(hi)
+	pq.heap.settle()
+	// Publish the handle only once the item is resident in the heap, so a non-nil handle strictly
+	// implies heap membership to concurrent observers.
+	item.SetHandle(hi)
 	pq.len.Store(int64(len(pq.heap.items)))
 	pq.byteSize.Add(hi.byteSize)
 	pq.mu.Unlock()
@@ -191,27 +328,56 @@ func (pq *priorityQueue) Remove(handle flowcontrol.QueueItemHandle) (flowcontrol
 	if i < 0 || i >= len(pq.heap.items) || pq.heap.items[i] != hi {
 		return nil, contracts.ErrQueueItemNotFound
 	}
+	// The policy can panic on the item between a caller's Peek and Remove. Cleanup returns it then.
+	if hi.failed {
+		return nil, contracts.ErrQueueItemNotFound
+	}
 
-	heap.Remove(pq.heap, i)
+	// Like heap.Remove, but the item is out of the heap before the policy is called.
+	if last := len(pq.heap.items) - 1; last != i {
+		pq.heap.Swap(i, last)
+		pq.heap.Pop()
+		pq.heap.fixGuarded(i)
+		pq.heap.settle()
+	} else {
+		pq.heap.Pop()
+	}
 	pq.len.Store(int64(len(pq.heap.items)))
 	pq.byteSize.Add(^hi.byteSize + 1) // Atomic subtraction of the booked size.
 	hi.Invalidate()
 	return hi.item, nil
 }
 
-// Cleanup removes items from the queue that satisfy the predicate.
+// Cleanup removes the items that satisfy the predicate and those the policy panicked on.
 func (pq *priorityQueue) Cleanup(predicate contracts.PredicateFunc) []flowcontrol.QueueItemAccessor {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 
-	var removedItems []flowcontrol.QueueItemAccessor
+	removedItems := pq.compactLocked(nil, predicate)
+	if len(removedItems) == 0 {
+		return nil
+	}
+	// Re-establish the heap property on the remaining items. Those that fail meanwhile go too.
+	for len(pq.heap.items) > 0 {
+		pq.heap.initGuarded()
+		if !pq.heap.unsettled {
+			break
+		}
+		pq.heap.unsettled = false
+		removedItems = pq.compactLocked(removedItems, nil)
+	}
+	return removedItems
+}
 
+// compactLocked removes the failed items and, unless predicate is nil, those that satisfy it, and appends
+// them to removedItems. It does not restore the heap order. The caller must hold pq.mu.
+func (pq *priorityQueue) compactLocked(removedItems []flowcontrol.QueueItemAccessor, predicate contracts.PredicateFunc) []flowcontrol.QueueItemAccessor {
 	// Compact survivors in place: the kept count never exceeds the read index, so survivors can be
 	// written back into the existing backing array instead of allocating a second slice.
 	items := pq.heap.items
 	kept := 0
 	for _, hi := range items {
-		if predicate(hi.item) {
+		if hi.failed || (predicate != nil && predicate(hi.item)) {
 			removedItems = append(removedItems, hi.item)
 			hi.Invalidate()
 			hi.index = -1
@@ -223,17 +389,10 @@ func (pq *priorityQueue) Cleanup(predicate contracts.PredicateFunc) []flowcontro
 		kept++
 	}
 
-	if len(removedItems) > 0 {
-		// Clear the vacated tail so removed items aren't retained by the backing array.
-		for i := kept; i < len(items); i++ {
-			items[i] = nil
-		}
-		pq.heap.items = items[:kept]
-		pq.len.Store(int64(len(pq.heap.items)))
-		// Re-establish the heap property on the remaining items.
-		heap.Init(pq.heap)
-	}
-
+	// Clear the vacated tail so removed items aren't retained by the backing array.
+	clear(items[kept:])
+	pq.heap.items = items[:kept]
+	pq.len.Store(int64(kept))
 	return removedItems
 }
 

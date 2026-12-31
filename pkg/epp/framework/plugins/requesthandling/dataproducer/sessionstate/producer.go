@@ -65,18 +65,7 @@ type Parameters struct {
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
 // disables eviction.
 func (p Parameters) evictionDurations() (ttl, sweep time.Duration, err error) {
-	if p.EvictionTTLSeconds < 0 {
-		return 0, 0, fmt.Errorf("evictionTtlSeconds must be >= 0, got %v", p.EvictionTTLSeconds)
-	}
-	if p.EvictionTTLSeconds > 0 {
-		if ttl, err = duration.FromSeconds("evictionTtlSeconds", p.EvictionTTLSeconds); err != nil {
-			return 0, 0, err
-		}
-	}
-	if sweep, err = duration.FromSeconds("evictionSweepSeconds", p.EvictionSweepSeconds); err != nil {
-		return 0, 0, err
-	}
-	return ttl, sweep, nil
+	return duration.TTLAndSweep("evictionTtlSeconds", p.EvictionTTLSeconds, "evictionSweepSeconds", p.EvictionSweepSeconds)
 }
 
 // validate checks the parameters other than the eviction durations, which
@@ -92,12 +81,13 @@ func (p Parameters) validate() error {
 }
 
 var (
-	_ fwkrh.RequestHeaderProcessor = &Producer{}
-	_ fwkrh.DataProducer           = &Producer{}
-	_ fwkrh.PreRequest             = &Producer{}
-	_ fwkrh.ResponseBodyProcessor  = &Producer{}
-	_ fwkrh.RequestAbandoned       = &Producer{}
-	_ fwkplugin.ConsumerPlugin     = &Producer{}
+	_ fwkrh.RequestHeaderProcessor      = &Producer{}
+	_ fwkrh.DataProducer                = &Producer{}
+	_ fwkrh.PreRequest                  = &Producer{}
+	_ fwkrh.ResponseBodyProcessor       = &Producer{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &Producer{}
+	_ fwkrh.RequestAbandoned            = &Producer{}
+	_ fwkplugin.ConsumerPlugin          = &Producer{}
 )
 
 // Producer tracks session history within one EPP instance.
@@ -208,6 +198,11 @@ func (p *Producer) PreRequest(_ context.Context, request *fwksched.InferenceRequ
 
 	p.registry.RecordDispatch(identity, request.RequestID)
 	return nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *Producer) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody updates session counters after the response lifecycle ends.

@@ -9,11 +9,11 @@ The Models Data Source polls inference server pods for model information and pas
 1. Iterates over every ready endpoint associated with the `InferencePool`.
 2. Issues a `GET <scheme>://<endpoint-ip>:<port>/<path>` request to each endpoint.
 3. Parses the `/v1/models` response.
-4. Returns the parsed response to the datalayer runtime, which forwards it to any extractors wired to this source via `data: sources:`.
+4. Dispatches the parsed response directly to any extractors wired to this source via `dataLayer: sources:`.
 
 ## Inputs consumed
 
-- Pod list from the `InferencePool` (polled individually on each scheduling cycle).
+- Pod list from the `InferencePool` (each endpoint is polled periodically on the collector's polling interval via `--refresh-metrics-interval` and `interval`).
 
 ## Configuration
 
@@ -26,6 +26,11 @@ The Models Data Source polls inference server pods for model information and pas
 - `interval` (string, optional): Scrape period (e.g. `"5s"`). Rounded to the nearest
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
+- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same models URL
+  share one scrape per TTL (e.g. `"2s"`). Use it on a data-parallel pool with several ranks
+  behind one port, so the model server is scraped once per TTL instead of once per rank.
+  Requires `interval` and must be shorter than it; `interval` is rounded to the base tick,
+  so leave headroom. Omit to scrape every endpoint separately.
 
 ```yaml
 - type: models-data-source
@@ -46,6 +51,29 @@ The data source expects responses in the OpenAI-compatible format:
     { "id": "mistral-7b", "parent": "mistral" }
   ]
 }
+```
+
+## Authentication
+
+When `VLLM_API_KEY` is set on the EPP container, every scrape sends
+`Authorization: Bearer $VLLM_API_KEY`. This applies to a declared source and to the one
+`models-responder` creates. Set it when the model servers start with `--api-key`, which on vLLM
+and SGLang also covers `/v1/models`. Without it those servers answer 401 and `models-responder`
+leaves out their models, returning 503 when no endpoint has been scraped. The variable is read
+when the source is created. The
+[token-producer](../../../requesthandling/dataproducer/tokenizer/README.md) reads the same
+variable, so a render endpoint that requires a key must accept the same one. Rejected scrapes
+are logged as described in the [HTTP data source](../http/README.md).
+
+```yaml
+containers:
+- name: epp
+  env:
+  - name: VLLM_API_KEY
+    valueFrom:
+      secretKeyRef:
+        name: vllm-api-key # the Secret the model servers read --api-key from
+        key: api-key
 ```
 
 ## Complete Configuration Example

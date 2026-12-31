@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // --- Predictor Client ---
@@ -60,7 +62,7 @@ func New(config *Config, logger logr.Logger) *Predictor {
 
 	p := &Predictor{
 		config:      config,
-		httpClient:  &http.Client{Timeout: config.HTTPTimeout},
+		httpClient:  &http.Client{Timeout: config.HTTPTimeout, CheckRedirect: reqcommon.RejectRedirect},
 		logger:      logger.WithName("latency-predictor-client"),
 		done:        make(chan struct{}),
 		coalesceCh:  make(chan *batchSubmission, 1024),

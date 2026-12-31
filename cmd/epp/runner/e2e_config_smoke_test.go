@@ -23,13 +23,21 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
 )
 
-const e2eConfigsGlob = "../../../test/e2e/testdata/configs/*.yaml"
+const (
+	e2eConfigsGlob         = "../../../test/e2e/testdata/configs/*.yaml"
+	betaConfigExamplesGlob = "../../../test/testdata/plugins/beta/*.yaml"
+)
 
 var e2eArtifactSmokeConfigs = []string{
 	"../../../test/e2e/artifacts/config/pd-topology-epp-config.yaml",
 	"../../../test/e2e/artifacts/config/sim-epp-gpu-config.yaml",
+	// Beta graduation config examples (test/testdata/plugins/beta_maturity.yaml).
+	"../../../test/testdata/plugins/beta/endpoint-health-filter.yaml",
+	"../../../test/testdata/plugins/beta/retry-avoidance-filter.yaml",
 }
 
 // inlineSmokeConfigs covers startup parse and dependency validation for
@@ -140,6 +148,51 @@ schedulingProfiles:
 `,
 	},
 	{
+		// kvConfig in test/e2e/configs_test.go: KV events in pull mode, with the
+		// producer wired as the endpoint-notification-source extractor that
+		// subscribes to each endpoint's socket.
+		name: "precise_kv_events_pull_mode",
+		yaml: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: token-producer
+  parameters:
+    modelName: Qwen/Qwen2.5-1.5B-Instruct
+    vllm:
+      url: http://localhost:9999
+- type: endpoint-notification-source
+- type: precise-prefix-cache-producer
+  parameters:
+    tokenProcessorConfig:
+      blockSizeTokens: 16
+      hashSeed: "42"
+    kvEventsConfig:
+      podDiscoveryConfig:
+        socketPort: 5557
+    indexerConfig:
+      kvBlockIndexConfig:
+        enableMetrics: false
+- type: prefix-cache-scorer
+  parameters:
+    prefixMatchInfoProducerName: precise-prefix-cache-producer
+- type: decode-filter
+- type: max-score-picker
+- type: disagg-profile-handler
+dataLayer:
+  sources:
+  - pluginRef: endpoint-notification-source
+    extractors:
+    - pluginRef: precise-prefix-cache-producer
+schedulingProfiles:
+- name: decode
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: max-score-picker
+  - pluginRef: prefix-cache-scorer
+    weight: 10
+`,
+	},
+	{
 		name: "endpoint_attribute_builtin_metrics",
 		yaml: `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -147,7 +200,7 @@ plugins:
 - type: endpoint-attribute-filter
   name: running-requests-filter
   parameters:
-    attribute: RunningRequestsSize
+    attributeKey: RunningRequestsSize
     onMissing: Pass
     algorithm:
       type: threshold
@@ -214,6 +267,34 @@ func TestE2EConfigs_StartupParseSmoke(t *testing.T) {
 	for _, tc := range inlineSmokeConfigs {
 		t.Run(tc.name, func(t *testing.T) {
 			validateConfigText(t, tc.yaml)
+		})
+	}
+}
+
+// TestBetaConfigExamplesLoadWithoutExperimentalPlugins loads the config examples
+// of the Beta plugins without --allow-experimental-plugins, so an Alpha plugin
+// or dependency in one of them fails here. The smoke test above sets the flag.
+func TestBetaConfigExamplesLoadWithoutExperimentalPlugins(t *testing.T) {
+	files, err := filepath.Glob(betaConfigExamplesGlob)
+	require.NoError(t, err, "failed to glob the Beta config examples")
+	require.NotEmpty(t, files, "no Beta config examples found at %s", betaConfigExamplesGlob)
+
+	for _, file := range files {
+		name := strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".yaml"), "-", "_")
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile(file)
+			require.NoError(t, err, "failed to read %s", file)
+
+			opts := runserver.NewOptions()
+			opts.ConfigText = string(data)
+			opts.PoolName = "epp"
+			opts.ValidateConfig = true
+			opts.AllowExperimentalPlugins = false
+
+			r := NewRunner()
+			rawConfig, err := r.parseConfigurationPhaseOne(t.Context(), opts)
+			require.NoError(t, err)
+			require.NoError(t, r.validateConfig(t.Context(), opts, rawConfig))
 		})
 	}
 }

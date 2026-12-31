@@ -25,6 +25,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestUnmarshalUsesNumber(t *testing.T) {
@@ -67,7 +69,7 @@ func TestUnmarshalEnvelope(t *testing.T) {
 }
 
 func TestUnmarshalEnvelopeScalars(t *testing.T) {
-	const input = `{"prompt":"line\n\"quoted\" \\ \uD83D\uDE00","stream":false,"max_tokens":8,"seed":-9007199254740993,"large":1e1000,"fraction":-1.50e-2,"empty":"","null":null}`
+	input := `{"prompt":"line\n\"quoted\" \\ \uD83D\uDE00","greeting":"café","clé":"plain","bad_utf8":"a` + "\xff" + `b","stream":false,"max_tokens":8,"seed":-9007199254740993,"large":1e1000,"fraction":-1.50e-2,"empty":"","null":null}`
 	var want map[string]any
 	if err := Unmarshal([]byte(input), &want); err != nil {
 		t.Fatal(err)
@@ -78,6 +80,55 @@ func TestUnmarshalEnvelopeScalars(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("scalar mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestUnmarshalStrictEnvelope(t *testing.T) {
+	got, ok := UnmarshalStrictEnvelope([]byte(`{"model":"m","prompt":"1e400","extra":{"a":1.5,"a":2}}`), "prompt")
+	want := map[string]any{"model": "m", "prompt": json.RawMessage(`"1e400"`), "extra": json.RawMessage(`{"a":1.5,"a":2}`)}
+	if diff := cmp.Diff(want, got); !ok || diff != "" {
+		t.Errorf("ok = %v, envelope mismatch (-want +got):\n%s", ok, diff)
+	}
+	for _, input := range []string{`{"a":{"b":-1E5}}`, `{"a":1e-5}`, `{"a":1e-400}`, `{"a":1.5e+0299}`, `{"a":` + strings.Repeat("9", 300) + `}`} {
+		if _, ok := UnmarshalStrictEnvelope([]byte(input)); !ok {
+			t.Errorf("rejected %s", input)
+		}
+	}
+	for _, input := range []string{`{"a":1,"a":1}`, `{"a":1,"\u0061":2}`, `{"a":1`, `[]`, `{} {}`, `{"a":[1e400]}`, `{"a":{"b":-1E400}}`, `{"a":1e18446744073709551616}`, `{"a":` + strings.Repeat("9", 400) + `}`, `{"a":` + strings.Repeat("9", 200) + `e200}`} {
+		if _, ok := UnmarshalStrictEnvelope([]byte(input)); ok {
+			t.Errorf("accepted %s", input)
+		}
+	}
+}
+
+// A field scanner must not change the envelope, whatever type its value has.
+func TestUnmarshalStrictEnvelopeFunc(t *testing.T) {
+	for _, value := range []string{`[{"a":1}]`, `{"a":1}`, `"a\nb"`, `1.50`, `true`, `null`} {
+		data := []byte(`{"model":"m","heavy":` + value + `,"prompt":"p"}`)
+		var scanned string
+		scan := func(key []byte, i int) (int, bool) {
+			if string(key) != "heavy" {
+				return i, true
+			}
+			end, _, ok := reqcommon.ScanJSONValue(data, i, 1)
+			scanned = string(data[i:end])
+			return end, ok
+		}
+		for _, rawFields := range [][]string{{"prompt"}, {"prompt", "heavy"}} {
+			want, _ := UnmarshalStrictEnvelope(data, rawFields...)
+			got, ok := UnmarshalStrictEnvelopeFunc(data, scan, rawFields...)
+			if diff := cmp.Diff(want, got); !ok || diff != "" {
+				t.Errorf("%s: ok = %v, envelope mismatch (-want +got):\n%s", value, ok, diff)
+			}
+			if scanned != value {
+				t.Errorf("scanner read %s, want %s", scanned, value)
+			}
+		}
+	}
+
+	refuse := func([]byte, int) (int, bool) { return 0, false }
+	if _, ok := UnmarshalStrictEnvelopeFunc([]byte(`{"model":"m"}`), refuse); ok {
+		t.Error("accepted a value that the scanner refused")
 	}
 }
 
@@ -106,90 +157,6 @@ func FuzzJSONMapAcceptance(f *testing.F) {
 			}
 		}
 	})
-}
-
-func FuzzSplitObjectMatchesUnmarshal(f *testing.F) {
-	for _, input := range []string{
-		`{}`, ` { } `, `null`, `[]`, `"text"`, `{`, `{} {}`,
-		`{"a":1,"a":2}`, `{"model":"x","é":1,"\ud800":2}`,
-		"{\"k\xff\":1}", `{"s":"a\"b\\c]}{[","n":-1.5e+3,"t":true,"f":false,"z":null}`,
-		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}],"stream":true}`,
-		"{\n\t\"a\" :\r\n[ 1 , {\"b\" : [ ] } ] ,\"c\":{}\n}",
-	} {
-		f.Add([]byte(input))
-	}
-	f.Fuzz(func(t *testing.T, data []byte) {
-		got, ok := splitObject(data)
-		var want map[string]json.RawMessage
-		err := json.Unmarshal(data, &want)
-		if !ok {
-			// A declined object falls back to the copying json.Unmarshal path.
-			if err == nil && want != nil {
-				t.Fatalf("splitObject declined object %q", data)
-			}
-			return
-		}
-		if err != nil {
-			t.Fatalf("splitObject accepted %q, json.Unmarshal: %v", data, err)
-		}
-		if diff := cmp.Diff(want, got); diff != "" {
-			t.Fatalf("splitObject(%q) mismatch (-json.Unmarshal +splitObject):\n%s", data, diff)
-		}
-	})
-}
-
-func TestVisitArrayElements(t *testing.T) {
-	t.Parallel()
-	data := []byte(` [ "plain" , "a\"b\\c][", {"k":[1,2]}, null , 42 ] `)
-	var elems []json.RawMessage
-	ok, err := VisitArrayElements(data, func(elem json.RawMessage) error {
-		elems = append(elems, elem)
-		return nil
-	})
-	if err != nil || !ok {
-		t.Fatalf("VisitArrayElements() = (%v, %v), want (true, nil)", ok, err)
-	}
-	var want []json.RawMessage
-	if err := json.Unmarshal(data, &want); err != nil {
-		t.Fatal(err)
-	}
-	if diff := cmp.Diff(want, elems); diff != "" {
-		t.Fatalf("elements mismatch (-want +got):\n%s", diff)
-	}
-	for i, elem := range elems {
-		if cap(elem) != len(elem) {
-			t.Errorf("elem[%d] cap = %d, want %d", i, cap(elem), len(elem))
-		}
-	}
-
-	// Empty array succeeds with zero elements.
-	visited := 0
-	ok, err = VisitArrayElements([]byte(" [ ] "), func(json.RawMessage) error {
-		visited++
-		return nil
-	})
-	if err != nil || !ok || visited != 0 {
-		t.Fatalf("empty array = (%v, %v, visited=%d), want (true, nil, 0)", ok, err, visited)
-	}
-
-	// Callback error stops iteration and is returned unchanged.
-	sentinel := errors.New("stop")
-	count := 0
-	ok, err = VisitArrayElements([]byte(`[1,2,3]`), func(json.RawMessage) error {
-		count++
-		return sentinel
-	})
-	if !ok || !errors.Is(err, sentinel) || count != 1 {
-		t.Fatalf("early stop = (%v, %v, count=%d), want (true, sentinel, 1)", ok, err, count)
-	}
-
-	// Malformed inputs report ok=false without panicking.
-	for _, bad := range []string{"", "{}", "[", "[1", `["unterminated`, "[1 2]", "[1,]", "[1] trailing", `["\\\"]`} {
-		ok, err := VisitArrayElements([]byte(bad), func(json.RawMessage) error { return nil })
-		if err != nil || ok {
-			t.Errorf("VisitArrayElements(%q) = (%v, %v), want (false, nil)", bad, ok, err)
-		}
-	}
 }
 
 func TestUnmarshalEnvelopeSharesInput(t *testing.T) {
@@ -229,6 +196,25 @@ func TestUnmarshalEnvelopeStringAllocations(t *testing.T) {
 	small, large := allocations(1024), allocations(240*1024)
 	if large > small+2 {
 		t.Fatalf("string decoding allocations grow with input size: 1 KiB = %.0f, 240 KiB = %.0f", small, large)
+	}
+}
+
+func TestUnmarshalStrictEnvelopeKeyAllocations(t *testing.T) {
+	// The values are booleans and the maps have the same size, so only the keys
+	// can make a difference.
+	allocations := func(keys ...string) float64 {
+		data := []byte(`{"` + strings.Join(keys, `":true,"`) + `":true}`)
+		return testing.AllocsPerRun(100, func() {
+			if result, ok := UnmarshalStrictEnvelope(data); !ok || len(result) != len(keys) {
+				t.Fatalf("UnmarshalStrictEnvelope(%s) = (%v, %v)", data, result, ok)
+			}
+		})
+	}
+	known := allocations("model", "messages", "tools", "stream", "seed", "stop", "user", "n")
+	chat := allocations("cache_salt", "chat_template_kwargs", "continue_final_message", "add_generation_prompt",
+		"chat_template", "return_assistant_tokens_mask", "modalities", "documents")
+	if chat != known {
+		t.Errorf("chat request fields allocate %.0f times, other known fields %.0f times", chat, known)
 	}
 }
 

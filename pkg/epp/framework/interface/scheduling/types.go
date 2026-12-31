@@ -221,6 +221,17 @@ func (s EndpointScores) MarshalLog() interface{} {
 	return scores
 }
 
+// FilterResultsKey carries the profile's filter results in execution order.
+func FilterResultsKey(profile string) fwkplugin.DataKey {
+	return fwkplugin.NewDataKey("filter-results", profile)
+}
+
+// FilterResult identifies the endpoints a profile filter removed.
+type FilterResult struct {
+	Name    string
+	Removed []fwkdl.ID
+}
+
 // ProfileRunResult captures the profile run result.
 type ProfileRunResult struct {
 	TargetEndpoints []Endpoint
@@ -243,6 +254,10 @@ type SchedulingResult struct {
 	// the profile handler ran one. The prefill profile name is configurable, so
 	// consumers read it here instead of looking up a fixed name.
 	PrefillProfileName string
+	// PrefillDeclined reports that the profile handler could have used a prefill
+	// endpoint for this request and chose not to, so the primary endpoint
+	// computes the prompt.
+	PrefillDeclined bool
 }
 
 // PrimaryEndpoint returns the first endpoint the primary profile picked, as

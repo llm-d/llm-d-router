@@ -21,6 +21,7 @@ package predictedlatency
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	latencypredictor "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/predictedlatency/latencypredictorclient"
@@ -29,6 +30,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
 type endpointPredictionResult struct {
@@ -64,7 +66,7 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 		logger.V(logutil.TRACE).Info("Candidate pod for scheduling", "endpoint", endpoint.GetMetadata().String(), "metrics", endpoint.GetMetrics().String())
 
 		// Get prefix cache score for the pod
-		prefixCacheScore := predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.Name]
+		prefixCacheScore := predictedLatencyCtx.prefixCacheScoresForEndpoints[endpoint.GetMetadata().ID.String()]
 
 		logger.V(logutil.DEBUG).Info("Prefix cache score for pod", "pod", endpoint.GetMetadata().String(), "prefixCacheScore", prefixCacheScore)
 
@@ -74,7 +76,7 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 		generatedTokenCounts[i] = 1
 		prefixCacheScores[i] = prefixCacheScore
 		encoderInputSizes[i] = predictedLatencyCtx.encoderInputSize
-		encoderMatchedSizes[i] = predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.Name]
+		encoderMatchedSizes[i] = predictedLatencyCtx.encoderMatchedSizeForEndpoints[endpoint.GetMetadata().ID.String()]
 
 		// Reuse the in-flight load captured for this endpoint earlier in Produce,
 		// so the prediction features are identical to the dispatch-time training
@@ -115,13 +117,21 @@ func (pl *PredictedLatency) generatePredictions(ctx context.Context, request *fw
 
 		// Neutralize TPOT when it's not meaningful:
 		// - Non-streaming mode: TPOT is never trained (no per-token observations)
-		// - Disaggregated prefill: prefill pods don't generate tokens
+		// - Disaggregated prefill: prefill-only pods (prefill, encode-prefill) don't generate tokens
 		// Setting TPOTValid=true and Headroom=0 prevents untrained TPOT
 		// predictions from polluting scoring, tier classification, or admission.
 		if !pl.config.StreamingMode || hasPrefillRole(pl.config.EndpointRoleLabel, endpoint) {
 			predResult.TPOTValid = true
 			predResult.Headroom = 0
 			predResult.IsValid = predResult.TTFTValid
+		} else if predictedLatencyCtx.avgTPOTSLO > 0 && predictedLatencyCtx.ttftSLO <= 0 &&
+			servesDecode(pl.config.EndpointRoleLabel, endpoint) {
+			// The request states only a TPOT SLO, and this endpoint generates the
+			// tokens: TTFT sets no bound here. An endpoint that does not serve decode
+			// keeps TTFT headroom = 0 - predicted, as for a request without SLOs.
+			predResult.TTFTValid = true
+			predResult.TTFTHeadroom = 0
+			predResult.IsValid = predResult.TPOTValid
 		}
 
 		logger.V(logutil.DEBUG).Info("Prediction for scheduling",
@@ -150,7 +160,9 @@ func (pl *PredictedLatency) updateRequestContextWithPredictions(predictedLatency
 	predMap := make(map[string]endpointPredictionResult, len(predictions))
 	for _, pred := range predictions {
 		if pred.Endpoint != nil && pred.Endpoint.GetMetadata() != nil {
-			predMap[pred.Endpoint.GetMetadata().ID.Name] = pred
+			name := pred.Endpoint.GetMetadata().ID.String()
+			pred.Endpoint = nil
+			predMap[name] = pred
 		}
 	}
 	predictedLatencyCtx.predictionsForScheduling = predMap
@@ -183,6 +195,11 @@ func (pl *PredictedLatency) validatePrediction(
 
 	if pl.config.StreamingMode {
 		bufferedTPOT := predictedLatencyCtx.avgTPOTSLO * pl.config.SLOBufferFactor
+		if predictedLatencyCtx.ttftSLO > 0 && predictedLatencyCtx.avgTPOTSLO <= 0 {
+			// The request states only a TTFT SLO: TPOT is bound by nothing but the
+			// TPOT SLOs of the requests running on the endpoint.
+			bufferedTPOT = math.Inf(1)
+		}
 		// a podMinTPOTSLO of 0 means no either no requests, or no TPOT SLOs specified on running requests
 		if podMinTPOTSLO > 0 {
 			if podMinTPOTSLO < predictedLatencyCtx.avgTPOTSLO {
@@ -191,20 +208,48 @@ func (pl *PredictedLatency) validatePrediction(
 			bufferedTPOT = min(bufferedTPOT, podMinTPOTSLO*pl.config.SLOBufferFactor)
 		}
 
-		tpotOk = pred.TPOT < bufferedTPOT
-		headroom = bufferedTPOT - pred.TPOT
+		if !math.IsInf(bufferedTPOT, 1) {
+			tpotOk = pred.TPOT < bufferedTPOT
+			headroom = bufferedTPOT - pred.TPOT
+		}
 	}
 
 	isValid = ttftOk && tpotOk
 
-	return
+	return ttftOk, tpotOk, isValid, headroom, ttftHeadroom
 }
 
-// hasPrefillRole returns true if the endpoint has the prefill role label set.
+// servesDecode reports whether the endpoint generates tokens, as decode-filter decides
+// it: the endpoint has no role label, or a role label with a decode role.
+func servesDecode(roleLabel string, endpoint fwksched.Endpoint) bool {
+	if roleLabel == "" {
+		return true
+	}
+	role, labeled := endpoint.GetMetadata().Labels[roleLabel]
+	if !labeled {
+		return true
+	}
+	switch role {
+	case bylabel.RoleDecode, bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+		return true
+	}
+	return false
+}
+
+// hasPrefillRole returns true if the endpoint has a prefill-only role label
+// ("prefill" or "encode-prefill"). Combined roles that also serve decode
+// return false so their TPOT predictions stay active.
 func hasPrefillRole(roleLabel string, endpoint fwksched.Endpoint) bool {
 	if roleLabel == "" {
 		return false
 	}
 	labels := endpoint.GetMetadata().Labels
-	return labels != nil && labels[roleLabel] == "prefill"
+	if labels == nil {
+		return false
+	}
+	switch labels[roleLabel] {
+	case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
+		return true
+	}
+	return false
 }

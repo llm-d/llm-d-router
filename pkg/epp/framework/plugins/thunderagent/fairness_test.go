@@ -23,6 +23,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
 
 // A new session is admitted only when a pod has room for its estimate.
@@ -48,6 +51,49 @@ func TestAdmittedBypassesFit(t *testing.T) {
 	q := makeQueue("s1", time.Now(), 8000) // estimate 2000: 1050 over the room
 	require.Equal(t, q, pick(t, a, q))
 	require.Equal(t, float64(2000), endpointTokens(a, "default/pod-a"))
+}
+
+// A session whose only turn the model server rejected holds no KV, so its next
+// turn is new and holds on a full pod instead of bypassing the fit check.
+func TestRejectedFirstTurnHeldWhenNoRoom(t *testing.T) {
+	a := newTestAgent(testConfig())
+	ep := schedEndpoint("pod-a", 0, 0)
+	startTurn(t, a, "s1", ep, 4000) // 1000 of 1000 in flight
+	req := startTurn(t, a, "s2", ep, 400)
+	a.ResponseBody(context.Background(), req, &fwkrh.Response{
+		EndOfStream: true,
+		Headers:     map[string]string{":status": "500"},
+	}, nil)
+	primeFitView(a, dlEndpoint("pod-a"))
+
+	require.Nil(t, pick(t, a, makeQueue("s2", time.Now(), 400)))
+}
+
+// A session whose only turn the model server rejected leaves the ledger: the
+// scorer abstains for it, and a forced admission reserves nothing on the pod
+// that rejected it.
+func TestRejectedFirstTurnUnpinsSession(t *testing.T) {
+	cfg := testConfig()
+	cfg.ForceAdmitTimeout = metav1.Duration{Duration: time.Second}
+	a := newTestAgent(cfg)
+	podA := schedEndpoint("pod-a", 0, 0)
+	podB := schedEndpoint("pod-b", 0, 0)
+	startTurn(t, a, "s1", podA, 4000) // 1000 of 1000 in flight
+	startTurn(t, a, "s2", podB, 4000) // 1000 of 1000 in flight
+	req := startTurn(t, a, "s3", podA, 400)
+	a.ResponseBody(context.Background(), req, &fwkrh.Response{
+		EndOfStream: true,
+		Headers:     map[string]string{":status": "500"},
+	}, nil)
+	primeFitView(a, dlEndpoint("pod-a"), dlEndpoint("pod-b"))
+
+	_, ok := sessionOf(a, "s3")
+	require.False(t, ok)
+	require.Nil(t, a.Score(context.Background(), newRequest("s3", 400), []fwksched.Endpoint{podA, podB}))
+
+	q := makeQueue("s3", time.Now().Add(-2*time.Second), 400)
+	require.Equal(t, q, pick(t, a, q))
+	require.Equal(t, float64(1000), endpointTokens(a, "default/pod-a"))
 }
 
 // A picked turn of an admitted session holds its room until PreRequest:
@@ -364,4 +410,125 @@ func TestAdmittedSizeAddsTurnsInFlight(t *testing.T) {
 	q := makeQueue("s1", time.Now(), 1200) // estimate 300: 400 + 300 = 700
 	require.Equal(t, q, pick(t, a, q))
 	require.Equal(t, float64(700), endpointTokens(a, "default/pod-a"))
+}
+
+// A session with a pending turn behind another session at the front of a
+// grouped fairness queue is not paused during reclamation, while an unrelated
+// idle session can still be reclaimed; once the pending turn is abandoned, the
+// session becomes reclaimable again.
+func TestGroupedQueueQueuedSessionNotReclaimed(t *testing.T) {
+	a := newTestAgent(testConfig())
+	seed(t, a, "s1", "pod-a", 300)
+	seed(t, a, "s2", "pod-a", 300)
+	seed(t, a, "s3", "pod-a", 300) // room 100 once s1 is paused: 400
+	pause(a, "s1")
+	idleFor(a, "s2", 3*time.Minute) // longest idle, would be paused first if unprotected
+	idleFor(a, "s3", 2*time.Minute)
+	primeFitView(a, dlEndpoint("pod-a"))
+
+	// Grouped queue tenant-a has s1 at the front (paused, needs 900 > available 700, so holds)
+	// and s2 queued behind s1 (invisible to queue.Peek()).
+	reqS1 := newRequestWithID("req-s1", "s1", 3600)
+	reqS2 := newRequestWithID("req-s2", "s2", 400)
+	observeRequestHeader(t, a, reqS1)
+	observeRequestHeader(t, a, reqS2)
+	grouped := makeFlowQueue("tenant-a", "s1", time.Now(), 3600)
+	grouped.LenV = 2
+
+	// s4 needs 500 > room 400: reclaiming s3 (300) gives 700, without touching s2.
+	reqS4 := newRequestWithID("req-s4", "s4", 2000)
+	observeRequestHeader(t, a, reqS4)
+	q4 := makeFlowQueue("tenant-b", "s4", time.Now(), 2000)
+	require.Equal(t, q4, pick(t, a, grouped, q4))
+	require.False(t, isPaused(a, "s2"), "queued session behind front must not be paused")
+	require.True(t, isPaused(a, "s3"), "unrelated idle session must still be reclaimed")
+	require.NoError(t, a.PreRequest(context.Background(), reqS4, schedulingResultFor(schedEndpoint("pod-a", 0, 0))))
+	a.ResponseBody(context.Background(), reqS4, endOfStream(500, 500), nil)
+
+	// Room on pod-a is 200 (s2=300, s4=500). s5 needs 350 > room 200; s4 is within
+	// idleGracePeriod and s2 still has reqS2 queued behind s1, so s5 must hold.
+	reqS5 := newRequestWithID("req-s5", "s5", 1400)
+	observeRequestHeader(t, a, reqS5)
+	q5 := makeFlowQueue("tenant-c", "s5", time.Now(), 1400)
+	require.Nil(t, pick(t, a, grouped, q5))
+	require.False(t, isPaused(a, "s2"))
+
+	// Once s2's queued request is removed, s2 becomes reclaimable and s5 dispatches.
+	abandonRequest(a, reqS2)
+	grouped.LenV = 1
+	require.Equal(t, q5, pick(t, a, grouped, q5))
+	require.True(t, isPaused(a, "s2"))
+}
+
+// A session with a turn queued in another priority band is not paused while a
+// different band is evaluated, and becomes reclaimable once that turn leaves.
+func TestCrossBandQueuedSessionNotReclaimed(t *testing.T) {
+	cfg := testConfig()
+	cfg.ForceAdmitTimeout = metav1.Duration{Duration: time.Second}
+	a := newTestAgent(cfg)
+	seed(t, a, "s1", "pod-a", 600)
+	seed(t, a, "s2", "pod-a", 300) // room 100
+	idleFor(a, "s1", 3*time.Minute)
+	idleFor(a, "s2", 2*time.Minute)
+	primeFitView(a, dlEndpoint("pod-a"))
+
+	// s1 has a turn waiting in a lower priority band.
+	lowBandReq := newRequestWithID("req-low-s1", "s1", 400)
+	observeRequestHeader(t, a, lowBandReq)
+
+	// High-priority band has starving s3 (estimate 350): reclaims s2 (300), skips s1.
+	reqS3 := newRequestWithID("req-high-s3", "s3", 1400)
+	observeRequestHeader(t, a, reqS3)
+	q3 := makeQueue("s3", time.Now().Add(-2*time.Second), 1400)
+	require.Equal(t, q3, pick(t, a, q3))
+	require.False(t, isPaused(a, "s1"), "session queued in another priority band must not be paused")
+	require.True(t, isPaused(a, "s2"), "unrelated idle session must still be reclaimed")
+	require.NoError(t, a.PreRequest(context.Background(), reqS3, schedulingResultFor(schedEndpoint("pod-a", 0, 0))))
+	a.ResponseBody(context.Background(), reqS3, endOfStream(350, 350), nil)
+
+	// Room is 50 (s1=600, s3=350). Non-starving s4 (estimate 400) holds while lowBandReq waits.
+	reqS4 := newRequestWithID("req-high-s4", "s4", 1600)
+	observeRequestHeader(t, a, reqS4)
+	q4 := makeQueue("s4", time.Now(), 1600)
+	require.Nil(t, pick(t, a, q4))
+	require.False(t, isPaused(a, "s1"))
+
+	// Removing s1's low-band turn allows s4 to reclaim s1.
+	abandonRequest(a, lowBandReq)
+	require.Equal(t, q4, pick(t, a, q4))
+	require.True(t, isPaused(a, "s1"))
+}
+
+// When a session has two queued turns and the first completes and passes
+// idleGracePeriod while the second still waits in another queue, the session
+// stays protected until every pending turn is settled; duplicate RequestHeader
+// or RequestAbandoned calls for one RequestID count once.
+func TestMultiplePendingTurnsProtectSessionUntilAllSettled(t *testing.T) {
+	a := newTestAgent(testConfig())
+	seed(t, a, "s1", "pod-a", 600) // room 400
+	primeFitView(a, dlEndpoint("pod-a"))
+
+	r1 := newRequestWithID("req-s1-1", "s1", 400)
+	r2 := newRequestWithID("req-s1-2", "s1", 400)
+	observeRequestHeader(t, a, r1)
+	observeRequestHeader(t, a, r1)
+	observeRequestHeader(t, a, r2)
+
+	// First turn dispatches and finishes; redundant RequestAbandoned on r1 must not drop r2.
+	require.NoError(t, a.PreRequest(context.Background(), r1, schedulingResultFor(schedEndpoint("pod-a", 0, 0))))
+	abandonRequest(a, r1)
+	a.ResponseBody(context.Background(), r1, endOfStream(600, 100), nil)
+	idleFor(a, "s1", 2*time.Minute)
+
+	// r2 still waits in another band; s2 needs 500 > room 400 and must hold.
+	reqS2 := newRequestWithID("req-s2", "s2", 2000)
+	observeRequestHeader(t, a, reqS2)
+	q2 := makeQueue("s2", time.Now(), 2000)
+	require.Nil(t, pick(t, a, q2))
+	require.False(t, isPaused(a, "s1"))
+
+	abandonRequest(a, r2)
+	abandonRequest(a, r2)
+	require.Equal(t, q2, pick(t, a, q2))
+	require.True(t, isPaused(a, "s1"))
 }

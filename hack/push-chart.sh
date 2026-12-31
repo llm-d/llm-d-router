@@ -26,8 +26,10 @@ IMAGE_REGISTRY=${IMAGE_REGISTRY:-ghcr.io/llm-d}
 AGENTGATEWAY_TAG=${AGENTGATEWAY_TAG:-latest-dev}
 CHART_SUFFIX=${CHART_SUFFIX:-""}
 EPP_RELEASE_IMAGE_REPOSITORY=${EPP_RELEASE_IMAGE_REPOSITORY:-llm-d-router-endpoint-picker}
+COORDINATOR_RELEASE_IMAGE_REPOSITORY=${COORDINATOR_RELEASE_IMAGE_REPOSITORY:-llm-d-router-coordinator}
+ROUTER_RELEASE_IMAGE_REPOSITORY=${ROUTER_RELEASE_IMAGE_REPOSITORY:-llm-d-router}
 LATENCY_PREDICTOR_TAG=${LATENCY_PREDICTOR_TAG:-latest}
-export EXTRA_TAG AGENTGATEWAY_TAG IMAGE_REGISTRY EPP_RELEASE_IMAGE_REPOSITORY LATENCY_PREDICTOR_TAG CHART_SUFFIX
+export EXTRA_TAG AGENTGATEWAY_TAG IMAGE_REGISTRY EPP_RELEASE_IMAGE_REPOSITORY COORDINATOR_RELEASE_IMAGE_REPOSITORY ROUTER_RELEASE_IMAGE_REPOSITORY LATENCY_PREDICTOR_TAG CHART_SUFFIX
 
 HELM_CHART_REPO=${HELM_CHART_REPO:-${IMAGE_REGISTRY}/charts}
 CHART=${CHART:-llm-d-router-gateway}
@@ -37,7 +39,17 @@ HELM=${HELM:-./bin/helm}
 readonly semver_regex='^v([0-9]+)(\.[0-9]+){1,2}(-rc.[0-9]+)?$'
 
 chart_version=${CHART_VERSION}
-if [[ ${EXTRA_TAG} =~ ${semver_regex} ]]
+if [[ ${EXTRA_TAG} =~ ${semver_regex} && ${CHART} == "llm-d-router-linked" ]]
+then
+  # The chart deploys the cmd/router image only.
+  ${YQ} -i \
+    '.router.linked.image.registry=strenv(IMAGE_REGISTRY) |
+     .router.linked.image.repository=strenv(ROUTER_RELEASE_IMAGE_REPOSITORY) |
+     .router.linked.image.tag=strenv(EXTRA_TAG) |
+     .router.linked.image.pullPolicy="IfNotPresent"' \
+    config/charts/${CHART}/values.yaml
+  chart_version=${EXTRA_TAG}
+elif [[ ${EXTRA_TAG} =~ ${semver_regex} ]]
 then
   ${YQ} -i \
     '.router.epp.image.registry=strenv(IMAGE_REGISTRY) |
@@ -61,7 +73,11 @@ then
     config/charts/${CHART}/values.yaml
   if [[ ${CHART} == "llm-d-router-standalone" ]]; then
     ${YQ} -i \
-      '.router.proxy.presets.agentgateway.image="cr.agentgateway.dev/agentgateway:" + strenv(AGENTGATEWAY_TAG)' \
+      '.router.proxy.presets.agentgateway.image="cr.agentgateway.dev/agentgateway:" + strenv(AGENTGATEWAY_TAG) |
+       .router.coordinator.image.registry=strenv(IMAGE_REGISTRY) |
+       .router.coordinator.image.repository=strenv(COORDINATOR_RELEASE_IMAGE_REPOSITORY) |
+       .router.coordinator.image.tag=strenv(EXTRA_TAG) |
+       .router.coordinator.image.pullPolicy="IfNotPresent"' \
       config/charts/${CHART}/values.yaml
   fi
   chart_version=${EXTRA_TAG}

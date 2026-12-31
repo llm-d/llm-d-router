@@ -228,6 +228,19 @@ func TestHandleInference_Upstream4xxForwardsErrorMessage(t *testing.T) {
 	}
 }
 
+func TestHandleInference_UpstreamRejectionCarriesOneRequestID(t *testing.T) {
+	// An EPP rejection on a gateway leg already ends with the coordinator's
+	// request ID, which the leg sends as x-request-id.
+	const eppBody = `{"error":{"message":"request timed out in queue: request TTL expired (request_id: req-1)","type":"rate_limit_error","code":429}}`
+	stepErr := fmt.Errorf("prefill: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusTooManyRequests, Body: eppBody})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+	rec := httptest.NewRecorder()
+	newTestServer(stepErr).handleInference(rec, req)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.JSONEq(t, eppBody, rec.Body.String())
+}
+
 func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {
 	// A 5xx is a gateway fault, so its message stays in the log.
 	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError,
@@ -243,7 +256,7 @@ func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {
 
 func TestHandleInference_Upstream5xxMapsTo502(t *testing.T) {
 	// An upstream 5xx is a gateway fault, not the client's; report 502.
-	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusServiceUnavailable, Body: "down"})
+	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError, Body: "down"})
 	rec := postInference(t, newTestServer(stepErr))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 for upstream 5xx, got %d", rec.Code)
@@ -776,7 +789,7 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	// alone injects (copied from the prefill response, set to select a profile,
 	// or set on the conditional-decode probe); a client-supplied value must
 	// never survive into OriginalHeaders, since a later step trusts it as
-	// coordinator-generated and EPP answers a client Prefer: if-available with 412.
+	// coordinator-generated and EPP can answer a client Prefer: if-available without forwarding it.
 	step := &capturingStep{}
 	p := pipeline.New([]pipeline.Step{step})
 	srv, err := New(config.ServerConfig{}, p, gateway.NewWithTransport(&http.Transport{}, stubGatewayURL))
@@ -786,6 +799,7 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set(reqcommon.PeerTopologyHeaderKey, "host=attacker,zone=evil")
 	req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
+	req.Header.Set(reqcommon.EPPVersionHeaderKey, "canary")
 	req.Header.Set("Prefer", "if-available")
 	req.Header.Set("x-user-data", "keep-me")
 	rec := httptest.NewRecorder()
@@ -799,6 +813,9 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	}
 	if got := step.captured.OriginalHeaders.Get(reqcommon.EPPProfileHeaderKey); got != "" {
 		t.Fatalf("client-supplied epp-profile must be stripped, got %q", got)
+	}
+	if got := step.captured.OriginalHeaders.Get(reqcommon.EPPVersionHeaderKey); got != "" {
+		t.Fatalf("client-supplied %s must be stripped, got %q", reqcommon.EPPVersionHeaderKey, got)
 	}
 	if got := step.captured.OriginalHeaders.Get("Prefer"); got != "" {
 		t.Fatalf("client-supplied Prefer must be stripped, got %q", got)
@@ -932,8 +949,6 @@ func TestHandleInference_DropsClientKVTransferParams(t *testing.T) {
 }
 
 func TestRoutesRegistered(t *testing.T) {
-	// With the NotFound passthrough in place, an unregistered path no longer
-	// returns 404 — it reverse-proxies to the stub gateway and returns 502.
 	// Assert 200 to prove the path reaches its handler (stub step + handleHealth
 	// both leave the recorder at its default 200).
 	const inferenceBody = `{"model":"m","token_ids":[1,2,3]}`
@@ -996,7 +1011,7 @@ func TestHandleInference_SuccessRecordsRequestFamily(t *testing.T) {
 func TestHandleInference_UpstreamErrorRecordsErrorCode(t *testing.T) {
 	reg := newMetricsRegistry(t)
 
-	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusServiceUnavailable, Body: "down"})
+	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError, Body: "down"})
 	rec := postInference(t, newTestServer(stepErr))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d", rec.Code)
@@ -1374,7 +1389,11 @@ func TestHandleInference_ParsedModelSwapsLabel(t *testing.T) {
 // cannot be mistaken for a legitimate 0 by promtestutil.ToFloat64.
 func mustRequestRunningGauge(t *testing.T, reg *prometheus.Registry, labels map[string]string) prometheus.Gauge {
 	t.Helper()
-	const name = "llm_d_coordinator_request_running"
+	return mustGauge(t, reg, "llm_d_coordinator_request_running", labels)
+}
+
+func mustGauge(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) prometheus.Gauge {
+	t.Helper()
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	for _, mf := range mfs {

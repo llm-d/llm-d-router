@@ -97,6 +97,29 @@ type PriorityRewriter interface {
 	RewritePriority(ctx PriorityRewriteContext, payload fwkrequest.MarshalablePayload, priority int) (fwkrequest.MarshalablePayload, bool, error)
 }
 
+// DataParallelRankRewriter is implemented by parsers of a wire format whose
+// model server reads the data-parallel rank from the request body rather than
+// from the x-data-parallel-rank header.
+type DataParallelRankRewriter interface {
+	// RewriteDataParallelRank removes any rank field and writes rank, the rank
+	// of the endpoint the scheduler picked, into the payload. Taking and
+	// returning a MarshalablePayload guarantees the result is repackageable. The
+	// returned bool reports whether the payload was changed.
+	RewriteDataParallelRank(payload fwkrequest.MarshalablePayload, rank int) (fwkrequest.MarshalablePayload, bool, error)
+}
+
+// TransferFieldsDropper is implemented by parsers of a wire format that names
+// the peer of a KV or encoder transfer in fields that are not part of a JSON
+// payload map.
+type TransferFieldsDropper interface {
+	// DropTransferFields removes the transfer fields that only a trusted caller
+	// may set. Taking and returning a MarshalablePayload guarantees the result
+	// is repackageable. Implementations must not mutate payload in place. The
+	// returned slice holds the canonical names of the dropped fields, or is
+	// empty when payload was unchanged.
+	DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error)
+}
+
 // StreamUsageRequester is implemented by parsers whose API reports token usage
 // in a streamed response only when the request asks for it.
 type StreamUsageRequester interface {
@@ -145,6 +168,9 @@ type ParseResult struct {
 	// and calls ParseResponse once, at the end of the response, with an empty body.
 	// A response the EPP already streams, such as text/event-stream, is handled as a stream.
 	OpaqueResponse bool
+	// ObserveBatchPrefill consumes complete SSE lines for one request until every
+	// prompt has produced output. A nil observer provides no per-prompt signal.
+	ObserveBatchPrefill func([]byte) bool
 }
 
 type ParsedResponse struct {
@@ -161,6 +187,12 @@ type ParsedResponse struct {
 	// cache-read, and cache-creation input counts separately and may spread them
 	// over several stream chunks. Nil when Usage.PromptTokens is complete on its own.
 	DisjointInputTokens *DisjointInputTokens
+	// SampleCompletionTokens is set by parsers of protocols that stream the samples
+	// of one request (sampling_params.n above 1) as separate sequences, each
+	// reporting only its own completion count on its final event. It maps the index
+	// of every sample that finished in this parse to that count, and the EPP sums the
+	// samples across chunks into Usage.CompletionTokens. Nil when no sample finished.
+	SampleCompletionTokens map[int]int
 	// Completion is the generated text of a non-streamed /v1/completions response with
 	// exactly one choice that finished with "stop" or "length". Nil otherwise, including
 	// when the response body exceeds the parser's size limit.

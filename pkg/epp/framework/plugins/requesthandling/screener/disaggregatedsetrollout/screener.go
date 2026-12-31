@@ -21,6 +21,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sort"
+	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -63,18 +64,29 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	seenRevisions := uniqueRevisions(endpoints, c.revisionLabelKey)
 	distribution := c.distributionSnapshot()
+	missing := distribution.missingRoles
+	// Readiness waits for the initial Pod list, so endpoints with no tracked
+	// Pod mean no Pod in scope carries both label keys.
+	if len(distribution.roleCounts) == 0 && len(endpoints) > 0 {
+		missing = c.config.RevisionGating.RequiredRoles
+	}
+	c.logMissingRoles(ctx, distribution.generation, missing)
 	shares := make(map[string]float64, len(seenRevisions))
 	allowedRevisions := make(map[string]struct{}, len(seenRevisions))
 	for revision := range seenRevisions {
-		share := distribution.shares[revision]
+		share, covered := distribution.shares[revision]
 		// If one required role is missing, this revision cannot serve a
 		// disaggregated request yet. Missing roles and revisions absent
-		// from the warmed distribution both resolve to zero and fail closed.
-		if share == 0 {
+		// from the warmed distribution are not covered and fail closed.
+		if !covered {
 			continue
 		}
-		shares[revision] = share
 		allowedRevisions[revision] = struct{}{}
+		// A covered revision at share 0 (a 0% class) is selectable with the
+		// revision header but is never drawn.
+		if share > 0 {
+			shares[revision] = share
+		}
 	}
 	chosenRevision := requestedRevision
 	source := sourceHeader
@@ -88,7 +100,18 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	if chosenRevision == "" {
 		var drawn, overflowed string
-		drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares)
+		if routed := routedShares(request, distribution, allowedRevisions); routed != nil {
+			// A routed request draws, and overflows, only within its route's
+			// revisions, so no cap applies.
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, routed, nil)
+		} else {
+			drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares, distribution.capped)
+		}
+		if drawn == "" {
+			// Every covered revision is at share 0: unheaded traffic has no
+			// revision to go to, and only the revision header reaches them.
+			return nil
+		}
 		chosenRevision = overflowed
 		decided := false
 		if decisionID := revisionDecisionID(request); distribution.needsCoordination && decisionID != "" && chosenRevision != "" {
@@ -117,6 +140,32 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	return result
 }
 
+// logMissingRoles logs once per change of the missing role set. A required
+// role absent from every revision usually means scope.labelSelector excludes
+// its Pods or they lack roleLabelKey or revisionLabelKey, and no revision can
+// be selected until that is fixed. A snapshot older than the last recorded one
+// is dropped, so a delayed request cannot restore a resolved warning.
+func (c *Screener) logMissingRoles(ctx context.Context, generation uint64, missing []string) {
+	key := strings.Join(missing, ",")
+	next := &loggedMissingRoles{generation: generation, key: key}
+	for {
+		current := c.loggedMissingRoles.Load()
+		if current != nil && (current.key == key || current.generation > generation) {
+			return
+		}
+		if c.loggedMissingRoles.CompareAndSwap(current, next) {
+			break
+		}
+	}
+	if key == "" {
+		return
+	}
+	log.FromContext(ctx).Info("Required roles have no Ready Pod in scope; requests without a revision header fail closed. "+
+		"Check that scope.labelSelector matches the Pods of every required role, that they carry roleLabelKey and revisionLabelKey, and that they are Ready",
+		"plugin", c.typedName.Name, "missingRoles", missing, "requiredRoles", c.config.RevisionGating.RequiredRoles,
+		"scope", c.config.Scope.LabelSelector, "roleLabelKey", c.roleLabelKey, "revisionLabelKey", c.revisionLabelKey)
+}
+
 // recordSelection is called only for a selection that kept endpoints, so the
 // revision label takes only values of revisions present in the pool.
 func (c *Screener) recordSelection(ctx context.Context, request *fwksched.InferenceRequest, revision string, source selectionSource) {
@@ -134,12 +183,14 @@ func (c *Screener) recordSelection(ctx context.Context, request *fwksched.Infere
 // chooseRevision returns the drawn revision, the revision after overflow, and
 // the source of the draw. A session identifier or conversation prefix keys the
 // draw first; otherwise the prefix cache step may pick a revision before the
-// weighted random draw.
+// weighted random draw. Overflow and the cache step never move a request into
+// a capped revision.
 func (c *Screener) chooseRevision(
 	ctx context.Context,
 	request *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 	shares map[string]float64,
+	capped map[string]struct{},
 ) (string, string, selectionSource) {
 	if len(shares) <= 1 {
 		for revision := range shares {
@@ -149,18 +200,18 @@ func (c *Screener) chooseRevision(
 	}
 	if key, source := c.affinityKey(ctx, request); source != sourceRandom {
 		drawn := pickRendezvousRevision(shares, key)
-		return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
+		return drawn, c.overflowRevision(ctx, request, endpoints, shares, capped, drawn, func(withRoom map[string]float64) string {
 			return pickRendezvousRevision(withRoom, key)
 		}), source
 	}
 	draw := rand.Float64() //#nosec G404 -- traffic split across revisions, not security-sensitive
-	if cached := c.cacheRevision(ctx, request, endpoints, shares); cached != "" {
-		return cached, c.overflowRevision(ctx, request, endpoints, shares, cached, func(withRoom map[string]float64) string {
+	if cached := c.cacheRevision(ctx, request, endpoints, shares, capped); cached != "" {
+		return cached, c.overflowRevision(ctx, request, endpoints, shares, capped, cached, func(withRoom map[string]float64) string {
 			return pickWeightedRevision(withRoom, draw)
 		}), sourceCache
 	}
 	drawn := pickWeightedRevision(shares, draw)
-	return drawn, c.overflowRevision(ctx, request, endpoints, shares, drawn, func(withRoom map[string]float64) string {
+	return drawn, c.overflowRevision(ctx, request, endpoints, shares, capped, drawn, func(withRoom map[string]float64) string {
 		return pickWeightedRevision(withRoom, drawWithin(shares, drawn, draw))
 	}), sourceRandom
 }
@@ -187,7 +238,7 @@ func revisionDecisionID(request *fwksched.InferenceRequest) string {
 // none is, and whether a revision was already stored.
 func (c *Screener) getOrSetRevision(ctx context.Context, id, candidate string) (string, bool, error) {
 	syncer := c.crossReplicaSyncer()
-	if syncer == nil {
+	if syncer == nil || c.config.RevisionGating.LocalCoordination {
 		// Parallel encode requests can share a decision ID and reach this EPP
 		// without an earlier x-llm-d-disagg-revision response to forward. Local state
 		// makes them reuse the first revision selected for that decision ID.
@@ -215,7 +266,8 @@ var _ fwkdl.CoordinationConsumer = (*Screener)(nil)
 // RequiresCoordination reports whether revision decisions go through the
 // syncer's GetOrSet once Pods from more than one revision are observed.
 func (c *Screener) RequiresCoordination() bool {
-	return c.config.RevisionGating.Active() && c.config.RevisionGating.coordinationEnabled()
+	return c.config.RevisionGating.Active() && c.config.RevisionGating.coordinationEnabled() &&
+		!c.config.RevisionGating.LocalCoordination
 }
 
 func (c *Screener) crossReplicaSyncer() fwkdl.CrossReplicaSyncer {
@@ -297,5 +349,12 @@ func pickWeightedRevision(shares map[string]float64, draw float64) string {
 			return revision
 		}
 	}
-	return revisions[len(revisions)-1]
+	// Rounding left x at or past the last boundary: use the last revision
+	// that has a share.
+	for i := len(revisions) - 1; i >= 0; i-- {
+		if shares[revisions[i]] > 0 {
+			return revisions[i]
+		}
+	}
+	return ""
 }

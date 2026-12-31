@@ -17,6 +17,8 @@ limitations under the License.
 package epp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -48,6 +50,13 @@ func TestFairnessIDHeaderContract(t *testing.T) {
 		requestTotal  = "llm_d_epp_request_total"
 	)
 	oversized := strings.Repeat("t", metricsutil.MaxLabelValueLength+1)
+	// The EPP replaces an ID longer than the label limit with a prefix of it
+	// plus the SHA-256 of the whole ID, MaxLabelValueLength bytes in all, so
+	// the bounded ID keeps its own label. oversized is ASCII, so the prefix is
+	// cut at an exact byte count.
+	oversizedSum := sha256.Sum256([]byte(oversized))
+	oversizedDigest := "~sha256:" + hex.EncodeToString(oversizedSum[:])
+	boundedOversized := oversized[:metricsutil.MaxLabelValueLength-len(oversizedDigest)] + oversizedDigest
 	// Envoy sends header values as raw bytes, so a value that is not valid
 	// UTF-8 reaches the EPP.
 	notUTF8 := "contract-\xff"
@@ -119,9 +128,8 @@ func TestFairnessIDHeaderContract(t *testing.T) {
 		{
 			name:       "longer than the label limit",
 			headers:    map[string]string{metadata.FlowFairnessIDKey: oversized},
-			wantID:     oversized,
+			wantID:     boundedOversized,
 			wantSource: tracing.AttributionSourceHeader,
-			folded:     true,
 		},
 		{
 			name:       "not valid UTF-8",
@@ -213,9 +221,10 @@ func TestFairnessIDHeaderContract(t *testing.T) {
 				return false
 			}, 5*time.Second, 50*time.Millisecond, "request_orchestration span was not recorded")
 			assert.Equal(t, tc.wantSource, spanSource.AsString())
-			// The span carries the ID as sent: the label cap applies to metrics
-			// only. OTLP cannot encode a string that is not valid UTF-8, so the
-			// span value for such an ID is left unspecified.
+			// The span carries the resolved ID: the label cap applies to metrics
+			// only, and only an ID longer than the label limit is rewritten.
+			// OTLP cannot encode a string that is not valid UTF-8, so the span
+			// value for such an ID is left unspecified.
 			if utf8.ValidString(tc.wantID) {
 				assert.Equal(t, tc.wantID, spanID.AsString())
 			}

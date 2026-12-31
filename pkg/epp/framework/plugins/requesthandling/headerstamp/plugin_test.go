@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -202,6 +203,7 @@ func TestFactory_RejectsEPPOwnedHeaderNames(t *testing.T) {
 	}{
 		{name: "system-owned header stripped on the way out", headerName: "x-llm-d-inference-objective"},
 		{name: "internal routing header", headerName: "x-llm-d-prefiller-host-port"},
+		{name: "sglang_override_header", headerName: reqcommon.SGLangOverrideRoutedDPRankHeaderKey},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -229,4 +231,30 @@ func TestPreRequest_PrependNormalizesMissingLeadingSlash(t *testing.T) {
 	require.NoError(t, h.PreRequest(context.Background(), request, schedulingResult(ep)))
 	assert.Equal(t, "/laneA/v1/chat/completions", request.Headers[":path"],
 		"a slash-less attribute value must still yield a valid prefixed path")
+}
+
+// A root pathPrefix ("/", or slashes only) leaves a slash-led value as sent and
+// gives a value without a leading slash the one slash the prepend contract promises.
+func TestPreRequest_PrependRootPrefix(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix attrstring.Value
+		value  string
+		want   string
+	}{
+		{name: "single_slash", prefix: "/", value: "/v1/chat/completions", want: "/v1/chat/completions"},
+		{name: "double_slash", prefix: "//", value: "/v1/chat/completions", want: "/v1/chat/completions"},
+		{name: "triple_slash", prefix: "///", value: "/v1/chat/completions", want: "/v1/chat/completions"},
+		{name: "value_without_leading_slash", prefix: "/", value: "laneA", want: "/laneA"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep := makeEndpoint(t, map[fwkplugin.DataKey]attrstring.Value{pathPrefixKey(): tc.prefix})
+			h := newTestHandler(stampRule{headerName: "x-route-base", mode: modePrepend, dataKey: pathPrefixKey()})
+			request := &fwksched.InferenceRequest{Headers: map[string]string{"x-route-base": tc.value}}
+
+			require.NoError(t, h.PreRequest(context.Background(), request, schedulingResult(ep)))
+			assert.Equal(t, tc.want, request.Headers["x-route-base"])
+		})
+	}
 }

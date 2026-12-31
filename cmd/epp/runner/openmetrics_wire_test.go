@@ -122,7 +122,7 @@ func startMetricsServer(t *testing.T, opts metricsserver.Options) string {
 func scrapeMetrics(t *testing.T, filterProvider func(*rest.Config, *http.Client) (metricsserver.Filter, error), accept string) (string, string) {
 	t.Helper()
 
-	opts := newMetricsServerOptions(0, filterProvider != nil)
+	opts := newMetricsServerOptions(":0", filterProvider != nil)
 	opts.FilterProvider = filterProvider
 	return get(t, "http://"+startMetricsServer(t, opts)+"/metrics", accept)
 }
@@ -202,7 +202,7 @@ func TestMetricsEndpointKeepsClassicFormatForClassicScrapers(t *testing.T) {
 func TestMetricsServerLeavesExtraHandlersAlone(t *testing.T) {
 	eppmetrics.Register()
 
-	opts := newMetricsServerOptions(0, false)
+	opts := newMetricsServerOptions(":0", false)
 	opts.ExtraHandlers = map[string]http.Handler{
 		"/debug/pprof/cmdline": http.HandlerFunc(pprof.Cmdline),
 	}
@@ -221,7 +221,7 @@ func TestMetricsServerLeavesExtraHandlersAlone(t *testing.T) {
 func TestMetricsEndpointRejectsAnonymousScrapesWithAuth(t *testing.T) {
 	eppmetrics.Register()
 
-	addr := startMetricsServer(t, newMetricsServerOptions(0, true))
+	addr := startMetricsServer(t, newMetricsServerOptions(":0", true))
 
 	resp, err := http.Get("http://" + addr + "/metrics")
 	require.NoError(t, err)

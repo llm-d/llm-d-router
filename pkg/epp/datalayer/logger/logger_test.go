@@ -211,7 +211,51 @@ func TestRefreshPrometheusMetricsAvgValues(t *testing.T) {
 	assert.InDelta(t, 1.5, avgQueue, 0.001, "average queue size should be 1.5, not truncated to 1")
 }
 
-type FakeOddMetricsDataStore struct{}
+func TestRefreshPrometheusMetricsNoFreshPods(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+
+	logger := logr.Discard()
+	ds := &FakeOddMetricsDataStore{}
+
+	findGauge := func(name string) float64 {
+		families, err := ctrlmetrics.Registry.Gather()
+		assert.NoError(t, err)
+		for _, f := range families {
+			if f.GetName() == name {
+				for _, m := range f.GetMetric() {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+		t.Fatalf("metric %s not found", name)
+		return 0
+	}
+
+	refreshPrometheusMetrics(logger, ds, 100*time.Millisecond)
+	assert.InDelta(t, 15.0, findGauge("llm_d_epp_average_kv_cache_utilization"), 0.001)
+
+	// Every pod goes stale: the pool has no endpoint with fresh metrics.
+	ds.stale = true
+	refreshPrometheusMetrics(logger, ds, 100*time.Millisecond)
+
+	for _, name := range []string{
+		"llm_d_epp_ready_endpoints",
+		"llm_d_epp_average_kv_cache_utilization",
+		"llm_d_epp_average_queue_size",
+		"llm_d_epp_average_running_requests",
+		"llm_d_epp_std_dev_kv_cache_utilization",
+		"llm_d_epp_std_dev_queue_size",
+		"llm_d_epp_std_dev_running_requests",
+	} {
+		assert.Zero(t, findGauge(name), "%s should be 0 when no pod has fresh metrics", name)
+	}
+}
+
+// FakeOddMetricsDataStore serves two pods whose metrics are fresh, or an hour old when stale is set.
+type FakeOddMetricsDataStore struct {
+	stale bool
+}
 
 func (f *FakeOddMetricsDataStore) PoolGet() (*datalayer.EndpointPool, error) {
 	pool := &v1.InferencePool{Spec: v1.InferencePoolSpec{TargetPorts: []v1.Port{{Number: 8000}}}}
@@ -219,17 +263,21 @@ func (f *FakeOddMetricsDataStore) PoolGet() (*datalayer.EndpointPool, error) {
 }
 
 func (f *FakeOddMetricsDataStore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
+	updated := time.Now()
+	if f.stale {
+		updated = updated.Add(-time.Hour)
+	}
 	m1 := &fwkdl.Metrics{
 		RunningRequestsSize: 0,
 		WaitingQueueSize:    1,
 		KVCacheUsagePercent: 10.0,
-		UpdateTime:          time.Now(),
+		UpdateTime:          updated,
 	}
 	m2 := &fwkdl.Metrics{
 		RunningRequestsSize: 1,
 		WaitingQueueSize:    2,
 		KVCacheUsagePercent: 20.0,
-		UpdateTime:          time.Now(),
+		UpdateTime:          updated,
 	}
 	ep1 := fwkdl.NewEndpoint(pod1, m1)
 	ep2 := fwkdl.NewEndpoint(pod2, m2)

@@ -293,6 +293,7 @@ func TestMappingCacheTotalTokensLabelRequiresSpec(t *testing.T) {
 //     kv_cache_config.host_cache_size 4GiB.
 //   - trtllm-nohost.prom: same without host_cache_size.
 //   - trtllm-v2.prom: same host_cache_size with use_kv_cache_manager_v2: true.
+//   - vllm-turboquant.prom: vLLM v0.34.0, Qwen/Qwen3-0.6B with --kv-cache-dtype turboquant_k8v4.
 func extractFixture(t *testing.T, engine, name string) *fwkdl.Metrics {
 	t.Helper()
 	exposition, err := os.ReadFile(filepath.Join("testdata", name))
@@ -305,22 +306,35 @@ func extractFixture(t *testing.T, engine, name string) *fwkdl.Metrics {
 
 func TestVLLMFixtures(t *testing.T) {
 	tests := []struct {
-		fixture      string
-		wantDetected bool
+		fixture       string
+		wantDetected  bool
+		wantNumBlocks int
+		wantBlockSize int
+		// wantNoErr is set for fixtures that carry every required family.
+		wantNoErr bool
 	}{
-		{fixture: "vllm-none.prom", wantDetected: false},
+		{fixture: "vllm-none.prom", wantDetected: false, wantNumBlocks: 74272, wantBlockSize: 16},
 		// Both offloading fixtures were captured before the engine served a
 		// request, so the transfer counters are present at zero.
-		{fixture: "vllm-flag.prom", wantDetected: false},
-		{fixture: "vllm-conn.prom", wantDetected: false},
+		{fixture: "vllm-flag.prom", wantDetected: false, wantNumBlocks: 74272, wantBlockSize: 16},
+		{fixture: "vllm-conn.prom", wantDetected: false, wantNumBlocks: 74272, wantBlockSize: 16},
+		// cache_dtype and kv_cache_dtype_skip_layers must not affect the read.
+		{fixture: "vllm-turboquant.prom", wantDetected: false, wantNumBlocks: 5112, wantBlockSize: 64, wantNoErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.fixture, func(t *testing.T) {
 			m := extractFixture(t, "vllm", tc.fixture)
+			if tc.wantNoErr {
+				exposition, err := os.ReadFile(filepath.Join("testdata", tc.fixture))
+				require.NoError(t, err)
+				_, err = scrapeText(t, "vllm", string(exposition), nil)
+				require.NoError(t, err, "Extract")
+			}
 			assert.Equal(t, tc.wantDetected, m.KvCacheOffloadDetected, "KvCacheOffloadDetected")
-			assert.Equal(t, 74272, m.CacheNumBlocks, "CacheNumBlocks")
-			assert.Equal(t, 16, m.CacheBlockSize, "CacheBlockSize")
-			// v0.26.0 predates kv_offload_config_info.
+			assert.Equal(t, tc.wantNumBlocks, m.CacheNumBlocks, "CacheNumBlocks")
+			assert.Equal(t, tc.wantBlockSize, m.CacheBlockSize, "CacheBlockSize")
+			// v0.26.0 predates kv_offload_config_info; vllm-turboquant.prom is
+			// trimmed to cache_config_info and the required gauges.
 			assert.Equal(t, 0, m.KvCacheMaxTokenCapacity, "KvCacheMaxTokenCapacity")
 		})
 	}

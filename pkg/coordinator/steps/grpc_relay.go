@@ -57,7 +57,7 @@ func rerunOnUnavailable(step string, reqCtx *pipeline.RequestContext, st grpcSta
 	if !ok {
 		return nil
 	}
-	from, ok := rerunFrom(step, vllmReq)
+	from, ok := rerunFrom(step, reqCtx.PrefillRan, vllmReq.EncodeRan)
 	if !ok {
 		return nil
 	}
@@ -73,13 +73,13 @@ func rerunOnUnavailable(step string, reqCtx *pipeline.RequestContext, st grpcSta
 // the failed leg loads. Decode loads the KV blocks of prefill, or the encoder
 // cache of encode when prefill did not run. Prefill loads the encoder cache of
 // encode. When no such step ran, step runs again alone.
-func rerunFrom(step string, vllmReq *pipeline.VLLMGRPCRequest) (string, bool) {
+func rerunFrom(step string, prefillRan, encodeRan bool) (string, bool) {
 	switch {
 	case step != PrefillStepName && step != DecodeStepName:
 		return "", false
-	case step == DecodeStepName && vllmReq.PrefillRan:
+	case step == DecodeStepName && prefillRan:
 		return PrefillStepName, true
-	case vllmReq.EncodeRan:
+	case encodeRan:
 		return EncodeStepName, true
 	default:
 		return step, true
@@ -293,14 +293,14 @@ func relayGRPCStream(
 func streamGRPCToGateway(ctx context.Context, gwClient *gateway.Client, upstream, path string, headers map[string]string, body ...[]byte) (*http.Response, error) {
 	call := coordmetrics.StartUpstreamCall(upstream)
 	resp, err := gwClient.StreamGRPC(ctx, path, headers, body...)
-	call.Done()
+	call.Done(ctx)
 	return resp, err
 }
 
 func streamUnsignedGRPCToGateway(ctx context.Context, gwClient *gateway.Client, upstream, path string, headers map[string]string, body ...[]byte) (*http.Response, error) {
 	call := coordmetrics.StartUpstreamCall(upstream)
 	resp, err := gwClient.StreamGRPCUnsigned(ctx, path, headers, body...)
-	call.Done()
+	call.Done(ctx)
 	return resp, err
 }
 
@@ -493,7 +493,7 @@ func uncommittedHTTPError(step string, reqCtx *pipeline.RequestContext, resp *ht
 	grpcframe.WriteError(
 		reqCtx.ResponseWriter,
 		grpcframe.UpstreamHTTPStatusToCode(resp.StatusCode),
-		fmt.Sprintf("upstream HTTP %d (request_id: %s)", resp.StatusCode, reqCtx.RequestID),
+		reqcommon.WithRequestID(fmt.Sprintf("upstream HTTP %d", resp.StatusCode), reqCtx.RequestID),
 	)
 	return &pipeline.ResponseWrittenError{
 		Step:       step,

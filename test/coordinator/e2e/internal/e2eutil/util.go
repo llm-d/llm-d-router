@@ -19,24 +19,15 @@ limitations under the License.
 package e2eutil
 
 import (
-	"os/exec"
 	"strings"
-	"time"
 
-	"github.com/onsi/ginkgo/v2"
-	"github.com/onsi/gomega"
-	"github.com/onsi/gomega/gexec"
+	"github.com/llm-d/llm-d-router/test/e2e/utils/manifest"
 )
 
 // RunKustomize runs `kubectl kustomize <dir>` and returns the YAML documents
 // as a string slice split on `\n---`.
 func RunKustomize(kustomizeDir string) []string {
-	//#nosec G204 -- Fixed kubectl executable; kustomizeDir is a test-controlled path, without a shell.
-	command := exec.Command("kubectl", "kustomize", kustomizeDir)
-	session, err := gexec.Start(command, nil, ginkgo.GinkgoWriter)
-	gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
-	gomega.Eventually(session).WithTimeout(600 * time.Second).Should(gexec.Exit(0))
-	return strings.Split(string(session.Out.Contents()), "\n---")
+	return manifest.RunKustomize(kustomizeDir)
 }
 
 // SubstituteMany replaces all keys in substitutions with their values in each

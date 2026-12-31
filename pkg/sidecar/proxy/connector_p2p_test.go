@@ -669,10 +669,10 @@ var _ = Describe("P2P Connector cached token usage", func() {
 	})
 
 	It("keeps the decode cached tokens when the prefill response does not parse", func() {
-		// 1e400 overflows float64 after usage is decoded, so the map holds usage.
+		// The invalid number follows the count inside the decoded usage block.
 		testInfo.prefillBackend.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}},"x":1e400}`))
+			_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7},"x":1e400}}`))
 		})
 		testInfo.decodeHandler.RawResponse = decodeUsage49
 

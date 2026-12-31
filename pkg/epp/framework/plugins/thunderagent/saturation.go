@@ -27,8 +27,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
-// Saturation refreshes the pod ledger from the live endpoint list and always
-// returns 0.0.
+// Saturation refreshes the pod ledger from the live endpoint list and returns
+// 0.0 while the pool has at least one endpoint.
 //
 // Returning 0 is deliberate: the flow controller's saturation gate is a
 // band-level head-of-line block, and while it reports saturated nothing
@@ -38,6 +38,10 @@ import (
 // admitted session's turn can be told apart from a new one. This hook is
 // used because it is the only flow-control callback that receives the
 // endpoint list each dispatch cycle.
+//
+// An empty pool returns 1.0, like the built-in detectors: there is no pod to
+// dispatch to, so gating blocks nothing that could be served, and it keeps
+// queued requests waiting for a pod to become Ready.
 func (a *ThunderAgent) Saturation(ctx context.Context, endpoints []datalayer.Endpoint) float64 {
 	now := time.Now()
 	m := a.mgr
@@ -72,6 +76,9 @@ func (a *ThunderAgent) Saturation(ctx context.Context, endpoints []datalayer.End
 	m.mu.Unlock()
 	for _, id := range prefillPods {
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("thunder-agent does not support prefill/decode disaggregation: prefill pods enter its session manager", "pod", id)
+	}
+	if len(endpoints) == 0 {
+		return 1.0
 	}
 	return 0.0
 }

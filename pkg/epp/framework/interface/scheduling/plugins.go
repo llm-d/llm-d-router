@@ -57,6 +57,8 @@ type ProfileHandler interface {
 }
 
 // Filter defines the interface for filtering a list of pods based on context.
+// Do not retain the pods slice or its Endpoint elements after Filter returns.
+// The framework may reuse them across invocations.
 type Filter interface {
 	plugin.Plugin
 	Filter(ctx context.Context, request *InferenceRequest, pods []Endpoint) []Endpoint
@@ -66,6 +68,8 @@ type Filter interface {
 // Scorers must score pods with a value within the range of [0,1] where 1 is the highest score.
 // If a scorer returns value greater than 1, it will be treated as score 1.
 // If a scorer returns value lower than 0, it will be treated as score 0.
+// Do not retain the pods slice or its Endpoint elements after Score returns.
+// The framework may reuse them across invocations.
 type Scorer interface {
 	plugin.Plugin
 	Category() ScorerCategory
@@ -73,6 +77,9 @@ type Scorer interface {
 }
 
 // Picker picks the final pod(s) to send the request to.
+// Do not retain the scoredPods slice or its Endpoint elements after Pick
+// returns, except in the returned ProfileRunResult. The framework may reuse
+// them across invocations.
 type Picker interface {
 	plugin.Plugin
 	Pick(ctx context.Context, scoredPods []*ScoredEndpoint) *ProfileRunResult

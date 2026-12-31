@@ -96,7 +96,7 @@ func (p fixedEndpointPicker) Pick(_ string) (string, error) {
 	return string(p), nil
 }
 
-// endpointLoadBalancer selects a non-excluded URL from the full endpoint snapshot.
+// endpointLoadBalancer selects a non-excluded URL from a read-only endpoint snapshot.
 type endpointLoadBalancer interface {
 	Pick(affinityKey string, endpoints []string, excluded map[string]struct{}) (string, error)
 }
@@ -239,18 +239,9 @@ func (p *discoveredEndpointPicker) Pick(affinityKey string) (string, error) {
 // PickExcluding selects a render URL that has not been attempted by the request.
 func (p *discoveredEndpointPicker) PickExcluding(affinityKey string, excluded map[string]struct{}) (string, error) {
 	p.mu.RLock()
-	eligible := make(map[string]bool, len(p.capabilities))
-	now := time.Now()
-	for _, c := range p.capabilities {
-		if p.eligible(c, now) {
-			eligible[c.url] = true
-		}
-	}
-	endpoints := make([]string, 0, len(p.ordered))
-	for _, url := range p.ordered {
-		if eligible[url] {
-			endpoints = append(endpoints, url)
-		}
+	endpoints := p.ordered
+	if p.config.DiscoverModelLimits {
+		endpoints = p.eligibleURLs(endpoints)
 	}
 	p.mu.RUnlock()
 
@@ -258,6 +249,25 @@ func (p *discoveredEndpointPicker) PickExcluding(affinityKey string, excluded ma
 		return "", errNoRenderEndpoints
 	}
 	return p.loadBalancer.Pick(affinityKey, endpoints, excluded)
+}
+
+// eligibleURLs filters by URL so any eligible rank can qualify a shared listener.
+// The caller holds p.mu.
+func (p *discoveredEndpointPicker) eligibleURLs(ordered []string) []string {
+	eligible := make(map[string]bool, len(ordered))
+	now := time.Now()
+	for _, c := range p.capabilities {
+		if p.eligible(c, now) {
+			eligible[c.url] = true
+		}
+	}
+	endpoints := make([]string, 0, len(ordered))
+	for _, url := range ordered {
+		if eligible[url] {
+			endpoints = append(endpoints, url)
+		}
+	}
+	return endpoints
 }
 
 // Upsert validates endpoint metadata and stores its HTTP render URL by identity.
@@ -327,6 +337,10 @@ func (p *discoveredEndpointPicker) rebuildOrdered() {
 		}
 		seen[url] = struct{}{}
 		ordered = append(ordered, url)
+	}
+	// Picks retain the slice after unlocking. Publish a fresh snapshot on every update.
+	if !p.config.DiscoverModelLimits && p.config.MinModelLen > 0 {
+		ordered = p.eligibleURLs(ordered)
 	}
 	p.ordered = ordered
 }

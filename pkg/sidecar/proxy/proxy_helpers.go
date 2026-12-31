@@ -45,6 +45,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
@@ -174,7 +175,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 // Passthrough decoder handler
 func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureSkipVerify bool) *httputil.ReverseProxy {
 	decoderProxy := httputil.NewSingleHostReverseProxy(decoderURL)
-	decoderProxy.Transport = s.newProxyTransport(decoderURL.Scheme, decoderInsecureSkipVerify)
+	decoderProxy.Transport = headerTimeoutTransport{next: s.newProxyTransport(decoderURL.Scheme, decoderInsecureSkipVerify)}
 	decoderProxy.ErrorHandler = func(res http.ResponseWriter, r *http.Request, err error) {
 
 		// Log errors from the decoder proxy
@@ -187,6 +188,7 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 		var prefillErr *prefillFailedError
 		switch {
 		case errors.As(context.Cause(r.Context()), &prefillErr):
+			prefillErr.relayed = true
 			logger.Info("concurrent-dispatch prefill failed; returning prefill error",
 				"status", prefillErr.response.statusCode, logBodyBytesKey, prefillErr.response.buffer.Len())
 			if isVLLMGRPCRequest(r) {
@@ -200,6 +202,14 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			res.WriteHeader(prefillErr.response.statusCode)
 			_, writeError = res.Write(prefillErr.response.bodyBytes())
 
+		case errors.Is(err, errDecodeHeaderTimeout):
+			// Marked before the 504 is written, so that the EPP charges it to
+			// this decode endpoint.
+			markStageFailed(r.Context(), routing.StageDecode)
+			logger.Error(err, "decoder sent no response headers in time",
+				"decoderURL", decoderURL.String())
+			writeError = sendError(res, r, http.StatusGatewayTimeout, err.Error())
+
 		case errors.Is(err, syscall.ECONNREFUSED):
 			// The engine name matches the configured connector's engine.
 			engine := "vLLM"
@@ -208,7 +218,8 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 			}
 			logger.Error(err, "failed to connect to "+engine+" decoder",
 				"decoderURL", s.config.DecoderURL.String())
-			writeError = sendError(res, r, http.StatusServiceUnavailable,
+			// 502, because the EPP reads a 503 from this pod as the engine's own.
+			writeError = sendError(res, r, http.StatusBadGateway,
 				"The decode node is not ready. Please check that the "+engine+" service is running and the port configuration is correct.")
 
 		default:
@@ -221,6 +232,52 @@ func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureS
 		}
 	}
 	return decoderProxy
+}
+
+// decodeHeaderTimeoutFor returns how long the decoder has to send the response
+// headers of a decode request for r that does not run alongside prefill, or 0
+// when they are not bounded. A streaming OpenAI-compatible server sends its
+// headers when it accepts a request, before its engine produces a token, so
+// headers that do not arrive mean a hung decoder. A non-streaming server sends
+// them only after generation, a gRPC server can hold them until its first
+// message, and chunked decode sends each chunk without streaming.
+func (s *Server) decodeHeaderTimeoutFor(r *http.Request, streaming bool) time.Duration {
+	if !streaming || isGRPCRequest(r) || s.config.DecodeChunkSize > 0 {
+		return 0
+	}
+	return s.config.DecodeHeaderTimeout
+}
+
+// decodeHeaderTimeoutKey is the context key of a decode request's header
+// timeout.
+type decodeHeaderTimeoutKey struct{}
+
+// withDecodeHeaderTimeout returns ctx carrying d, the time the decoder has to
+// send the response headers of a request made with ctx. ctx is returned
+// unchanged when d is not positive.
+func withDecodeHeaderTimeout(ctx context.Context, d time.Duration) context.Context {
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, decodeHeaderTimeoutKey{}, d)
+}
+
+// headerTimeoutTransport cancels a request whose context carries a decode
+// header timeout when its response headers do not arrive in time. The timer
+// stops at the headers, so the body that follows is not bounded.
+type headerTimeoutTransport struct {
+	next http.RoundTripper
+}
+
+func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	markDecoderCalled(req.Context())
+	d, ok := req.Context().Value(decodeHeaderTimeoutKey{}).(time.Duration)
+	if !ok {
+		return t.next.RoundTrip(req)
+	}
+	return reqcommon.SendWithHeaderTimeout(req.Context(), d, errDecodeHeaderTimeout, func(ctx context.Context) (*http.Response, error) {
+		return t.next.RoundTrip(req.WithContext(ctx))
+	})
 }
 
 func bodyAsJSON(r *http.Request) ([]byte, map[string]any, error) {
@@ -318,13 +375,25 @@ func (s *Server) readJSONBody(r *http.Request, w http.ResponseWriter) ([]byte, m
 	return raw, parsed, true
 }
 
+// sglangBootstrapFields are the top-level fields from which an SGLang decode
+// server reads the prefill pod and room to pull KV blocks from.
+var sglangBootstrapFields = []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom}
+
 // deleteCallerPDFlags removes a caller's do_remote_prefill and do_remote_decode
 // from kv_transfer_params and from sampling_params.extra_args.kv_transfer_params,
-// which vLLM's generate route reads, and reports whether either was present.
-// The P/D connectors set both flags themselves. A caller's do_remote_prefill on
-// a decoder-only request makes vLLM's NIXL scheduler assert.
+// which vLLM's generate route reads, and a caller's sglangBootstrapFields, and
+// reports whether any was present. The P/D connectors set these fields
+// themselves. A caller's do_remote_prefill on a decoder-only request makes
+// vLLM's NIXL scheduler assert, and a caller's bootstrap_host and
+// bootstrap_port make an SGLang decode server connect to that address.
 func deleteCallerPDFlags(body map[string]any) bool {
 	removed := false
+	for _, field := range sglangBootstrapFields {
+		if _, ok := body[field]; ok {
+			delete(body, field)
+			removed = true
+		}
+	}
 	if params, ok := body[reqcommon.FieldKVTransferParams].(json.RawMessage); ok {
 		if cleaned, stripped := stripPDFlags(params); stripped {
 			removed = true
@@ -411,8 +480,9 @@ func stripPDFlags(params json.RawMessage) (json.RawMessage, bool) {
 
 // decoderOnlyRequest returns r with deleteCallerPDFlags applied,
 // re-encoding the body only when it changed. Responses bodies go through
-// readJSONBody's guards. Any other body that can name kv_transfer_params and
-// does not decode is refused, since the engine's parser accepts bodies Go rejects.
+// readJSONBody's guards. Any other body that can name kv_transfer_params or a
+// bootstrap field and does not decode is refused, since the engine's parser
+// accepts bodies Go rejects.
 func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p p2pRouting, apiType reqcommon.APIType) (*http.Request, bool) {
 	body := p2p.body
 	if body == nil {
@@ -438,6 +508,7 @@ func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p 
 			// A key spelled with \u escapes, or a UTF-16 or UTF-32 body, which
 			// always holds a NUL byte, has no literal key to find.
 			if !bytes.Contains(raw, []byte(reqcommon.FieldKVTransferParams)) &&
+				!slices.ContainsFunc(sglangBootstrapFields, func(field string) bool { return bytes.Contains(raw, []byte(field)) }) &&
 				!escapesKeyChar(raw) && !bytes.Contains(raw, []byte{0}) {
 				return r, true
 			}
@@ -464,8 +535,8 @@ func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p 
 }
 
 // escapesKeyChar reports whether raw holds a \u escape of '_' or a lower-case
-// letter, U+005F or U+0061 to U+007A, which spell kv_transfer_params and both
-// P/D flags.
+// letter, U+005F or U+0061 to U+007A, which spell kv_transfer_params, both
+// P/D flags, and the bootstrap fields.
 func escapesKeyChar(raw []byte) bool {
 	for {
 		i := bytes.Index(raw, []byte(`\u00`))
@@ -493,15 +564,34 @@ func readBody(r *http.Request) ([]byte, error) {
 
 func cloneRequestWithBody(ctx context.Context, r *http.Request, body []byte) *http.Request {
 	cloned := r.Clone(ctx)
-	cloned.Body = io.NopCloser(bytes.NewReader(body))
-	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
-	cloned.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	cloned.ContentLength = int64(len(body))
+	setRequestBody(cloned, body)
 	return cloned
+}
+
+// setRequestBody installs body on r, replacing the Body and GetBody that
+// r.Clone copies from the original request.
+func setRequestBody(r *http.Request, body []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	// Lets the HTTP/2 transport replay the body after a GOAWAY or REFUSED_STREAM.
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	r.ContentLength = int64(len(body))
 }
 
 func newUUID() string {
 	return uuid.New().String()
+}
+
+// requestIDFor returns the valid inbound x-request-id of r, so the sidecar and
+// the engines share the gateway's ID, or a new UUID.
+func requestIDFor(r *http.Request) (string, error) {
+	if id := r.Header.Get(reqcommon.RequestIDHeaderKey); reqcommon.ValidRequestID(id) {
+		return id, nil
+	}
+	reqUUID, err := uuid.NewUUID()
+	if err != nil {
+		return "", err
+	}
+	return reqUUID.String(), nil
 }
 
 // isHTTPError returns true if the status code indicates an error (not in the 2xx range).

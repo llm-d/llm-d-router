@@ -18,6 +18,7 @@ package statesync
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 
@@ -38,8 +39,8 @@ func TestMemoryPeerStore(t *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryPeerStore()
 
-	if got := s.Peers(); len(got) != 0 {
-		t.Fatalf("empty store Peers() = %v, want empty", got)
+	if got := s.Peers(); got == nil || len(got) != 0 {
+		t.Fatalf("empty store Peers() = %#v, want empty and not nil", got)
 	}
 
 	b := peer("ns", "b", "10.0.0.2")
@@ -69,6 +70,68 @@ func TestMemoryPeerStore(t *testing.T) {
 	s.PeerDelete(types.NamespacedName{Namespace: "ns", Name: "missing"})
 	if got := s.Peers(); len(got) != 1 {
 		t.Errorf("after no-op delete Peers() = %v, want 1", got)
+	}
+}
+
+func TestMemoryPeerStoreOrdersByNamespaceThenName(t *testing.T) {
+	s := NewMemoryPeerStore()
+	first, second := peer("ns", "b", "10.0.0.1"), peer("ns-2", "a", "10.0.0.2")
+	s.PeerUpsert(t.Context(), &second)
+	s.PeerUpsert(t.Context(), &first)
+
+	if got, want := s.Peers(), []fwkdl.PeerMetadata{first, second}; !cmp.Equal(got, want) {
+		t.Errorf("Peers() = %v, want %v", got, want)
+	}
+}
+
+func TestMemoryPeerStoreCallerEditsDoNotChangeStore(t *testing.T) {
+	s := NewMemoryPeerStore()
+	a, b := peer("ns", "a", "10.0.0.1"), peer("ns", "b", "10.0.0.2")
+	s.PeerUpsert(t.Context(), &a)
+	s.PeerUpsert(t.Context(), &b)
+
+	_ = slices.Delete(s.Peers(), 0, 1)
+	if got, want := s.Peers(), []fwkdl.PeerMetadata{a, b}; !cmp.Equal(got, want) {
+		t.Errorf("Peers() after a caller edited its snapshot = %v, want %v", got, want)
+	}
+}
+
+func TestMemoryPeerStoreWrites(t *testing.T) {
+	a, b, c := peer("ns", "a", "10.0.0.1"), peer("ns", "b", "10.0.0.2"), peer("ns", "c", "10.0.0.3")
+	aNewPort := a
+	aNewPort.Port = "9011"
+
+	tests := []struct {
+		name    string
+		upserts []fwkdl.PeerMetadata
+		deletes []types.NamespacedName
+		want    []fwkdl.PeerMetadata
+	}{
+		{name: "insert between", upserts: []fwkdl.PeerMetadata{b}, want: []fwkdl.PeerMetadata{a, b, c}},
+		{name: "change only the port", upserts: []fwkdl.PeerMetadata{aNewPort}, want: []fwkdl.PeerMetadata{aNewPort, c}},
+		{name: "delete first", deletes: []types.NamespacedName{a.ID}, want: []fwkdl.PeerMetadata{c}},
+		{name: "delete all", deletes: []types.NamespacedName{a.ID, c.ID}, want: []fwkdl.PeerMetadata{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewMemoryPeerStore()
+			s.PeerUpsert(t.Context(), &c)
+			s.PeerUpsert(t.Context(), &a)
+			before := s.Peers()
+
+			for _, p := range tc.upserts {
+				s.PeerUpsert(t.Context(), &p)
+			}
+			for _, id := range tc.deletes {
+				s.PeerDelete(id)
+			}
+			if got := s.Peers(); !cmp.Equal(got, tc.want) {
+				t.Errorf("Peers() = %#v, want %#v", got, tc.want)
+			}
+			if want := []fwkdl.PeerMetadata{a, c}; !cmp.Equal(before, want) {
+				t.Errorf("snapshot taken before the write = %v, want %v", before, want)
+			}
+		})
 	}
 }
 

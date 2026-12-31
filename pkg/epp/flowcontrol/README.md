@@ -16,8 +16,8 @@ handling requests. This is insufficient and leads to significant problems:
 The Flow Controller is a sophisticated library designed to solve these problems. It acts as a crucial gatekeeper that
 decides *if* and *when* a request should proceed to be scheduled. Its primary mission is to enable predictable, fair,
 and efficient utilization of shared backend resources by enforcing prioritization, applying fairness policies, managing
-request queuing under saturation, and orchestrating displacement (the eviction of lower-priority queued items to make
-space for higher-priority ones).
+request queuing under saturation with capacity-limit admission rejection, and optionally evicting lower-priority
+in-flight dispatched requests when higher-priority bands are head-of-line blocked on a non-empty pool.
 
 It is designed for extensibility, allowing custom logic for policies and queuing mechanisms to be plugged into a robust,
 high-performance orchestration engine.
@@ -50,18 +50,25 @@ Setting a `flowControl:` config section while the gate is disabled logs a warnin
 except `saturationDetector` (which the legacy admission path also uses) is ignored.
 
 Operationally, dispatch decisions depend on fresh endpoint metrics: saturation detection reads the
-model-server metrics that the EPP's own data layer scrapes from endpoints. Endpoints whose metrics
-are older than the detector's `metricsStalenessThreshold` count as fully saturated, so if the EPP
-loses its scrape path to all endpoints (network policy, metrics port change, a starved refresh
-loop), dispatch halts and queued requests eventually shed at their TTL. Keep the refresh interval
-comfortably inside the staleness threshold and monitor scrape health when running with flow
-control on.
+model-server metrics that the EPP's own data layer scrapes from endpoints. Under `utilization-detector`'s
+default `stalenessPolicy: "saturated"`, endpoints with missing metrics or metrics older than
+`metricsStalenessThreshold` count as fully saturated (`1.0`), so if the EPP loses its scrape path to
+all endpoints (network policy, metrics port change, a starved refresh loop), dispatch halts and
+queued requests eventually shed at their TTL. Configuring `stalenessPolicy: "ignore"` instead
+excludes stale endpoints from the saturation average, scoring `0.0` so dispatch continues when all
+candidates are stale. Keep the refresh interval comfortably inside the staleness threshold and
+monitor scrape health when running with flow control on.
 
 Tuning knobs, all under the `flowControl:` config section:
 
 * Per-band `maxRequests` / `maxBytes` — the shedding knobs. Lower them to reject excess load at the
   queue boundary instead of buffering it (for example, to approximate the legacy immediate-shed
-  behavior for sheddable traffic).
+  behavior for sheddable traffic). An unset per-band `maxRequests` follows the pool's live intake
+  request capacity reported by the saturation detector. The processor samples capacity at startup
+  and on each dispatch tick (1ms with queued work, 100ms when idle). Without a reported capacity
+  the band default of 5000 applies. An explicitly configured value is authoritative. The global
+  `flowControl.maxRequests` applies only when configured, so a backlog in one band does not use up
+  the queue room of another.
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the
   exact boundary; aggregate band and global limits still apply. Dispatch and cleanup release queue
@@ -85,7 +92,9 @@ Tuning knobs, all under the `flowControl:` config section:
   `EvictedNoEndpoints` and returns 503 rather than 429. Which budget applies is
   re-evaluated while a request is queued, so a pool that scales up moves its queued requests onto
   `defaultRequestTTL`. A long budget only helps if the caller waits, so pair it with a gateway request
-  timeout at least as long.
+  timeout at least as long. In a pool split by role, a stage listed in the `requiredStages` parameter
+  of [`max-saturation-detector`](../framework/plugins/flowcontrol/saturationdetector/composite/README.md)
+  that has no endpoints is handled as a pool with no endpoints.
 * The priority-holdback usage-limit policy — a gating knob, not a shedding one. It lowers the
   admission ceiling for low-priority traffic as utilization rises, so that traffic waits in queue
   rather than being rejected; it sheds only by way of the two limits above. Configure it via
@@ -104,6 +113,37 @@ flowControl:
     maxBytesPerFlow: "1Mi"
 ```
 
+### Burst drain
+
+Without burst drain, the processor dispatches at most one queued request per arrival and per 1ms
+dispatch tick, which caps backlog draining at about 1,000 requests per second per replica. Burst
+drain runs whenever the saturation detector qualifies. Each tick then runs dispatch steps until one
+of these holds:
+
+* 8 steps have run.
+* The steps have run for 0.5ms. The step that crosses the budget completes, so every burst runs at
+  least one step.
+* A step dispatches nothing because the pool is saturated or the queues are empty.
+* A new request is waiting on the enqueue channel, so it is ranked before the next dispatch.
+
+Each step is a full dispatch cycle: it re-reads saturation and re-selects the band, so priority
+order and usage limits apply to every request in the burst.
+
+Bursting takes effect only when the saturation detector's dispatch reservations bound every signal
+its saturation reports, so each step sees the previous step's reservation:
+
+* `concurrency-detector` in `requests` mode qualifies. `tokens` mode does not count reservations,
+  and `hybrid` mode reports token and per-endpoint ratios that reservations do not change.
+* `max-saturation-detector` qualifies when every child qualifies. A composite that mixes a
+  qualifying child with `utilization-detector` or a non-qualifying `concurrency-detector` keeps one
+  dispatch per tick.
+* Any other detector keeps one dispatch per tick.
+
+Reservations are pool-wide, so bursting does not change pool-level accounting. Per-endpoint load
+is published by the in-flight load producer's `PreRequest`, after the request is scheduled, so
+requests dispatched in the same tick are scheduled against the same per-endpoint counts. The 8-step
+cap bounds how many requests can be scheduled against one set of counts.
+
 ### Multiple active replicas
 
 Each active EPP replica runs its own flow controller. Queues, fairness accounting, and the queue
@@ -113,8 +153,8 @@ queue up to N times each limit.
 A replica dispatches queued requests while pool saturation, as reported by the saturation detector,
 is below the band's usage limit. `utilization-detector` reads model-server metrics, which count
 requests from every replica but lag by the scrape interval. Its
-[scrape-lag compensation](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
-counts other replicas' requests only through a synced in-flight load producer.
+[scrape-lag compensation and projected KV cache growth](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
+count other replicas' requests only through a synced in-flight load producer.
 `concurrency-detector` reads the in-flight load tracked by the producer named in its
 `inFlightLoadProducerName`:
 
@@ -126,7 +166,9 @@ counts other replicas' requests only through a synced in-flight load producer.
   producer, the load adds the other replicas' published values to this replica's live count. The
   other replicas' values lag by up to about two publication cycles (`syncInterval`). Requests that
   reach several replicas within that lag can be dispatched against the same free capacity, and a
-  burst that reaches every replica at once can be dispatched up to N times the pool capacity. The
+  burst that reaches every replica at once can be dispatched up to N times the pool capacity.
+  With [burst drain](#burst-drain) enabled, replicas that drain their backlogs within the same lag
+  can overshoot the same way. The
   [Redis syncer](../framework/plugins/datalayer/cross_plugin/redis/README.md) describes which peer
   values count while Redis is unreachable and when a stopped replica drops out.
 
@@ -173,6 +215,13 @@ Fixed shares have these costs:
   positive integer, so the remainder of a limit that the replica count does not divide goes unused,
   and a limit lower than the replica count cannot be enforced.
 
+`dynamicBudget: true` on `concurrency-detector` computes the request share at runtime from the live
+replica count that the cross-replica syncer reports, and compares it against each replica's own
+in-flight requests, so it needs neither a second producer nor a configuration change when the
+replica count changes. Token capacity is not divided. A replica that is draining on SIGTERM is
+excluded from the live count while its in-flight load still reaches peers. See
+[Dynamic budget](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md#dynamic-budget).
+
 #### Publishing priority band demand
 
 `flowControl.crossReplica` publishes each replica's queued requests and bytes per priority band to
@@ -205,8 +254,26 @@ flowControl:
     publishTimeout: 1s
 ```
 
-The published values do not change dispatch: queues, capacity limits, and fairness stay per replica
-as described above. Publish outcomes and staleness are reported under the state key by the
+Each replica also publishes a snapshot of all its bands under one ID, `all`, in the state key
+`flowcontrol-priorityband-snapshot:<namespace>/<name>`: per band, the requests held, the queue
+time and count of the requests dispatched, expired (`EvictedTTL`) or cancelled while queued
+(`EvictedContextCancelled`) in the last 30 s, and when the
+last one was dispatched.
+Every replica then calls `Get` on that ID once per cycle and exports the sum over the replicas,
+including bands only its peers have, as the `llm_d_epp_flow_control_replicas_*` gauges labeled with
+the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster hub scrapes one
+replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
+last values.
+
+Three plugins read the published peer band demand to coordinate dispatch across replicas:
+[`peer-demand-holdback-policy`](../framework/plugins/flowcontrol/usagelimits/peerdemand/README.md)
+gates lower priority bands while any peer replica has higher-priority demand queued or recently
+dispatched, [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
+counts peer dispatching requests as reservations against pool concurrency capacity, and
+[`utilization-detector`](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
+counts them as reservations in its queue estimate. Queues,
+per-replica queue capacity limits, and intra-band fairness accounting remain per replica as
+described above. Publish outcomes and staleness are reported under the state key by the
 [cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
 
 ### Per-team QoS classes
@@ -256,7 +323,7 @@ graph LR
             D(Contracts) -- "abstracts state" --> E(Flow Registry);
             D -- "abstracts load" --> SD(Saturation Detector);
             E -- "configures" --> F(Framework);
-            F -- "defines" --> P(Plugins: Queues & Policies);
+            F -- "defines" --> P(Policies);
         end
 
         C -- "Orchestrates via<br>abstractions" --> D;
@@ -294,18 +361,22 @@ their justifications, please refer to the detailed documentation within the rele
     requests to the backends. Its design focuses on high throughput and backpressure.
 
 2.  **Pluggable `Policy` Contracts (`/pkg/epp/framework/interface/flowcontrol`)**: The plugin SDK defines the core
-    interfaces for all pluggable logic. It features a two-tier policy system for `Fairness` (decisions *between*
-    different flows) and `Ordering` (decisions *within* a single flow) logic, covering both request dispatch and
-    displacement.
+    interfaces for pluggable flow-control logic. Dispatch combines `BandSelectionPolicy` (ordering priority bands),
+    `UsageLimitPolicy` and `SaturationDetector` (gating bands by pool load), `FairnessPolicy` (selecting among flows
+    within a band), and `OrderingPolicy` (ranking requests within a flow tier). In-flight request eviction uses separate
+    `EvictionFilterPolicy` and `EvictionOrderingPolicy` interfaces.
 
 3.  **The `SafeQueue` (`./contracts`, `./queue`)**: The `contracts.SafeQueue` interface defines concurrent-safe
-    request storage, and `./queue` provides the priority-queue implementation whose dispatch order is determined by
-    the flow's configured `OrderingPolicy`.
+    request storage, and `./queue` provides the priority-queue implementation, which orders resumed items
+    (`FlowControlRequest.Resumed() == true`) ahead of fresh items and applies the band's configured `OrderingPolicy`
+    within each tier.
 
 4.  **The `FlowRegistry` (`./registry`, `./contracts`)**: This is the stateful control plane of the system. It manages
     the configuration and lifecycle of all flows, policies, and queues. It presents a view of its state to the
     `FlowController` worker.
 
-5.  **Core Types and Service Contracts (`./types`, `./contracts`)**: These packages define the foundational data
-    structures (e.g., `FlowControlRequest`), errors, and service interfaces that decouple the engine from its
-    dependencies, following a "Ports and Adapters" architectural style.
+5.  **Core Types and Service Contracts (`./types`, `./contracts`)**: `./types` defines request outcomes
+    (`QueueOutcome`) and rejection/eviction errors, while `./contracts` defines the service interfaces
+    (`FlowRegistry`, `ManagedQueue`, `SafeQueue`, `EndpointCandidates`) and lookup/handle errors that decouple the
+    engine from its dependencies, following a "Ports and Adapters" architectural style (while request contracts such as
+    `FlowControlRequest` live in `/pkg/epp/framework/interface/flowcontrol`).

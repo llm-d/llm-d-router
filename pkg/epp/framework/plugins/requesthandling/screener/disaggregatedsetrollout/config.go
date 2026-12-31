@@ -25,13 +25,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 // DisaggregatedSet rollout protocol and operator label defaults.
@@ -39,6 +42,9 @@ const (
 	DefaultRevisionHeader = request.DisaggregatedRevisionHeaderKey
 	DefaultRevisionLabel  = "disaggregatedset.x-k8s.io/revision"
 	DefaultRoleLabel      = "disaggregatedset.x-k8s.io/role"
+	// DefaultSetNameLabel is trafficSplit's default labelKey, so each
+	// DisaggregatedSet is a class.
+	DefaultSetNameLabel = "disaggregatedset.x-k8s.io/name"
 )
 
 // Config is the parameters block of a disaggregatedset-rollout-screener plugin.
@@ -68,10 +74,31 @@ type RevisionGating struct {
 	RevisionLabelKey    string            `json:"revisionLabelKey,omitempty"`
 	RoleLabelKey        string            `json:"roleLabelKey,omitempty"`
 	DisableCoordination bool              `json:"disableCoordination,omitempty"`
+	LocalCoordination   bool              `json:"localCoordination,omitempty"`
 	Mode                GatingMode        `json:"mode"`
 	RequiredRoles       []string          `json:"requiredRoles,omitempty"`
+	ShareRole           string            `json:"shareRole,omitempty"`
 	Overflow            *RevisionOverflow `json:"overflow,omitempty"`
 	Affinity            *RevisionAffinity `json:"affinity,omitempty"`
+	TrafficSplit        *TrafficSplit     `json:"trafficSplit,omitempty"`
+}
+
+// TrafficSplit routes requests to a class, the value of LabelKey on a
+// revision's Pods, and fixes the percent of traffic a class receives instead
+// of deriving it from Ready Pod counts. See the README's Canary Testing.
+type TrafficSplit struct {
+	// LabelKey is the Pod label whose value names a class. Defaults to
+	// disaggregatedset.x-k8s.io/name, so each DisaggregatedSet is a class.
+	LabelKey string             `json:"labelKey,omitempty"`
+	Percent  map[string]float64 `json:"percent,omitempty"`
+	// TakeOver lets the listed classes serve all traffic when no other
+	// revision is covered. Off by default: such requests get no endpoint.
+	TakeOver bool `json:"takeOver,omitempty"`
+	// Routes send matching requests to a class, ahead of Percent. The first
+	// match applies. To is a class, such as a DisaggregatedSet name; empty To
+	// targets every Pod carrying LabelKey, which needs a custom LabelKey.
+	// Header defaults to the fairness ID, x-llm-d-inference-fairness-id.
+	Routes []trafficsplit.Route `json:"routes,omitempty"`
 }
 
 // RevisionOverflow sends a request to another revision when the guard admits
@@ -177,6 +204,7 @@ const (
 	// each required role across every covered revision, and selects the role
 	// with the largest total. Every revision is then weighted by its Ready pod
 	// count for that same role. RequiredRoles order resolves equal totals.
+	// ShareRole names the weighting role instead; coverage is unchanged.
 	GatingModeMaxRole GatingMode = "max-role"
 	// GatingModeDisabled turns off revision coverage and weighted selection.
 	// Revision header filtering and response stamping remain enabled.
@@ -195,6 +223,13 @@ func (g *RevisionGating) Active() bool {
 		return false
 	}
 	return false
+}
+
+func (g *RevisionGating) trafficSplit() *TrafficSplit {
+	if g == nil || !g.Active() {
+		return nil
+	}
+	return g.TrafficSplit
 }
 
 func (g *RevisionGating) coordinationEnabled() bool {
@@ -218,6 +253,9 @@ func (c *Config) Validate() error {
 	}
 	if c.RevisionGating.RoleLabelKey == "" {
 		c.RevisionGating.RoleLabelKey = DefaultRoleLabel
+	}
+	if c.RevisionGating.LocalCoordination && c.RevisionGating.DisableCoordination {
+		return errors.New("revisionGating.localCoordination and revisionGating.disableCoordination are mutually exclusive")
 	}
 	switch c.RevisionGating.Mode {
 	case GatingModeDisabled:
@@ -243,6 +281,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("revisionGating.mode %q must be one of sum|max-role|disabled", c.RevisionGating.Mode)
 	}
 
+	if shareRole := c.RevisionGating.ShareRole; shareRole != "" {
+		if c.RevisionGating.Mode != GatingModeMaxRole {
+			return fmt.Errorf("revisionGating.shareRole requires revisionGating.mode=%s", GatingModeMaxRole)
+		}
+		if !slices.Contains(c.RevisionGating.RequiredRoles, shareRole) {
+			return fmt.Errorf("revisionGating.shareRole %q must be one of revisionGating.requiredRoles", shareRole)
+		}
+	}
+
 	if overflow := c.RevisionGating.Overflow; overflow != nil {
 		if !c.RevisionGating.Active() {
 			return fmt.Errorf("revisionGating.overflow requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
@@ -255,6 +302,27 @@ func (c *Config) Validate() error {
 		}
 		if !slices.Contains(c.RevisionGating.RequiredRoles, overflow.Role) {
 			return fmt.Errorf("revisionGating.overflow.role %q must be one of revisionGating.requiredRoles", overflow.Role)
+		}
+	}
+
+	if split := c.RevisionGating.TrafficSplit; split != nil {
+		if !c.RevisionGating.Active() {
+			return fmt.Errorf("revisionGating.trafficSplit requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
+		}
+		if split.LabelKey == "" {
+			split.LabelKey = DefaultSetNameLabel
+		}
+		for i := range split.Routes {
+			route := &split.Routes[i]
+			if split.LabelKey == DefaultSetNameLabel && route.To == "" {
+				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].to is required with labelKey %s: every DisaggregatedSet Pod carries it, so name the DisaggregatedSet", i, DefaultSetNameLabel)
+			}
+			if err := route.Validate(fmt.Sprintf("revisionGating.trafficSplit.routes[%d]", i), metadata.FlowFairnessIDKey); err != nil {
+				return err
+			}
+		}
+		if err := trafficsplit.ValidatePercent("revisionGating.trafficSplit.percent", split.Percent); err != nil {
+			return err
 		}
 	}
 
@@ -305,4 +373,38 @@ func (g *RevisionGating) validatePrefixCache() error {
 		return fmt.Errorf("revisionGating.affinity.prefixCache.shareSlack must be between 0 and 1, got %v", slack)
 	}
 	return nil
+}
+
+// percents returns the percent of each listed class: every class a route
+// targets is listed at 0, so it serves only routed requests, unless Percent
+// gives it a percent.
+func (s *TrafficSplit) percents(classes map[string]string) map[string]float64 {
+	if s == nil || (len(s.Percent) == 0 && len(s.Routes) == 0) {
+		return nil
+	}
+	if len(s.Routes) == 0 {
+		return s.Percent
+	}
+	out := make(map[string]float64, len(s.Percent)+len(s.Routes))
+	for _, route := range s.Routes {
+		if route.To != "" {
+			out[route.To] = 0
+			continue
+		}
+		for _, class := range classes {
+			if class != "" {
+				out[class] = 0
+			}
+		}
+	}
+	maps.Copy(out, s.Percent)
+	return out
+}
+
+// routeTargets reports whether route sends requests to class.
+func routeTargets(route trafficsplit.Route, class string) bool {
+	if route.To == "" {
+		return class != ""
+	}
+	return class == route.To
 }

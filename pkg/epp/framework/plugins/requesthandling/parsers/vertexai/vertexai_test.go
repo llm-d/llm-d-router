@@ -23,10 +23,12 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/protobuf/testing/protocmp"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"google.golang.org/genproto/googleapis/api/httpbody"
@@ -91,14 +93,13 @@ func TestParseRequest(t *testing.T) {
 			},
 			wantResult: &fwkrh.ParseResult{
 				Body: &fwkrequest.InferenceRequestBody{
-					ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-						Messages: []fwkrequest.Message{
-							{Role: "user", Content: fwkrequest.Content{Raw: "Hello"}},
-						},
-					},
-					Stream:  true,
-					Payload: fwkrequest.PayloadProto{Message: reqMsg},
-					RawBody: reqMsg.GetHttpBody().GetData(),
+					ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+						{Role: "user", Content: fwkrequest.Content{Raw: "Hello"}},
+					}),
+					Stream:     true,
+					Payload:    fwkrequest.PayloadProto{Message: reqMsg},
+					RawBody:    reqMsg.GetHttpBody().GetData(),
+					ParsedPath: reqcommon.PathChatCompletions,
 				},
 				SkipResponseProcessing: false,
 			},
@@ -112,11 +113,10 @@ func TestParseRequest(t *testing.T) {
 			},
 			wantResult: &fwkrh.ParseResult{
 				Body: &fwkrequest.InferenceRequestBody{
-					Responses: &fwkrequest.ResponsesRequest{
-						Input: "Hello from stream raw predict",
-					},
-					Payload: fwkrequest.PayloadProto{Message: streamRawPredictReqMsg},
-					RawBody: streamRawPredictReqMsg.GetHttpBody().GetData(),
+					Responses:  (&fwkrequest.ResponsesRequest{}).WithInput("Hello from stream raw predict"),
+					Payload:    fwkrequest.PayloadProto{Message: streamRawPredictReqMsg},
+					RawBody:    streamRawPredictReqMsg.GetHttpBody().GetData(),
+					ParsedPath: reqcommon.PathResponses,
 				},
 				SkipResponseProcessing: false,
 			},
@@ -130,11 +130,10 @@ func TestParseRequest(t *testing.T) {
 			},
 			wantResult: &fwkrh.ParseResult{
 				Body: &fwkrequest.InferenceRequestBody{
-					Responses: &fwkrequest.ResponsesRequest{
-						Input: "Hello from raw predict",
-					},
-					Payload: fwkrequest.PayloadProto{Message: rawPredictReqMsg},
-					RawBody: rawPredictReqMsg.GetHttpBody().GetData(),
+					Responses:  (&fwkrequest.ResponsesRequest{}).WithInput("Hello from raw predict"),
+					Payload:    fwkrequest.PayloadProto{Message: rawPredictReqMsg},
+					RawBody:    rawPredictReqMsg.GetHttpBody().GetData(),
+					ParsedPath: reqcommon.PathResponses,
 				},
 				SkipResponseProcessing: false,
 			},
@@ -192,8 +191,18 @@ func TestParseRequest(t *testing.T) {
 				t.Fatalf("ParseRequest failed: %v", err)
 			}
 
-			if diff := cmp.Diff(tc.wantResult, res, protocmp.Transform()); diff != "" {
+			if diff := cmp.Diff(tc.wantResult, res, protocmp.Transform(), cmpopts.IgnoreUnexported(fwkrequest.ChatCompletionsRequest{}, fwkrequest.ResponsesRequest{})); diff != "" {
 				t.Errorf("ParseResult mismatch (-want +got):\n%s", diff)
+			}
+			if want := tc.wantResult.Body.ChatCompletions; want != nil {
+				if diff := cmp.Diff(want.Messages(), res.Body.ChatCompletions.Messages()); diff != "" {
+					t.Errorf("messages mismatch (-want +got):\n%s", diff)
+				}
+			}
+			if want := tc.wantResult.Body.Responses; want != nil {
+				if diff := cmp.Diff(want.Input(), res.Body.Responses.Input()); diff != "" {
+					t.Errorf("input mismatch (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}

@@ -63,6 +63,25 @@ func BenchmarkScope(b *testing.B) {
 	}
 }
 
+func BenchmarkScopeBuffer(b *testing.B) {
+	for _, count := range []int{10, 100} {
+		b.Run(fmt.Sprintf("endpoints=%d", count), func(b *testing.B) {
+			endpoints, plugin := benchEndpoints(count), benchPlugin()
+			logger := testLogger()
+			var buf ScopeBuffer
+			// Warm buffer once to measure per-plugin reuse cost inside one request.
+			sc, _ := buf.Scope(logger, "test-extension-point", plugin, endpoints)
+			_ = buf.Unscope(sc)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				scoped, _ := buf.Scope(logger, "test-extension-point", plugin, endpoints)
+				_ = buf.Unscope(scoped)
+			}
+		})
+	}
+}
+
 func BenchmarkUnscopeEndpoint(b *testing.B) {
 	for _, count := range []int{10, 100} {
 		b.Run(fmt.Sprintf("endpoints=%d", count), func(b *testing.B) {

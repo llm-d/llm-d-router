@@ -19,6 +19,7 @@ package clamp_test
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -64,4 +65,20 @@ func TestUint32(t *testing.T) {
 	assert.Equal(t, uint32(math.MaxUint32), clamp.Uint32(int64(math.MaxUint32)))
 	assert.Equal(t, uint32(math.MaxUint32), clamp.Uint32(int64(math.MaxUint32)+1),
 		"a value beyond the unsigned 32-bit range must clamp to math.MaxUint32, not wrap")
+}
+
+func TestSeconds(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, time.Duration(0), clamp.Seconds(0))
+	assert.Equal(t, 30*time.Second, clamp.Seconds(30))
+	assert.Equal(t, time.Duration(clamp.MaxDurationSeconds)*time.Second, clamp.Seconds(clamp.MaxDurationSeconds))
+	assert.Equal(t, time.Duration(clamp.MaxDurationSeconds)*time.Second, clamp.Seconds(clamp.MaxDurationSeconds+1),
+		"one past the representable range must clamp, not wrap negative")
+	assert.Equal(t, time.Duration(clamp.MaxDurationSeconds)*time.Second, clamp.Seconds(int64(math.MaxInt64)),
+		"a value beyond the representable range must clamp, not wrap negative")
+	assert.Equal(t, time.Duration(0), clamp.Seconds(-1), "a negative value must clamp to 0")
+	assert.Equal(t, time.Duration(0), clamp.Seconds(-clamp.MaxDurationSeconds-1),
+		"a large negative value must clamp to 0, not wrap positive")
+	assert.Equal(t, time.Duration(0), clamp.Seconds(int64(math.MinInt64)),
+		"math.MinInt64 must clamp to 0, not wrap")
 }

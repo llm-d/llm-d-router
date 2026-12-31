@@ -20,12 +20,36 @@ engines.
 
 - **Subscription.** A ZMQ subscriber receives messages from the engine pods.
   `SubscriberManager` maintains one subscription per engine endpoint and tears
-  them down as pods come and go.
+  them down as pods come and go. A per-endpoint subscription attributes its
+  messages to the endpoint it dialed and drops a message whose topic names an
+  address other than the dialed host, counted as a `topic_pod_mismatch` drop.
+  Subscribers sharing an identifier retain the same metric series across
+  replacement, including across managers. Removal releases a receiver's metric
+  reference after its receive loop exits. Queued decode failures use the
+  receiver's metric handle and cannot recreate series after release. The final
+  release deletes the series.
 - **Decoding.** Each message is parsed by the engine adapter for its topic,
   producing canonical block-stored / block-removed / all-blocks-cleared events.
 - **Worker pool.** `Pool` fans messages out to workers keyed by a sharding key
   so events for the same block are processed in order, then applies them to the
   index.
+- **Queue bound.** A worker whose queue holds `maxQueueDepth` messages (default
+  16384) refuses live events and counts them as `queue_full` drops. Resets,
+  removals and snapshots always go in, so a queue can exceed the bound by the
+  snapshots it holds.
+  - A pod with a snapshot endpoint keeps its indexed state and its queued events, and
+    loads a snapshot once the queue is below a quarter of the bound. Until then, its
+    further events are dropped as `queue_full`. A snapshot waits in the same way
+    after any other gap, on connect, and for a resync, but not after an engine
+    restart. A pod that has no base yet follows live events while it waits.
+  - A waiting pod checks the queue at its next message. An SGLang pod also checks at
+    the cursor poll while its stream is silent. An idle vLLM engine that serves
+    snapshots sends an empty batch every second, so its pod checks within about a
+    second.
+  - A batch without events is not counted as a drop, also during the snapshot
+    cooldown. A pod that missed no events is not rebuilt when the queue refuses one.
+  - A pod without a snapshot endpoint keeps its indexed state and its queued events,
+    and the refused events stay missed.
 - **Engine keys.** The index stores each engine block hash under a hash of the
   model in the pod's KV-events topic and the engine hash, so pods of different
   models keep separate mappings even when their engines report the same block
@@ -35,26 +59,29 @@ engines.
   example) can store a block whose parent ends mid canonical block. The pool
   keeps, per pod and engine block, the request key of the last completed
   canonical block and the tokens after it, so such a store continues the chain
-  from those tokens. An anchor lives until the engine removes the block on
-  every device tier that announced it, or the pod is cleared. A store whose
+  from those tokens. An anchor lives until the block is removed or cleared on
+  every device tier that announced it. A store whose
   parent has no anchor, such as one stored before the pool started on a
   persisted index, resumes from the request key the index maps the parent
   to. The index maps one only to an engine block that ends a canonical block,
   so a store whose unanchored parent ends mid canonical block is skipped.
   Engine block sizes that do not divide the canonical block are not anchored.
-- **Reference-count dedup.** A dedup filter reference-counts block hashes so a
-  removal is forwarded to the index only once no remaining announcement
-  references the block, preventing premature eviction of blocks that multiple
-  engines (or HMA groups) still hold. Suppressed and forwarded removals are
-  counted in the [metrics](../kvcache/metrics/README.md).
+- **Reference-count dedup.** A dedup filter reference-counts block hashes per
+  `(podIdentifier, deviceTier, groupIdx, dataParallelRank)` scope so a removal
+  is forwarded to the index only once no remaining announcement in that scope
+  references the block. This prevents premature eviction across duplicate
+  announcements sharing a scope (such as vLLM `OffloadingConnector` chunk
+  mode, or data-parallel ranks sharing a bound `zmqEndpoint`), while keeping
+  distinct device tiers and HMA KV-cache groups independent. Suppressed and
+  forwarded removals are counted in the [metrics](../kvcache/metrics/README.md).
 
 ## Key Types
 
 | Symbol | Role |
 |--------|------|
-| `Pool` | Entry point; constructed with `NewPool(config)`. Subscribes, decodes, and applies events. |
+| `Pool` | Entry point; constructed with `NewPool(cfg, index, tokenProcessor, adapter)` or `NewConsumerPool(cfg, adapter, consumer)`. Shards, decodes, and applies events or delivers batches to a consumer. |
 | `SubscriberManager` | Manages per-endpoint ZMQ subscriptions across pod churn. |
-| `Config` / `DefaultConfig` | Worker count, subscription, and dedup configuration. |
+| `Config` / `DefaultConfig` | Worker count, engine adapter, tracing, recording, and subscription configuration. |
 
 ## Related Documentation
 

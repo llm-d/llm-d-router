@@ -96,8 +96,24 @@ func TestFullDuplexStreamed_KubeInferenceObjectiveRequest(t *testing.T) {
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: queue-scorer
-  - type: kv-cache-utilization-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
+  - name: kv-cache-utilization-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
   - type: passthrough-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor
@@ -138,7 +154,7 @@ dataLayer:
 					requests: fwkepp.ReqLLM(eppharness.Logger(), "test4", modelSQLLora, modelSQLLoraTarget),
 					pods: []eppharness.PodState{
 						eppharness.P(0, 6, 0.2, "foo", "bar", modelSQLLoraTarget), // Winner (Lowest saturated)
-						eppharness.P(1, 0, 0.85, "foo"),
+						eppharness.P(1, 0, 1.0, "foo"),
 						eppharness.P(2, 10, 0.9, "foo"),
 					},
 					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelSQLLoraTarget, "test4", prio(2)),
@@ -151,7 +167,7 @@ dataLayer:
 				{
 					name: "invalid json body",
 					requests: fwkepp.ReqRaw(
-						map[string]string{"hi": "mom"},
+						map[string]string{"hi": "mom", reqcommon.RequestIDHeaderKey: "test-request-id"},
 						"no healthy upstream",
 					),
 					pods: []eppharness.PodState{
@@ -160,6 +176,7 @@ dataLayer:
 					wantResponses: ExpectReject(
 						envoyTypePb.StatusCode_BadRequest,
 						"error extracting request body: invalid character 'o' in literal null (expecting 'u')",
+						"test-request-id",
 					),
 				},
 				{
@@ -205,38 +222,42 @@ dataLayer:
 					name: "images edits: non-multipart content-type rejected",
 					requests: fwkepp.ReqRaw(
 						map[string]string{
-							":path":        "/v1/images/edits",
-							"content-type": "application/json",
+							":path":                      "/v1/images/edits",
+							"content-type":               "application/json",
+							reqcommon.RequestIDHeaderKey: "test-request-id",
 						},
 						`{"model":"my-model","prompt":"edit"}`,
 					),
 					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-						"images edits request must have a multipart/form-data content-type"),
+						"images edits request must have a multipart/form-data content-type", "test-request-id"),
 				},
 				{
-					name:               "no backend pods available",
-					requests:           fwkepp.ReqHeaderOnly(map[string]string{"content-type": "application/json"}),
+					name: "no backend pods available",
+					requests: fwkepp.ReqHeaderOnly(map[string]string{
+						"content-type":               "application/json",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+					}),
 					pods:               nil,
-					wantResponses:      ExpectRejectNoEndpoints(),
+					wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
 					ignoreErrorMessage: true,
 				},
 				{
 					name: "request missing model field",
 					requests: fwkepp.ReqRaw(
-						map[string]string{"content-type": "application/json"},
+						map[string]string{"content-type": "application/json", reqcommon.RequestIDHeaderKey: "test-request-id"},
 						`{"prompt":"hello world"}`,
 					),
 					wantResponses: ExpectReject(envoyTypePb.StatusCode_BadRequest,
-						"model not found in request body"),
+						"model not found in request body", "test-request-id"),
 				},
 				{
 					name: "messages API rejection uses the Anthropic envelope",
 					requests: fwkepp.ReqRaw(
-						map[string]string{":path": "/v1/messages", "content-type": "application/json"},
+						map[string]string{":path": "/v1/messages", "content-type": "application/json", reqcommon.RequestIDHeaderKey: "test-request-id"},
 						`{"model":"my-model","max_tokens":8}`,
 					),
 					wantResponses: ExpectRejectAnthropic(envoyTypePb.StatusCode_BadRequest,
-						"no parser registered matching path suffix for: /v1/messages"),
+						"no parser registered matching path suffix for: /v1/messages", "test-request-id"),
 				},
 
 				// --- Subsetting & Metadata ---
@@ -269,7 +290,7 @@ dataLayer:
 						eppharness.P(0, 0, 0.2, "foo"),
 						eppharness.P(1, 0, 0.1, "foo", modelSQLLoraTarget),
 					},
-					wantResponses:      ExpectRejectNoEndpoints(),
+					wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
 					ignoreErrorMessage: true,
 				},
 
@@ -316,7 +337,9 @@ dataLayer:
 					wantResponses: nil,
 				},
 				{
-					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
+					// No EndOfStream: the upgraded stream stays open with no body.
+					// The scheduled response carries the destination; unchanged
+					// single-line headers stay with Envoy's original request.
 					name: "protocol: websocket upgrade routed at header time",
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
@@ -326,6 +349,21 @@ dataLayer:
 					}),
 					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
 					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
+				},
+
+				{
+					// The rejection must carry the no-endpoints dropped-reason,
+					// like the body path's.
+					name: "protocol: websocket upgrade with no backend pods",
+					requests: fwkepp.ReqRaw(map[string]string{
+						":method":                    "GET",
+						reqcommon.RequestIDHeaderKey: "test-request-id",
+						"connection":                 "Upgrade",
+						"upgrade":                    "websocket",
+					}),
+					pods:               nil,
+					wantResponses:      ExpectRejectNoEndpoints("test-request-id"),
+					ignoreErrorMessage: true,
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---
@@ -339,7 +377,7 @@ dataLayer:
 					pods: []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					wantResponses: ExpectBufferResp(
 						fmt.Sprintf(`{"max_tokens":100,"model":%q,"prompt":"test6","temperature":0}`, modelSheddable),
-						"application/json"),
+						"application/json", ""),
 				},
 				{
 					name: "response buffering: invalid JSON",
@@ -348,7 +386,7 @@ dataLayer:
 						"no healthy upstream",
 					),
 					pods:          []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
-					wantResponses: ExpectBufferResp("no healthy upstream", "application/json"),
+					wantResponses: ExpectBufferResp("no healthy upstream", "application/json", ""),
 				},
 				{
 					name: "response buffering: empty EOS chunk (JSON)",
@@ -360,7 +398,7 @@ dataLayer:
 					pods: []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					wantResponses: ExpectBufferResp(
 						fmt.Sprintf(`{"max_tokens":100,"model":%q,"prompt":"test6","temperature":0}`, modelSheddable),
-						"application/json"),
+						"application/json", ""),
 				},
 				{
 					name: "response streaming: SSE token counting",
@@ -375,6 +413,7 @@ dataLayer:
 					pods:         []eppharness.PodState{eppharness.P(0, 4, 0.2, modelSheddableTarget)},
 					waitForModel: modelSheddable,
 					wantResponses: ExpectStreamResp(
+						"", // No request phase, so EPP has no request ID to return.
 						`data: {}`,
 						`data: {"usage":{"prompt_tokens":7,"total_tokens":17,"completion_tokens":10}}`+"\n"+`data: [DONE]`,
 						"",
@@ -524,10 +563,7 @@ func trailerTerminatedModelRewriteCase(prio func(int) int) testCase {
 				Key: "x-went-into-resp-headers", RawValue: []byte("true"),
 			}},
 			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key: "content-type", RawValue: []byte("text/event-stream"),
-			}},
-			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-				Key: "status", RawValue: []byte("200"),
+				Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
 			}},
 		),
 		fwkepp.NewResponseStreamChunk(chunk, false),
@@ -572,19 +608,7 @@ var imagesEditsBody = strings.Join([]string{
 // expectImagesEditsRouteTo asserts the multipart request is routed to endpoint with its body
 // forwarded unchanged: multipart payloads are raw bytes, so no model rewrite is applied.
 func expectImagesEditsRouteTo(endpoint string) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewRequestBufferedResponse(
-		endpoint,
-		[]byte(imagesEditsBody),
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: ":path", RawValue: []byte("/v1/images/edits"),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: "content-type", RawValue: []byte("multipart/form-data; boundary=" + imagesEditsBoundary),
-		}},
-		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
-			Key: reqcommon.RequestIDHeaderKey, RawValue: []byte("test-request-id"),
-		}},
-	)
+	return fwkepp.NewRequestBufferedResponse(endpoint, []byte(imagesEditsBody))
 }
 
 // removeW3CTraceContextHeaders rewrites traced responses into the untraced shape

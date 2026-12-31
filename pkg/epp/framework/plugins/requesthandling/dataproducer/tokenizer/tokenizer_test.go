@@ -32,6 +32,7 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -287,10 +288,8 @@ func TestProduce_PopulatesTokenizedRequest(t *testing.T) {
 
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
-			Payload: fwkrequest.PayloadMap{},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
+			Payload:         fwkrequest.PayloadMap{},
 		},
 	}
 	require.NoError(t, p.Produce(context.Background(), req, nil))
@@ -355,10 +354,8 @@ func TestProduce_TokenizerError(t *testing.T) {
 	p := newTestPlugin(tok)
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
-			Payload: fwkrequest.PayloadMap{},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
+			Payload:         fwkrequest.PayloadMap{},
 		},
 	}
 	err := p.Produce(context.Background(), req, nil)
@@ -641,9 +638,7 @@ func TestProduce_PassthroughBackend(t *testing.T) {
 	t.Run("text chat request produces no pseudo-tokens", func(t *testing.T) {
 		req := &scheduling.InferenceRequest{
 			Body: &fwkrequest.InferenceRequestBody{
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello"}}},
-				},
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hello"}}}),
 			},
 		}
 		require.NoError(t, p.Produce(ctx, req, nil))
@@ -685,4 +680,78 @@ func TestProduce_PassthroughBackend(t *testing.T) {
 		require.NoError(t, p.Produce(ctx, req, nil))
 		assert.Nil(t, req.Body.TokenizedRequest)
 	})
+}
+
+// TestPluginFactory_ValidatesEstimateCaps rejects cap settings that would hide
+// a configuration error at startup.
+func TestPluginFactory_ValidatesEstimateCaps(t *testing.T) {
+	handle := plugin.NewEppHandle(t.Context(), nil)
+	tests := []struct {
+		name    string
+		params  string
+		wantErr string
+	}{
+		{
+			name:    "negative multimodal budget",
+			params:  `{"backend":"estimate","estimate":{"maxMultimodalTokens":-1}}`,
+			wantErr: "estimate.maxMultimodalTokens must be non-negative",
+		},
+		{
+			name:    "multimodal budget above the prompt ceiling",
+			params:  `{"backend":"estimate","estimate":{"maxMultimodalTokens":1048577}}`,
+			wantErr: "estimate.maxMultimodalTokens must not exceed 1048576",
+		},
+		{
+			name:    "negative video cap",
+			params:  `{"backend":"estimate","estimate":{"video":{"maxVideoTokens":-1}}}`,
+			wantErr: "estimate.video.maxVideoTokens must be non-negative",
+		},
+		{
+			name:    "negative audio cap",
+			params:  `{"backend":"estimate","estimate":{"audio":{"maxAudioTokens":-1}}}`,
+			wantErr: "estimate.audio.maxAudioTokens must be non-negative",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PluginFactory("test", plugin.StrictDecoder(json.RawMessage(tc.params)), handle)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestPluginFactory_AcceptsZeroEstimateCaps checks that zero selects the
+// built-in defaults rather than failing validation.
+func TestPluginFactory_AcceptsZeroEstimateCaps(t *testing.T) {
+	p, err := PluginFactory("test", plugin.StrictDecoder(json.RawMessage(
+		`{"backend":"estimate","estimate":{"maxMultimodalTokens":0,"video":{"maxVideoTokens":0},"audio":{"maxAudioTokens":0}}}`)),
+		plugin.NewEppHandle(t.Context(), nil))
+	require.NoError(t, err)
+	b := p.(*Plugin).backend.(estimateBackend)
+	assert.Equal(t, defaultMaxMultimodalTokens, b.effectiveMaxMMTokens())
+}
+
+// TestPluginProduce_MultimodalHeadersCappedByBudget drives video and audio
+// duration headers through Plugin.Produce and checks the request-wide budget
+// holds across modalities.
+func TestPluginProduce_MultimodalHeadersCappedByBudget(t *testing.T) {
+	p, err := PluginFactory("test", plugin.StrictDecoder(json.RawMessage(`{"backend":"estimate"}`)),
+		plugin.NewEppHandle(t.Context(), nil))
+	require.NoError(t, err)
+	req := &scheduling.InferenceRequest{
+		Headers: map[string]string{
+			metadata.VideoDurationHeaderKey: "100000",
+			metadata.AudioDurationHeaderKey: "1000000",
+		},
+		Body: chatBody(
+			fwkrequest.ContentBlock{Type: "video_url", VideoURL: fwkrequest.VideoBlock{URL: "https://example.com/v.mp4"}},
+			fwkrequest.ContentBlock{Type: "audio_url", AudioURL: fwkrequest.AudioURLBlock{URL: "https://example.com/a.wav"}},
+		),
+	}
+	require.NoError(t, p.(*Plugin).Produce(t.Context(), req, nil))
+	require.NotNil(t, req.Body.TokenizedRequest)
+	features := req.Body.TokenizedRequest.Prompts[0].MultiModalFeatures
+	require.Len(t, features, 2)
+	assert.Equal(t, defaultMaxMultimodalTokens, features[0].Length, "the video takes the whole budget")
+	assert.Equal(t, 1, features[1].Length, "the audio keeps one placeholder past the budget")
 }

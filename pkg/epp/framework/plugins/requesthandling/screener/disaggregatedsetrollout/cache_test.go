@@ -254,7 +254,7 @@ func TestCacheDecisionShareBudget(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			screener := newTestScreener(prefixCacheConfig(RevisionPrefixCache{ShareSlack: &tt.slack}))
 			screener.selections.fractions["v1"] = tt.fraction
-			if _, got := screener.cacheDecision(matched, true, shares); got != tt.want {
+			if _, got := screener.cacheDecision(matched, true, shares, nil); got != tt.want {
 				t.Fatalf("got %s, want %s", got, tt.want)
 			}
 		})

@@ -32,3 +32,18 @@ trend:
     - {name: TOTAL peak CPU (m), path: containers.TOTAL.peak_cpu_m, direction: lower, threshold: 0.10, alerts: false}
     - {name: TOTAL idle memory (MiB), path: containers.TOTAL.idle_mem_mib, direction: lower, threshold: 0.10, alerts: false}
     - {name: TOTAL peak memory (MiB), path: containers.TOTAL.peak_mem_mib, direction: lower, threshold: 0.10, alerts: false}
+    - {name: client TTFT p50 (ms), path: client_metrics.ttft_ms.p50, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TTFT p90 (ms), path: client_metrics.ttft_ms.p90, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TTFT p95 (ms), path: client_metrics.ttft_ms.p95, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TTFT p99 (ms), path: client_metrics.ttft_ms.p99, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TTFT mean (ms), path: client_metrics.ttft_ms.mean, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TPOT p50 (ms), path: client_metrics.tpot_ms.p50, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TPOT p95 (ms), path: client_metrics.tpot_ms.p95, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TPOT p99 (ms), path: client_metrics.tpot_ms.p99, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client TPOT mean (ms), path: client_metrics.tpot_ms.mean, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client ITL p50 (ms), path: client_metrics.itl_ms.p50, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client ITL p95 (ms), path: client_metrics.itl_ms.p95, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client ITL p99 (ms), path: client_metrics.itl_ms.p99, direction: lower, threshold: 0.25, alerts: false}
+    - {name: client throughput (req/s), path: client_metrics.throughput.requests_per_sec, direction: higher, threshold: 0.10, alerts: false}
+    - {name: client output throughput (tok/s), path: client_metrics.throughput.output_tokens_per_sec, direction: higher, threshold: 0.10, alerts: false}
+    - {name: client success rate (%), path: client_metrics.requests.success_rate_pct, direction: higher, threshold: 0.05, alerts: false}

@@ -137,6 +137,13 @@ func TestSetRequestAttributionNormalizes(t *testing.T) {
 			wantSource: AttributionSourceAgentIdentity,
 		},
 		{
+			name:       "tenant key preserved",
+			id:         testFairnessID,
+			source:     AttributionSourceTenantKey,
+			wantID:     testFairnessID,
+			wantSource: AttributionSourceTenantKey,
+		},
+		{
 			name:       "empty identity defaults",
 			source:     AttributionSourceAgentIdentity,
 			wantID:     reqcommon.DefaultFairnessID,

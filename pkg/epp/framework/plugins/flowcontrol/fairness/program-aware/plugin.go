@@ -73,18 +73,7 @@ func DefaultConfig() Config {
 // evictionDurations returns the eviction TTL and sweep interval. A zero TTL
 // turns eviction off.
 func (c Config) evictionDurations() (ttl, sweep time.Duration, err error) {
-	if c.EvictionTTLSeconds < 0 {
-		return 0, 0, fmt.Errorf("evictionTtlSeconds must be >= 0, got %v", c.EvictionTTLSeconds)
-	}
-	if c.EvictionTTLSeconds > 0 {
-		if ttl, err = duration.FromSeconds("evictionTtlSeconds", c.EvictionTTLSeconds); err != nil {
-			return 0, 0, err
-		}
-	}
-	if sweep, err = duration.FromSeconds("evictionSweepSeconds", c.EvictionSweepSeconds); err != nil {
-		return 0, 0, err
-	}
-	return ttl, sweep, nil
+	return duration.TTLAndSweep("evictionTtlSeconds", c.EvictionTTLSeconds, "evictionSweepSeconds", c.EvictionSweepSeconds)
 }
 
 func (c Config) validate() error {
@@ -107,12 +96,13 @@ func (c Config) validate() error {
 }
 
 var (
-	_ flowcontrol.FairnessPolicy  = &ProgramAwarePlugin{}
-	_ fwkrh.PreRequest            = &ProgramAwarePlugin{}
-	_ fwkrh.ResponseBodyProcessor = &ProgramAwarePlugin{}
-	_ plugin.StateDumper          = &ProgramAwarePlugin{}
-	_ plugin.ProducerPlugin       = &ProgramAwarePlugin{}
-	_ plugin.ConsumerPlugin       = &ProgramAwarePlugin{}
+	_ flowcontrol.FairnessPolicy        = &ProgramAwarePlugin{}
+	_ fwkrh.PreRequest                  = &ProgramAwarePlugin{}
+	_ fwkrh.ResponseBodyProcessor       = &ProgramAwarePlugin{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &ProgramAwarePlugin{}
+	_ plugin.StateDumper                = &ProgramAwarePlugin{}
+	_ plugin.ProducerPlugin             = &ProgramAwarePlugin{}
+	_ plugin.ConsumerPlugin             = &ProgramAwarePlugin{}
 )
 
 func ProgramAwarePluginFactory(name string, parameters *json.Decoder, handle plugin.Handle) (plugin.Plugin, error) {
@@ -309,6 +299,11 @@ func (p *ProgramAwarePlugin) PreRequest(_ context.Context, request *fwksched.Inf
 
 	p.getStrategy().OnPreRequest(metrics, request)
 	return nil
+}
+
+// ResponseBodyEndOfStreamOnly implements fwkrh.ResponseBodyEndOfStreamOnly.
+func (p *ProgramAwarePlugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody acts on the final stream chunk only; intermediate chunks are

@@ -28,6 +28,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
@@ -346,7 +347,7 @@ func TestFlowControlPartialScrapeExpires(t *testing.T) {
 	s.scrape(0, held, []*dto.Metric{waitSeries("40", "x", 10, 5)})
 	b, _ := s.scrape(10*time.Second, held, nil)
 	require.Contains(t, b, 40, "a brief partial scrape keeps the band")
-	s.scrape(flowControlWaitWindow, held, nil)
+	s.scrape(types.RecentWaitWindow, held, nil)
 	b, _ = s.scrape(10*time.Second, held, nil)
 	require.NotContains(t, b, 40, "partial for over a window: the band expires")
 }
@@ -509,6 +510,96 @@ func TestReadyEndpoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFlowControlFromReplicasGauges: a pool whose replicas export the shared
+// gauges reads the same bands from any replica. A band progresses when the last
+// dispatch time changes, on the hub's clock, and ages while it is held without one.
+func TestFlowControlFromReplicasGauges(t *testing.T) {
+	s := newFlowScraper(t)
+	replicas := func(held, wait, last float64) sourcemetrics.PrometheusMetricMap {
+		g := func(v float64) *dto.MetricFamily {
+			return &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{
+				{Label: labeled("60", "inference_pool", "p"), Gauge: &dto.Gauge{Value: ptr.To(v)}}}}
+		}
+		return sourcemetrics.PrometheusMetricMap{
+			defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+			// A replica's own histogram differs per replica and must be ignored.
+			defaultFlowControlWaitMetric: {Type: dto.MetricType_HISTOGRAM.Enum(), Metric: []*dto.Metric{waitSeries("60", "x", held*100, held*10)}},
+			replicasQueueMetric:          g(held), replicasWaitMetric: g(wait), replicasLastDispatchMetric: g(last),
+		}
+	}
+	start := float64(s.clock.Unix())
+	b, _ := s.extract(0, replicas(7, 10, 100))
+	require.Equal(t, attrmetrics.FlowControlBand{Held: 7, RecentWait: 10, LastProgress: start}, b[60])
+
+	b, _ = s.extract(10*time.Second, replicas(7, 10, 100))
+	require.InDelta(t, start, b[60].LastProgress, 1e-6, "held, no dispatch: it ages")
+	b, _ = s.extract(10*time.Second, replicas(7, 12, 105))
+	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "a dispatch on any replica is progress")
+	require.InDelta(t, 12, b[60].RecentWait, 1e-9)
+	b, _ = s.extract(10*time.Second, replicas(7, 12, 95))
+	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "the last dispatcher went away: not progress")
+	b, _ = s.extract(10*time.Second, replicas(7, 12, 105))
+	require.InDelta(t, start+20, b[60].LastProgress, 1e-6, "a replica back to 105 after a lagging one: not progress")
+
+	// The registry omits a family with no series, so the last band going away removes them all.
+	b, _ = s.extract(10*time.Second, sourcemetrics.PrometheusMetricMap{defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1)})
+	require.Empty(t, b, "no bands reported: none kept")
+}
+
+// TestFlowControlFromGaugesBackToHistogram: when a scrape loses one of the
+// replicas gauges, the histogram takes over from the baseline it kept while the
+// gauges ran: no panic, and its lifetime totals do not read as a recent wait.
+func TestFlowControlFromGaugesBackToHistogram(t *testing.T) {
+	s := newFlowScraper(t)
+	g := func(v float64) *dto.MetricFamily {
+		return &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{
+			{Label: labeled("60", "inference_pool", "p"), Gauge: &dto.Gauge{Value: ptr.To(v)}}}}
+	}
+	histogram := &dto.MetricFamily{Type: dto.MetricType_HISTOGRAM.Enum(), Metric: []*dto.Metric{waitSeries("60", "x", 700, 70)}}
+	b, _ := s.extract(0, sourcemetrics.PrometheusMetricMap{
+		defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+		defaultFlowControlQueueMetric: g(7), defaultFlowControlWaitMetric: histogram,
+		replicasQueueMetric: g(7), replicasWaitMetric: g(10), replicasLastDispatchMetric: g(100),
+	})
+	require.InDelta(t, 10, b[60].RecentWait, 1e-9)
+
+	b, _ = s.extract(time.Second, sourcemetrics.PrometheusMetricMap{
+		defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+		defaultFlowControlQueueMetric: g(7), defaultFlowControlWaitMetric: histogram,
+		replicasQueueMetric: g(7), replicasWaitMetric: g(10),
+	})
+	require.Equal(t, 7.0, b[60].Held)
+	require.Zero(t, b[60].RecentWait, "the histogram's lifetime totals are a baseline")
+}
+
+// TestFlowControlReplicasGaugesKeepPredictedWait: the gauges carry no dispatch count, so a
+// band from them keeps the predicted wait of the scraped replica's own queue and histogram.
+func TestFlowControlReplicasGaugesKeepPredictedWait(t *testing.T) {
+	s := newFlowScraper(t)
+	family := func(metricType dto.MetricType, metric *dto.Metric) *dto.MetricFamily {
+		metric.Label = append(metric.Label, &dto.LabelPair{Name: ptr.To("inference_pool"), Value: ptr.To("p")})
+		return &dto.MetricFamily{Type: metricType.Enum(), Metric: []*dto.Metric{metric}}
+	}
+	scrape := func(after time.Duration, ownHeld, dispatched float64) attrmetrics.FlowControlBand {
+		g := func(v float64) *dto.MetricFamily {
+			return family(dto.MetricType_GAUGE, &dto.Metric{Label: labeled("40"), Gauge: &dto.Gauge{Value: ptr.To(v)}})
+		}
+		b, _ := s.extract(after, sourcemetrics.PrometheusMetricMap{
+			defaultKVCacheUtilizationMetric: gauge(0.5), defaultQueueSizeMetric: gauge(1),
+			defaultFlowControlQueueMetric: g(ownHeld),
+			defaultFlowControlWaitMetric:  family(dto.MetricType_HISTOGRAM, waitSeries("40", "x", dispatched, dispatched)),
+			replicasQueueMetric:           g(2 * ownHeld), replicasWaitMetric: g(3), replicasLastDispatchMetric: g(dispatched),
+		})
+		return b[40]
+	}
+	scrape(0, 30, 100)
+	scrape(time.Second, 30, 105)
+	b := scrape(time.Second, 30, 110)
+	require.InDelta(t, 60, b.Held, 1e-9, "held summed over the replicas")
+	require.InDelta(t, 3, b.RecentWait, 1e-9)
+	require.InDelta(t, 6, b.PredictedWait, 1e-9, "this replica's 30 held at its 5/s")
 }
 
 // TestFlowControlPoolsMergeToWorse: a cluster scraped for two pools (P/D prefill and decode EPPs)
