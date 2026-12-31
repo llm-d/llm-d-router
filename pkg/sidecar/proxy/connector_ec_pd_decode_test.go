@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -134,14 +135,15 @@ func TestECPDDecodeBodyAfterPrefill(t *testing.T) {
 }
 
 // TestSharedStorageDecodeFirstFollowsEncoder verifies that shared-storage
-// skips decode-first exactly when an encoder ran, whatever the body carries:
-// an encoder that returns no ec_transfer_params still sends the request to
-// prefill, and a caller's own ec_transfer_params without an encoder still
-// tries decode first.
+// skips decode-first exactly when an encoder ran or the prefiller has all media
+// items cached, whatever the body carries: an encoder that returns no
+// ec_transfer_params still sends the request to prefill, and a caller's own
+// ec_transfer_params without an encoder still tries decode first.
 func TestSharedStorageDecodeFirstFollowsEncoder(t *testing.T) {
 	tests := []struct {
 		name        string
 		ecConnector string // "" calls the shared-storage P/D handler with no encoder stage
+		cachedItems string // value of routing.EncoderCachedItemsHeader
 		body        string
 		wantPrefill int
 	}{
@@ -154,6 +156,20 @@ func TestSharedStorageDecodeFirstFollowsEncoder(t *testing.T) {
 		{
 			name:        "ec-nixl encoder without ec_transfer_params runs prefill",
 			ecConnector: "ec-nixl",
+			body:        `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/img.jpg"}}]}]}`,
+			wantPrefill: 1,
+		},
+		{
+			name:        "ec_example_cached_image_runs_prefill",
+			ecConnector: "ec-example",
+			cachedItems: "1/1",
+			body:        `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/img.jpg"}}]}]}`,
+			wantPrefill: 1,
+		},
+		{
+			name:        "ec_nixl_cached_image_runs_prefill",
+			ecConnector: "ec-nixl",
+			cachedItems: "1/1",
 			body:        `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/img.jpg"}}]}]}`,
 			wantPrefill: 1,
 		},
@@ -194,6 +210,7 @@ func TestSharedStorageDecodeFirstFollowsEncoder(t *testing.T) {
 			prefillHost := strings.TrimPrefix(prefillBackend.URL, "http://")
 			encoders := []string{strings.TrimPrefix(encoderBackend.URL, "http://")}
 			httpReq := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, strings.NewReader(tc.body))
+			httpReq = httpReq.WithContext(context.WithValue(httpReq.Context(), encoderCachedItemsKey, tc.cachedItems))
 			rw := httptest.NewRecorder()
 			switch tc.ecConnector {
 			case "ec-example":
