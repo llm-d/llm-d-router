@@ -22,10 +22,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -41,9 +43,13 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrmodels "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/models"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/modelhealth"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/endpointhealth"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -976,5 +982,41 @@ func TestSessionSize(t *testing.T) {
 	if got := unsafe.Sizeof(Session{}); got > 1024 {
 		t.Errorf("Session is %d bytes, want at most 1024: a larger Session costs every request 128 more bytes. "+
 			"Move rarely used fields behind a pointer, or raise this limit on purpose.", got)
+	}
+}
+
+func TestModelHealthBusinessOutput(t *testing.T) {
+	plugin, err := modelhealth.Factory(t.Name(), nil, fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
+	require.NoError(t, err)
+	monitor := plugin.(*modelhealth.Monitor)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Name: "worker"}, Address: "127.0.0.1", Port: "8000"}, nil)
+	ep.GetAttributes().Put(attrmodels.ModelsAttributeKey, attrmodels.ModelDataCollection{{ID: "m"}})
+	require.NoError(t, monitor.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	key := modelhealth.InferenceHealthDataKey.WithNonEmptyProducerName(t.Name())
+	filter, err := endpointhealth.Factory("health-filter", nil, nil)
+	require.NoError(t, err)
+	director := requestcontrol.NewDirectorWithConfig(nil, nil, nil, nil, requestcontrol.NewConfig().WithResponseStreamingPlugins(filter.(*endpointhealth.EndpointHealthFilter), monitor), "")
+	for _, tc := range []struct {
+		body, served string
+		status       int
+		up           bool
+	}{
+		{`{}`, "127.0.0.1:8000", 200, false},
+		{`{"usage":{"completion_tokens":1}}`, "127.0.0.2:8000", 200, false},
+		{`{"usage":{"completion_tokens":1}}`, "127.0.0.1:8000", 500, false},
+		{`{"usage":{"completion_tokens":1}}`, "", 200, true},
+		{`{"usage":{"completion_tokens":1}}`, "127.0.0.1:8000", 200, true},
+	} {
+		req := NewSession(t.Context(), SessionDeps{Director: director})
+		req.TargetPod, req.RequestReceivedTimestamp = ep.GetMetadata(), time.Now()
+		req.SchedulingRequest = &fwksched.InferenceRequest{TargetModel: "m"}
+		req.Parser = openai.NewOpenAIParser()
+		req.OnResponseHeaders(t.Context(), ResponseHeadersInput{StatusCode: tc.status, ServedEndpoint: tc.served})
+		req.OnResponseBodyChunk(t.Context(), []byte(tc.body), true)
+		h, ok := fwkdl.ReadAttribute[*modelhealth.InferenceHealth](ep.GetAttributes(), key)
+		require.True(t, ok)
+		require.Equal(t, tc.up, h.Known)
+		require.Equal(t, tc.up, h.Up)
+		require.Equal(t, tc.up, !h.ObservedAt.Before(req.RequestReceivedTimestamp))
 	}
 }

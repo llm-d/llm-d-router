@@ -50,7 +50,6 @@ const (
 // shape uses text_completion in both, so a stream that omits object still gets
 // the right value.
 const (
-	objectChatCompletion = "chat.completion"
 	objectTextCompletion = "text_completion"
 )
 
@@ -893,7 +892,7 @@ func (r *sseReassembler) encodeEnvelope(e *replyEncoder) {
 
 func (r *sseReassembler) resultObject() string {
 	if r.shape == sseShapeChat {
-		return objectChatCompletion
+		return reqcommon.ObjectChatCompletion
 	}
 	if r.object != "" {
 		return r.object

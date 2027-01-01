@@ -519,6 +519,8 @@ decisions.
 | `llm_d_epp_plugin_panics_total` | Counter | `extension_point`, `plugin_type`, `plugin_name` | Plugin panics that the EPP recovers at scheduling, `DataProducer`, and request-control wrappers and in `EvictionQueue`. Data-layer extractor panics increment `llm_d_epp_datalayer_extract_errors_total` instead. Each log entry includes the stack trace. Panics in plugins that prepare data, decide on, or schedule a request fail that request with an internal error. Panics in response observation, request cleanup, or eviction policy plugins leave the request running. An eviction policy panic also removes the affected requests from the eviction heap. `ResponseBody` logs once per response, so this counter can exceed the number of log entries. The `ext_proc` stream recovery interceptor logs other synchronous stream panics and returns an internal error without incrementing this counter. |
 | `llm_d_epp_info` | Gauge | `commit`, `build_ref` | Build info. |
 | `llm_d_epp_model_rewrite_decisions_total` | Counter | `model_rewrite_name`, `model_name`, `target_model` | Model-rewrite decisions. |
+| `llm_d_epp_model_inference_up` | Gauge | `endpoint_name`, `namespace`, `port`, `producer_name`, `target_model_name` | 1 after verified business output or a successful probe, 0 after a failed probe. Absent for unknown or expired results. |
+| `llm_d_epp_model_inference_probes_total` | Counter | `producer_name`, `outcome`, `reason` | Completed probes including superseded results. Excludes probes discarded on endpoint removal, replacement or shutdown. |
 
 ### Configuration reload
 

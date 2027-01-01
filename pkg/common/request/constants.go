@@ -215,6 +215,9 @@ const (
 	RoleAssistant = "assistant"
 )
 
+// ObjectChatCompletion identifies a non-streaming chat completion.
+const ObjectChatCompletion = "chat.completion"
+
 // Choice fields of a Chat Completions or Completions response, streamed or not.
 // A non-streaming chat reply holds each choice's output under FieldMessage; a
 // streamed chunk holds the increment under FieldDelta.
