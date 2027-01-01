@@ -149,6 +149,12 @@ type Config struct {
 	// it, named as the Mooncake EC consumer when a request has no prefiller.
 	ECMooncakePodIP string
 
+	// ECNIXLMetadataOnly replaces the media of a chat completions request with
+	// placeholder metadata once an encoder has published the embedding. Prefill
+	// and decode then do not process the media again, and cannot encode it when
+	// the embedding cannot be loaded. Used with --ec-connector=ec-nixl.
+	ECNIXLMetadataOnly bool
+
 	// EnableP2PPull declares that the OffloadingConnector P2P tier is available
 	// for cached-prefix pulls even when the PD connector is not offloading, i.e.
 	// the engines run MultiConnector(NixlConnector + OffloadingConnector). It has

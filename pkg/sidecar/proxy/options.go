@@ -66,6 +66,7 @@ const (
 	mooncakeBootstrapPortFlag = "mooncake-bootstrap-port"
 	ecMooncakePortFlag        = "ec-mooncake-port"
 	ecMooncakePodIPFlag       = "ec-mooncake-pod-ip"
+	ecNIXLMetadataOnlyFlag    = "ec-nixl-metadata-only"
 	enableP2PPull             = "enable-p2p-pull"
 	forwardPromptTokenIDs     = "forward-prompt-token-ids"
 	enableSSRFProtection      = "enable-ssrf-protection"
@@ -129,6 +130,7 @@ type yamlConfiguration struct {
 	MooncakeBootstrapPort      int      `json:"mooncake-bootstrap-port,omitempty"`
 	ECMooncakePort             int      `json:"ec-mooncake-port,omitempty"`
 	ECMooncakePodIP            string   `json:"ec-mooncake-pod-ip,omitempty"`
+	ECNIXLMetadataOnly         *bool    `json:"ec-nixl-metadata-only,omitempty"`
 	DataParallelSize           int      `json:"data-parallel-size,omitempty"`
 	KVConnector                string   `json:"kv-connector,omitempty"`
 	ECConnector                string   `json:"ec-connector,omitempty"`
@@ -309,6 +311,8 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 		"the ec_port the EC consumer (prefiller, or the local decoder without a prefiller) listens on for Mooncake EC control (only used with --ec-connector=ec-mooncake)")
 	fs.StringVar(&opts.ECMooncakePodIP, ecMooncakePodIPFlag, opts.ECMooncakePodIP,
 		"the local decoder's address reachable from encoder pods, named to encoders as the EC consumer when a request has no prefiller. Defaults to the POD_IP env var (only used with --ec-connector=ec-mooncake)")
+	fs.BoolVar(&opts.ECNIXLMetadataOnly, ecNIXLMetadataOnlyFlag, opts.ECNIXLMetadataOnly,
+		"Replace the media of a chat completions request with placeholder metadata once an encoder has published the embedding, so prefill and decode do not process the media again. A request whose embedding cannot be loaded then fails instead of being encoded by the consumer. Requires --ec-connector=ec-nixl.")
 	fs.BoolVar(&opts.ForwardPromptTokenIDs, forwardPromptTokenIDs, opts.ForwardPromptTokenIDs,
 		"Carry kv_transfer_params.prompt_token_ids onto prefill and decode requests. Only enable behind a gateway running the forward-prompt-token-ids EPP plugin.")
 	fs.BoolVar(&opts.EnableP2PPull, enableP2PPull, opts.EnableP2PPull,
@@ -741,6 +745,10 @@ func (opts *Options) Validate() error {
 		}
 	}
 
+	if opts.ECNIXLMetadataOnly && opts.ECConnector != constants.ECConnectorNIXL {
+		return fmt.Errorf("--%s requires --ec-connector=%s (got %q)", ecNIXLMetadataOnlyFlag, constants.ECConnectorNIXL, opts.ECConnector)
+	}
+
 	// --enable-p2p-pull composes the OffloadingConnector P2P tier alongside NIXL
 	// via MultiConnector; it is only meaningful with the NIXLv2 PD connector.
 	// offloading already provides the tier natively and needs no flag.
@@ -875,6 +883,9 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) error {
 	}
 	if cfg.ECMooncakePodIP != "" && !opts.isFlagSet(ecMooncakePodIPFlag) {
 		opts.ECMooncakePodIP = cfg.ECMooncakePodIP
+	}
+	if cfg.ECNIXLMetadataOnly != nil && !opts.isFlagSet(ecNIXLMetadataOnlyFlag) {
+		opts.ECNIXLMetadataOnly = *cfg.ECNIXLMetadataOnly
 	}
 	if cfg.DataParallelSize != 0 && !opts.isFlagSet(dataParallelSize) {
 		opts.DataParallelSize = cfg.DataParallelSize

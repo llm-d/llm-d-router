@@ -181,7 +181,7 @@ func TestHandleECMooncakeRewritesChat(t *testing.T) {
 	require.Len(t, h.calls, 2)
 
 	call1, call2 := h.callFor(t, img1), h.callFor(t, img2)
-	uuid1 := ecMooncakeContentUUID(imageURLItem(img1))
+	uuid1 := ecContentUUID(imageURLItem(img1))
 	assert.Equal(t, uuid1, call1.part[reqcommon.FieldUUID], "a part without a uuid is keyed by its content")
 	assert.Equal(t, "client-uuid", call2.part[reqcommon.FieldUUID], "a client uuid is kept")
 	for _, c := range []encoderCall{call1, call2} {
@@ -273,9 +273,9 @@ func TestHandleECMooncakeAudioStaysRaw(t *testing.T) {
 	content := prefillContent(t, h.prefillBody)
 	require.Len(t, content, 2)
 	assert.Equal(t, "image_url", content[0].(map[string]any)["type"])
-	assert.Equal(t, ecMooncakeContentUUID(imageURLItem(img)), content[0].(map[string]any)[reqcommon.FieldUUID])
+	assert.Equal(t, ecContentUUID(imageURLItem(img)), content[0].(map[string]any)[reqcommon.FieldUUID])
 	assert.Equal(t, "audio_url", content[1].(map[string]any)["type"])
-	assert.Equal(t, ecMooncakeContentUUID(audioURLItem(audio)), content[1].(map[string]any)[reqcommon.FieldUUID])
+	assert.Equal(t, ecContentUUID(audioURLItem(audio)), content[1].(map[string]any)[reqcommon.FieldUUID])
 
 	ec := h.prefillBody[reqcommon.FieldECTransferParams].(map[string]any)
 	assert.Equal(t, []any{
