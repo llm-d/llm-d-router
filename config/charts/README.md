@@ -1560,7 +1560,7 @@ In the two charts, an `omni-stage` step adds its path, `/v1/run`, to the built-i
 
 A client that sets the `x-llm-d-epp-profile` header reaches the EPP without the coordinator. `router.callerAuth.secretName` protects the body fields that the coordinator writes.
 
-With `provider.name: gke`, the chart renders no `HealthCheckPolicy` and no `GCPBackendPolicy` for the coordinator Service. Create them: the coordinator serves its readiness at `/readyz` on `router.coordinator.port`.
+With `provider.name: gke`, the chart renders two policies for the coordinator Service. The `HealthCheckPolicy` checks `/readyz` over HTTP on `router.coordinator.port`. The `GCPBackendPolicy` sets the timeout for client requests to `provider.gke.backendTimeoutSec` seconds.
 
 ```yaml
 router:
