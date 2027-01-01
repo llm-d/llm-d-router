@@ -54,6 +54,7 @@ var bodylessTestParameters = map[string]string{
 	"endpoint-attribute-scorer":         `{"attributeKey": "WaitingQueueSize", "algorithm": {"type": "linear_lower_is_better"}}`,
 	"endpoint-attribute-weight-scorer":  `{"attributeKey": "model", "producer": "attributes-producer", "weights": {"llama": 1}}`,
 	"endpoint-header-stamper":           `{"stamps": [{"attributeKey": "model", "headerName": "x-llm-d-model"}]}`,
+	"endpoint-pin-filter":               `{"headerName": "x-llm-d-pin-decode"}`,
 	"endpointslice-discovery":           `{"namespace": "default", "selector": "app=llama"}`,
 	"file-discovery":                    `{"path": "endpoints.yaml"}`,
 	"header-label-affinity-scorer":      `{"headerName": "x-preferred-zone", "labelKey": "topology.kubernetes.io/zone"}`,

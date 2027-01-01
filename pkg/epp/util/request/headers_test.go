@@ -55,6 +55,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 		reqcommon.TrustedCallerAuthHeaderKey,
 		reqcommon.TrustedRoutingAuthHeaderKey,
 		routing.EndpointPinHeader,
+		"X-Llm-D-Pin-Decode",
 		metadata.DestinationEndpointKey,
 		metadata.DestinationEndpointServedKey,
 		metadata.FlowQueueDurationHeaderKey,

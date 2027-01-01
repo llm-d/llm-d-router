@@ -87,9 +87,15 @@ const (
 	// 204 No Content so the coordinator continues the pipeline.
 	PreferIfAvailable = "if-available"
 
+	// EndpointPinHeaderPrefix starts the name of every header that pins a
+	// request, or one of its scheduling profiles, to named endpoints. EPP
+	// removes these headers from the request it forwards, and the coordinator
+	// drops a client's copies.
+	EndpointPinHeaderPrefix = "x-llm-d-pin-"
+
 	// EndpointPinHeader carries the worker <ip:port> a request must be scheduled
 	// on. The endpoint-pin-screener keeps only that endpoint.
-	EndpointPinHeader = "x-llm-d-pin-host-port"
+	EndpointPinHeader = EndpointPinHeaderPrefix + "host-port"
 
 	// FailedStageHeader is the response header the sidecar's disaggregated
 	// handler sets on every response it writes, to the name of the stage that

@@ -939,6 +939,35 @@ func TestSessionBuildRequestHeaderMutations_RemovesClientSGLangOverrideHeaders(t
 	}
 }
 
+// Each endpoint-pin-filter reads a header of its own, so the pin headers are
+// removed by their prefix. The filter must still see them.
+func TestSessionBuildRequestHeaderMutations_RemovesPinHeaders(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	sess := NewSession(ctx, SessionDeps{Director: &mockRequestDirector{}, ForwardInputControlHeaders: true})
+	defer sess.Close(ctx)
+
+	pins := map[string]string{
+		routing.EndpointPinHeader:                   "10.0.0.1:8000",
+		routing.EndpointPinHeaderPrefix + "decode":  "10.0.0.2:8000",
+		routing.EndpointPinHeaderPrefix + "prefill": "10.0.0.3:8000",
+	}
+	headers := map[string]string{":method": http.MethodPost, ":path": reqcommon.PathChatCompletions, "x-llm-d-pinned": "kept"}
+	maps.Copy(headers, pins)
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{
+		Method: http.MethodPost, Path: reqcommon.PathChatCompletions, Headers: headers, HasBody: true,
+	})
+	require.NoError(t, err)
+
+	mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+	for name, value := range pins {
+		assert.Equal(t, value, sess.Request.Headers[name])
+		assert.NotContains(t, mut.Set, name)
+		assert.Len(t, slices.DeleteFunc(slices.Clone(mut.Remove), func(removed string) bool { return removed != name }), 1)
+	}
+	assert.NotContains(t, mut.Remove, "x-llm-d-pinned")
+}
+
 func TestSessionBuildRequestHeaderMutations_RemovesClientControlHeaders(t *testing.T) {
 	t.Parallel()
 

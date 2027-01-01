@@ -196,6 +196,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 		OriginalHeaders: http.Header{
 			"X-Llm-D-Epp-Profile":                    {"decode"},
 			"X-Llm-D-Pin-Host-Port":                  {"10.0.3.7:8000"},
+			"X-Llm-D-Pin-Decode":                     {"10.0.3.7:8000"},
 			"Prefer":                                 {"if-available"},
 			"X-Llm-D-Kv-Cache-Prefill-P2p-Host-Port": {"10.0.0.9:7777"},
 			"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
@@ -206,7 +207,7 @@ func TestForwardedHeaders_ExcludesInternalRoutingHeaders(t *testing.T) {
 
 	out := rc.ForwardedHeaders()
 
-	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", "prefer", routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader} {
+	for _, name := range []string{"x-llm-d-epp-profile", "x-llm-d-pin-host-port", "x-llm-d-pin-decode", "prefer", routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader} {
 		if _, ok := out[name]; ok {
 			t.Fatalf("%s should not be forwarded: %v", name, out)
 		}
@@ -253,6 +254,8 @@ func TestStripInternalHeaders(t *testing.T) {
 		"X-Llm-D-Prefiller-Data-Parallel-Rank":   {"2"},
 		"X-Llm-D-Peer-Topology":                  {"host=spoofed"},
 		"X-Llm-D-Unsanitized-Body":               {"true"},
+		"X-Llm-D-Pin-Host-Port":                  {"10.0.3.7:8000"},
+		"X-Llm-D-Pin-Decode":                     {"10.0.3.7:8000"},
 		"X-Llm-D-Trusted-Caller-Auth":            {"v1=1764878400.deadbeef"},
 		"X-Request-Id":                           {"abc-123"},
 	}
@@ -267,7 +270,7 @@ func TestStripInternalHeaders(t *testing.T) {
 		t.Fatalf("StripInternalHeaders makes %v allocations", n)
 	}
 
-	stripped := append([]string{routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey, reqcommon.MMPlaceholderSpansHeaderKey, reqcommon.HeaderEnvoyUpstreamServiceTime}, reqcommon.SGLangOverrideHeaderKeys...)
+	stripped := append([]string{routing.EndpointPinHeader, "x-llm-d-pin-decode", routing.KVCachePrefillHeader, routing.PrefillDataParallelRankHeader, reqcommon.PeerTopologyHeaderKey, reqcommon.UnsanitizedBodyHeaderKey, reqcommon.TrustedCallerAuthHeaderKey, reqcommon.MMPlaceholderSpansHeaderKey, reqcommon.HeaderEnvoyUpstreamServiceTime}, reqcommon.SGLangOverrideHeaderKeys...)
 	for _, name := range stripped {
 		if headers.Get(name) != "" {
 			t.Fatalf("%s should be stripped: %v", name, headers)

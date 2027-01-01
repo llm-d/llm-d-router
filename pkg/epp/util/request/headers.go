@@ -122,8 +122,12 @@ var (
 				Union(ProtocolHeaders)
 )
 
+// IsSystemOwnedHeader reports whether EPP owns the header. The names that start
+// with routing.EndpointPinHeaderPrefix are configurable, so they are matched by
+// their prefix.
 func IsSystemOwnedHeader(key string) bool {
-	return systemOwnedHeaders.Has(strings.ToLower(key))
+	key = strings.ToLower(key)
+	return systemOwnedHeaders.Has(key) || strings.HasPrefix(key, routing.EndpointPinHeaderPrefix)
 }
 
 func lowerHeaderNames(keys ...string) sets.Set[string] {

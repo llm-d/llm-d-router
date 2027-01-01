@@ -216,19 +216,25 @@ func TestPassthrough_ValidRequestIDPreserved(t *testing.T) {
 }
 
 func TestPassthrough_DropsClientEndpointPin(t *testing.T) {
-	// EPP schedules a request only on the endpoint x-llm-d-pin-host-port names, so a
-	// client must not reach EPP with one through the passthrough.
+	// EPP schedules a request, or one of its profiles, only on the endpoints that an
+	// x-llm-d-pin- header names, so a client must not reach EPP with one through the
+	// passthrough.
 	upstream, cap := newCapturingUpstream(t, http.StatusOK, "")
 	srv := newTestServerWithGateway(nil, upstream.URL)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{}`))
-	req.Header.Set(routing.EndpointPinHeader, "10.0.3.7:8000")
+	pinHeaders := []string{routing.EndpointPinHeader, routing.EndpointPinHeaderPrefix + "decode"}
+	for _, name := range pinHeaders {
+		req.Header.Set(name, "10.0.3.7:8000")
+	}
 	req.Header.Set("X-Keep", "kept")
 	doPassthrough(t, srv, req)
 
 	_, _, _, headers, _ := cap.get()
-	if got := headers.Values(routing.EndpointPinHeader); len(got) != 0 {
-		t.Fatalf("client %s reached the gateway: %q", routing.EndpointPinHeader, got)
+	for _, name := range pinHeaders {
+		if got := headers.Values(name); len(got) != 0 {
+			t.Fatalf("client %s reached the gateway: %q", name, got)
+		}
 	}
 	if got := headers.Get("X-Keep"); got != "kept" {
 		t.Fatalf("X-Keep: got %q want %q, other client headers must still be forwarded", got, "kept")
