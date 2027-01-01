@@ -262,6 +262,11 @@ type CrossReplicaSpec struct {
 	// values and return an empty aggregate of the same type.
 	Aggregate func(values []any) any
 
+	// MarkHeld, when set, returns a marked copy of a peer aggregate of the same
+	// type. A syncer that keeps an aggregate past its TTL because it cannot
+	// refresh it calls MarkHeld before Get combines it, not in PeerSnapshot.
+	MarkHeld func(peer any) any
+
 	// SyncDisabled opts this contributor out of cross-replica synchronization
 	// even though it implements CrossReplicaContributor. When true, the runtime
 	// neither publishes the plugin's state nor installs the aggregate-reading

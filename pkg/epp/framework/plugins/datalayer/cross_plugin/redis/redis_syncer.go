@@ -75,7 +75,8 @@ type redisConfig struct {
 // RedisSyncer is a CrossReplicaSyncer backed by Redis for cross-replica
 // state sharing. Set prepares each endpoint's peer aggregate, and Get combines
 // it with the live local value. Only a successful Set replaces the aggregate, so
-// while Redis is unreachable the last known peer state keeps counting.
+// while Redis is unreachable the last known peer state keeps counting. Get passes
+// it through CrossReplicaSpec.MarkHeld once it is older than its TTL.
 type RedisSyncer struct {
 	typedName fwkplugin.TypedName
 	replicaID string
@@ -96,6 +97,8 @@ type aggregateCacheEntry struct {
 	value   any // nil when peers == 0
 	peers   int
 	version uint64
+	// refreshedAt is when a Set last confirmed value.
+	refreshedAt time.Time
 }
 
 func parseTTL(name, raw string, defaultValue time.Duration) (time.Duration, error) {
@@ -233,14 +236,18 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 }
 
 // cachePeerAggregate replaces the cached peer aggregate for hashKey. When no
-// peer raw value changed since the last call, it keeps the cached entry and
-// decodes nothing.
+// peer raw value changed since the last call, it only renews the entry's
+// refreshedAt and decodes nothing.
 func (s *RedisSyncer) cachePeerAggregate(ctx context.Context, hashKey string, value any, raw map[string]string, aggregate func([]any) any) int {
 	logger := ctrl.LoggerFrom(ctx)
 	fields := slices.Sorted(maps.Keys(raw))
 	version := s.peerVersion(fields, raw)
+	now := time.Now()
 	if cached, ok := s.cache.Load(hashKey); ok && cached.(*aggregateCacheEntry).version == version {
-		return cached.(*aggregateCacheEntry).peers
+		renewed := *cached.(*aggregateCacheEntry)
+		renewed.refreshedAt = now
+		s.cache.CompareAndSwap(hashKey, cached, &renewed)
+		return renewed.peers
 	}
 
 	remoteValues := make([]any, 0, len(raw))
@@ -259,7 +266,7 @@ func (s *RedisSyncer) cachePeerAggregate(ctx context.Context, hashKey string, va
 		remoteValues = append(remoteValues, remoteValue)
 	}
 
-	entry := &aggregateCacheEntry{peers: len(remoteValues), version: version}
+	entry := &aggregateCacheEntry{peers: len(remoteValues), version: version, refreshedAt: now}
 	if len(remoteValues) > 0 {
 		entry.value = aggregate(remoteValues)
 	}
@@ -488,16 +495,20 @@ func execFailedWholeChunk(execErr error, cmds []goredis.Cmder) bool {
 }
 
 // get combines the live local value with the peer aggregate prepared by set.
-func (s *RedisSyncer) get(_ context.Context, key fwkdl.StateKey, endpointID string, local any, aggregate func([]any) any) any {
-	hashKey := s.hashKey(key, endpointID)
-	cached, ok := s.cache.Load(hashKey)
+func (s *RedisSyncer) get(spec fwkdl.CrossReplicaSpec, endpointID string, local any) any {
+	cached, ok := s.cache.Load(s.hashKey(spec.StateKey, endpointID))
 	if !ok || cached.(*aggregateCacheEntry).peers == 0 {
 		return local
 	}
-	if local == nil {
-		return cached.(*aggregateCacheEntry).value
+	entry := cached.(*aggregateCacheEntry)
+	peer := entry.value
+	if spec.MarkHeld != nil && time.Since(entry.refreshedAt) > s.ttl(spec) {
+		peer = spec.MarkHeld(peer)
 	}
-	return aggregate([]any{local, cached.(*aggregateCacheEntry).value})
+	if local == nil {
+		return peer
+	}
+	return spec.Aggregate([]any{local, peer})
 }
 
 // PeerSnapshot implements fwkdl.CrossReplicaPeerReader. Each successful Set or
@@ -516,8 +527,8 @@ func (s *RedisSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID strin
 	return entry.value, entry.version, true
 }
 
-func (s *RedisSyncer) Get(ctx context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) (any, bool, error) {
-	value := s.get(ctx, spec.StateKey, endpointID, spec.Read(endpointID), spec.Aggregate)
+func (s *RedisSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) (any, bool, error) {
+	value := s.get(spec, endpointID, spec.Read(endpointID))
 	return value, value != nil, nil
 }
 

@@ -132,6 +132,9 @@ type Detector struct {
 	// peers reports the requests the other EPP replicas released that are not on an endpoint yet.
 	// It is nil unless flowControl.crossReplica publishes band demand.
 	peers atomic.Pointer[peerSource]
+
+	// scrapeBaselines is used while the peer load is held (see queueDepth).
+	scrapeBaselines scrapeBaselines
 }
 
 type peerSource struct{ flowcontrol.PeerDemand }
@@ -245,29 +248,54 @@ func (d *Detector) inFlightLoad(attrs datalayer.AttributeMap) *attrconcurrency.I
 // queueDepth returns the scraped waiting queue less DeferredQueueSize (see
 // attrmetrics.EffectiveWaitingQueueSize), plus the in-flight requests the
 // scrape does not yet reflect (see Saturation).
-func queueDepth(m *datalayer.Metrics, attrs datalayer.AttributeMap, load *attrconcurrency.InFlightLoad) float64 {
+func (d *Detector) queueDepth(meta *datalayer.EndpointMetadata, m *datalayer.Metrics, attrs datalayer.AttributeMap, load *attrconcurrency.InFlightLoad) float64 {
 	if attrs == nil {
 		return float64(m.WaitingQueueSize)
 	}
 	queued := attrmetrics.EffectiveWaitingQueueSize(m.WaitingQueueSize, attrs)
-	if load != nil {
-		queued += float64(max(0, load.Requests-int64(m.WaitingQueueSize)-int64(m.RunningRequestsSize)))
+	if load == nil {
+		return queued
 	}
-	return queued
+	inFlight := load.Requests - load.HeldRequests
+	reflected := int64(m.WaitingQueueSize) + int64(m.RunningRequestsSize)
+	if load.PeerLoadHeld && meta != nil {
+		// The scraped count includes peer requests that inFlight leaves out, so it can hide this
+		// replica's own dispatches since the scrape.
+		reflected = min(reflected, d.scrapeBaselines.inFlightAt(meta.ID, m.UpdateTime, inFlight))
+	}
+	return queued + float64(max(0, inFlight-reflected))
 }
 
 // projectedKVCacheUsage returns the share of its KV cache the endpoint needs if its running
 // requests decode to their output limits (see Saturation). It is zero when the
 // inflight-load-producer projects no growth or the endpoint reports no cache capacity.
 func (d *Detector) projectedKVCacheUsage(m *datalayer.Metrics, load *attrconcurrency.InFlightLoad) float64 {
-	if load == nil || load.KVGrowthTokens <= 0 {
+	if load == nil {
+		return 0
+	}
+	growth := kvGrowthTokens(m, load)
+	if growth <= 0 {
 		return 0
 	}
 	if m.CacheBlockSize <= 0 || m.CacheNumBlocks <= 0 {
 		d.maybeLogMissingKVCapacity()
 		return 0
 	}
-	return m.KVCacheUsagePercent + float64(load.KVGrowthTokens)/(float64(m.CacheBlockSize)*float64(m.CacheNumBlocks))
+	return m.KVCacheUsagePercent + growth/(float64(m.CacheBlockSize)*float64(m.CacheNumBlocks))
+}
+
+// kvGrowthTokens returns the projected growth of the requests the endpoint can still be serving.
+// It counts the held growth in proportion to the held requests that fit in the scraped request
+// count after this replica's own.
+func kvGrowthTokens(m *datalayer.Metrics, load *attrconcurrency.InFlightLoad) float64 {
+	if load.HeldRequests <= 0 {
+		return float64(load.KVGrowthTokens)
+	}
+	own := load.Requests - load.HeldRequests
+	onEndpoint := int64(m.WaitingQueueSize) + int64(m.RunningRequestsSize)
+	remaining := min(load.HeldRequests, max(0, onEndpoint-own))
+	finished := 1 - float64(remaining)/float64(load.HeldRequests)
+	return float64(load.KVGrowthTokens) - float64(load.HeldKVGrowthTokens)*finished
 }
 
 // maybeLogMissingKVCapacity logs at most once per staleWarnInterval that a projected KV cache
@@ -332,8 +360,10 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // The credit corrects each endpoint's score before aggregation. It is added
 // only to the queue-depth term (the fast, controllable signal); the KV-cache
 // term is left as measured. Endpoints without the attribute contribute zero
-// credit and fall back to the scraped queue depth. See the package README for
-// the assumptions the compensation rests on.
+// credit and fall back to the scraped queue depth. HeldRequests earn no credit:
+// they are too old for scrape lag to explain why the scrape does not show them.
+// With PeerLoadHeld set, the credit covers this replica's own dispatches since
+// the scrape. See the package README for the assumptions the compensation rests on.
 //
 // # Projected KV cache growth
 //
@@ -382,7 +412,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	// and blockedKVScore and blockedProjectedScore sum the KV terms of the endpoints Filter
 	// excludes for a KV term above their queue ratio.
 	var routableQueueDepth, blockedQueueDepth, blockedKVScore, blockedProjectedScore float64
-	var hasRoutableEndpoint bool
+	var hasRoutableEndpoint, peerLoadHeld bool
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
@@ -402,7 +432,8 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 
 		attrs := e.GetAttributes()
 		load := d.inFlightLoad(attrs)
-		depth := queueDepth(podMetrics, attrs, load)
+		peerLoadHeld = peerLoadHeld || (load != nil && load.PeerLoadHeld)
+		depth := d.queueDepth(e.GetMetadata(), podMetrics, attrs, load)
 		qRatio := depth / queueThreshold
 		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
 		projected := d.projectedKVCacheUsage(podMetrics, load)
@@ -440,6 +471,10 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 				blockedQueueDepth += depth
 			}
 		}
+	}
+
+	if !peerLoadHeld {
+		d.scrapeBaselines.clear()
 	}
 
 	if pending > 0 && staleCount < len(candidates) {
@@ -613,7 +648,7 @@ func (d *Detector) Filter(
 		}
 
 		load := d.inFlightLoad(endpoint)
-		if withinRoutingLimits(queueDepth(podMetrics, endpoint, load), podMetrics.KVCacheUsagePercent,
+		if withinRoutingLimits(d.queueDepth(endpoint.GetMetadata(), podMetrics, endpoint, load), podMetrics.KVCacheUsagePercent,
 			d.projectedKVCacheUsage(podMetrics, load), qLimit, kvLimit) {
 			filtered = append(filtered, endpoint)
 		}

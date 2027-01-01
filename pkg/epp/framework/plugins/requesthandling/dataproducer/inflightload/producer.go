@@ -496,14 +496,29 @@ func (p *InFlightLoadProducer) aggregateInFlightLoad(values []any) any {
 			total.Tokens += ifl.Tokens
 			total.PendingRequests += ifl.PendingRequests
 			total.CompletionsPerSecond += ifl.CompletionsPerSecond
+			total.PeerLoadHeld = total.PeerLoadHeld || ifl.PeerLoadHeld
+			total.HeldRequests += ifl.HeldRequests
 			// Without kvGrowthMaxOutputTokens the value stays zero on this replica,
 			// whatever its peers report.
 			if p.kvGrowth != nil {
 				total.KVGrowthTokens += ifl.KVGrowthTokens
+				total.HeldKVGrowthTokens += ifl.HeldKVGrowthTokens
 			}
 		}
 	}
 	return total
+}
+
+func markHeldInFlightLoad(peer any) any {
+	load, ok := peer.(*attrconcurrency.InFlightLoad)
+	if !ok || load == nil {
+		return peer
+	}
+	held := *load
+	held.PeerLoadHeld = true
+	held.HeldRequests = load.Requests
+	held.HeldKVGrowthTokens = load.KVGrowthTokens
+	return &held
 }
 
 func (p *InFlightLoadProducer) stateKey() datalayer.StateKey {
@@ -541,6 +556,7 @@ func (p *InFlightLoadProducer) CrossReplicaState() datalayer.CrossReplicaSpec {
 			}
 		},
 		Aggregate: p.aggregateInFlightLoad,
+		MarkHeld:  markHeldInFlightLoad,
 	}
 }
 

@@ -118,8 +118,10 @@ coordination.
 
 During a Redis outage, EPP can start, and it keeps scheduling with the last peer
 state it read, plus its own live load, until Redis is reachable again. An EPP
-that has not read peer state yet uses local load only. Request-level
-coordination calls return Redis errors. Set `stateTTL` above the observed interval between
+that has not read peer state yet uses local load only. Peer load held for longer
+than `stateTTL` still counts for the scorers and `concurrency-detector`;
+`utilization-detector` uses the load the endpoints report instead.
+Request-level coordination calls return Redis errors. Set `stateTTL` above the observed interval between
 successful endpoint refreshes, including latency variation; see the
 [Redis syncer README](../pkg/epp/framework/plugins/datalayer/cross_plugin/redis/README.md)
 for transport restrictions and publisher timing.

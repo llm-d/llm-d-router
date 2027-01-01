@@ -327,6 +327,11 @@ func TestInFlightLoadProducer_KVGrowthCrossReplica(t *testing.T) {
 	aggregate := spec.Aggregate([]any{spec.Read(ep.GetMetadata().ID.String()), &attrconcurrency.InFlightLoad{KVGrowthTokens: 70}})
 	require.Equal(t, int64(100), aggregate.(*attrconcurrency.InFlightLoad).KVGrowthTokens)
 
+	held := spec.MarkHeld(&attrconcurrency.InFlightLoad{Requests: 2, KVGrowthTokens: 70})
+	require.Equal(t,
+		&attrconcurrency.InFlightLoad{Requests: 3, KVGrowthTokens: 100, PeerLoadHeld: true, HeldRequests: 2, HeldKVGrowthTokens: 70},
+		spec.Aggregate([]any{&attrconcurrency.InFlightLoad{Requests: 1, KVGrowthTokens: 30}, held}))
+
 	require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventDelete, Endpoint: ep}))
 	require.Zero(t, spec.Read(ep.GetMetadata().ID.String()).(*attrconcurrency.InFlightLoad).KVGrowthTokens)
 
