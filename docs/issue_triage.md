@@ -16,6 +16,12 @@ Every open issue carries either `needs-triage` or exactly one `triage/*` label. 
 
 `triage/accepted` requires at least one `kind/*` label and one `area/*` label on the issue. Without them, the workflow rejects `/triage accepted`, removes a `triage/accepted` label applied through the UI, and posts a comment that says what is needed. `/kind` and `/area` lines in the same comment as `/triage accepted` count.
 
+## Check PRs for accepted work
+
+Run `python3 hack/pr_triage.py --pr 123` from the trusted base before reviewing a PR. It reads current GitHub metadata using `gh` and exits nonzero unless a non-draft PR links accepted issues. Check the scope yourself. The command cannot determine whether an issue actually covers the diff.
+
+The advisory commit status reports issue acceptance. A pending result requires triage or a manual check for trivial work. It does not block merges. Run the PR triage workflow manually to refresh all open PRs after bulk edits or an API outage.
+
 ## Comment commands
 
 Each command goes on its own line and starts at the first column. Commands inside code blocks and HTML comments are ignored. A command accepts several values separated by spaces, for example `/area epp scheduling`.
