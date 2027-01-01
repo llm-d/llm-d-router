@@ -22,6 +22,7 @@ import (
 	"maps"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -678,6 +680,141 @@ func TestConsumes(t *testing.T) {
 
 	f, _ = newTestFilter(t, parameters{PollFailureThreshold: intPtr(0)})
 	assert.Empty(t, f.Consumes().Required, "nothing is consumed with poll health disabled")
+}
+
+func TestProduces(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	assert.Equal(t, map[fwkplugin.DataKey]any{
+		fwkdl.ResponseStatusDataKey("health"): &fwkdl.ResponseStatus{},
+	}, f.Produces())
+
+	f, _ = newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(0)})
+	assert.Empty(t, f.Produces(), "nothing is produced with response health disabled")
+	rt := datalayer.NewRuntime(0)
+	require.NoError(t, f.RegisterDependencies(rt))
+	assert.Error(t, rt.Configure(nil, logr.Discard()), "the filter asks for no data source with response health disabled")
+}
+
+// joinPool registers f with a data layer, adds an endpoint for each target to
+// its pool, and returns the endpoints.
+func joinPool(tb testing.TB, f *EndpointHealthFilter, targets ...*fwkdl.EndpointMetadata) []fwkdl.Endpoint {
+	tb.Helper()
+	rt := datalayer.NewRuntime(0)
+	require.NoError(tb, f.RegisterDependencies(rt))
+	require.NoError(tb, rt.Configure(nil, logr.Discard()))
+	joined := make([]fwkdl.Endpoint, len(targets))
+	for i, target := range targets {
+		joined[i] = rt.NewEndpoint(tb.Context(), target)
+		require.NotNil(tb, joined[i])
+	}
+	return joined
+}
+
+// publishedRun returns the number of failed responses in the run that f
+// published on the endpoint, and for how long the run has been going on.
+func publishedRun(f *EndpointHealthFilter, ep fwkdl.Endpoint) (int, time.Duration) {
+	status, ok := fwkdl.ReadAttribute[*fwkdl.ResponseStatus](ep.GetAttributes(), fwkdl.ResponseStatusDataKey("health"))
+	if !ok {
+		return 0, 0
+	}
+	return status.ConsecutiveFailures, f.now().Sub(status.FailingSince)
+}
+
+func TestResponseStatusFollowsTheRunThroughAnEjection(t *testing.T) {
+	f, clock := newTestFilter(t, parameters{ResponseFailureThreshold: intPtr(2)})
+	ep := joinPool(t, f, podA)[0]
+
+	for _, step := range []struct {
+		name         string
+		status       string
+		wantFailures int
+		wantFor      time.Duration
+	}{
+		{name: "working", status: "200"},
+		{name: "first_failure", status: "502", wantFailures: 1},
+		{name: "second_failure_ejects", status: "502", wantFailures: 2, wantFor: time.Second},
+		{name: "late_failure_during_the_ejection", status: "502", wantFailures: 3, wantFor: 2 * time.Second},
+		{name: "late_success_during_the_ejection", status: "200"},
+		{name: "next_run", status: "502", wantFailures: 1},
+	} {
+		header(t, f, "", podA, httpHeaders(step.status))
+
+		failures, runningFor := publishedRun(f, ep)
+		assert.Equal(t, step.wantFailures, failures, step.name)
+		assert.Equal(t, step.wantFor, runningFor, step.name)
+		clock.advance(time.Second)
+	}
+}
+
+func TestResponseStatusBelongsToTheAddressThatFailed(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	ep := joinPool(t, f, podA)[0]
+	failResponses(t, f, podA)
+
+	ep.UpdateMetadata(&fwkdl.EndpointMetadata{ID: podA.ID, Address: podB.Address, Port: podB.Port})
+	failures, _ := publishedRun(f, ep)
+	assert.Zero(t, failures, "the endpoint was recreated at another address")
+
+	f.Filter(t.Context(), nil, []fwksched.Endpoint{endpointAt("a", podB.Address)})
+	ep.UpdateMetadata(podA)
+	failures, _ = publishedRun(f, ep)
+	assert.Zero(t, failures, "a later instance got the first address again")
+}
+
+func TestResponseStatusCoversEndpointsTheCapKeeps(t *testing.T) {
+	f, candidates, targets := healthyPool(t, 10, parameters{})
+	joined := joinPool(t, f, targets...)
+	f.Filter(t.Context(), nil, candidates)
+
+	for _, target := range targets[:3] {
+		failResponses(t, f, target)
+	}
+
+	assert.Len(t, f.Filter(t.Context(), nil, candidates), 9, "the default cap ejects one of the three failing endpoints")
+	got := make([]int, len(joined))
+	for i, ep := range joined {
+		got[i], _ = publishedRun(f, ep)
+	}
+	assert.Equal(t, []int{5, 5, 5, 0, 0, 0, 0, 0, 0, 0}, got)
+}
+
+func TestResponseStatusOfAnEndpointThatLeftThePool(t *testing.T) {
+	f, _ := newTestFilter(t, parameters{})
+	ep := joinPool(t, f, podA)[0]
+	failResponses(t, f, podA)
+
+	f.tracker.prune([]fwkdl.ID{podB.ID})
+
+	failures, _ := publishedRun(f, ep)
+	assert.Zero(t, failures)
+}
+
+// TestResponseStatusConcurrentAccess reads the run, which takes no lock, while
+// responses extend it, under the race detector.
+func TestResponseStatusConcurrentAccess(t *testing.T) {
+	f, _, targets := healthyPool(t, 1, parameters{})
+	ep := joinPool(t, f, targets...)[0]
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 100 {
+				header(t, f, "", targets[0], httpHeaders("502"))
+			}
+		})
+		wg.Go(func() {
+			last := 0
+			for range 100 {
+				failures, _ := publishedRun(f, ep)
+				assert.GreaterOrEqual(t, failures, last)
+				last = failures
+			}
+		})
+	}
+	wg.Wait()
+
+	failures, _ := publishedRun(f, ep)
+	assert.Equal(t, 400, failures)
 }
 
 func TestPollHealth(t *testing.T) {

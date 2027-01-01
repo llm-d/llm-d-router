@@ -95,9 +95,9 @@ func grpcStreamHeaders(grpcStatus string) map[string]string {
 }
 
 // header delivers the response headers of a request.
-func header(t *testing.T, f *EndpointHealthFilter, requestID string, target *fwkdl.EndpointMetadata, headers map[string]string) {
-	t.Helper()
-	f.ResponseHeader(t.Context(), nil, &fwkrh.Response{RequestID: requestID, Headers: headers}, target)
+func header(tb testing.TB, f *EndpointHealthFilter, requestID string, target *fwkdl.EndpointMetadata, headers map[string]string) {
+	tb.Helper()
+	f.ResponseHeader(tb.Context(), nil, &fwkrh.Response{RequestID: requestID, Headers: headers}, target)
 }
 
 // chunk delivers an intermediate response body chunk of a request.
@@ -123,10 +123,10 @@ func stall(t *testing.T, f *EndpointHealthFilter, clock *testClock, target *fwkd
 	clock.advance(stallDuration)
 }
 
-func failResponses(t *testing.T, f *EndpointHealthFilter, target *fwkdl.EndpointMetadata) {
-	t.Helper()
+func failResponses(tb testing.TB, f *EndpointHealthFilter, target *fwkdl.EndpointMetadata) {
+	tb.Helper()
 	for range defaultResponseFailureThreshold {
-		header(t, f, "", target, httpHeaders("502"))
+		header(tb, f, "", target, httpHeaders("502"))
 	}
 }
 
@@ -1355,6 +1355,33 @@ func BenchmarkResponseBodyChunkParallel(b *testing.B) {
 	})
 }
 
+// streamChunks delivers response body chunks from the given number of streams
+// without pause until the benchmark ends.
+func streamChunks(b *testing.B, f *EndpointHealthFilter, targets []*fwkdl.EndpointMetadata, streams int) {
+	b.Helper()
+	ctx := log.IntoContext(b.Context(), logr.Discard())
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range streams {
+		target := targets[i%len(targets)]
+		response := chunkResponse(fmt.Sprintf("r%d", i%len(targets)), target)
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					f.ResponseBody(ctx, nil, response, target)
+				}
+			}
+		})
+	}
+	b.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+}
+
 // BenchmarkFilter measures Filter over a pool of 30 endpoints, alone and while
 // 64 streams deliver response body chunks without pause.
 func BenchmarkFilter(b *testing.B) {
@@ -1362,27 +1389,32 @@ func BenchmarkFilter(b *testing.B) {
 		b.Run(fmt.Sprintf("streams_%d", streams), func(b *testing.B) {
 			f, candidates, targets := healthyPool(b, 30, parameters{StallDuration: durationPtr(stallDuration)})
 			ctx := log.IntoContext(b.Context(), logr.Discard())
-			stop := make(chan struct{})
-			var wg sync.WaitGroup
-			for i := range streams {
-				target := targets[i%len(targets)]
-				response := chunkResponse(fmt.Sprintf("r%d", i%len(targets)), target)
-				wg.Go(func() {
-					for {
-						select {
-						case <-stop:
-							return
-						default:
-							f.ResponseBody(ctx, nil, response, target)
-						}
-					}
-				})
-			}
+			streamChunks(b, f, targets, streams)
 			for b.Loop() {
 				f.Filter(ctx, nil, candidates)
 			}
-			close(stop)
-			wg.Wait()
+		})
+	}
+}
+
+// BenchmarkResponseStatus measures a read of the ResponseStatus of a pool of 30
+// endpoints, three of them failing, alone and while 64 streams deliver response
+// body chunks without pause.
+func BenchmarkResponseStatus(b *testing.B) {
+	for _, streams := range []int{0, 64} {
+		b.Run(fmt.Sprintf("streams_%d", streams), func(b *testing.B) {
+			f, _, targets := healthyPool(b, 30, parameters{StallDuration: durationPtr(stallDuration)})
+			pool := joinPool(b, f, targets...)
+			for _, target := range targets[:3] {
+				failResponses(b, f, target)
+			}
+			streamChunks(b, f, targets, streams)
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, ep := range pool {
+					ep.GetAttributes().(attributePeeker).Peek(f.responseStatusKey)
+				}
+			}
 		})
 	}
 }
@@ -1407,4 +1439,23 @@ func BenchmarkHealthyRequestsParallel(b *testing.B) {
 			})
 		})
 	}
+}
+
+func TestResponseStatusEndsWithAWorkingResponseAfterAStallEjection(t *testing.T) {
+	f, clock := newStallFilter(t, parameters{})
+	ep := joinPool(t, f, podA)[0]
+	failResponses(t, f, podA)
+	clock.advance(defaultEjectionDuration)
+	require.Equal(t, []string{"a", "b"}, kept(t, f), "the response ejection ended")
+	stall(t, f, clock, podA, "r")
+	require.Equal(t, []string{"b"}, kept(t, f))
+	clock.advance(2 * defaultEjectionDuration)
+	require.Equal(t, []string{"a", "b"}, kept(t, f), "the stall ejection ended")
+	failures, _ := publishedRun(f, ep)
+	require.Equal(t, defaultResponseFailureThreshold, failures, "neither ejection ends the run")
+
+	header(t, f, "", podA, httpHeaders("200"))
+
+	failures, _ = publishedRun(f, ep)
+	assert.Zero(t, failures)
 }

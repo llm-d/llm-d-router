@@ -42,12 +42,24 @@ type stallStrike struct {
 	peer fwkdl.ID
 }
 
+// responseRun is an endpoint's run of failed responses, in the form other
+// plugins read. It is replaced when the run changes and never modified.
+type responseRun struct {
+	// address is the endpoint's address when the run started.
+	address endpointAddress
+	status  fwkdl.ResponseStatus
+}
+
 // endpointState is the health state of one endpoint.
 type endpointState struct {
 	// address is the endpoint's address when the state started.
 	address endpointAddress
 	// pollUnhealthy is the poll health decision of the latest evaluation.
 	pollUnhealthy bool
+	// responseRun is the endpoint's entry in tracker.responseRuns, nil when its
+	// last counted response was no failure. Unlike responseFailures, an ejection
+	// neither resets nor freezes it.
+	responseRun *responseRun
 	// responseFailures counts consecutive failed responses since the last
 	// successful response or ejection.
 	responseFailures int
@@ -161,6 +173,11 @@ type tracker struct {
 	// until then without a new count. Zero when unknown. An expired
 	// ejection and an endpoint that leaves, joins or is recreated reset it.
 	capUntil time.Time
+
+	// responseRuns maps the fwkdl.ID of each endpoint with a run of failed
+	// responses to its *responseRun. It is written under mu and read without,
+	// because with stall health every response body chunk takes mu.
+	responseRuns sync.Map
 }
 
 func newTracker(cfg config, pluginName string) *tracker {
@@ -456,7 +473,7 @@ func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address endpo
 		// reset. A stall ejection's backoff stays; see below.
 		t.mu.RLock()
 		st, ok := t.endpoints[id]
-		unchanged := ok && st.address == address && !st.ejected() && st.responseFailures == 0 &&
+		unchanged := ok && st.address == address && !st.ejected() && st.responseFailures == 0 && st.responseRun == nil &&
 			(st.ejectionReason == "" || st.ejectionReason == reasonStall)
 		t.mu.RUnlock()
 		if unchanged {
@@ -472,6 +489,7 @@ func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address endpo
 		return
 	}
 	st := t.state(id, address)
+	t.updateResponseRun(id, st, failed, now)
 	// Responses to requests scheduled before the ejection neither extend it
 	// nor change the failure count and backoff of the next one.
 	if st.ejected() {
@@ -505,6 +523,40 @@ func (t *tracker) observeResponse(logger logr.Logger, id fwkdl.ID, address endpo
 		"endpoint", id, "consecutiveFailures", st.responseFailures, "ejectionDuration", duration)
 	st.responseFailures = 0
 	t.updateExcluded(wasExcluded, st.excluded())
+}
+
+// updateResponseRun extends the endpoint's run of failed responses, or ends it
+// when the response was no failure. Callers hold mu.
+func (t *tracker) updateResponseRun(id fwkdl.ID, st *endpointState, failed bool, now time.Time) {
+	if !failed {
+		if st.responseRun != nil {
+			st.responseRun = nil
+			t.responseRuns.Delete(id)
+		}
+		return
+	}
+	run := &responseRun{address: st.address, status: fwkdl.ResponseStatus{ConsecutiveFailures: 1, FailingSince: now}}
+	if st.responseRun != nil {
+		run.status.ConsecutiveFailures += st.responseRun.status.ConsecutiveFailures
+		run.status.FailingSince = st.responseRun.status.FailingSince
+	}
+	st.responseRun = run
+	t.responseRuns.Store(id, run)
+}
+
+// publishedRun returns the run of failed responses of the endpoint at address
+// as a *ResponseStatus, or nil when it has none. id is its fwkdl.ID. It does
+// not take mu.
+func (t *tracker) publishedRun(id any, address endpointAddress) fwkdl.Cloneable {
+	entry, ok := t.responseRuns.Load(id)
+	if !ok {
+		return nil
+	}
+	run := entry.(*responseRun)
+	if run.address != address {
+		return nil
+	}
+	return &run.status
 }
 
 // ejectionCapReached reports whether maxEjectionPercent of the tracked
@@ -556,6 +608,7 @@ func (t *tracker) prune(active []fwkdl.ID) {
 		}
 		t.updateExcluded(st.excluded(), false)
 		delete(t.endpoints, id)
+		t.responseRuns.Delete(id)
 		t.capUntil = time.Time{}
 	}
 }
@@ -570,6 +623,7 @@ func (t *tracker) state(id fwkdl.ID, address endpointAddress) *endpointState {
 	}
 	if ok {
 		t.updateExcluded(st.excluded(), false)
+		t.responseRuns.Delete(id)
 	}
 	st = &endpointState{address: address}
 	t.endpoints[id] = st
