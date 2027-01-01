@@ -85,16 +85,17 @@ const (
 	p2pTrustDomain       = "cluster.local"
 	p2pClusterDomain     = "cluster.local"
 	// approximateprefix keys state by plugin name. simple.yaml omits name, so it defaults to the type.
-	p2pApproxPrefixKey     = "approx-prefix:" + approxprefixconstants.ApproxPrefixCachePluginType
-	p2pReceivingLogMarker  = "p2p-syncer: receiving from peer"
-	p2pConnectedLogMarker  = "p2p-syncer: peer link connected"
-	p2pDrainElapsedMarker  = "Drain window elapsed, stopping ext_proc server"
-	p2pTTLExpiredLogMarker = "p2p-syncer: no message from peer for stateTTL"
-	p2pLastDispatchMetric  = "flow_control_replicas_last_dispatch_timestamp_seconds"
-	p2pPeerLinksMetric     = "p2p_syncer_peer_links"
-	p2pDropsMetric         = "p2p_syncer_drops_total"
-	p2pSentMessagesMetric  = "p2p_syncer_sent_messages_total"
-	p2pPrefixSizeMetric    = "prefix_indexer_size"
+	p2pApproxPrefixKey      = "approx-prefix:" + approxprefixconstants.ApproxPrefixCachePluginType
+	p2pReceivingLogMarker   = "p2p-syncer: receiving from peer"
+	p2pConnectedLogMarker   = "p2p-syncer: peer link connected"
+	p2pDrainElapsedMarker   = "Drain window elapsed, stopping ext_proc server"
+	p2pTTLExpiredLogMarker  = "p2p-syncer: no message from peer for stateTTL"
+	p2pDroppedMessageMarker = "p2p-syncer: dropped a message"
+	p2pLastDispatchMetric   = "flow_control_replicas_last_dispatch_timestamp_seconds"
+	p2pPeerLinksMetric      = "p2p_syncer_peer_links"
+	p2pDropsMetric          = "p2p_syncer_drops_total"
+	p2pSentMessagesMetric   = "p2p_syncer_sent_messages_total"
+	p2pPrefixSizeMetric     = "prefix_indexer_size"
 )
 
 var (
@@ -218,11 +219,11 @@ var _ = ginkgo.Describe("Multi-EPP p2p-syncer", ginkgo.Ordered, testWrapper(func
 		podALogs, err := waitPodALogs()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(podALogs).To(gomega.ContainSubstring(p2pDrainElapsedMarker))
-		gomega.Expect(testutils.P2PLogError(podALogs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podA)
+		expectNoP2PLogError(podA, podALogs)
 
 		podBLogs := testutils.PodLogs(testConfig, ns, podB)
 		gomega.Expect(podBLogs).NotTo(gomega.ContainSubstring(p2pTTLExpiredLogMarker))
-		gomega.Expect(testutils.P2PLogError(podBLogs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podB)
+		expectNoP2PLogError(podB, podBLogs)
 
 		ginkgo.By(fmt.Sprintf("Replaying the %d prompts to %s in reverse order to verify imported sequenced prefix state", p2pPromptCount, podB))
 		waitForPodProxyReady(httpClient, ns, podB)
@@ -279,7 +280,7 @@ func runP2PTLSSpec(decodePods []string, mtls, useSPIFFE bool) {
 	firstDispatch := waitForDispatchReplicaSync(ns, podA, podB, 1, 0)
 	for _, pod := range []string{podA, podB} {
 		logs := testutils.PodLogs(testConfig, ns, pod)
-		gomega.Expect(testutils.P2PLogError(logs)).To(gomega.BeEmpty(), "unexpected error in %s logs", pod)
+		expectNoP2PLogError(pod, logs)
 	}
 
 	ginkgo.By("Starting a peer signed by an untrusted CA and verifying handshake enforcement")
@@ -332,7 +333,7 @@ func runP2PTLSSpec(decodePods []string, mtls, useSPIFFE bool) {
 	gomega.Expect(testutils.PodLogs(testConfig, ns, untrustedPod)).NotTo(gomega.ContainSubstring(p2pReceivingLogMarker))
 	for _, podName := range []string{podA, podB} {
 		logs := testutils.PodLogs(testConfig, ns, podName)
-		gomega.Expect(testutils.P2PLogError(logs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podName)
+		expectNoP2PLogError(podName, logs)
 		if mtls {
 			for _, line := range logLinesContaining(logs, p2pReceivingLogMarker) {
 				gomega.Expect(line).NotTo(gomega.ContainSubstring(untrustedPod))
@@ -582,6 +583,13 @@ func streamContainerLogs(ctx context.Context, ns, pod, container string) func() 
 		<-done
 		return buf.String(), readErr
 	}
+}
+
+func expectNoP2PLogError(pod, logs string) {
+	ginkgo.GinkgoHelper()
+	gomega.Expect(testutils.P2PLogError(logs)).To(gomega.BeEmpty(), "unexpected error in %s logs", pod)
+	// v2 coalesces snapshots per key and endpoint, so a send-queue drop is unexpected here.
+	gomega.Expect(logLinesContaining(logs, p2pDroppedMessageMarker)).To(gomega.BeEmpty(), "unexpected drop in %s logs", pod)
 }
 
 func rewriteForP2PTLS(

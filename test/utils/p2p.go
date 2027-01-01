@@ -18,13 +18,18 @@ package utils
 
 import "strings"
 
+// p2pLogErrorMarkers intentionally omits "p2p-syncer: dropped a message".
+// A terminating v1 replica draining while a newly Ready peer excludes it from
+// peerAddrs fills the uncoalesced v1 send queue and logs "send queue full".
+// Suites that run only v2 (where snapshots coalesce per key and endpoint)
+// check that line directly.
 var p2pLogErrorMarkers = []string{
 	"cannot marshal", "cannot unmarshal", "error while marshaling", "no codec registered",
 	"decode message failed", "decode value failed", "failed to unmarshal", "failed to decode",
 	"create sequenced value failed", "trim sequenced value failed", "advance sequenced value failed",
 	"v2 handshake timed out", "first v2 message must be hello", "first v2 response must be hello_ack",
 	"peer does not support v2, falling back to v1", "skipped oversized value for v1 peer",
-	"p2p-syncer: dropped a delete batch", "p2p-syncer: dropped a message", "p2p-syncer: dropped sequenced window",
+	"p2p-syncer: dropped a delete batch", "p2p-syncer: dropped sequenced window",
 	"rejected reloaded tls certificate", "certwatcher stopped unexpectedly",
 	"rejected unauthenticated v2 stream", "rejected v2 hello with mismatched identity",
 	"rejected unauthenticated stream", "rejected envelope with mismatched identity",

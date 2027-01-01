@@ -16,7 +16,11 @@ limitations under the License.
 
 package utils
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestP2PLogError(t *testing.T) {
 	t.Parallel()
@@ -27,12 +31,11 @@ func TestP2PLogError(t *testing.T) {
 	}{
 		{
 			name: "clean_logs",
-			logs: "p2p-syncer: peer link connected\np2p-syncer: receiving from peer\nunmarshal completed",
+			logs: "p2p-syncer: peer link connected\np2p-syncer: receiving from peer\nunmarshal completed\nrequest completed without error",
 		},
 		{
-			name: "dropped_message",
-			logs: "ok\nE0101 p2p-syncer: dropped a message peer=ns/pod\n",
-			want: "E0101 p2p-syncer: dropped a message peer=ns/pod",
+			name: "dropped_message_ignored",
+			logs: "ok\nE0101 p2p-syncer: dropped a message peer=ns/pod error=\"send queue full\"\n",
 		},
 		{
 			name: "dropped_sequenced_window",
@@ -53,9 +56,7 @@ func TestP2PLogError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := P2PLogError(tc.logs); got != tc.want {
-				t.Fatalf("P2PLogError() = %q, want %q", got, tc.want)
-			}
+			require.Equal(t, tc.want, P2PLogError(tc.logs))
 		})
 	}
 }
