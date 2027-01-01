@@ -358,10 +358,24 @@ data:
     {{- $config := include "llm-d-router.revisionGating.localCoordination" (index $files $filename | fromYaml) }}
     {{- $_ := set $files $filename $config }}
   {{- end }}
+  {{- if $.checksum }}
+    {{- /* Reload applies a changed revisionGating.trafficSplit of a disaggregatedset-rollout-screener. */}}
+    {{- $config := index $files $filename | fromYaml }}
+    {{- if kindIs "slice" $config.plugins }}
+      {{- range $config.plugins }}
+        {{- if and (kindIs "map" .) (eq (toString .type) "disaggregatedset-rollout-screener") (kindIs "map" .parameters) }}
+          {{- if kindIs "map" .parameters.revisionGating }}
+            {{- $_ := unset .parameters.revisionGating "trafficSplit" }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+      {{- $_ := set $files $filename (toYaml $config) }}
+    {{- end }}
+  {{- end }}
   {{- if $.startupRevision }}
     {{- $_ := set $files $filename (printf "# llm-d-startup-config-revision: %s\n%s" $.startupRevision (index $files $filename)) }}
   {{- end }}
-  {{- if or $sharedPlugins $crossReplica $.startupRevision $linked }}
+  {{- if or $sharedPlugins $crossReplica $.startupRevision $linked $.checksum }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}
