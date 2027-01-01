@@ -477,7 +477,7 @@ func TestMooncakePrefillCachedTokens(t *testing.T) {
 				const prefillHost = "prefill:8000"
 				decodeURL := &url.URL{Scheme: "http", Host: "decode:8000"}
 				s := NewProxy(Config{DecoderURL: decodeURL, KVConnector: constants.KVConnectorMooncake})
-				s.mooncakeEngineIDs.Add(prefillHost, map[string]string{"0": "engine"})
+				s.mooncakeEngineIDs.Add(prefillHost, &mooncakeEngineMap{byRank: map[string]string{"0": "engine"}})
 
 				prefillReady, decodeReady := make(chan struct{}), make(chan struct{})
 				s.prefillerProxies.Add(prefillHost, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

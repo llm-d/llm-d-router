@@ -64,8 +64,10 @@ only then.
 
 When the Prefill Worker serves several data-parallel ranks behind its port (see [Data-parallel ranks behind one port](data-parallel-ranks.md)), EPP also sends
 `x-llm-d-prefiller-data-parallel-rank` with the data-parallel rank it picked on
-the Prefill Worker. The sidecar sends that rank to the Prefill Worker as
-`x-data-parallel-rank`. When only the Decode Worker is a rank endpoint, EPP
+the Prefill Worker. With the Mooncake connector, the sidecar resolves that rank
+to an engine_id through the prefill pod's bootstrap map and sends that engine's
+registry key as `x-data-parallel-rank`; the other connectors send the rank
+itself. When only the Decode Worker is a rank endpoint, EPP
 sends `x-llm-d-prefiller-data-parallel-rank: none`, and the sidecar removes
 `x-data-parallel-rank` from the prefill request so the decode rank does not
 reach the Prefill Worker. When neither worker is a rank endpoint, EPP omits the
