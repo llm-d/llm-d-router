@@ -159,7 +159,7 @@ func decodeGenerateRequest(rawBody []byte) (*request.GenerateRequest, map[string
 		}
 		var end int
 		var read bool
-		tokenIDs, end, read = request.ScanTokenIDList(rawBody, i)
+		tokenIDs, end, read = reqcommon.ScanTokenIDList(rawBody, i)
 		return end, read
 	})
 	var generate *request.GenerateRequest

@@ -27,6 +27,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestParseCanonicalTokenIDArrays(t *testing.T) {
@@ -253,7 +255,7 @@ func TestParseCanonicalTokenIDArrays(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			data := []byte(tt.input)
-			got, ok, err := parseCanonicalTokenIDArrays(data)
+			got, ok, err := reqcommon.ParseTokenIDArrays(data)
 			assert.Equal(t, tt.canonical, ok)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
@@ -293,7 +295,7 @@ func TestParseCanonicalTokenIDArraysMatchesLegacyPath(t *testing.T) {
 			data, err := json.Marshal(input)
 			require.NoError(t, err)
 
-			got, ok, err := parseCanonicalTokenIDArrays(data)
+			got, ok, err := reqcommon.ParseTokenIDArrays(data)
 			require.NoError(t, err)
 			require.True(t, ok)
 
@@ -347,25 +349,25 @@ func TestParseCanonicalTokenIDsNonCanonicalGate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			data := []byte(tt.input)
-			got, ok := ParseCanonicalTokenIDs(data)
+			got, ok := reqcommon.ParseCanonicalTokenIDs(data)
 			assert.Equal(t, tt.canonical, ok, "ParseCanonicalTokenIDs")
 			if ok {
 				assert.Equal(t, tt.want, got)
 			}
-			got, ok = ParseTokenIDList(data)
+			got, ok, _ = reqcommon.ParseTokenIDList(data)
 			assert.Equal(t, tt.nonCanonical, ok, "ParseTokenIDList")
 			if ok {
 				assert.Equal(t, tt.want, got)
 			}
 			const start = len(`{"ids":`)
 			body := []byte(`{"ids":` + tt.input + `,"other":[1]}`)
-			got, end, ok := ScanCanonicalTokenIDs(body, start)
+			got, end, ok := reqcommon.ScanCanonicalTokenIDs(body, start)
 			assert.Equal(t, tt.canonical, ok, "ScanCanonicalTokenIDs")
 			if ok {
 				assert.Equal(t, tt.want, got)
 				assert.Equal(t, start+len(tt.input), end)
 			}
-			got, end, ok = ScanTokenIDList(body, start)
+			got, end, ok = reqcommon.ScanTokenIDList(body, start)
 			assert.Equal(t, tt.nonCanonical, ok, "ScanTokenIDList")
 			if ok {
 				assert.Equal(t, tt.want, got)
@@ -408,7 +410,7 @@ func TestParseCanonicalTokenIDArraysMatchesAnyFallback(t *testing.T) {
 				}
 			}
 
-			got, ok, err := parseCanonicalTokenIDArrays([]byte(input))
+			got, ok, err := reqcommon.ParseTokenIDArrays([]byte(input))
 			if ok {
 				require.NotNil(t, ref, "fast path accepted what the []any path does not")
 				require.NoError(t, err)
@@ -431,11 +433,11 @@ func TestParseCanonicalTokenIDArraysMatchesAnyFallback(t *testing.T) {
 // TestParseTokenIDListRejectsNested asserts the flat reader a token_ids field
 // uses does not read an array of arrays, which that field cannot hold.
 func TestParseTokenIDListRejectsNested(t *testing.T) {
-	got, ok := ParseTokenIDList([]byte(`[1,2.0,3e0]`))
+	got, ok, _ := reqcommon.ParseTokenIDList([]byte(`[1,2.0,3e0]`))
 	require.True(t, ok)
 	assert.Equal(t, []uint32{1, 2, 3}, got)
 
-	_, ok = ParseTokenIDList([]byte(`[[1,2]]`))
+	_, ok, _ = reqcommon.ParseTokenIDList([]byte(`[[1,2]]`))
 	assert.False(t, ok)
 }
 
@@ -456,21 +458,21 @@ func TestParseTokenIDFallbackTextIsAllocFree(t *testing.T) {
 	}
 	for _, input := range payloads {
 		data := []byte(input)
-		_, rowsOK, err := parseCanonicalTokenIDArrays(data)
-		_, listOK, _ := parseCanonicalTokenIDs(data, true)
+		_, rowsOK, err := reqcommon.ParseTokenIDArrays(data)
+		_, listOK, _ := reqcommon.ParseTokenIDList(data)
 		require.False(t, rowsOK)
 		require.NoError(t, err)
 		require.False(t, listOK)
 		allocs := testing.AllocsPerRun(20, func() {
-			_, _, _ = parseCanonicalTokenIDArrays(data)
-			_, _, _ = parseCanonicalTokenIDs(data, true)
+			_, _, _ = reqcommon.ParseTokenIDArrays(data)
+			_, _, _ = reqcommon.ParseTokenIDList(data)
 		})
 		assert.Zero(t, allocs, "text payload %.16s... must cost no allocations", input)
 	}
 }
 
 func TestParseCanonicalTokenIDArraysUsesContiguousBackingStorage(t *testing.T) {
-	got, ok, err := parseCanonicalTokenIDArrays([]byte(`[[1,2],[3,4,5],[6]]`))
+	got, ok, err := reqcommon.ParseTokenIDArrays([]byte(`[[1,2],[3,4,5],[6]]`))
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Len(t, got, 3)
@@ -543,7 +545,7 @@ func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		got, ok, err := parseCanonicalTokenIDArrays(data)
+		got, ok, err := reqcommon.ParseTokenIDArrays(data)
 
 		if ok {
 			if !json.Valid(data) {
@@ -585,12 +587,12 @@ func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 		// The body is a copy: append could write behind data, which the fuzz
 		// minimizer passes with spare capacity.
 		body := slices.Concat(bytes.TrimLeft(data, " \t\r\n"), []byte(`,"other":[1]}`))
-		scanned, end, scanOK := ScanTokenIDList(body, 0)
+		scanned, end, scanOK := reqcommon.ScanTokenIDList(body, 0)
 		if scanOK {
-			if want, ok := ParseTokenIDList(body[:end]); !ok || !json.Valid(body[:end]) || !reflect.DeepEqual(want, scanned) {
+			if want, ok, _ := reqcommon.ParseTokenIDList(body[:end]); !ok || !json.Valid(body[:end]) || !reflect.DeepEqual(want, scanned) {
 				t.Fatalf("ScanTokenIDList read %v from %q, ParseTokenIDList %v, %v", scanned, body[:end], want, ok)
 			}
-		} else if want, ok := ParseTokenIDList(data); ok {
+		} else if want, ok, _ := reqcommon.ParseTokenIDList(data); ok {
 			t.Fatalf("ScanTokenIDList refused %q, ParseTokenIDList reads %v", data, want)
 		}
 	})
