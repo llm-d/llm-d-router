@@ -396,11 +396,12 @@ func TestReadFromDiscardsPartialJSONOnError(t *testing.T) {
 	if _, err := io.WriteString(w, prefix); err != nil {
 		t.Fatal(err)
 	}
-	src := io.MultiReader(strings.NewReader(`{"prompt_tokens":64}}`), iotest.ErrReader(io.ErrUnexpectedEOF))
-	// Preserve the writer's existing zero return on error, even when the
-	// source delivered bytes, since it commits none of that partial input.
-	if n, err := w.(io.ReaderFrom).ReadFrom(src); n != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("ReadFrom = %d, %v, want 0, unexpected EOF", n, err)
+	const partial = `{"prompt_tokens":64}}`
+	src := io.MultiReader(strings.NewReader(partial), iotest.ErrReader(io.ErrUnexpectedEOF))
+	// ReadFrom reports the bytes it consumed from the source, but commits none
+	// of the partial JSON to the response body.
+	if n, err := w.(io.ReaderFrom).ReadFrom(src); n != int64(len(partial)) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadFrom = %d, %v, want %d, unexpected EOF", n, err, len(partial))
 	}
 	if err := flush(); err != nil {
 		t.Fatal(err)

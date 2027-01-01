@@ -197,7 +197,7 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 	// Non-streaming JSON must be complete before we can safely rewrite usage.
 	body, err := io.ReadAll(src)
 	if err != nil {
-		return 0, err
+		return int64(len(body)), err
 	}
 	if len(r.jsonBuffer) == 0 {
 		r.jsonBuffer = body
@@ -205,7 +205,7 @@ func (r *cachedTokensUsageRewriter) readFrom(next httpsnoop.WriteFunc, src io.Re
 		r.jsonBuffer = append(r.jsonBuffer, body...)
 	}
 	if err := r.flushJSONBuffer(next); err != nil {
-		return 0, err
+		return int64(len(body)), err
 	}
 	return int64(len(body)), nil
 }
