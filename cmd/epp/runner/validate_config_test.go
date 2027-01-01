@@ -269,6 +269,15 @@ func TestValidateConfig(t *testing.T) {
 			allowAlpha: true,
 		},
 		{
+			name: "file_peer_discovery_with_p2p_syncer",
+			configText: editBase(t, "plugins:\n- type: approx-prefix-cache-producer",
+				"plugins:\n- name: peers\n  type: file-peer-discovery\n  parameters:\n    path: peers.yaml"+
+					"\n- name: syncer\n  "+p2pSyncerPlugin+"\n- type: approx-prefix-cache-producer") +
+				"dataLayer:\n  discovery:\n    peers:\n      pluginRef: peers\n  crossReplica:\n    syncerPluginRef: syncer\n",
+			poolName:   "epp",
+			allowAlpha: true,
+		},
+		{
 			name:          "shared scrapes at the sync interval of the chart",
 			configText:    sharedScrapesConfig("20ms"),
 			poolName:      "epp",

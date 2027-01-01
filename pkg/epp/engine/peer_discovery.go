@@ -32,6 +32,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/dnspeer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/filepeer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8speer"
 	"github.com/llm-d/llm-d-router/pkg/epp/statesync"
 )
@@ -75,7 +76,7 @@ func collectCrossReplicaSyncers(handle fwkplugin.Handle, extraSyncers ...fwkplug
 // syncer (data layer or extraSyncers such as flowControl.crossReplica)
 // consumes them, or when the reference names no plugin, a plugin that is not a
 // PeerDiscovery, a k8s-peer-discovery plugin outside poolNamespace, or a
-// dns-peer-discovery plugin while a p2p-syncer uses TLS.
+// plugin that identifies peers by IP while a p2p-syncer uses TLS.
 func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.EndpointPickerConfig, poolNamespace string, extraSyncers ...fwkplugin.Plugin) (fwkdl.PeerDiscovery, error) {
 	var dl *configapiv1.DataLayerConfig
 	if rawConfig != nil {
@@ -107,11 +108,12 @@ func ResolvePeerDiscovery(handle fwkplugin.Handle, rawConfig *configapiv1.Endpoi
 		return nil, fmt.Errorf("peerDiscovery: plugin %q namespace %q must match pool namespace %q: the EPP Pod cache only covers the pool namespace, so peer Pods would never be seen",
 			ref, k8sPeers.Namespace(), poolNamespace)
 	}
-	if _, ok := p.(*dnspeer.Plugin); ok {
+	switch p.(type) {
+	case *dnspeer.Plugin, *filepeer.Plugin:
 		for _, syncer := range collectCrossReplicaSyncers(handle, extraSyncers...) {
 			if ps, ok := syncer.(*p2p.P2PSyncer); ok && ps.TLSEnabled() {
 				return nil, fmt.Errorf("peerDiscovery: plugin %q of type %s cannot be used with p2p-syncer TLS because it sets IP peer IDs without namespace/pod identity",
-					ref, dnspeer.PluginType)
+					ref, p.TypedName().Type)
 			}
 		}
 	}

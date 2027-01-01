@@ -56,6 +56,7 @@ var bodylessTestParameters = map[string]string{
 	"endpoint-header-stamper":           `{"stamps": [{"attributeKey": "model", "headerName": "x-llm-d-model"}]}`,
 	"endpointslice-discovery":           `{"namespace": "default", "selector": "app=llama"}`,
 	"file-discovery":                    `{"path": "endpoints.yaml"}`,
+	"file-peer-discovery":               `{"path": "peers.yaml"}`,
 	"header-label-affinity-scorer":      `{"headerName": "x-preferred-zone", "labelKey": "topology.kubernetes.io/zone"}`,
 	"inflight-load-producer":            `{"addEstimatedOutputTokens": true, "kvGrowthMaxOutputTokens": 1024, "kvEventsSourceRef": "kv-events-source"}`,
 	"k8s-notification-source":           `{"version": "v1", "kind": "Pod"}`,
