@@ -27,6 +27,11 @@ before the modes were named.
 {{- list "1" "t" "T" "true" "TRUE" "True" | toYaml -}}
 {{- end -}}
 
+{{/* The flag values strconv.ParseBool reads as false. */}}
+{{- define "llm-d-router.epp.falseFlagValues" -}}
+{{- list "0" "f" "F" "false" "FALSE" "False" | toYaml -}}
+{{- end -}}
+
 {{/* Resolve the EPP arguments shared by the workload and lease RBAC. */}}
 {{- define "llm-d-router.epp.flags" -}}
 {{- $epp := .Values.router.epp -}}
@@ -42,7 +47,7 @@ before the modes were named.
   {{- if hasKey $flags $key -}}
     {{- $value := toString (index $flags $key) -}}
     {{- $trueValues := include "llm-d-router.epp.trueFlagValues" $ | fromYamlArray -}}
-    {{- $falseValues := list "0" "f" "F" "false" "FALSE" "False" -}}
+    {{- $falseValues := include "llm-d-router.epp.falseFlagValues" $ | fromYamlArray -}}
     {{- if not (or (has $value $trueValues) (has $value $falseValues)) -}}
       {{- fail (printf "router.epp.flags.%s must be a boolean, got %q" $key $value) -}}
     {{- end -}}

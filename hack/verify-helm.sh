@@ -442,6 +442,32 @@ if [ "$(grep -c -- '- key: dedicated' "${lp_tolerations_render}")" -ne 3 ]; then
   exit 1
 fi
 
+echo "Verifying the traffic policy of the Istio DestinationRule..."
+# kubectl-validate has no DestinationRule schema, so yq checks these renders. Each line is the expected
+# trafficPolicy with sorted keys, and the flags that produce it.
+istio_tls='"tls":{"insecureSkipVerify":true,"mode":"SIMPLE"}'
+istio_plaintext='"tls":{"mode":"DISABLE"}'
+istio_pool='"connectionPool":{"http":{"maxRequestsPerConnection":7}}'
+istio_default='{"portLevelSettings":[{"port":{"number":9090},'"${istio_plaintext}"'}],'"${istio_tls}"'}'
+istio_plaintext_rule='{"portLevelSettings":[{"port":{"number":9090},'"${istio_plaintext}"'}],'"${istio_plaintext}"'}'
+while read -r want_policy istio_flags; do
+  got_policy=$(set -o pipefail; "${HELM}" template gw "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --set provider.name=istio \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway ${istio_flags} | "${YQ}" -N 'select(.kind == "DestinationRule") | .spec.trafficPolicy | sort_keys(..) | to_json(0)') || exit 1
+  if [ "${got_policy}" != "${want_policy}" ]; then
+    echo "The Istio trafficPolicy is '${got_policy}', expected '${want_policy}' with flags: ${istio_flags}"
+    exit 1
+  fi
+done <<EOF_ISTIO_POLICY
+${istio_default}
+{${istio_pool},"portLevelSettings":[{${istio_pool},"port":{"number":9090},${istio_plaintext}}],${istio_tls}} --set provider.istio.destinationRule.trafficPolicy.connectionPool.http.maxRequestsPerConnection=7
+${istio_default} --set router.extraServicePorts[0].name=extra --set router.extraServicePorts[0].port=9005
+${istio_default} --set router.epp.flags.metrics-cert-dir=
+{"portLevelSettings":[{"port":{"number":9191},${istio_tls}}],${istio_tls}} --set router.epp.flags.metrics-cert-dir=/etc/metrics-tls --set router.epp.flags.metrics-port=9191
+{"portLevelSettings":[{"port":{"number":9090},${istio_tls}}],${istio_tls}} --set router.epp.flags.metrics-cert-dir=0
+${istio_plaintext_rule} --set router.epp.flags.secure-serving=0
+${istio_plaintext_rule} --set-string router.epp.flags.secure-serving=False
+EOF_ISTIO_POLICY
+
 echo "Verifying GKE Gateway monitoring defaults to Prometheus Operator..."
 gke_monitoring_render_output="${TEMP_DIR}/llm-d-router-gateway-gke-monitoring-render.yaml"
 gke_monitoring_render_command="${HELM} template gke-monitoring ${SCRIPT_ROOT}/config/charts/llm-d-router-gateway --set provider.name=gke --set router.modelServers.matchLabels.app=llm-instance-gateway --set router.monitoring.prometheus.enabled=true --set router.monitoring.prometheus.auth.enabled=false > ${gke_monitoring_render_output}"
