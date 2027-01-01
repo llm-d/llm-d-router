@@ -198,6 +198,10 @@ func (p *Plugin) forwardChat(ctx context.Context, request *scheduling.InferenceR
 	if hasField(payload, commonrequest.FieldEcho) || hasField(payload, commonrequest.FieldReturnPromptText) {
 		return
 	}
+	// vLLM's Rust frontend answers 400 to kv_transfer_params with beam search.
+	if hasField(payload, commonrequest.FieldUseBeamSearch) {
+		return
+	}
 	params, clientHasIDs, ok := kvTransferParams(payload)
 	if !ok {
 		log.FromContext(ctx).WithName(p.typedName.String()).V(logging.DEBUG).Info(
