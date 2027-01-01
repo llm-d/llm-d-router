@@ -301,6 +301,12 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	}
 	teamID, team := p.lookupTeam(request)
 	committed := p.classes[team.classIndex]
+	// The class name is published in both modes: it names the class the request is served at,
+	// which in report-only mode is the class enforcement would serve, so the name keeps one
+	// meaning across the mode switch. A request that enforcement would reject is published at
+	// the class its team is committed to: in report-only mode it still reaches scheduling, and
+	// a scheduling plugin needs a class to read.
+	request.PutAttribute(requesthandling.QoSClassKey, committed.Name)
 	prompt, cost := p.estimateCost(request, team.cfg)
 	output, hasOutputCap := requestedOutput(request)
 	overSize := (team.cfg.MaxPromptTokens > 0 && prompt > team.cfg.MaxPromptTokens) ||
@@ -361,6 +367,7 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 		inflightRequests.WithLabelValues(team.cfg.ID).Set(float64(team.inflight))
 	case team.classIndex+1 < len(p.classes):
 		served, decision = p.classes[team.classIndex+1], decisionDowngraded
+		request.PutAttribute(requesthandling.QoSClassKey, served.Name)
 	case overSize:
 		team.mu.Unlock()
 		return p.reject(team, committed, decisionRejectedSize, reason, p.sizeError(team, committed.Name))
@@ -404,12 +411,14 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	return nil
 }
 
-// Produces declares the priority and tenant the plugin sets. The Director applies them to the
-// request after the plugin runs.
+// Produces declares the priority, tenant and class name the plugin sets. The Director applies
+// the priority and the tenant to the request after the plugin runs; the class name is read from
+// the attribute store.
 func (p *Plugin) Produces() map[plugin.DataKey]any {
 	return map[plugin.DataKey]any{
 		requesthandling.PriorityKey: 0,
 		requesthandling.TenantKey:   "",
+		requesthandling.QoSClassKey: "",
 	}
 }
 
