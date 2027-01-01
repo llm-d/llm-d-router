@@ -18,11 +18,16 @@ package preciseprefixcache
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-zeromq/zmq4"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
@@ -41,6 +46,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	prefixscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/prefix"
@@ -875,6 +881,102 @@ func TestProduce_CancellationPublishesNoEndpointResults(t *testing.T) {
 }
 
 // The matcher is scoped to the candidate endpoints.
+// TestProduce_BaseModels checks that base-model requests match base-model
+// blocks under any served name, while adapters keep their own blocks.
+func TestProduce_BaseModels(t *testing.T) {
+	const baseModels = `"baseModels":["served","alias"],`
+	for _, tt := range []struct {
+		name        string
+		config      string
+		topicModel  string
+		lora        string
+		targetModel string
+		want        int
+	}{
+		{name: "topic_name", config: baseModels, topicModel: "served", targetModel: "served", want: 2},
+		{name: "second_served_name", config: baseModels, topicModel: "served", targetModel: "alias", want: 2},
+		{name: "no_model", config: baseModels, topicModel: "served", want: 2},
+		{name: "topic_names_second_served_name", config: baseModels, topicModel: "alias", targetModel: "served", want: 2},
+		{name: "topic_name_not_listed", config: baseModels, topicModel: "other", targetModel: "alias", want: 2},
+		{name: "topic_without_model", config: baseModels, targetModel: "alias", want: 2},
+		{name: "adapter_request_misses_base_blocks", config: baseModels, topicModel: "served", targetModel: "adapter"},
+		{name: "adapter_request_matches_adapter_blocks", config: baseModels, topicModel: "served", lora: "adapter", targetModel: "adapter", want: 2},
+		{name: "base_request_misses_adapter_blocks", config: baseModels, topicModel: "served", lora: "adapter", targetModel: "alias"},
+		{name: "unset_matches_topic_name", topicModel: "served", targetModel: "served", want: 2},
+		{name: "unset_second_served_name", topicModel: "served", targetModel: "alias"},
+		{name: "unset_no_model", topicModel: "served"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			handle, engines := newHandle(t)
+			instance, err := PluginFactory("cache", json.NewDecoder(strings.NewReader(
+				`{`+tt.config+`"kvEventsSourceRef":"events","tokenProcessorConfig":{"blockSizeTokens":4}}`)), handle)
+			require.NoError(t, err)
+			p := instance.(*Producer)
+
+			endpoints := freshEndpoints()
+			request := tokenizedRequest("r", 9)
+			request.TargetModel = tt.targetModel
+			stored := &kvevents.BlockStoredEvent{
+				BlockHashes: []uint64{1, 2},
+				Tokens:      request.Body.TokenizedRequest.Prompts[0].TokenIDs[:8],
+				BlockSize:   4,
+			}
+			if tt.lora != "" {
+				stored.LoraName = &tt.lora
+			}
+			require.NoError(t, engines.ProcessEvents(handle.Context(),
+				kvevents.EventSource{Endpoint: srckvevents.PodIdentifier(endpoints[0].GetMetadata()), ModelName: tt.topicModel},
+				kvevents.EventBatch{Events: []kvevents.GenericEvent{stored}}))
+
+			require.NoError(t, p.Produce(t.Context(), request, endpoints))
+			value, ok := endpoints[0].Get(p.dk)
+			require.True(t, ok)
+			require.Equal(t, tt.want, value.(*attrprefix.PrefixCacheMatchInfo).CachedBlockCount())
+		})
+	}
+}
+
+func TestProduce_BaseModelsOverOwnSubscription(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	pub := zmq4.NewPub(ctx)
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	t.Cleanup(func() { _ = pub.Close() })
+
+	instance, err := PluginFactory("cache", plugin.StrictDecoder(json.RawMessage(
+		`{"baseModels":["served","alias"],"tokenProcessorConfig":{"blockSizeTokens":4}}`)), plugin.NewEppHandle(ctx, nil))
+	require.NoError(t, err)
+	p := instance.(*Producer)
+
+	md := &fwkdl.EndpointMetadata{
+		ID: k8stypes.NamespacedName{Name: "pod"}, Address: "127.0.0.1", Port: "8000",
+		ZMQPort: pub.Addr().(*net.TCPAddr).Port,
+	}
+	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: fwkdl.NewEndpoint(md, nil)}))
+	require.Eventually(t, func() bool { return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@") }, 5*time.Second, 10*time.Millisecond)
+
+	request := tokenizedRequest("r", 9)
+	payload, err := msgpack.Marshal([]any{1.0, []any{map[string]any{
+		"type": "BlockStored", "block_hashes": []int64{1, 2}, "parent_block_hash": nil,
+		"token_ids": request.Body.TokenizedRequest.Prompts[0].TokenIDs[:8], "block_size": 4,
+	}}, nil})
+	require.NoError(t, err)
+	require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte("kv@pod@alias"), binary.BigEndian.AppendUint64(nil, 1), payload)))
+
+	endpoint := scheduling.NewEndpoint(md, nil, nil)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.NoError(c, p.Produce(t.Context(), request, []scheduling.Endpoint{endpoint}))
+		value, ok := endpoint.Get(p.dk)
+		require.True(c, ok)
+		require.Equal(c, 2, value.(*attrprefix.PrefixCacheMatchInfo).CachedBlockCount())
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestConfigParser_RejectsEmptyBaseModel(t *testing.T) {
+	_, err := ConfigParser(plugin.StrictDecoder(json.RawMessage(`{"baseModels":["served",""]}`)), nil)
+	require.ErrorContains(t, err, "baseModels must not contain empty strings")
+}
+
 func TestProduce_FiltersMatchToCandidateEndpoints(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	var gotFilter sets.Set[string]

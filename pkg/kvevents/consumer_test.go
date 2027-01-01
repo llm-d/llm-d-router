@@ -22,8 +22,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
@@ -240,4 +242,20 @@ func TestIndexConsumerPreservesDecodedBatch(t *testing.T) {
 	require.NoError(t, p.Reset(t.Context(), source))
 	_, found = p.GroupCatalog().Get(source.Endpoint, 0)
 	require.False(t, found, "endpoint retirement discards learned formats")
+}
+
+func TestSetBaseModelsLogsUnlistedTopicModelOnce(t *testing.T) {
+	p, _, _ := newTestPool(t, 16)
+	defer p.Shutdown(t.Context())
+	p.SetBaseModels([]string{"served", "alias"})
+
+	var logged []string
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
+		logged = append(logged, args)
+	}, funcr.Options{}))
+	for _, model := range []string{"served", "alias", "", "other", "other"} {
+		require.NoError(t, p.ProcessEvents(ctx, EventSource{Endpoint: "serving:8000", ModelName: model}, EventBatch{}))
+	}
+	require.Len(t, logged, 1)
+	require.Contains(t, logged[0], `"modelName"="other"`)
 }

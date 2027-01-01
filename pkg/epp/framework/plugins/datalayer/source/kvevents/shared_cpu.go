@@ -130,6 +130,9 @@ func (d *SharedCPU) RegisterDependencies(r fwkdl.Registrar) error { return d.str
 // MinLoadTokens is the smallest suffix the pool connector will load.
 func (d *SharedCPU) MinLoadTokens() int { return d.config.MinLoadTokens }
 
+// ModelName is the model whose blocks the pool stream carries.
+func (d *SharedCPU) ModelName() string { return d.config.ModelName }
+
 // AddConsumer binds a precise index with a compatible block size.
 func (d *SharedCPU) AddConsumer(owner plugin.TypedName, c events.EventConsumer, blockSize int) error {
 	if blockSize <= 0 || d.config.ChunkSizeTokens%blockSize != 0 {
