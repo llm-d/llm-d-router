@@ -679,7 +679,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
 	}()
 
-	prefill, decode := p.partitionEndpoints(pool)
+	prefill, decode, prefillOnly := p.partitionEndpoints(pool)
 
 	saturation := -1.0
 	unavailable := len(pool) == 0
@@ -703,7 +703,11 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			}
 			continue
 		}
-		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
+		stageCtx := flowcontrol.WithSaturationStage(ctx, part.name)
+		if part.name == flowcontrol.SaturationStageDecode {
+			stageCtx = flowcontrol.WithUpstreamEndpoints(stageCtx, prefillOnly)
+		}
+		stageSat := p.saturationDetector.Saturation(stageCtx, part.endpoints)
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
 			saturation = stageSat
@@ -847,9 +851,10 @@ func (p *Processor) orderBuffer(n int) []int {
 // default to the decode bucket, matching the decode-filter's allowsNoLabel convention for
 // monolithic deployment safety. Encode-only pods and unrecognized role values are excluded
 // from all buckets because they are rejected by every role filter and receive no traffic.
-// It returns the prefill and decode buckets with the interleaved endpoints appended to each.
+// It returns the prefill and decode buckets with the interleaved endpoints appended to each, and
+// the prefill bucket without them.
 // The buckets are the Processor's reusable buffers, which the next call overwrites.
-func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode []fwkdl.Endpoint) {
+func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, decode, prefillOnly []fwkdl.Endpoint) {
 	prefill, decode = p.prefillEndpoints[:0], p.decodeEndpoints[:0]
 	interleaved := p.interleavedEndpoints[:0]
 	for _, ep := range endpoints {
@@ -878,12 +883,13 @@ func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, dec
 			// no traffic; counting them anywhere dilutes the stage signal.
 		}
 	}
+	prefillOnly = prefill
 	// Interleaved pods serve both stages, so they contribute capacity to both pools,
 	// mirroring how the scheduling filters route requests.
 	prefill = append(prefill, interleaved...)
 	decode = append(decode, interleaved...)
 	p.prefillEndpoints, p.decodeEndpoints, p.interleavedEndpoints = prefill, decode, interleaved
-	return prefill, decode
+	return prefill, decode, prefillOnly
 }
 
 // selectItem applies the configured fairness and ordering policies to select a single item.

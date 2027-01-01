@@ -96,6 +96,51 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `dynamicBudget` (`bool`): Divide each endpoint's request capacity across the live EPP replicas and compare the share against this replica's own in-flight requests. See [Dynamic budget](#dynamic-budget). (Default: `false`)
 - `budgetOversubscription` (`float64`): Multiplier on each replica's share when `dynamicBudget` is set. Must be > 0. (Default: `1.0`)
 - `expectedReplicas` (`int`): Replica count `dynamicBudget` divides by before the cross-replica syncer reports one. Must be >= 0; `0` keeps the full capacity until a count is known. (Default: `0`)
+- `countUpstreamRequests` (`bool`): Count the requests in flight on prefill-only endpoints toward decode saturation. See [Upstream requests](#upstream-requests). Rejected in `tokens` mode and with `dynamicBudget`. (Default: `false`)
+
+## Upstream requests
+
+`countUpstreamRequests` is for deployments that use the coordinator with one EPP per role, where the prefill EPP holds requests back when decode is full.
+
+### Problem
+
+A request runs prefill first and decode second. It counts as decode load only once the decode EPP places it, so the prefill EPP does not see the requests that are still in prefill and will need decode next.
+
+For example, suppose decode has room for 10 more requests and 50 are waiting. The prefill EPP keeps admitting requests while the first ones are in prefill, because decode still looks like it has room. When their prefills finish, more than 10 requests reach decode. The excess waits there while its KV blocks take up memory on the prefill endpoints.
+
+### Solution
+
+With `countUpstreamRequests: true`, the prefill EPP counts a request toward decode from the moment it is dispatched. The aggregate request ratio of the decode stage becomes:
+
+    (Decode Inflight + Prefill Inflight + Pending Dispatches) / Decode Capacity
+
+In the example, the prefill EPP admits 10 requests and queues the other 40 before prefill, where they hold no KV blocks. It admits more as decode requests finish.
+
+The count covers the whole pool because no decode endpoint has been chosen yet for a request in prefill. An endpoint that serves both roles counts once, as a decode endpoint. The per-endpoint `Filter` is unchanged.
+
+### Setup
+
+Set the option on the decode detector in the prefill EPP:
+
+```yaml
+- type: concurrency-detector
+  name: decode-concurrency
+  parameters:
+    maxConcurrency: 20
+    countUpstreamRequests: true
+```
+
+- **Prefill EPP only.** The decode EPP would hold back requests that have finished prefill and whose KV blocks are waiting on the prefill endpoint. An EPP that places prefill and decode together would count each request twice.
+- **Cross-replica syncer required.** The prefill EPP reads decode load through a syncer that covers both EPPs, such as `p2p-syncer`.
+- **Choosing `maxConcurrency`.** The limit covers requests on decode plus requests in prefill, so decode runs below it by the number of requests in prefill. If throughput drops, raise it.
+- **Where it applies.** Flow control and the `prefix-cache-aware-admitter` use the count. The sheddable-request check used without flow control does not.
+
+### Limits
+
+- **Gap between prefill and decode.** A request is not counted from the end of its prefill call until the decode EPP's updated load arrives, so decode can go over its limit. The gap covers the coordinator hop, any time in a decode EPP flow-control queue, and the sync delay after placement: up to one `syncInterval` with `p2p-syncer` and about two with `redis-syncer`.
+- **Hung prefill endpoints.** Requests on a hung prefill endpoint keep holding decode capacity until they end or the endpoint leaves the pool.
+- **Lost sync.** If the prefill EPP stops receiving decode load, it reads that load as zero once the synced state expires and admits too many requests, with or without this option. It recovers when sync returns.
+- **Prefill EPP restarts.** More requests queue in the prefill EPP, so more fail if one of its replicas dies.
 
 ## Dynamic budget
 
