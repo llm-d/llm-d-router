@@ -45,7 +45,7 @@ The DAG order applies to every request-control hook (`PreRequest`, `ResponseBody
 | `predicted-latency-producer` | [`predictedlatency`](predictedlatency/) | `LatencyPredictionInfo` | Trains XGBoost models via a sidecar and generates per-endpoint TTFT/TPOT predictions. |
 | `latency-observer-producer-hub` | [`latencyobserver`](latencyobserver/) | `TTFTPercentiles` | Measures each request's actual time-to-first-token and publishes per-endpoint percentile anchors for `latency-observation-scorer-hub`. Needs nothing from the endpoint but its response. |
 | `session-id-producer` | [`sessionid`](sessionid/) | `SessionID` | Extracts a session identifier from a request header or cookie and publishes it for affinity-aware plugins. |
-| `session-state-producer` | [`sessionstate`](sessionstate/) | `SessionState` | Tracks per-EPP session history for `agent-identity` sessions and publishes it before flow control for flow-control and scheduling plugins. |
+| `session-state-producer` | [`sessionstate`](sessionstate/) | `SessionState`, `EndpointSessions` | Tracks per-EPP session history for `agent-identity` sessions, publishes it before flow control for flow-control and scheduling plugins, and publishes the sessions bound to each endpoint. |
 | `mm-embeddings-cache-producer` | [`multimodal`](multimodal/) | `EncoderCacheMatchInfo` | Tracks which pods recently processed each multimodal input hash and scores encoder-cache affinity. |
 | `p2p-source-producer` | [`p2psource`](p2psource/) | `ReusablePrefixTokens` | Samples a P2P source, publishes a reusable-prefix floor for scheduling, and sets the source header after the computing pod is selected. |
 
