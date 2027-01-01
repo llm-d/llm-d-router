@@ -255,9 +255,11 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 		delete(eps, epKey)
 		if len(eps) == 0 {
 			delete(h.ext.endpoints, key)
+		} else if len(eps) == 1 && meta.RankByHeader {
+			// Without the last of the other header-routed endpoints, the one left
+			// fronts all ranks on the port.
+			h.ext.stampLocked(key)
 		}
-		// The last endpoint left carries the queues of all ranks of the pod.
-		h.ext.stampLocked(key)
 		return nil
 	}
 
