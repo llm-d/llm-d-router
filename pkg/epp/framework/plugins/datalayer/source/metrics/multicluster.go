@@ -19,6 +19,7 @@ package metrics
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 
 	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/protobuf/proto"
@@ -108,6 +109,9 @@ func mergeMetricMaps(parts []any, paths []string) any {
 			}
 			for _, metric := range family.GetMetric() {
 				c := proto.Clone(metric).(*dto.Metric)
+				c.Label = slices.DeleteFunc(c.Label, func(l *dto.LabelPair) bool {
+					return l.GetName() == MetricsPathSeriesLabel
+				})
 				c.Label = append(c.Label, &dto.LabelPair{Name: proto.String(MetricsPathSeriesLabel), Value: proto.String(paths[i])})
 				dst.Metric = append(dst.Metric, c)
 			}
