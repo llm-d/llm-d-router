@@ -14,6 +14,8 @@ The plugin also implements `DispatchReservationTracker` and forwards each dispat
 
 The composite implements `MetricsStalenessReporter` with the largest `metricsStalenessThreshold` of its children. The wait between a confirmed eviction and the next eviction decision covers that threshold.
 
+When at least one child implements `EndpointCapacityReporter` (a `concurrency-detector`, or a nested `max-saturation-detector` with such a child), the composite implements it as well. Flow control then exports the `flow_control_pool_capacity_requests` and `flow_control_pool_capacity_tokens` gauges from it and uses the request total for the queue capacity limits left unset. For each unit, the composite reports the breakdown of the reporting child with the smallest nonzero total, the first listed on a tie. A child whose total is zero does not bound the unit. `stages` does not apply, because flow control samples capacity for the whole pool. A composite without a reporting child reports no capacity, and the unset limits keep their static defaults.
+
 Beyond these interfaces:
 
 - It does not implement the scheduling `Filter` extension point. The config loader auto-injects a gating detector into scheduling profiles only when it implements `Filter`, so per-endpoint filtering stays with the child detectors, which are listed in profiles explicitly.
