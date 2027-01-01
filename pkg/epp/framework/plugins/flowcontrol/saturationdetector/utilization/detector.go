@@ -96,10 +96,11 @@ var (
 
 // Detector determines system saturation based on metrics of the given candidate pods.
 type Detector struct {
-	config              Config
-	typedName           fwkplugin.TypedName
-	inFlightLoadDataKey fwkplugin.DataKey
-	logger              logr.Logger
+	config                Config
+	typedName             fwkplugin.TypedName
+	inFlightLoadDataKey   fwkplugin.DataKey
+	engineCapacityDataKey fwkplugin.DataKey
+	logger                logr.Logger
 
 	// lastStaleWarnNanos is the wall-clock time (UnixNano) of the most recent stale-metrics log,
 	// accessed atomically because Saturation may be called concurrently.
@@ -205,10 +206,11 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 	}
 
 	return &Detector{
-		config:              cfg,
-		typedName:           typedName,
-		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
-		logger:              pluginLogger,
+		config:                cfg,
+		typedName:             typedName,
+		inFlightLoadDataKey:   attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		engineCapacityDataKey: attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(cfg.EngineCapacityExtractorName),
+		logger:                pluginLogger,
 	}
 }
 
@@ -221,9 +223,9 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Optional: map[fwkplugin.DataKey]any{
-			d.inFlightLoadDataKey:                         attrconcurrency.InFlightLoad{},
-			attrmetrics.DeferredQueueSizeDataKey:          attrmetrics.ScalarMetricValue(0),
-			attrenginecapacity.EngineCapacityAttributeKey: attrenginecapacity.EngineCapacity{},
+			d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
+			attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
+			d.engineCapacityDataKey:              attrenginecapacity.EngineCapacity{},
 		},
 	}
 }
@@ -566,8 +568,7 @@ func (d *Detector) queueCapCheckDue(now time.Time) bool {
 // warnQueueCap logs that the endpoint's engine rejects requests at a queue depth that Filter still
 // accepts. It logs once for each distinct cap.
 func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
-	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint,
-		attrenginecapacity.EngineCapacityAttributeKey)
+	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint, d.engineCapacityDataKey)
 	if !ok || capacity.MaxQueuedRequests == nil || float64(*capacity.MaxQueuedRequests) >= qLimit {
 		return
 	}
