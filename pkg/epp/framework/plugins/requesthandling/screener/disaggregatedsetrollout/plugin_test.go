@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -167,6 +168,77 @@ func TestScreenerFactoryAndPodDependency(t *testing.T) {
 	source, ok := registrar.registrations[0].DefaultSource.(fwkdl.NotificationSource)
 	if !ok || source.GVK() != podGVK {
 		t.Fatalf("dependency is not a Pod notification source: %#v", registrar.registrations[0])
+	}
+}
+
+func TestScreenerWithoutParametersScopesToThePoolsSets(t *testing.T) {
+	plugin, err := Factory("", nil, fwkplugin.NewEppHandle(t.Context(), nil))
+	if err != nil {
+		t.Fatalf("Factory: %v", err)
+	}
+	screener := plugin.(*Screener)
+	inSet := func(pod *corev1.Pod, namespace, set string) *corev1.Pod {
+		pod.Namespace = namespace
+		pod.Labels[DefaultSetNameLabel] = set
+		return pod
+	}
+	unlabeled := readyPod("unlabeled", "v1", "prefill")
+	delete(unlabeled.Labels, DefaultSetNameLabel)
+	seedPods(t, screener,
+		readyPod("v1-prefill", "v1", "prefill"),
+		readyPod("v1-decode", "v1", "decode"),
+		readyPod("v2-decode", "v2", "decode"),
+		inSet(readyPod("v2-prefill", "v2", "prefill"), "other-namespace", "my-set"),
+		inSet(readyPod("canary-prefill", "v3", "prefill"), testNS, "canary"),
+		inSet(readyPod("canary-decode", "v3", "decode"), testNS, "canary"),
+		unlabeled,
+	)
+	decode := func(revision, set string) fwksched.Endpoint {
+		return endpoint(revision+"-decode", map[string]string{testRevLabel: revision, testRoleLabel: "decode", DefaultSetNameLabel: set})
+	}
+	screen := func(endpoints ...fwksched.Endpoint) map[string]float64 {
+		screenCandidates(t, screener, &fwksched.InferenceRequest{Headers: map[string]string{}}, endpoints)
+		return screener.distributionSnapshot().shares
+	}
+
+	if got, want := screen(nil, decode("v1", "my-set"), decode("v2", "my-set")), map[string]float64{"v1": 1}; !maps.Equal(got, want) {
+		t.Fatalf("shares = %v, want %v: v2 has no prefill Pod in the pool's set", got, want)
+	}
+	seedPods(t, screener, readyPod("v2-prefill", "v2", "prefill"))
+	if got, want := screen(decode("v1", "my-set")), map[string]float64{"v1": 0.5, "v2": 0.5}; !maps.Equal(got, want) {
+		t.Fatalf("shares = %v, want %v after v2's prefill Pod is Ready", got, want)
+	}
+	if got, want := len(screen(decode("v1", "my-set"), decode("v3", "canary"))), 3; got != want {
+		t.Fatalf("revisions with a share = %d, want %d once the pool has an endpoint of the canary set", got, want)
+	}
+}
+
+// The EPP cannot see the order of the Coordinator's steps, so it can only name
+// the condition under which E/P/D needs no coordination.
+func TestFactory_WarnsWithoutCoordinationForEncode(t *testing.T) {
+	for name, test := range map[string]struct {
+		gating string
+		want   int
+	}{
+		"encode_without_coordination":         {`{"requiredRoles":["encode","prefill","decode"],"disableCoordination":true}`, 1},
+		"encode_with_coordination":            {`{"requiredRoles":["encode","prefill","decode"]}`, 0},
+		"prefill_decode_without_coordination": {`{"disableCoordination":true}`, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			warnings := 0
+			ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
+				if strings.Contains(args, "conditional-decode before encode") {
+					warnings++
+				}
+			}, funcr.Options{}))
+			raw := []byte(`{"revisionGating":` + test.gating + `}`)
+			if _, err := Factory("", fwkplugin.StrictDecoder(raw), fwkplugin.NewEppHandle(ctx, nil)); err != nil {
+				t.Fatal(err)
+			}
+			if warnings != test.want {
+				t.Fatalf("got %d warnings, want %d", warnings, test.want)
+			}
+		})
 	}
 }
 

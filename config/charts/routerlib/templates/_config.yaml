@@ -301,13 +301,13 @@ request, so the revision decision needs no syncer that supports GetOrSet.
 */}}
 {{- define "llm-d-router.revisionGating.localCoordination" -}}
 {{- range .plugins -}}
-  {{- $gating := "" -}}
-  {{- if and (kindIs "map" .) (kindIs "map" .parameters) -}}
-    {{- $gating = .parameters.revisionGating -}}
-  {{- end -}}
-  {{- if and (kindIs "map" $gating) (eq (toString .type) "disaggregatedset-rollout-screener") -}}
+  {{- if and (kindIs "map" .) (eq (toString .type) "disaggregatedset-rollout-screener") -}}
+    {{- $parameters := .parameters | default dict -}}
+    {{- $gating := $parameters.revisionGating | default dict -}}
     {{- if not (or (hasKey $gating "localCoordination") $gating.disableCoordination) -}}
       {{- $_ := set $gating "localCoordination" true -}}
+      {{- $_ := set $parameters "revisionGating" $gating -}}
+      {{- $_ := set . "parameters" $parameters -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}

@@ -225,8 +225,8 @@ response stamping still apply.
 A decode EPP that also receives requests without the header, such as the
 coordinator's `conditional-decode` phase, which runs before prefill, chooses the
 revision for those requests and needs an active mode with the same
-`requiredRoles` as prefill. Its `scope` must then match the Pods of every
-required role, not only the decode pool.
+`requiredRoles` as prefill. A `scope.labelSelector` must then match the Pods of
+every required role, not only the decode pool. The default scope does.
 
 With revision gating active and neither `disableCoordination` nor
 `localCoordination` set, EPP fails at startup when the configured
@@ -239,11 +239,19 @@ Parallel encode requests cannot wait for an earlier response to provide
 `x-llm-d-revision-decision-id`, and atomic `GetOrSet` makes the first proposed
 covered revision authoritative for that logical request. This prevents
 parallel encode requests reaching different EPP replicas from selecting
-different rollout revisions. E/P/D configurations must keep
+different rollout revisions. Such E/P/D configurations must keep
 `disableCoordination: false` and must share a `CrossReplicaSyncer` across EPP
 replicas. A single EPP process can use the local fallback. As soon as a phase
 response supplies `x-llm-d-disagg-revision`, the coordinator forwards that
 header to later requests, which use strict filtering instead of `GetOrSet`.
+
+One E/P/D pipeline needs no coordination: the one in which the Coordinator's
+`conditional-decode` step runs before `encode`. The decode EPP chooses the
+revision for the probe, and its cache-miss answer returns that revision in
+`x-llm-d-disagg-revision`. The parallel encode requests then all carry the strict
+header, so `disableCoordination: true` is valid. The decode EPP must count every
+role for this, so its `requiredRoles` include `encode`. EPP does not know the
+order of the steps, so it logs a warning at startup.
 
 When every request of a logical request reaches one EPP process, such as when
 EPP runs in the same process as the Coordinator, set `localCoordination` to keep
@@ -375,6 +383,20 @@ header. Other label affinities, such as slice affinity, belong in a
 
 ## Configuration
 
+The defaults fit a P/D `DisaggregatedSet`:
+
+```yaml
+- type: disaggregatedset-rollout-screener
+```
+
+The scope is then every Pod of the `DisaggregatedSet`s that have an endpoint in
+the pool, so an EPP whose pool has only decode Pods still sees the prefill Pods.
+Set `scope.labelSelector` when only some Pods of a set should count,
+`requiredRoles` when there are other roles, such as `encode`, and
+`disableCoordination: true` with `p2p-syncer`.
+
+A complete example:
+
 ```yaml
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -413,15 +435,15 @@ request. Do not add it to a scheduling profile.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `scope.labelSelector` | string | Yes for `sum` and `max-role` | | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
-| `revisionGating` | object | Yes | | Revision screening configuration. |
-| `revisionGating.mode` | string | Yes | | `sum`, `max-role`, or `disabled`. |
-| `revisionGating.requiredRoles` | array | Yes for `sum` and `max-role` | | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
+| `scope.labelSelector` | string | With a custom `revisionLabelKey` or `roleLabelKey` | Pods of the pool's `DisaggregatedSet`s | Selects the Pods observed for cross-role revision coverage. Must match the Pods of every role in `requiredRoles`; when a required role has no Ready Pod in scope in any revision, or no Pod in scope carries both `roleLabelKey` and `revisionLabelKey`, the Screener logs `Required roles have no Ready Pod in scope` with the missing roles. |
+| `revisionGating` | object | No | | Revision screening configuration. |
+| `revisionGating.mode` | string | No | `max-role` | `sum`, `max-role`, or `disabled`. |
+| `revisionGating.requiredRoles` | array | No | `[prefill, decode]` | Roles that must each have a Ready Pod for a revision to receive traffic. List order breaks a `max-role` tie. |
 | `revisionGating.shareRole` | string | No | | With `max-role`, the role in `requiredRoles` whose Ready Pod counts weight every revision. Omit to weight by the role with the most Ready Pods across covered revisions. |
 | `revisionGating.revisionHeaderName` | string | No | `x-llm-d-disagg-revision` | Request and response header carrying the rollout revision. A supplied value is a strict constraint. |
 | `revisionGating.revisionLabelKey` | string | No | `disaggregatedset.x-k8s.io/revision` | Label identifying a rollout revision. |
 | `revisionGating.roleLabelKey` | string | No | `disaggregatedset.x-k8s.io/role` | Label identifying a Pod role. |
-| `revisionGating.disableCoordination` | boolean | No | `false` | Disables coordination of rollout revisions across parallel requests. Set only for known sequential P/D deployments; E/P/D requires coordination. |
+| `revisionGating.disableCoordination` | boolean | No | `false` | Disables coordination of rollout revisions across parallel requests. Set only for known sequential P/D deployments; E/P/D requires coordination unless `conditional-decode` runs before `encode`. |
 | `revisionGating.localCoordination` | boolean | No | `false` | Stores revision decisions in the local process instead of the `CrossReplicaSyncer`, so a syncer without `GetOrSet` passes startup. Set only when every request of a logical request reaches one process; see [Parallel Encode Requests (E/P/D)](#parallel-encode-requests-epd). Cannot be combined with `disableCoordination`. |
 | `revisionGating.overflow.guardPluginName` | string | No | | Enables overflow: when this filter admits no endpoint of `overflow.role` in the drawn revision, the request goes to a revision where it admits one; see [Revision Overflow](#revision-overflow). A fail-closed scheduling filter. |
 | `revisionGating.overflow.role` | string | No | `prefill` | The role whose endpoints must have room; one of `requiredRoles`. |

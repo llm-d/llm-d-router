@@ -62,6 +62,7 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	if request == nil {
 		return nil
 	}
+	c.observePoolSets(endpoints)
 	seenRevisions := uniqueRevisions(endpoints, c.revisionLabelKey)
 	distribution := c.distributionSnapshot()
 	missing := distribution.missingRoles
@@ -160,10 +161,14 @@ func (c *Screener) logMissingRoles(ctx context.Context, generation uint64, missi
 	if key == "" {
 		return
 	}
+	scope := c.config.Scope.LabelSelector
+	if scope == "" {
+		scope = "Pods of the pool's DisaggregatedSets"
+	}
 	log.FromContext(ctx).Info("Required roles have no Ready Pod in scope; requests without a revision header fail closed. "+
 		"Check that scope.labelSelector matches the Pods of every required role, that they carry roleLabelKey and revisionLabelKey, and that they are Ready",
 		"plugin", c.typedName.Name, "missingRoles", missing, "requiredRoles", c.config.RevisionGating.RequiredRoles,
-		"scope", c.config.Scope.LabelSelector, "roleLabelKey", c.roleLabelKey, "revisionLabelKey", c.revisionLabelKey)
+		"scope", scope, "roleLabelKey", c.roleLabelKey, "revisionLabelKey", c.revisionLabelKey)
 }
 
 // recordSelection is called only for a selection that kept endpoints, so the

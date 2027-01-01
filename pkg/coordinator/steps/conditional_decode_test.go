@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -35,6 +36,7 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -546,6 +548,49 @@ func TestConditionalDecodeStep_CacheMiss(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The revision on a deferred probe pins the parallel encode requests, so they
+// need no coordination of their own.
+func TestConditionalDecodeStep_CacheMissPinsParallelEncodeRevision(t *testing.T) {
+	forEachMissStatus(t, func(t *testing.T, status int) {
+		var mu sync.Mutex
+		var revisions []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get(routing.PreferHeader) != "" {
+				w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "revision-a")
+				w.WriteHeader(status)
+				return
+			}
+			mu.Lock()
+			revisions = append(revisions, r.Header.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ec_transfer_params": map[string]any{}})
+		}))
+		defer srv.Close()
+
+		client := gateway.New(config.GatewayConfig{Address: srv.URL})
+		probe, err := NewConditionalDecodeStep(client, nil)
+		require.NoError(t, err)
+		encode, err := NewEncodeStep(client, map[string]any{config.ParamWorkerFormat: config.WorkerFormatTokens})
+		require.NoError(t, err)
+		p, err := pipeline.NewWithForwardResponseHeaders([]pipeline.Step{probe, encode},
+			[]string{reqcommon.DisaggregatedRevisionHeaderKey})
+		require.NoError(t, err)
+
+		require.NoError(t, p.Execute(t.Context(), &pipeline.RequestContext{
+			OriginalPath:   reqcommon.PathChatCompletions,
+			Body:           map[string]any{"model": testModelName},
+			Model:          testModelName,
+			TokenIDs:       []uint32{1, 32000, 32000},
+			ResponseWriter: httptest.NewRecorder(),
+			MultimodalEntries: []pipeline.MultimodalEntry{
+				{Modality: reqcommon.ModalityImage, Hash: "h1", KwargsData: "dDE=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
+				{Modality: reqcommon.ModalityImage, Hash: "h2", KwargsData: "dDI=", Placeholder: pipeline.PlaceholderRange{Offset: 2, Length: 1}},
+			},
+		}))
+		require.Equal(t, []string{"revision-a", "revision-a"}, revisions)
+	})
 }
 
 func TestConditionalDecodeStep_ServerError(t *testing.T) {
