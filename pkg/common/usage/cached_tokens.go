@@ -36,8 +36,8 @@ type cachedTokensUsageRewriter struct {
 	// forwards every write as it arrives, keeps Content-Length, and only reads
 	// the body on the side to report usage to the observer.
 	passthrough bool
-	// observeOverflow is set once a passthrough JSON body exceeds
-	// maxObserveBytes; the copy is dropped and nothing is observed.
+	// observeOverflow is set while the JSON body or SSE line being copied for
+	// the observer exceeds maxObserveBytes; the copy is dropped and not observed.
 	observeOverflow bool
 	wroteHeader     bool
 	streaming       bool
@@ -46,8 +46,8 @@ type cachedTokensUsageRewriter struct {
 	jsonBuffer      []byte
 }
 
-// maxObserveBytes caps the copy of a passthrough JSON body kept for the
-// observer. A body past the cap is forwarded unchanged and not observed; the
+// maxObserveBytes caps the copy of a passthrough JSON body or SSE line kept for
+// the observer. Data past the cap is forwarded unchanged and not observed; the
 // usage block of an inference response sits at the end, so a partial copy
 // cannot be read. A variable so tests can lower it.
 var maxObserveBytes = 32 << 20
@@ -215,8 +215,8 @@ func (w cachedTokensStreamWriter) Write(body []byte) (int, error) {
 	return w.write(w.forward, body)
 }
 
-// writePassthrough forwards body unchanged and feeds a copy to the observer:
-// complete SSE lines as they arrive, or the JSON document at the flush.
+// writePassthrough forwards body unchanged and observes complete SSE
+// lines as they arrive or the JSON document at flush.
 func (r *cachedTokensUsageRewriter) writePassthrough(next httpsnoop.WriteFunc, body []byte) (int, error) {
 	if r.streaming {
 		r.observeSSEChunk(body)
@@ -232,28 +232,40 @@ func (r *cachedTokensUsageRewriter) writePassthrough(next httpsnoop.WriteFunc, b
 }
 
 // observeSSEChunk runs the observer over the complete SSE lines in body,
-// holding an unterminated tail for the next write. Nothing is rewritten.
+// holding an unterminated tail for the next write. A line past maxObserveBytes
+// is skipped up to its newline. Nothing is rewritten.
 func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
 	if len(body) == 0 {
 		return
 	}
-	if len(r.streamBuffer) == 0 && sseChunkPassThrough(body) {
+	if len(r.streamBuffer) == 0 && !r.observeOverflow && len(body) <= maxObserveBytes && sseChunkPassThrough(body) {
 		if r.opts.SSEObserver != nil {
 			r.opts.SSEObserver.ObserveNonUsageChunk(body)
 		}
 		return
 	}
-	r.streamBuffer = append(r.streamBuffer, body...)
-	for {
-		lineEnd := bytes.IndexByte(r.streamBuffer, '\n')
+	for len(body) > 0 {
+		part := body
+		lineEnd := bytes.IndexByte(body, '\n')
+		if lineEnd >= 0 {
+			part = body[:lineEnd+1]
+		}
+		body = body[len(part):]
+		if r.observeOverflow || len(r.streamBuffer)+len(part) > maxObserveBytes {
+			r.observeOverflow = true
+			r.streamBuffer = nil
+		} else if lineEnd < 0 || len(r.streamBuffer) > 0 {
+			r.streamBuffer = append(r.streamBuffer, part...)
+			part = r.streamBuffer
+		}
 		if lineEnd < 0 {
-			if len(r.streamBuffer) == 0 {
-				r.streamBuffer = nil
-			}
 			return
 		}
-		r.processSSELine(r.streamBuffer[:lineEnd+1])
-		r.streamBuffer = r.streamBuffer[lineEnd+1:]
+		if !r.observeOverflow {
+			r.processSSELine(part)
+		}
+		r.observeOverflow = false
+		r.streamBuffer = nil
 	}
 }
 

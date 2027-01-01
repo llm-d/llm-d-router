@@ -19,9 +19,11 @@ package usage
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -482,6 +484,130 @@ func TestResponseWriter_PassthroughFlushObservesUnterminatedTailOnce(t *testing.
 			}
 		})
 	}
+}
+
+func TestResponseWriter_PassthroughSSELineCap(t *testing.T) {
+	line := func(tokens int) string {
+		return fmt.Sprintf(`data: {"choices":[],"usage":{"prompt_tokens":%d}}`+"\n", tokens)
+	}
+	// JSON allows the extra space, so only the cap keeps the line unobserved.
+	over := func(tokens int) string { return strings.TrimSuffix(line(tokens), "\n") + " \n" }
+	limit := len(line(11))
+	previous := maxObserveBytes
+	maxObserveBytes = limit
+	t.Cleanup(func() { maxObserveBytes = previous })
+
+	tests := []struct {
+		name   string
+		chunks []string
+		want   []float64
+	}{
+		{name: "line_at_cap", chunks: []string{line(11)}, want: []float64{11}},
+		{name: "line_over_cap", chunks: []string{over(11)}},
+		{name: "split_line_at_cap", chunks: []string{line(11)[:10], line(11)[10:]}, want: []float64{11}},
+		{name: "split_line_over_cap", chunks: []string{over(11)[:10], over(11)[10:]}},
+		{name: "resumes_after_late_newline", chunks: []string{strings.TrimSuffix(over(11), "\n"), "\n" + line(22)}, want: []float64{22}},
+		{name: "resumes_after_split_crlf", chunks: []string{":" + strings.Repeat("x", limit) + "\r", "\n", line(22)}, want: []float64{22}},
+		{name: "resumes_after_two_oversized_lines", chunks: []string{over(11) + over(22) + line(33)}, want: []float64{33}},
+		{name: "unterminated_line_over_cap", chunks: []string{strings.TrimSuffix(over(11), "\n") + " "}},
+		{name: "unterminated_oversized_tail", chunks: []string{":" + strings.Repeat("x", limit), strings.TrimSuffix(line(99), "\n")}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			var seen []float64
+			writer, finalize := NewResponseWriter(recorder, Options{OnUsage: func(block map[string]any) {
+				tokens, _ := block[reqcommon.FieldPromptTokens].(float64)
+				seen = append(seen, tokens)
+			}}, true)
+
+			for _, chunk := range test.chunks {
+				writeChunk(t, writer, chunk)
+			}
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+
+			if got, want := recorder.Body.String(), strings.Join(test.chunks, ""); got != want {
+				t.Errorf("body = %q, want %q", got, want)
+			}
+			if !slices.Equal(seen, test.want) {
+				t.Errorf("observed prompt_tokens = %v, want %v", seen, test.want)
+			}
+		})
+	}
+}
+
+func TestResponseWriter_PassthroughSSELineCapObserver(t *testing.T) {
+	usageLine := `data: {"choices":[],"usage":{"prompt_tokens":22}}` + "\n"
+	overError := `data: {"error":{"message":"` + strings.Repeat("x", len(usageLine)) + `","code":429}}` + "\n"
+	previous := maxObserveBytes
+	maxObserveBytes = len(usageLine)
+	t.Cleanup(func() { maxObserveBytes = previous })
+
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "oversized_error_whole", chunks: []string{overError, usageLine}},
+		{name: "oversized_error_split", chunks: []string{overError[:10], overError[10:], usageLine}},
+		{name: "oversized_error_with_usage_in_same_write", chunks: []string{overError + usageLine}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			obs := NewSSEResponseObserver()
+			writer, finalize := NewResponseWriter(httptest.NewRecorder(), Options{SSEObserver: obs}, true)
+
+			for _, chunk := range test.chunks {
+				writeChunk(t, writer, chunk)
+			}
+			if err := finalize(); err != nil {
+				t.Fatal(err)
+			}
+
+			snap := obs.Snapshot()
+			if snap.StreamedEvents != 1 || snap.StreamErrorStatus != 0 {
+				t.Errorf("events = %d, error status = %d, want 1 and 0", snap.StreamedEvents, snap.StreamErrorStatus)
+			}
+			if !snap.HasUsage || snap.Usage.PromptTokens != 22 {
+				t.Errorf("usage = %+v (has %t), want 22 prompt tokens", snap.Usage, snap.HasUsage)
+			}
+		})
+	}
+}
+
+func TestResponseWriter_PassthroughSSELineHeapBounded(t *testing.T) {
+	previous := maxObserveBytes
+	maxObserveBytes = 1 << 20
+	t.Cleanup(func() { maxObserveBytes = previous })
+
+	observed := 0
+	writer, _ := NewResponseWriter(&discardResponseWriter{header: http.Header{}},
+		Options{OnUsage: func(map[string]any) { observed++ }}, true)
+	chunk := strings.Repeat("x", 32<<10)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	writeChunk(t, writer, ":")
+	for range 512 {
+		writeChunk(t, writer, chunk)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+
+	growth := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	t.Logf("live heap growth mid-line: %d bytes", growth)
+	if limit := int64(maxObserveBytes / 2); growth > limit {
+		t.Errorf("live heap grew %d bytes mid-line, want at most %d", growth, limit)
+	}
+	writeChunk(t, writer, "\n"+`data: {"usage":{"prompt_tokens":64}}`+"\n")
+	if observed != 1 {
+		t.Errorf("observed %d usage blocks after the long line, want 1", observed)
+	}
+	runtime.KeepAlive(writer)
 }
 
 func writeChunk(t *testing.T, w http.ResponseWriter, chunk string) {
