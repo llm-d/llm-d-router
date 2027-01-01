@@ -17,15 +17,20 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -282,6 +287,100 @@ func waitForPrimaryToServe(nsName, primaryName, standbyName string, httpClient *
 		"traffic should settle on the primary EPP with the standby idle")
 }
 
+// waitForHealthyEPPs checks each proxy because the primary can serve the
+// entire warmup burst before a proxy has a healthy standby.
+func waitForHealthyEPPs(nsName string, selector map[string]string, wantEPPs int) {
+	ginkgo.GinkgoHelper()
+	pods := testConfig.KubeCli.CoreV1().Pods(nsName)
+	opts := metav1.ListOptions{LabelSelector: labels.SelectorFromSet(selector).String()}
+	gomega.Eventually(func() error {
+		ctx, cancel := context.WithTimeout(testConfig.Context, 10*time.Second)
+		defer cancel()
+		proxies, err := pods.List(ctx, opts)
+		if err != nil {
+			return err
+		}
+		// The switchover failure budget assumes two independent proxies.
+		const wantProxies = 2
+		if len(proxies.Items) != wantProxies {
+			return fmt.Errorf("found %d proxy pods, want %d", len(proxies.Items), wantProxies)
+		}
+		var failures []error
+		for i := range proxies.Items {
+			pod := &proxies.Items[i]
+			if !standalone.ReadyRouterPod(pod) {
+				failures = append(failures, fmt.Errorf("proxy %s is not Ready", pod.Name))
+				continue
+			}
+			stats, err := pods.ProxyGet("http", pod.Name, "19001", "/stats/prometheus",
+				map[string]string{"filter": "membership_"}).DoRaw(ctx)
+			if err != nil {
+				failures = append(failures, fmt.Errorf("scrape proxy %s: %w", pod.Name, err))
+				continue
+			}
+			if err := checkEPPMembership(stats, wantEPPs); err != nil {
+				failures = append(failures, fmt.Errorf("proxy %s: %w", pod.Name, err))
+			}
+		}
+		return errors.Join(failures...)
+	}, settleTimeout, metricsPollInterval).Should(gomega.Succeed())
+}
+
+func checkEPPMembership(stats []byte, want int) error {
+	parser := expfmt.NewTextParser(model.LegacyValidation)
+	families, err := parser.TextToMetricFamilies(bytes.NewReader(stats))
+	if err != nil {
+		return err
+	}
+	gauge := func(name string) float64 {
+		for _, metric := range families[name].GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "envoy_cluster_name" && label.GetValue() == extProcClusterName {
+					return metric.GetGauge().GetValue()
+				}
+			}
+		}
+		return 0
+	}
+	healthy := gauge("envoy_cluster_membership_healthy")
+	total := gauge("envoy_cluster_membership_total")
+	if healthy != float64(want) || total != float64(want) {
+		return fmt.Errorf("%s has %g/%g healthy hosts, want all %d", extProcClusterName, healthy, total, want)
+	}
+	return nil
+}
+
+func TestCheckEPPMembership(t *testing.T) {
+	const (
+		header  = "# TYPE envoy_cluster_membership_healthy gauge\n# TYPE envoy_cluster_membership_total gauge\n"
+		healthy = "envoy_cluster_membership_healthy{envoy_cluster_name=\"ext_proc\"} "
+		total   = "envoy_cluster_membership_total{envoy_cluster_name=\"ext_proc\"} "
+		other   = "envoy_cluster_membership_healthy{envoy_cluster_name=\"prometheus_stats\"} 2\n" +
+			"envoy_cluster_membership_total{envoy_cluster_name=\"prometheus_stats\"} 2\n"
+	)
+	for _, tc := range []struct {
+		name  string
+		stats string
+		ready bool
+	}{
+		{"both_healthy", other + total + "2\n" + healthy + "2\n", true},
+		{"standby_unhealthy", other + total + "2\n" + healthy + "1\n", false},
+		{"standby_undiscovered", other + total + "1\n" + healthy + "1\n", false},
+		{"extra_host", other + total + "3\n" + healthy + "2\n", false},
+		{"missing_total", healthy + "2\n", false},
+		{"missing_healthy", total + "2\n", false},
+		{"other_cluster_only", other, false},
+		{"malformed", total + "2\n" + healthy + "invalid\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkEPPMembership([]byte(header+tc.stats), 2)
+			if (err == nil) != tc.ready {
+				t.Fatalf("checkEPPMembership() = %v, want ready %t", err, tc.ready)
+			}
+		})
+	}
+}
+
 // startPriorityRoutingTraffic sends requests at a fixed rate until the returned
 // stop function is called, which waits for the loop to return.
 func startPriorityRoutingTraffic(tc *trafficCounter, httpClient *http.Client) func() {
@@ -374,7 +473,7 @@ var _ = ginkgo.Describe("Priority-routing EPP", func() {
 
 			createModelServersDecode(1)
 			cfg := priorityRoutingConfig()
-			standalone.Create(cfg, simpleConfig, 1, 8000)
+			router := standalone.Create(cfg, simpleConfig, 1, 8000)
 
 			primaryName, standbyName := eppOrdinalPod(0), eppOrdinalPod(cfg.PriorityRouting.PrimaryReplicas)
 			primary, err := eppPod(nsName, primaryName)
@@ -390,6 +489,10 @@ var _ = ginkgo.Describe("Priority-routing EPP", func() {
 
 			ginkgo.By("Waiting for traffic to settle on the primary EPP")
 			waitForPrimaryToServe(nsName, primaryName, standbyName, httpClient)
+
+			ginkgo.By("Waiting for each proxy to see a healthy primary and standby")
+			wantEPPs := cfg.PriorityRouting.PrimaryReplicas + cfg.PriorityRouting.StandbyReplicas
+			waitForHealthyEPPs(nsName, router.ProxySelector, wantEPPs)
 
 			tc := &trafficCounter{}
 			stopTraffic := startPriorityRoutingTraffic(tc, httpClient)
