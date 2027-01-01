@@ -16,5 +16,5 @@ When placing disaggregated multi-stage logic across `pkg/coordinator` and `pkg/s
 
 ## Ingress-only header stripping
 When adding internal headers or sanitizing P/D fields: prefix EPP-to-sidecar headers `x-llm-d-` in `InternalRoutingHeaders`; strip spoofing headers, `kv_transfer_params`/`ec_transfer_params`, SGLang `bootstrap_*`, and `prompt_token_ids` at every external HTTP/gRPC entry (mark `trustCaller` passthrough `x-llm-d-unsanitized-body`). Trust internal hops; scope sidecar strips to `do_remote_*`.
-- Accept: Preserving `x-data-parallel-rank` at Coordinator ingress and forwarding caller lineage headers.
+- Accept: Preserving `x-data-parallel-rank` at Coordinator ingress, forwarding caller lineage headers, and dropping all of `kv_transfer_params` in the sidecar when `use_beam_search` is set, since vLLM's Rust frontend rejects the two together.
 - Open: Whether session affinity uses `Set-Cookie` or `x-session-token`.

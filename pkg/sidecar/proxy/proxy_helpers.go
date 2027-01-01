@@ -379,6 +379,20 @@ func (s *Server) readJSONBody(r *http.Request, w http.ResponseWriter) ([]byte, m
 // server reads the prefill pod and room to pull KV blocks from.
 var sglangBootstrapFields = []string{reqcommon.FieldBootstrapHost, reqcommon.FieldBootstrapPort, reqcommon.FieldBootstrapRoom}
 
+// deleteBeamSearchKVParams removes kv_transfer_params from a request for beam
+// search, which vLLM's Rust frontend rejects with the field, and reports whether
+// it was present.
+func deleteBeamSearchKVParams(body map[string]any, apiType reqcommon.APIType) bool {
+	if apiType != reqcommon.APITypeChatCompletions && apiType != reqcommon.APITypeCompletions {
+		return false
+	}
+	if _, ok := body[reqcommon.FieldKVTransferParams]; !ok || !reqcommon.BeamSearchEnabled(body) {
+		return false
+	}
+	delete(body, reqcommon.FieldKVTransferParams)
+	return true
+}
+
 // deleteCallerPDFlags removes a caller's do_remote_prefill and do_remote_decode
 // from kv_transfer_params and from sampling_params.extra_args.kv_transfer_params,
 // which vLLM's generate route reads, and a caller's sglangBootstrapFields, and
@@ -386,8 +400,9 @@ var sglangBootstrapFields = []string{reqcommon.FieldBootstrapHost, reqcommon.Fie
 // themselves. A caller's do_remote_prefill on a decoder-only request makes
 // vLLM's NIXL scheduler assert, and a caller's bootstrap_host and
 // bootstrap_port make an SGLang decode server connect to that address.
-func deleteCallerPDFlags(body map[string]any) bool {
-	removed := false
+// A beam search request loses all of kv_transfer_params.
+func deleteCallerPDFlags(body map[string]any, apiType reqcommon.APIType) bool {
+	removed := deleteBeamSearchKVParams(body, apiType)
 	for _, field := range sglangBootstrapFields {
 		if _, ok := body[field]; ok {
 			delete(body, field)
@@ -521,7 +536,7 @@ func (s *Server) decoderOnlyRequest(w http.ResponseWriter, r *http.Request, p2p 
 			}
 		}
 	}
-	if !deleteCallerPDFlags(body) {
+	if !deleteCallerPDFlags(body, apiType) {
 		return r, true
 	}
 	raw, err := json.Marshal(body)

@@ -345,7 +345,7 @@ func (s *Server) runPDPipeline(
 	body[reqcommon.FieldCacheHitThreshold] = 0
 	// Behind a prefiller the P/D connector sets the flags.
 	if len(prefillEndPoint) == 0 {
-		deleteCallerPDFlags(body)
+		deleteCallerPDFlags(body, apiType)
 	}
 
 	modifiedBody, err := json.Marshal(body)

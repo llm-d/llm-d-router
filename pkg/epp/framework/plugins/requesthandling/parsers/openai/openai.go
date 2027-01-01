@@ -1078,7 +1078,7 @@ func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.Par
 				images.Resolution = &resolution
 			}
 		case "stream":
-			stream, err := parseFormBool(value)
+			stream, err := reqcommon.ParseBool(string(value))
 			if err != nil {
 				return fmt.Errorf("invalid images edits stream field: %w", err)
 			}
@@ -1211,7 +1211,7 @@ func parseTranscriptionsRequest(apiType string, body []byte, headers map[string]
 			}
 			extractedBody.MaxOutputTokens = &maxTokens
 		case "stream":
-			stream, err := parseFormBool(value)
+			stream, err := reqcommon.ParseBool(string(value))
 			if err != nil {
 				return fmt.Errorf("invalid %s stream field: %w", apiType, err)
 			}
@@ -1462,18 +1462,6 @@ func extractRawUsage(raw json.RawMessage) *request.Usage {
 		return nil
 	}
 	return usageFromFields(fields)
-}
-
-// parseFormBool parses a boolean form field with the values the model servers'
-// form parsing (pydantic) accepts, in any letter case.
-func parseFormBool(value []byte) (bool, error) {
-	switch strings.ToLower(string(value)) {
-	case "1", "on", "t", "true", "y", "yes":
-		return true, nil
-	case "0", "off", "f", "false", "n", "no":
-		return false, nil
-	}
-	return false, fmt.Errorf("invalid boolean %q", value)
 }
 
 // applyExtraKeyCacheSalt combines SGLang's extra_key with cache_salt on OpenAI

@@ -52,7 +52,7 @@ func (s *Server) handleECSharedStorage(w http.ResponseWriter, r *http.Request, p
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running EPD protocol", "prefiller", prefillEndPoint, "encoderCount", len(encodeEndPoints))
 
-	original, body, ok := s.readJSONBody(r, w)
+	original, body, ok := s.requestBody(r, w, p2p)
 	if !ok {
 		return
 	}

@@ -116,7 +116,7 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 	logger := log.FromContext(r.Context())
 	logger.V(logging.DEBUG).Info("running EC-NIXL protocol", "prefiller", prefillEndPoint, "encoderCount", len(encodeEndPoints))
 
-	original, body, ok := s.readJSONBody(r, w)
+	original, body, ok := s.requestBody(r, w, p2p)
 	if !ok {
 		return
 	}
