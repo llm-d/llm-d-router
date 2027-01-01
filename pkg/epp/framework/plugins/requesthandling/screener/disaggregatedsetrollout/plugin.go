@@ -22,15 +22,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -50,9 +55,13 @@ const (
 	// filtering, and revision response-header stamping.
 	PluginType       = "disaggregatedset-rollout-screener"
 	podExtractorType = "disaggregatedset-rollout-pod-extractor"
+	setExtractorType = "disaggregatedset-rollout-set-extractor"
 )
 
-var podGVK = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+var (
+	podGVK              = schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Pod"}
+	disaggregatedSetGVK = schema.GroupVersionKind{Group: "disaggregatedset.x-k8s.io", Version: "v1", Kind: "DisaggregatedSet"}
+)
 
 // Screener gates revisions before scheduling. ResponseHeader stamps the
 // selected endpoint's revision.
@@ -77,6 +86,9 @@ type Screener struct {
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
 	distribution revisionDistribution
+	// desiredReplicas holds, per DisaggregatedSet, the roles whose
+	// status.roleStatuses[].desiredReplicas is set.
+	desiredReplicas map[types.NamespacedName]map[string]int64
 
 	// split is the active trafficSplit, guarded by mu; PrepareReconfigure
 	// replaces it. Screen reads the copy in distribution.
@@ -110,6 +122,8 @@ type revisionDistribution struct {
 	// missingRoles lists the required roles with no Ready Pod in scope in
 	// any revision while another role has one.
 	missingRoles []string
+	// waivedRoles lists the required roles the coverage check skips.
+	waivedRoles []string
 	// capped holds the revisions of listed classes, which overflow and the
 	// cache step must not move requests into.
 	capped map[string]struct{}
@@ -130,6 +144,7 @@ var (
 	_ fwkrh.ImmediateResponseHeaderProcessor = (*Screener)(nil)
 	_ fwkdl.Registrant                       = (*Screener)(nil)
 	_ fwkdl.NotificationExtractor            = (*podNotificationHandler)(nil)
+	_ fwkdl.NotificationExtractor            = (*disaggregatedSetNotificationHandler)(nil)
 )
 
 // ConfigParser decodes the parameters for the config loader, which reads the
@@ -193,6 +208,7 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		handle:                   handle,
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
+		desiredReplicas:          make(map[types.NamespacedName]map[string]int64),
 	}
 	screener.split = config.RevisionGating.trafficSplit()
 	screener.distribution.split = screener.split
@@ -234,13 +250,15 @@ func (c *Screener) Consumes() fwkplugin.DataDependencies {
 }
 
 // RegisterDependencies requests the framework-owned core/v1 Pod notification
-// source. No controller-runtime Manager or Kubernetes client enters the plugin.
+// source, and the DisaggregatedSet source when waiveScaledToZero is set, scoped
+// to the NAMESPACE env var so a namespaced Role can grant it. No
+// controller-runtime Manager or Kubernetes client enters the plugin.
 func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
 	if !c.config.RevisionGating.Active() {
 		return nil
 	}
 	handler := &podNotificationHandler{screener: c}
-	return registrar.Register(fwkdl.PendingRegistration{
+	if err := registrar.Register(fwkdl.PendingRegistration{
 		Owner:      c.typedName,
 		SourceType: sourcenotifications.NotificationSourceType,
 		Extractor:  handler,
@@ -248,6 +266,22 @@ func (c *Screener) RegisterDependencies(registrar fwkdl.Registrar) error {
 			sourcenotifications.NotificationSourceType,
 			c.typedName.Name+"/pod",
 			podGVK,
+		),
+	}); err != nil {
+		return err
+	}
+	if !c.config.RevisionGating.WaiveScaledToZero {
+		return nil
+	}
+	return registrar.Register(fwkdl.PendingRegistration{
+		Owner:      c.typedName,
+		SourceType: sourcenotifications.NotificationSourceType,
+		Extractor:  &disaggregatedSetNotificationHandler{screener: c},
+		DefaultSource: sourcenotifications.NewK8sNotificationSource(
+			sourcenotifications.NotificationSourceType,
+			c.typedName.Name+"/disaggregatedset",
+			disaggregatedSetGVK,
+			sourcenotifications.WithNamespace(os.Getenv("NAMESPACE")),
 		),
 	})
 }
@@ -318,6 +352,57 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	return nil
 }
 
+type disaggregatedSetNotificationHandler struct {
+	screener *Screener
+}
+
+func (h *disaggregatedSetNotificationHandler) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: setExtractorType, Name: h.screener.typedName.Name + "/disaggregatedset"}
+}
+
+func (h *disaggregatedSetNotificationHandler) GVK() schema.GroupVersionKind {
+	return disaggregatedSetGVK
+}
+
+// Extract records each role's desiredReplicas. A role with none recorded has an
+// unknown target and stays required.
+func (h *disaggregatedSetNotificationHandler) Extract(ctx context.Context, event fwkdl.NotificationEvent) error {
+	if event.Object == nil {
+		return nil
+	}
+	key := types.NamespacedName{Name: event.Object.GetName(), Namespace: event.Object.GetNamespace()}
+	desired := make(map[string]int64)
+	if event.Type != fwkdl.EventDelete {
+		statuses, _, err := unstructured.NestedSlice(event.Object.Object, "status", "roleStatuses")
+		if err != nil {
+			// No error is returned: a retry cannot fix the object and would hold
+			// readiness. A previously seen count must not linger.
+			log.FromContext(ctx).Error(err, "Unreadable status.roleStatuses; keeping every role required", "disaggregatedSet", key)
+		}
+		for _, item := range statuses {
+			status, _ := item.(map[string]any)
+			role, _, _ := unstructured.NestedString(status, "name")
+			if replicas, found, _ := unstructured.NestedInt64(status, "desiredReplicas"); found && replicas >= 0 {
+				desired[role] = replicas
+			}
+		}
+	}
+
+	h.screener.mu.Lock()
+	defer h.screener.mu.Unlock()
+	// Status changes often for reasons other than the counts.
+	if maps.Equal(h.screener.desiredReplicas[key], desired) {
+		return nil
+	}
+	if len(desired) == 0 {
+		delete(h.screener.desiredReplicas, key)
+	} else {
+		h.screener.desiredReplicas[key] = desired
+	}
+	h.screener.rebuildDistributionLocked()
+	return nil
+}
+
 func (c *Screener) tracksPod(pod *corev1.Pod) bool {
 	if pod == nil || !c.config.RevisionGating.Active() {
 		return false
@@ -363,8 +448,19 @@ func (c *Screener) rebuildDistributionLocked() {
 			}
 		}
 	}
+	configuredRoles := requiredRoles
+	requiredRoles = c.effectiveRequiredRolesLocked(configuredRoles, roleCounts)
 	previous := c.distribution
 	next := newRevisionDistribution(roleCounts, requiredRoles, mode, shareRole)
+	for _, role := range configuredRoles {
+		if !slices.Contains(requiredRoles, role) {
+			next.waivedRoles = append(next.waivedRoles, role)
+		}
+	}
+	if !slices.Equal(previous.waivedRoles, next.waivedRoles) {
+		log.FromContext(c.handle.Context()).Info("Changed the required roles waived from revision coverage",
+			"plugin", c.typedName.Name, "waivedRoles", next.waivedRoles, "requiredRoles", configuredRoles)
+	}
 	next.podShares = next.shares
 	next.shares = applyTrafficSplit(next.shares, classes, split)
 	next.capped = listedRevisions(classes, split)
@@ -375,6 +471,57 @@ func (c *Screener) rebuildDistributionLocked() {
 	next.generation = previous.generation + 1
 	c.distribution = next
 	recordRevisionGatingShares(c.typedName.Name, mode, previous, c.distribution)
+}
+
+// effectiveRequiredRolesLocked returns the roles a revision needs a Ready Pod
+// for. With waiveScaledToZero, and only while no revision covers every required
+// role, it drops the roles with no Ready Pod and then, if still no revision is
+// covered, the roles at desiredReplicas 0. When every required role is at
+// desiredReplicas 0, none is dropped. A role is dropped only if every
+// DisaggregatedSet owning an in-scope Pod reports its count; a Pod without the
+// set name label makes every count unknown.
+func (c *Screener) effectiveRequiredRolesLocked(required []string, roleCounts map[string]map[string]int) []string {
+	if !c.config.RevisionGating.WaiveScaledToZero || anyCovered(roleCounts, required) {
+		return required
+	}
+	sets := make(map[types.NamespacedName]struct{})
+	for key, pod := range c.pods {
+		sets[types.NamespacedName{Namespace: key.Namespace, Name: pod.labels[DefaultSetNameLabel]}] = struct{}{}
+	}
+	if len(sets) == 0 {
+		return required
+	}
+	everySet := func(role string, match func(replicas int64) bool) bool {
+		for set := range sets {
+			if replicas, known := c.desiredReplicas[set][role]; !known || !match(replicas) {
+				return false
+			}
+		}
+		return true
+	}
+	zero := func(role string) bool {
+		return everySet(role, func(replicas int64) bool { return replicas == 0 })
+	}
+	if !slices.ContainsFunc(required, func(role string) bool { return !zero(role) }) {
+		return required
+	}
+	unready := missingRoles(roleCounts, required)
+	kept := slices.DeleteFunc(slices.Clone(required), func(role string) bool {
+		return slices.Contains(unready, role) && everySet(role, func(int64) bool { return true })
+	})
+	if anyCovered(roleCounts, kept) {
+		return kept
+	}
+	return slices.DeleteFunc(kept, zero)
+}
+
+func anyCovered(roleCounts map[string]map[string]int, required []string) bool {
+	for _, perRole := range roleCounts {
+		if _, ok := revisionSumWeight(perRole, required); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func missingRoles(roleCounts map[string]map[string]int, requiredRoles []string) []string {
@@ -415,7 +562,8 @@ func newRevisionDistribution(roleCounts map[string]map[string]int, requiredRoles
 	weights := make(map[string]int, len(roleCounts))
 	if mode == GatingModeMaxRole {
 		role := shareRole
-		if role == "" {
+		// A waived shareRole no longer gates coverage, so a covered revision can lack its Pods.
+		if role == "" || !slices.Contains(requiredRoles, role) {
 			role = dominantRole(covered, requiredRoles)
 		}
 		for revision, perRole := range covered {

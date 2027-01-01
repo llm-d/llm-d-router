@@ -62,7 +62,7 @@ type Scope struct {
 // when Active:
 //
 //  1. Coverage check: drop candidates whose revision has zero Ready pods
-//     for any role listed in RequiredRoles.
+//     for any role in RequiredRoles that is not waived (WaiveScaledToZero).
 //  2. Load shaping: when no revision header is present, weighted-random-pick
 //     one surviving revision and keep only its pods. Affinity can key that
 //     draw so related requests pick the same revision.
@@ -81,6 +81,11 @@ type RevisionGating struct {
 	Overflow            *RevisionOverflow `json:"overflow,omitempty"`
 	Affinity            *RevisionAffinity `json:"affinity,omitempty"`
 	TrafficSplit        *TrafficSplit     `json:"trafficSplit,omitempty"`
+
+	// WaiveScaledToZero lets a required role stop blocking revisions while no
+	// revision covers every required role, based on the DisaggregatedSet's
+	// desired replica counts; see the README's Roles Scaled to Zero.
+	WaiveScaledToZero bool `json:"waiveScaledToZero,omitempty"`
 }
 
 // TrafficSplit routes requests to a class, the value of LabelKey on a
@@ -288,6 +293,10 @@ func (c *Config) Validate() error {
 		if !slices.Contains(c.RevisionGating.RequiredRoles, shareRole) {
 			return fmt.Errorf("revisionGating.shareRole %q must be one of revisionGating.requiredRoles", shareRole)
 		}
+	}
+
+	if c.RevisionGating.WaiveScaledToZero && !c.RevisionGating.Active() {
+		return fmt.Errorf("revisionGating.waiveScaledToZero requires revisionGating.mode %s or %s", GatingModeSum, GatingModeMaxRole)
 	}
 
 	if overflow := c.RevisionGating.Overflow; overflow != nil {
