@@ -19,6 +19,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3879,22 +3880,61 @@ func TestHandleNIXLV2ParallelWriteFailureMetrics(t *testing.T) {
 }
 
 func TestToolCallingPassthroughMissingReplica(t *testing.T) {
-	s := NewProxy(Config{})
-	s.allowlistValidator = &AllowlistValidator{}
-	s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Error("local decoder must not run for a missing replica")
-	})
-	source := &toolCallingTestBody{body: `{"tools":[]}`, err: io.EOF}
-	r := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
-	r.Body = source
-	r.Header.Set(routing.DataParallelEndpointHeader, "missing:8000")
-	before := toolFieldCounters(t)
-	rw := httptest.NewRecorder()
-	s.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(rw, r)
-	require.Equal(t, http.StatusBadRequest, rw.Code)
-	require.Zero(t, source.reads)
-	require.Same(t, source, r.Body)
-	require.Equal(t, before, toolFieldCounters(t))
+	const body = `{"tools":[]}`
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err := io.WriteString(writer, body)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	for _, tc := range []struct {
+		name     string
+		body     string
+		encoding string
+		header   string
+		value    string
+		refuseEC bool
+	}{
+		{name: "plain", body: body},
+		{name: "gzip", body: compressed.String(), encoding: "gzip"},
+		{name: "malformed_gzip", body: body, encoding: "gzip"},
+		{name: "ignored_kv_source", body: body, encoding: "gzip", header: routing.KVCacheSourceHeader, value: "peer:8000"},
+		{name: "refused_encoders", body: body, encoding: "gzip", header: routing.EncoderEndpointsHeader, value: "encoder:8000", refuseEC: true},
+		{name: "no_ec_connector", body: body, encoding: "gzip", header: routing.EncoderEndpointsHeader, value: "encoder:8000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewProxy(Config{})
+			s.allowlistValidator = &AllowlistValidator{}
+			s.decoderProxy = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("local decoder must not run for a missing replica")
+			})
+			if tc.refuseEC {
+				s.allowlistValidator = &AllowlistValidator{enabled: true, allowedTargets: set.New[string]()}
+				s.handleECConnector = func(http.ResponseWriter, *http.Request, string, []string, p2pRouting, reqcommon.APIType) {
+					t.Error("EC connector must not run for a refused encoder")
+				}
+			}
+			source := &toolCallingTestBody{body: tc.body, err: io.EOF}
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathChatCompletions, source)
+			r.Header.Set(routing.DataParallelEndpointHeader, "missing:8000")
+			if tc.encoding != "" {
+				r.Header.Set(reqcommon.HeaderContentEncoding, tc.encoding)
+			}
+			if tc.header != "" {
+				r.Header.Set(tc.header, tc.value)
+			}
+			before := toolFieldCounters(t)
+			rw := httptest.NewRecorder()
+			s.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(rw, r)
+			require.Equal(t, http.StatusBadRequest, rw.Code)
+			var envelope reqcommon.OpenAIErrorResponse
+			require.NoError(t, json.Unmarshal(rw.Body.Bytes(), &envelope))
+			assert.Equal(t, "unknown data parallel endpoint", envelope.Error.Message)
+			assert.Zero(t, source.reads)
+			require.Same(t, source, r.Body)
+			require.Equal(t, before, toolFieldCounters(t))
+		})
+	}
 }
 
 func BenchmarkToolCallingPassthrough(b *testing.B) {

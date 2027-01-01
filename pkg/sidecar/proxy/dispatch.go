@@ -19,10 +19,12 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/attribute"
@@ -181,6 +183,38 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		// source when one was present, so a rejected source never reaches vLLM.
 		// The header value duplicates the body block, which is what is validated.
 		kvCacheSource := strings.TrimSpace(routing.TakeRoutingHeaderValue(r.Header, routing.KVCacheSourceHeader))
+		dataParallelTarget := r.Header.Get(routing.DataParallelEndpointHeader)
+		unknownReplica := s.forwardDataParallel && dataParallelTarget != "" && s.dataParallelProxies[dataParallelTarget] == nil
+		encoderHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.EncoderEndpointsHeader)
+		if len(encoderHostPorts) == 1 {
+			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")
+		}
+		var allowedEncoders []string
+		if len(encoderHostPorts) > 0 {
+			allowedEncoders = make([]string, 0, len(encoderHostPorts))
+			for _, encoderHost := range encoderHostPorts {
+				encoderHost = strings.TrimSpace(encoderHost)
+				if s.allowlistValidator.IsAllowed(encoderHost) {
+					allowedEncoders = append(allowedEncoders, encoderHost)
+					logger.V(logging.DEBUG).Info("SSRF protection: encoder target allowed", "target", encoderHost)
+				} else {
+					logger.Info("SSRF protection: encoder target not in allowlist, removing from list",
+						"target", encoderHost,
+						"clientIP", r.RemoteAddr,
+						"userAgent", r.Header.Get("User-Agent"),
+						"requestPath", r.URL.Path)
+				}
+			}
+		}
+
+		// Decoded after the allowlist checks and before the first body reader.
+		// An unknown replica that no stage reads the body for is refused unread.
+		bodyUnused := unknownReplica && prefillHostPort == "" &&
+			(kvCacheSource == "" || !s.p2pPullAvailable()) &&
+			(len(allowedEncoders) == 0 || s.handleECConnector == nil)
+		if apiType == reqcommon.APITypeChatCompletions && !isGRPCRequest(r) && !bodyUnused && !decodeChatRequestBody(w, r) {
+			return
+		}
 		switch {
 		case kvCacheSource == "":
 		case !s.p2pPullAvailable():
@@ -239,34 +273,12 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			span.SetAttributes(semconv.LLMDPDProxyKVCacheSource(p2p.source.String()))
 		}
 
-		encoderHostPorts := routing.TakeRoutingHeaderValues(r.Header, routing.EncoderEndpointsHeader)
-		if len(encoderHostPorts) == 1 {
-			encoderHostPorts = strings.Split(encoderHostPorts[0], ",")
-		}
 		// Every stage request is cloned from r, and SGLang applies the override
 		// ahead of the body, so a copy would send the prefill and encode
 		// requests to the decode rank. The SGLang connector writes the rank of
 		// each request into its body.
 		if prefillHostPort != "" || len(encoderHostPorts) > 0 {
 			r.Header.Del(reqcommon.SGLangOverrideRoutedDPRankHeaderKey)
-		}
-
-		var allowedEncoders []string
-		if len(encoderHostPorts) > 0 {
-			allowedEncoders = make([]string, 0, len(encoderHostPorts))
-			for _, encoderHost := range encoderHostPorts {
-				encoderHost = strings.TrimSpace(encoderHost)
-				if s.allowlistValidator.IsAllowed(encoderHost) {
-					allowedEncoders = append(allowedEncoders, encoderHost)
-					logger.V(logging.DEBUG).Info("SSRF protection: encoder target allowed", "target", encoderHost)
-				} else {
-					logger.Info("SSRF protection: encoder target not in allowlist, removing from list",
-						"target", encoderHost,
-						"clientIP", r.RemoteAddr,
-						"userAgent", r.Header.Get("User-Agent"),
-						"requestPath", r.URL.Path)
-				}
-			}
 		}
 
 		if len(allowedEncoders) > 0 && s.handleECConnector != nil {
@@ -317,8 +329,6 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 		// branch below. A vLLM gRPC request whose frame was already read for a
 		// KV cache source is rebuilt without any client transfer params further
 		// down. An unknown data-parallel replica is refused without reading the body.
-		dataParallelTarget := r.Header.Get(routing.DataParallelEndpointHeader)
-		unknownReplica := s.forwardDataParallel && dataParallelTarget != "" && s.dataParallelProxies[dataParallelTarget] == nil
 		if !isGRPCRequest(r) && !unknownReplica {
 			var ok bool
 			if r, ok = s.decoderOnlyRequest(w, r, p2p, apiType); !ok {
@@ -357,6 +367,49 @@ func (s *Server) disaggregatedPrefillHandler(apiType reqcommon.APIType) http.Han
 			s.decoderProxy.ServeHTTP(w, r)
 		}
 	}
+}
+
+func decodeChatRequestBody(w http.ResponseWriter, r *http.Request) bool {
+	limit := int64(reqcommon.DefaultMaxGzipRequestBodySize)
+	body, err := reqcommon.ReadGzipRequestBody(r, limit, limit)
+	if body == nil && err == nil {
+		return true
+	}
+
+	// json.Valid accepts invalid UTF-8 inside strings.
+	if err == nil && (!utf8.Valid(body) || !json.Valid(body)) {
+		err = errInvalidJSON
+	}
+	if r.Context().Err() != nil {
+		return false
+	}
+	if err != nil {
+		log.FromContext(r.Context()).V(logging.DEBUG).Info("rejecting gzip request body", "error", err.Error())
+		var tooLarge *http.MaxBytesError
+		status, message := http.StatusBadRequest, "invalid gzip request body"
+		switch {
+		case errors.Is(err, reqcommon.ErrUnsupportedContentEncoding):
+			status, message = http.StatusUnsupportedMediaType, err.Error()
+		case errors.As(err, &tooLarge):
+			status, message = http.StatusRequestEntityTooLarge, "gzip request body exceeds size limit"
+		case errors.Is(err, errInvalidJSON):
+			message = errInvalidJSON.Error()
+		}
+		if writeErr := sendError(w, r, status, message); writeErr != nil {
+			log.FromContext(r.Context()).Error(writeErr, "failed to send error response to client")
+		}
+		return false
+	}
+
+	_ = r.Body.Close()
+	setRequestBody(r, body)
+	r.Header.Del(reqcommon.HeaderContentEncoding)
+	r.Header.Del("Content-Length")
+	r.Header.Del("Transfer-Encoding")
+	r.Header.Del("Trailer")
+	r.TransferEncoding = nil
+	r.Trailer = nil
+	return true
 }
 
 // denySSRF refuses the request: the client named a target outside the pool.
