@@ -318,7 +318,8 @@ func (s *StreamingServer) process(
 				break
 			}
 			headersReceived = true
-			if v.RequestHeaders.GetEndOfStream() {
+			bodySkipped := skipsRequestBody(req)
+			if v.RequestHeaders.GetEndOfStream() || bodySkipped {
 				requestEnded = true
 				stopBodyTimer()
 			}
@@ -326,7 +327,9 @@ func (s *StreamingServer) process(
 			reqIn.populate(v)
 			hdrCtx := tracing.ExtractGRPCMetadata(ctx)
 			var action engine.HeaderAction
-			action, err = sess.OnRequestHeaders(hdrCtx, reqIn.toEngineInput(v.RequestHeaders.GetEndOfStream()))
+			headersIn := reqIn.toEngineInput(v.RequestHeaders.GetEndOfStream())
+			headersIn.BodySkipped = bodySkipped
+			action, err = sess.OnRequestHeaders(hdrCtx, headersIn)
 			if callCtx := sess.CallContext(); callCtx != nil {
 				ctx = callCtx
 				logger = sess.Logger()
@@ -342,6 +345,9 @@ func (s *StreamingServer) process(
 				}
 			} else if action.Decision != nil {
 				applyHeaderDecision(&st, action.Decision)
+				if bodySkipped && !action.Decision.SkipResponseProcessing {
+					sessDone = sess.Context().Done()
+				}
 			}
 		case *extProcPb.ProcessingRequest_RequestBody, *extProcPb.ProcessingRequest_RequestTrailers:
 			if requestEnded {

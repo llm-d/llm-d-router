@@ -271,6 +271,17 @@ func (r *Request) Model() string { return string(r.model) }
 // LoraName returns GenerateRequest.lora_name (empty when omitted).
 func (r *Request) LoraName() string { return string(r.loraName) }
 
+// TargetModel returns the model that EPP schedules for: lora_name, or model
+// without an adapter. vLLM validates model against base model names and
+// resolves adapters from lora_name, and EPP's scorers and KV-cache block keys
+// identify LoRA requests by the adapter.
+func (r *Request) TargetModel() string {
+	if len(r.loraName) > 0 {
+		return string(r.loraName)
+	}
+	return string(r.model)
+}
+
 // Text returns the prompt.text bytes. It aliases the payload and is nil
 // when the prompt is token_ids or absent.
 func (r *Request) Text() []byte {

@@ -221,6 +221,10 @@ router:
               {{- if $coordEnabled -}}
               {{- $listeners = append $listeners (dict "name" "gateway" "port" (include "llm-d-router.coordinator.gatewayPort" . | int) "epp" true) -}}
               {{- end -}}
+              {{- /* EPP routes a call with x-llm-d-mm-hashes on its headers. Envoy sends the body of such a call,
+              which can hold many megabytes of media, straight to the model server. Only the coordinator's listener has
+              routes with this mode: EPP cannot remove the transfer fields of a client from a body that it does not see. */ -}}
+              {{- $headersOnlyMode := "processing_mode:\n  request_header_mode: SEND\n  response_header_mode: SEND\n  request_body_mode: NONE\n  response_body_mode: FULL_DUPLEX_STREAMED\n  request_trailer_mode: SKIP\n  response_trailer_mode: SEND" -}}
               {{- /* One ext_proc cluster for each EPP: the EPP of the release, or the EPP of each coordinator role. */ -}}
               {{- $roleEPPs := include "llm-d-router.coordinator.roleEPPs" . | fromYamlArray -}}
               {{- $extProcClusters := $roleEPPs | default (list (dict "cluster" "ext_proc" "host" (include "llm-d-router.proxy.extProcHost" .) "epp" .Values.router.epp)) -}}
@@ -349,8 +353,9 @@ router:
                                       {{- end }}
                                       {{- end }}
                                       {{- range $epp := $roleEPPs }}
-                                      {{- /* The route below, in the ext_proc cluster, takes the decode calls and the calls without the header. */}}
+                                      {{- /* The routes below, in the ext_proc cluster, take the decode calls and the calls without the header. */}}
                                       {{- if ne $epp.cluster "ext_proc" }}
+                                      {{- range $headersOnly := list true false }}
                                       - match:
                                           safe_regex:
                                             regex: {{ $clientHTTPRegex | quote }}
@@ -358,6 +363,10 @@ router:
                                             - name: x-llm-d-epp-profile
                                               string_match:
                                                 exact: {{ $epp.role }}
+                                            {{- if $headersOnly }}
+                                            - name: x-llm-d-mm-hashes
+                                              present_match: true
+                                            {{- end }}
                                         route:
                                           cluster: original_destination_cluster
                                           timeout: 86400s
@@ -368,12 +377,33 @@ router:
                                           envoy.filters.http.ext_proc:
                                             "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
                                             overrides:
+                                              {{- if $headersOnly }}
+                                              {{- $headersOnlyMode | nindent 32 }}
+                                              {{- end }}
                                               grpc_service:
                                                 envoy_grpc:
                                                   cluster_name: {{ $epp.cluster }}
                                                   authority: localhost:{{ $extProcPort }}
                                                 timeout: 10s
                                       {{- end }}
+                                      {{- end }}
+                                      {{- end }}
+                                      {{- if $coordEnabled }}
+                                      - match:
+                                          safe_regex:
+                                            regex: {{ $clientHTTPRegex | quote }}
+                                          headers:
+                                            - name: x-llm-d-mm-hashes
+                                              present_match: true
+                                        route:
+                                          cluster: original_destination_cluster
+                                          timeout: 86400s
+                                          idle_timeout: 86400s
+                                        typed_per_filter_config:
+                                          envoy.filters.http.ext_proc:
+                                            "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+                                            overrides:
+                                              {{- $headersOnlyMode | nindent 32 }}
                                       {{- end }}
                                       - match:
                                           safe_regex:

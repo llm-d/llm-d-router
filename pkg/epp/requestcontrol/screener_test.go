@@ -17,6 +17,7 @@ limitations under the License.
 package requestcontrol
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -29,13 +30,17 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/apix/v1alpha2"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -43,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 )
 
@@ -214,6 +220,77 @@ func TestDirectorHandleRequestPlaceholderSpansWithoutScreeners(t *testing.T) {
 			require.NotNil(t, tokenized)
 			assert.Equal(t, tc.want, tokenized.Prompts[0].TokenIDs)
 			assert.Equal(t, len(tc.want) == 5, len(tokenized.Prompts[0].MultiModalFeatures) == 1)
+		})
+	}
+}
+
+// A call that is known from its headers alone is routed when a trusted caller set
+// them and the EPP has nothing to write into the body. Otherwise the caller is
+// asked to send it again for the body path.
+func TestDirectorHandleRequestHeadersOnly(t *testing.T) {
+	const profile = "encode"
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{make([]byte, 32)}, 0)
+	require.NoError(t, err)
+	signed := url.Values{reqcommon.MMHashesHeaderKey: {"image:h1,image:h2"}, reqcommon.RequestModelHeaderKey: {"m"}}
+
+	for _, tc := range []struct {
+		name       string
+		proof      string
+		model      string
+		trusted    bool
+		configure  func(*Director)
+		wantReason string // empty when the call is routed
+	}{
+		{name: "signed", proof: auth.SignRoutingHeadersDigest(profile, signed.Encode(), nil)},
+		{name: "trusted_by_the_transport", trusted: true},
+		{name: "no_proof", wantReason: "not trusted"},
+		{name: "proof_over_a_body", proof: auth.SignRoutingHeaders(profile, signed.Encode(), nil), wantReason: "not trusted"},
+		{name: "signed_for_another_model", proof: auth.SignRoutingHeadersDigest(profile, signed.Encode(), nil), model: "other", wantReason: "not trusted"},
+		{name: "priority_goes_into_the_body", trusted: true, configure: func(d *Director) { d.requestControlPlugins.propagatePriority = true }, wantReason: "priority"},
+		{name: "model_is_rewritten", trusted: true, configure: func(d *Director) {
+			d.datastore.(datastore.Datastore).ModelRewriteSet(&v1alpha2.InferenceModelRewrite{
+				ObjectMeta: metav1.ObjectMeta{Name: "rewrite", Namespace: "default"},
+				Spec: v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{{
+					Matches: []v1alpha2.Match{{Model: &v1alpha2.ModelMatch{Value: "m"}}},
+					Targets: []v1alpha2.TargetModel{{ModelRewrite: "m-v2"}},
+				}}},
+			})
+		}, wantReason: "model name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			director, ctx := newSinglePodDirector(t, singlePodSchedulingResult())
+			director.requestControlPlugins.WithTrustedCallerAuth(auth)
+			if tc.configure != nil {
+				tc.configure(director)
+			}
+			headers := map[string]string{
+				":path":                         vllmpb.Inference_Generate_FullMethodName,
+				reqcommon.EPPProfileHeaderKey:   profile,
+				reqcommon.MMHashesHeaderKey:     signed.Get(reqcommon.MMHashesHeaderKey),
+				reqcommon.RequestModelHeaderKey: cmp.Or(tc.model, "m"),
+			}
+			if tc.proof != "" {
+				headers[reqcommon.TrustedRoutingAuthHeaderKey] = tc.proof
+			}
+			parser := vllminference.NewVllmInferenceParser()
+			parsed, err := parser.ParseRequestHeaders(ctx, headers)
+			require.NoError(t, err)
+			reqCtx := &RequestContext{Request: &Request{ID: tc.name, Headers: headers}, Parser: parser, TrustedCaller: tc.trusted, RequestSize: 1 << 24}
+			_, err = director.HandleRequest(ctx, reqCtx, parsed.Body)
+			if tc.wantReason != "" {
+				var refused errcommon.Error
+				require.ErrorAs(t, err, &refused)
+				assert.Equal(t, errcommon.PreconditionFailed, refused.Code)
+				assert.Equal(t, "true", refused.Headers[reqcommon.BodyRequiredHeaderKey])
+				assert.Contains(t, refused.Msg, tc.wantReason)
+				assert.Nil(t, reqCtx.SchedulingRequest)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "m", reqCtx.SchedulingRequest.TargetModel)
+			assert.Equal(t, map[string][]string{"image": {"h1", "h2"}}, reqCtx.SchedulingRequest.Body.Generate.Features.MMHashes)
+			assert.Equal(t, 1<<24, reqCtx.RequestSize)
+			assert.Nil(t, reqCtx.Request.RawBody)
 		})
 	}
 }

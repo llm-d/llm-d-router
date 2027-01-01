@@ -30,7 +30,7 @@ spec:
     spec:
       containers:
         - name: envoy
-          image: docker.io/envoyproxy/envoy:distroless-v1.33.2
+          image: docker.io/envoyproxy/envoy:distroless-v1.40.2
           args:
             - "--service-cluster"
             - "${NAMESPACE}/inference-gateway"

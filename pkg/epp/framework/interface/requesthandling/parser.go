@@ -108,6 +108,16 @@ type DataParallelRankRewriter interface {
 	RewriteDataParallelRank(payload fwkrequest.MarshalablePayload, rank int) (fwkrequest.MarshalablePayload, bool, error)
 }
 
+// RequestHeaderParser is implemented by parsers that can describe a request
+// from its headers, for a proxy that sends the body straight to the model
+// server.
+type RequestHeaderParser interface {
+	// ParseRequestHeaders returns the request without a payload. An error means
+	// that the body is needed. The headers can come from a client: the Director
+	// verifies them before it uses the result.
+	ParseRequestHeaders(ctx context.Context, headers map[string]string) (*ParseResult, error)
+}
+
 // TransferFieldsDropper is implemented by parsers of a wire format that names
 // the peer of a KV or encoder transfer in fields that are not part of a JSON
 // payload map.

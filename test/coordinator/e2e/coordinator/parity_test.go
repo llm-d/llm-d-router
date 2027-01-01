@@ -36,6 +36,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	vllmgrpcpb "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/api/gen"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
@@ -52,6 +53,10 @@ var decodeArgsLogHTTP = testutils.VLLMExtraArgs("--max-model-len=131072", testut
 // succeed.
 var decodeArgsServerError = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
 	"--failure-injection-rate=100", "--failure-types=server_error")
+
+// encodeArgsGRPC is the default worker args without --mm-encoder-only, with
+// which the simulator serves no gRPC.
+var encodeArgsGRPC = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg, "--no-mm-encoder-only")
 
 // serverErrorMessage is the simulator's message for the injected server_error.
 // The coordinator and the router also return UNAVAILABLE for their own errors,
@@ -131,7 +136,7 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 
 			nsName := getNamespace()
 			// Only patch pods from a Deployment this spec created.
-			docs := modelServerDocs(nsName, 0, 0, 2, decodeArgsLogHTTP)
+			docs := modelServerDocs(nsName, 0, 0, 2, "", decodeArgsLogHTTP)
 			podsInDeploymentsReady(nsName, createOwned(nsName, docs, &specWorkload))
 			workers := listRolePods(decodeSelector)
 			gomega.Expect(workers).To(gomega.HaveLen(2))
@@ -242,6 +247,58 @@ var _ = ginkgo.Describe("Coordinator pipeline - router parity", func() {
 					"a pipeline with no steps ran a step")
 
 				verifyDecodeOnlyRouting(nsName, logs, firstReqID, rolePods)
+			})
+		})()
+	})
+
+	ginkgo.When("a gRPC encode leg carries media with a hash", ginkgo.Ordered, func() {
+		if gatewayKind != gatewayEnvoy {
+			ginkgo.It("routes the encode call on its headers", func() {
+				ginkgo.Skip("only the Envoy manifests have a route that skips the request body")
+			})
+			return
+		}
+		testWrapper(func() {
+			ginkgo.It("routes the encode call on its headers", func() {
+				nsName := getNamespace()
+				deployPipeline(nsName, pipelineDeployment{coordinatorConfig: coordinatorConfigGRPCEncode, encodeExtraArgs: encodeArgsGRPC, grpcParsers: true})
+
+				target := strings.TrimPrefix(gatewayBaseURL(), "http://")
+				conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "dialing gRPC gateway at %s", target)
+				ginkgo.DeferCleanup(conn.Close)
+				ctx, cancel := context.WithTimeout(testConfig.Context, requestTimeout)
+				defer cancel()
+
+				reqID := uuid.NewString()
+				ginkgo.By("Sending a 2 MiB image with a uuid")
+				_, err = vllmpb.NewInferenceClient(conn).Generate(metadata.NewOutgoingContext(ctx, metadata.Pairs(reqcommon.RequestIDHeaderKey, reqID)), &vllmpb.GenerateRequest{
+					RequestId: reqID,
+					Model:     modelName,
+					Prompt:    &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+					Media: []*vllmpb.MediaItem{{
+						Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "e2e-image",
+						Source: &vllmpb.MediaItem_RawBytes{RawBytes: make([]byte, 2<<20)},
+					}},
+				})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+				ginkgo.By("Verifying the encode EPP routed the call without its body")
+				encodeEPP := eppsToCreate()[0].eppName
+				gomega.Eventually(func(g gomega.Gomega) {
+					logs := fetchDeploymentLogs(nsName, encodeEPP, "epp")
+					g.Expect(logHasLine(logs, reqID, engine.RoutedWithoutBodyMessage)).To(gomega.BeTrue(),
+						"%s has no record of %s routed without its body", encodeEPP, reqID)
+				}, readyTimeout, defaultInterval).Should(gomega.Succeed())
+
+				ginkgo.By("Verifying Envoy sent it to an encode pod, once")
+				encodeIPs := podIPs(encodeSelector)
+				roles := map[string]map[string]bool{gateway.PhaseEncode: encodeIPs}
+				gomega.Eventually(func(g gomega.Gomega) {
+					routes := parseEnvoyProfileRoutes(fetchDeploymentLogs(nsName, "envoy", "envoy"), roles, reqID)
+					g.Expect(routes[gateway.PhaseEncode]).To(gomega.HaveLen(1))
+					g.Expect(encodeIPs).To(gomega.HaveKey(routes[gateway.PhaseEncode][0]))
+				}, readyTimeout, defaultInterval).Should(gomega.Succeed())
 			})
 		})()
 	})

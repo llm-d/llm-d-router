@@ -422,7 +422,8 @@ lowercase. Steps use it as the base header set, then stamp the request ID and
 pipeline generates a coordinator-owned `x-llm-d-revision-decision-id` for every
 request. Client-provided values of the coordinator-owned headers are discarded: EPP
 routes on `x-llm-d-epp-profile`, `x-llm-d-revision-decision-id`,
-`x-llm-d-peer-topology`, `x-llm-d-mm-placeholder-spans`, and `x-llm-d-pin-host-port`
+`x-llm-d-peer-topology`, `x-llm-d-mm-placeholder-spans`, `x-llm-d-mm-hashes`,
+`x-llm-d-request-model`, and `x-llm-d-pin-host-port`
 (see [endpoint-pin-screener](../pkg/epp/framework/plugins/requesthandling/screener/endpointpin/README.md)),
 and can answer `Prefer: if-available`, the `conditional-decode` step's signal, without
 forwarding the request on any leg. The same headers are removed from the upstream response before it
@@ -571,15 +572,68 @@ or `invalid`.
 Passthrough requests carry `x-llm-d-unsanitized-body: true`, so the EPP
 sanitizes them under both modes.
 
+### Encode calls without the body
+
+An encode call on `vllm.Inference/Generate` can hold many megabytes of media that
+the EPP does not need for routing. When every media item of a call has a hash, the
+Coordinator describes the call in two headers:
+
+- `x-llm-d-mm-hashes`: one `modality:hash` entry for each item, separated by commas
+  and in request order, for example `image:9f2c,audio:7b1e`
+- `x-llm-d-request-model`: the LoRA adapter, or the model without one
+
+A proxy route that matches `x-llm-d-mm-hashes` with `request_body_mode: NONE` sends
+the body straight to the worker, and the EPP routes the call on its headers.
+`llm-d-router-standalone` has this route on the listener of the Coordinator.
+Behind an Envoy-based Gateway, give the ext_proc filter the same override on a
+route with the header:
+
+```yaml
+- match:
+    prefix: "/"
+    headers:
+      - name: x-llm-d-mm-hashes
+        present_match: true
+  # The route action of the encode calls.
+  typed_per_filter_config:
+    envoy.filters.http.ext_proc:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+      overrides:
+        processing_mode:
+          request_header_mode: SEND
+          response_header_mode: SEND
+          request_body_mode: NONE
+          response_body_mode: FULL_DUPLEX_STREAMED
+          request_trailer_mode: SKIP
+          response_trailer_mode: SEND
+```
+
+The route needs Envoy 1.34 or later. An older Envoy does not tell the EPP that the
+body is missing, and the EPP waits for it until the request body timeout. Without
+the route, the EPP reads the body as on every other call.
+
+The EPP accepts the two headers under the same conditions as the revision pin. With
+a shared secret, `x-llm-d-trusted-routing-auth` covers the headers and the profile
+of such a call, but not its body. Whoever reads the proof can use it with another
+body until it expires (`maxClockSkew`), so only the Coordinator should be able to
+reach the listener with this route.
+
+The EPP answers with `FAILED_PRECONDITION` and `x-llm-d-body-required: true` when it
+needs the body: the caller is not trusted, `requestHandler.propagatePriority` is on,
+or an `InferenceModelRewrite` matches the model. The Coordinator then sends the call
+once more without the two headers, and the EPP reads its body.
+
 ### Rollout revision proofs
 
 When a phase relays values captured through `pipeline.forward_response_headers`
 and Coordinator signing is configured, the Coordinator sends
 `x-llm-d-trusted-routing-auth`. The proof covers the forwarded header names and
 values, the request profile, and the SHA-256 digest of the wire body. An unsigned
-gRPC leg, such as encode or a conditional-decode probe, still hashes its entire
+gRPC leg, such as a conditional-decode probe, still hashes its entire
 wire body when it attaches a routing proof. It continues to omit the
-body-fields signature.
+body-fields signature. The proof of a call with `x-llm-d-mm-hashes` covers the
+headers and the profile alone (see
+[Encode calls without the body](#encode-calls-without-the-body)).
 
 The proof also covers `x-llm-d-mm-placeholder-spans`, which the Coordinator sets on
 `content_parts` requests
@@ -594,6 +648,9 @@ revision selection to the screener. For a dedicated ingress that external
 clients cannot reach, `trustCaller` preserves the revision pin without a proof.
 The Director strips the pin from requests marked as unsanitized passthrough in
 either mode.
+
+An EPP from before `x-llm-d-mm-hashes` rejects a proof without the body and drops
+the pin of an encode call. Upgrade the EPPs first when you use both.
 
 Upgrade the Coordinator first to preserve pins during the rollout. Older EPPs
 continue to use the forwarded revision header and can also pass the new proof

@@ -576,6 +576,11 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     echo "Kubectl validation failed for test: ${key}"
     exit 1
   fi
+  # Without a coordinator, EPP has to see the body of every call to remove the transfer fields of a client.
+  if [[ "${key}" != coordinator* ]] && grep -rq "request_body_mode: NONE" "${output_dir}"; then
+    echo "Validation failed: a route skips the request body without a coordinator for test: ${key}"
+    exit 1
+  fi
   if [ "${key}" == "caller-auth" ]; then
     verify_caller_auth "${output_dir}/llm-d-router-standalone/templates/epp.yaml" caller-auth "${key}"
   fi
@@ -657,8 +662,14 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     envoy_config=$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-envoy") | .data["envoy.yaml"]' "${epp_yaml}")
     # Envoy uses the first route that matches, so the routes of the roles come before the default route.
     route_order=$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes | map(.match.headers[0].string_match.exact // "default") | join(",")' <<<"${envoy_config}")
-    if [ "${route_order}" != "encode,prefill,default,default" ]; then
+    if [ "${route_order}" != "encode,encode,prefill,prefill,default,default,default" ]; then
       echo "Validation failed: the gateway routes are in the order ${route_order} for test: ${key}"
+      exit 1
+    fi
+    # The first of two routes takes the calls that EPP routes on their headers, and only that one skips the body.
+    body_modes=$("${YQ}" '.static_resources.listeners[] | select(.name == "gateway") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes | map((.match.headers // [] | map(select(.name == "x-llm-d-mm-hashes")) | length | tostring) + ":" + (.typed_per_filter_config["envoy.filters.http.ext_proc"].overrides.processing_mode.request_body_mode // "-")) | join(",")' <<<"${envoy_config}")
+    if [ "${body_modes}" != "1:NONE,0:-,1:NONE,0:-,1:NONE,0:-,0:-" ] || [ "$(grep -c "request_body_mode: NONE" <<<"${envoy_config}")" != "3" ]; then
+      echo "Validation failed: the gateway routes have the body modes ${body_modes} for test: ${key}"
       exit 1
     fi
     for role in encode prefill decode; do
@@ -672,7 +683,7 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
       cluster="ext_proc_${role}"
       if [ "${role}" == "decode" ]; then
         cluster=ext_proc
-      elif [ "$("${YQ}" ".static_resources.listeners[] | select(.name == \"gateway\") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[] | select(.match.headers[0].string_match.exact == \"${role}\") | .match.headers[0].name + \" \" + .typed_per_filter_config[\"envoy.filters.http.ext_proc\"].overrides.grpc_service.envoy_grpc.cluster_name" <<<"${envoy_config}")" != "x-llm-d-epp-profile ${cluster}" ]; then
+      elif [ "$("${YQ}" ".static_resources.listeners[] | select(.name == \"gateway\") | .filter_chains[0].filters[0].typed_config.route_config.virtual_hosts[0].routes[] | select(.match.headers[0].string_match.exact == \"${role}\") | .match.headers[0].name + \" \" + .typed_per_filter_config[\"envoy.filters.http.ext_proc\"].overrides.grpc_service.envoy_grpc.cluster_name" <<<"${envoy_config}" | sort -u)" != "x-llm-d-epp-profile ${cluster}" ]; then
         echo "Validation failed: the gateway listener does not send the ${role} calls to ${cluster} for test: ${key}"
         exit 1
       fi

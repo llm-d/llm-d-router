@@ -30,6 +30,7 @@ import (
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extProcFilterPb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
@@ -46,6 +47,8 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -510,6 +513,82 @@ func headersFrame(headers map[string]string) *extProcPb.ProcessingRequest_Reques
 	return &extProcPb.ProcessingRequest_RequestHeaders{
 		RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: hv}},
 	}
+}
+
+// Envoy sends the body of a route with request_body_mode NONE straight to the
+// model server. The EPP then routes on the headers, and still processes the
+// response.
+func TestProcessRequestHeadersWithoutBody(t *testing.T) {
+	call := map[string]string{
+		":method": http.MethodPost, ":path": vllmpb.Inference_Generate_FullMethodName, "content-type": "application/grpc", "content-length": "16777216",
+		reqcommon.MMHashesHeaderKey: "image:h1", reqcommon.RequestModelHeaderKey: "m",
+	}
+	noBody := &extProcPb.ProtocolConfiguration{ResponseBodyMode: extProcFilterPb.ProcessingMode_FULL_DUPLEX_STREAMED}
+	process := func(t *testing.T, headers map[string]string, modes *extProcPb.ProtocolConfiguration, rest ...*extProcPb.ProcessingRequest) (*headersOnlyDirector, []*extProcPb.ProcessingResponse) {
+		director := &headersOnlyDirector{}
+		server := newTestStreamingServer(engine.Dependencies{Director: director,
+			ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{vllminference.NewVllmInferenceParser()}, logr.Discard())})
+		srv := &replayProcessServer{ctx: log.IntoContext(t.Context(), logr.Discard()),
+			reqs: append([]*extProcPb.ProcessingRequest{{Request: headersFrame(headers), ProtocolConfig: modes}}, rest...)}
+		require.NoError(t, server.Process(srv))
+		return director, srv.sentResponses
+	}
+	response := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{{Key: ":status", RawValue: []byte("200")}}}},
+	}}
+
+	t.Run("routed_on_the_headers", func(t *testing.T) {
+		director, sent := process(t, call, noBody, response)
+		require.Len(t, sent, 2)
+		mutation := sent[0].GetRequestHeaders().GetResponse().GetHeaderMutation()
+		set := make(map[string]string)
+		for _, h := range mutation.GetSetHeaders() {
+			set[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+		}
+		assert.Equal(t, "1.2.3.4:80", set[metadata.DestinationEndpointKey])
+		assert.NotContains(t, set, "Content-Length")
+		assert.Subset(t, mutation.GetRemoveHeaders(), []string{reqcommon.MMHashesHeaderKey, reqcommon.RequestModelHeaderKey})
+		assert.NotNil(t, sent[1].GetResponseHeaders())
+		require.NotNil(t, director.body)
+		assert.Equal(t, "m", director.body.Model)
+		assert.Equal(t, 1<<24, director.requestSize)
+	})
+	t.Run("body_needed", func(t *testing.T) {
+		headers := maps.Clone(call)
+		delete(headers, reqcommon.MMHashesHeaderKey)
+		director, sent := process(t, headers, noBody)
+		require.Len(t, sent, 1)
+		got := make(map[string]string)
+		for _, h := range sent[0].GetImmediateResponse().GetHeaders().GetSetHeaders() {
+			got[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+		}
+		assert.Equal(t, "true", got[reqcommon.BodyRequiredHeaderKey])
+		assert.Nil(t, director.body)
+	})
+	t.Run("gateway_sends_the_body", func(t *testing.T) {
+		body := grpctest.Frame(t, &vllmpb.GenerateRequest{Model: "m", Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"}})
+		director, sent := process(t, call, &extProcPb.ProtocolConfiguration{RequestBodyMode: extProcFilterPb.ProcessingMode_FULL_DUPLEX_STREAMED},
+			&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: body, EndOfStream: true}}})
+		require.NotEmpty(t, sent)
+		require.NotNil(t, director.body)
+		assert.Equal(t, "hi", director.body.Generate.Text)
+	})
+}
+
+// headersOnlyDirector keeps the request that it routes.
+type headersOnlyDirector struct {
+	mockDirectorRequest
+	body        *fwkrequest.InferenceRequestBody
+	requestSize int
+}
+
+func (d *headersOnlyDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	d.body, d.requestSize = body, reqCtx.RequestSize
+	return d.mockDirectorRequest.HandleRequest(ctx, reqCtx, body)
+}
+
+func (*headersOnlyDirector) HandleResponseHeader(_ context.Context, reqCtx *requestcontrol.RequestContext) *requestcontrol.RequestContext {
+	return reqCtx
 }
 
 func TestIsWebSocketUpgrade(t *testing.T) {

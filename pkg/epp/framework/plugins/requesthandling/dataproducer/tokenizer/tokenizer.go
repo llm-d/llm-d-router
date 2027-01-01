@@ -552,11 +552,12 @@ func (p *Plugin) ProduceTimeout() time.Duration {
 }
 
 // Produce derives the request's TokenizedRequest via the configured backend and
-// stores it on the body. Skips when one is already present, when the vllm
-// backend receives an in-process PromptTokens on ctx (for example from the
-// Coordinator render step), or when the request carries prompt token IDs of its
-// own (see expandedGeneratePrompt and clientPromptTokenIDs); errors propagate to
-// the Director, which logs and continues.
+// stores it on the body. Skips when one is already present, when the EPP does
+// not see the body, when the vllm backend receives an in-process PromptTokens
+// on ctx (for example from the Coordinator render step), or when the request
+// carries prompt token IDs of its own (see expandedGeneratePrompt and
+// clientPromptTokenIDs); errors propagate to the Director, which logs and
+// continues.
 //
 // The tokenize span opens below the skip paths, so it is emitted only when the
 // backend is invoked.
@@ -564,7 +565,7 @@ func (p *Plugin) Produce(ctx context.Context, request *scheduling.InferenceReque
 	if request.Body == nil {
 		return errors.New("request body is nil")
 	}
-	if request.Body.RenderRequest {
+	if request.Body.RenderRequest || request.Body.HeadersOnly {
 		return nil
 	}
 	if completion := request.Body.Completions; completion != nil && completion.HasPromptEmbeds {

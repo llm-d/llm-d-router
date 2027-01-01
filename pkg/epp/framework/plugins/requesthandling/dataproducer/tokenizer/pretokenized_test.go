@@ -185,6 +185,13 @@ func TestProduce_PreTokenizedPromptFromContext(t *testing.T) {
 		require.NoError(t, p.Produce(ctx, renderReq, nil))
 		assert.Nil(t, renderReq.Body.TokenizedRequest)
 
+		// So does a request whose body the EPP does not see.
+		headersOnly := &scheduling.InferenceRequest{
+			Body: &fwkrequest.InferenceRequestBody{HeadersOnly: true, Generate: &fwkrequest.GenerateRequest{}},
+		}
+		require.NoError(t, p.Produce(ctx, headersOnly, nil))
+		assert.Nil(t, headersOnly.Body.TokenizedRequest)
+
 		// Parser-supplied TokenizedRequest takes precedence while filling CacheSalt.
 		existing := fwkrequest.NewTokenizedRequest([][]uint32{{7, 8, 9}})
 		req := chatRequest()

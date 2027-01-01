@@ -65,12 +65,8 @@ func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan, maxBytes int) (string, 
 		if size > maxBytes {
 			return "", fmt.Errorf("%d spans need more than %d bytes", len(spans), maxBytes)
 		}
-		// The hash can be a client's uuid: keep its value out of the logs.
-		if s.Modality == "" || s.Hash == "" || strings.ContainsAny(string(s.Modality), ":,") || strings.Contains(s.Hash, ",") {
-			return "", fmt.Errorf("span %d: the modality or hash is empty or holds a separator", i)
-		}
-		if strings.HasSuffix(s.Hash, " ") || strings.HasSuffix(s.Hash, "\t") || !httpguts.ValidHeaderFieldValue(s.Hash) {
-			return "", fmt.Errorf("span %d: the hash cannot be sent in a header unchanged", i)
+		if err := checkMMEntry(s.Modality, s.Hash); err != nil {
+			return "", fmt.Errorf("span %d: %w", i, err)
 		}
 	}
 	var b strings.Builder
@@ -89,6 +85,18 @@ func FormatMMPlaceholderSpans(spans []MMPlaceholderSpan, maxBytes int) (string, 
 		b.WriteString(s.Hash)
 	}
 	return b.String(), nil
+}
+
+// checkMMEntry reports whether a modality and a hash survive in a list header.
+// The hash can be a client's uuid, so the error does not repeat it.
+func checkMMEntry(modality Modality, hash string) error {
+	if modality == "" || hash == "" || strings.ContainsAny(string(modality), ":,") || strings.Contains(hash, ",") {
+		return errors.New("the modality or hash is empty or holds a separator")
+	}
+	if strings.HasSuffix(hash, " ") || strings.HasSuffix(hash, "\t") || !httpguts.ValidHeaderFieldValue(hash) {
+		return errors.New("the hash cannot be sent in a header unchanged")
+	}
+	return nil
 }
 
 // decimalLen returns the length of n in decimal digits. n is not negative.

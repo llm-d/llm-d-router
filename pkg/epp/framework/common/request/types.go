@@ -187,6 +187,10 @@ type InferenceRequestBody struct {
 	// truncate_prompt_tokens parameter, including on parsers that keep Payload
 	// as PayloadBytes or PayloadProto rather than PayloadMap.
 	TruncatePromptTokens bool `json:"-"`
+	// HeadersOnly reports that the request is known from its headers alone: the
+	// proxy sends the body to the model server without the EPP, so nothing can
+	// be written into it. A RequestHeaderParser sets it.
+	HeadersOnly bool `json:"-"`
 	// HasMedia reports that the parsed request carries multimodal inputs even
 	// when no content hash or UUID could be extracted into MultiModalFeatures
 	// (for example raw image_data on native generate endpoints).

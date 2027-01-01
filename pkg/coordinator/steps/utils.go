@@ -72,12 +72,12 @@ func gatewayHeaders(reqCtx *pipeline.RequestContext, phase string) map[string]st
 	return headers
 }
 
-// maxMMPlaceholderSpansBytes caps what the placeholder spans add to the request
-// headers: x-llm-d-mm-placeholder-spans itself and, when the gateway client
-// signs, the routing proof that repeats it URL-encoded. That is about 190 items
-// with SHA-256 hashes. A proxy in front of the EPP limits the size of all
+// maxMediaHeaderBytes caps what a header about the media adds to the request
+// headers: the header itself and, when the gateway client signs, the routing
+// proof that repeats it URL-encoded. That is about 190 placeholder spans with
+// SHA-256 hashes. A proxy in front of the EPP limits the size of all
 // headers (Envoy: 60 KiB by default), and the rest of it is for the others.
-const maxMMPlaceholderSpansBytes = 32 << 10
+const maxMediaHeaderBytes = 32 << 10
 
 // setMMPlaceholderSpans adds the header that tells the EPP what the collapsed
 // token_ids of a content_parts body stand for. The EPP honors the header only
@@ -85,42 +85,54 @@ const maxMMPlaceholderSpansBytes = 32 << 10
 // gateway client signs that. Without the header the EPP routes on the collapsed
 // prompt, so spans that do not fit are left out and the other metadata stays.
 func setMMPlaceholderSpans(logger logr.Logger, gwClient *gateway.Client, headers map[string]string, spans []reqcommon.MMPlaceholderSpan) {
+	err := setRoutingHeader(gwClient, headers, reqcommon.MMPlaceholderSpansHeaderKey, func(maxBytes int) (string, error) {
+		return reqcommon.FormatMMPlaceholderSpans(spans, maxBytes)
+	})
+	if err != nil {
+		logger.V(logutil.DEFAULT).Info("sending no "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
+	}
+}
+
+// setRoutingHeader adds a header that the EPP honors only from a trusted caller,
+// and joins it to the routing metadata when the gateway client signs that.
+// format returns the value, or an error when it is longer than maxBytes. On an
+// error headers stay as they are.
+func setRoutingHeader(gwClient *gateway.Client, headers map[string]string, name string, format func(maxBytes int) (string, error)) error {
 	signing := gwClient.SignsRoutingHeaders()
 	routing := ""
 	prefixLen := 0
-	maxValueLen := maxMMPlaceholderSpansBytes
+	maxValueLen := maxMediaHeaderBytes
 	if signing {
 		routing = headers[reqcommon.TrustedRoutingAuthHeaderKey]
-		prefixLen = len(reqcommon.MMPlaceholderSpansHeaderKey) + 1
+		prefixLen = len(name) + 1
 		if routing != "" {
 			prefixLen += len(routing) + 1
 		}
 		// The proof repeats the value, and escaping never makes it shorter.
-		maxValueLen = (maxMMPlaceholderSpansBytes - prefixLen) / 2
+		maxValueLen = (maxMediaHeaderBytes - prefixLen) / 2
 	}
-	value, err := reqcommon.FormatMMPlaceholderSpans(spans, maxValueLen)
-	if err == nil && signing {
-		signedLen := prefixLen + queryEscapedLen(value)
-		if size := len(value) + signedLen; size > maxMMPlaceholderSpansBytes {
-			err = fmt.Errorf("%d spans need %d bytes with the routing proof, more than %d", len(spans), size, maxMMPlaceholderSpansBytes)
-		} else {
-			var signed strings.Builder
-			signed.Grow(signedLen)
-			if routing != "" {
-				signed.WriteString(routing)
-				signed.WriteByte('&')
-			}
-			signed.WriteString(reqcommon.MMPlaceholderSpansHeaderKey)
-			signed.WriteByte('=')
-			signed.WriteString(url.QueryEscape(value))
-			headers[reqcommon.TrustedRoutingAuthHeaderKey] = signed.String()
-		}
-	}
+	value, err := format(maxValueLen)
 	if err != nil {
-		logger.V(logutil.DEFAULT).Info("sending no "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
-		return
+		return err
 	}
-	headers[reqcommon.MMPlaceholderSpansHeaderKey] = value
+	if signing {
+		signedLen := prefixLen + queryEscapedLen(value)
+		if size := len(value) + signedLen; size > maxMediaHeaderBytes {
+			return fmt.Errorf("%d bytes with the routing proof, more than %d", size, maxMediaHeaderBytes)
+		}
+		var signed strings.Builder
+		signed.Grow(signedLen)
+		if routing != "" {
+			signed.WriteString(routing)
+			signed.WriteByte('&')
+		}
+		signed.WriteString(name)
+		signed.WriteByte('=')
+		signed.WriteString(url.QueryEscape(value))
+		headers[reqcommon.TrustedRoutingAuthHeaderKey] = signed.String()
+	}
+	headers[name] = value
+	return nil
 }
 
 // queryEscapedLen returns the length of url.QueryEscape(s) without allocating it.

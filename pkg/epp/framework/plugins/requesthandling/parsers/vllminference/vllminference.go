@@ -161,6 +161,32 @@ func (p *VllmInferenceParser) ParseRequest(ctx context.Context, body []byte, hea
 	return &fwkrh.ParseResult{Body: extracted, SkipResponseProcessing: false}, nil
 }
 
+// ParseRequestHeaders describes an encode call whose body the proxy sends
+// straight to vLLM. The Director checks that a trusted caller set the headers.
+func (p *VllmInferenceParser) ParseRequestHeaders(_ context.Context, headers map[string]string) (*fwkrh.ParseResult, error) {
+	path := strings.TrimSuffix(strings.TrimSpace(fwkrequest.GetRequestPath(headers)), "/")
+	if path != vllmpb.Inference_Generate_FullMethodName {
+		return nil, fmt.Errorf("unsupported gRPC path: %s", path)
+	}
+	items, err := reqcommon.ParseMMHashes(headers[reqcommon.MMHashesHeaderKey])
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", reqcommon.MMHashesHeaderKey, err)
+	}
+	hashes := make(map[string][]string, 1)
+	for _, item := range items {
+		key := string(item.Modality)
+		hashes[key] = append(hashes[key], item.Hash)
+	}
+	oneToken := int64(1)
+	return &fwkrh.ParseResult{Body: &fwkrequest.InferenceRequestBody{
+		Model:           headers[reqcommon.RequestModelHeaderKey],
+		Generate:        &fwkrequest.GenerateRequest{Features: &tokenization.MultiModalFeatures{MMHashes: hashes}},
+		MaxOutputTokens: &oneToken,
+		HeadersOnly:     true,
+		HasMedia:        true,
+	}}, nil
+}
+
 func convertGenerateRequest(req *vllmwire.Request, stream bool) (*fwkrequest.InferenceRequestBody, error) {
 	if n, ok := req.NumSequences(); ok && n > 1 {
 		return nil, errors.New("unsupported generate request: num_sequences > 1 is not supported")
@@ -192,14 +218,6 @@ func convertGenerateRequest(req *vllmwire.Request, stream bool) (*fwkrequest.Inf
 		return nil, err
 	}
 
-	// Upstream vLLM validates GenerateRequest.model against base model names and
-	// resolves LoRA adapters from GenerateRequest.lora_name. EPP scorers and
-	// KV-cache block keys identify LoRA requests by TargetModel.
-	model := req.LoraName()
-	if model == "" {
-		model = req.Model()
-	}
-
 	var maxTokens *int64
 	if maxNew, ok := req.MaxNewTokens(); ok && maxNew > 0 {
 		v := int64(maxNew)
@@ -209,7 +227,7 @@ func convertGenerateRequest(req *vllmwire.Request, stream bool) (*fwkrequest.Inf
 	salt, _ := req.CacheSalt()
 
 	return &fwkrequest.InferenceRequestBody{
-		Model: model,
+		Model: req.TargetModel(),
 		Generate: &fwkrequest.GenerateRequest{
 			TokenIDs:  tokenIDs,
 			Text:      text,
@@ -245,7 +263,7 @@ func extractMMFeatures(req *vllmwire.Request) (*tokenization.MultiModalFeatures,
 			if item.UUID == "" {
 				continue
 			}
-			mod, err := modalityName(item.Modality)
+			mod, err := vllmwire.ModalityName(item.Modality)
 			if err != nil {
 				return nil, err
 			}
@@ -256,20 +274,14 @@ func extractMMFeatures(req *vllmwire.Request) (*tokenization.MultiModalFeatures,
 			hashes[key] = append(hashes[key], item.UUID)
 			continue
 		}
-		mod, err := modalityName(item.Modality)
+		mod, err := vllmwire.ModalityName(item.Modality)
 		if err != nil {
 			return nil, err
 		}
 		if item.Offset > math.MaxInt || item.Length > math.MaxInt {
 			return nil, errors.New("invalid generate request: media placeholder range exceeds int limits")
 		}
-		hash := string(item.Identifier)
-		if hash == "" && item.HasMMHash {
-			hash = string(item.MMHash)
-		}
-		if hash == "" {
-			hash = item.UUID
-		}
+		hash := item.Hash()
 		if hash == "" {
 			continue
 		}
@@ -301,19 +313,6 @@ func extractMMFeatures(req *vllmwire.Request) (*tokenization.MultiModalFeatures,
 		MMHashes:       hashes,
 		MMPlaceholders: placeholders,
 	}, nil
-}
-
-func modalityName(m vllmpb.Modality) (reqcommon.Modality, error) {
-	switch m {
-	case vllmpb.Modality_MODALITY_IMAGE:
-		return reqcommon.ModalityImage, nil
-	case vllmpb.Modality_MODALITY_VIDEO:
-		return reqcommon.ModalityVideo, nil
-	case vllmpb.Modality_MODALITY_AUDIO:
-		return reqcommon.ModalityAudio, nil
-	default:
-		return "", errors.New("invalid generate request: media modality is required")
-	}
 }
 
 // RewriteModelName writes the resolved model into the framed GenerateRequest.

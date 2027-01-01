@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"strings"
 
+	extProcFilterPb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -113,6 +114,13 @@ func (in *inboundRequest) toEngineInput(endOfStream bool) engine.RequestHeadersI
 
 		OmitRoutingTargets: true,
 	}
+}
+
+// skipsRequestBody reports that Envoy sends no request body on the ext_proc
+// stream. Envoy 1.34 and later send the modes of the route with the headers.
+func skipsRequestBody(req *extProcPb.ProcessingRequest) bool {
+	modes := req.GetProtocolConfig()
+	return modes != nil && modes.GetRequestBodyMode() == extProcFilterPb.ProcessingMode_NONE && !req.GetRequestHeaders().GetEndOfStream()
 }
 
 func applyHeaderDecision(st *streamState, decision *engine.RoutingDecision) {
