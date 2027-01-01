@@ -85,9 +85,13 @@ type RedisSyncer struct {
 	draining        atomic.Bool
 	stateTTL        time.Duration
 	coordinationTTL time.Duration
-	cache           sync.Map
+	// sync.Map: neither godoc case applies. An entry is stored again whenever the peers' encoded
+	// values change, and Get and PeerSnapshot load it without a lock.
+	cache sync.Map
 	// published holds the hash keys of the single-owner values this replica
 	// wrote and has not removed yet.
+	// sync.Map: the publisher passes each endpoint once, so concurrent SetBatch chunks use disjoint
+	// keys (godoc case 2). Delete removes a released endpoint's key.
 	published sync.Map
 	replicas  replicaCounts
 }

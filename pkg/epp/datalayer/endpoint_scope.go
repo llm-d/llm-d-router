@@ -244,6 +244,8 @@ var (
 
 	// unregisteredReported dedups the error log for plugins missing from
 	// scopeSpecs, which Scope would otherwise emit on every invocation.
+	// sync.Map: neither godoc case applies. scopeSpecFor reaches this map only from the call that
+	// adds a name to scopeSpecs, so no key is read back.
 	unregisteredReported sync.Map // fwkplugin.TypedName -> struct{}
 )
 

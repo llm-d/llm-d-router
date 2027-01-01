@@ -152,6 +152,8 @@ type ProgramAwarePlugin struct {
 	fairnessIndex prometheus.Gauge
 	avgWaitTimeMs *prometheus.GaugeVec
 
+	// sync.Map: a program's metrics are stored once and loaded by every later request until idle
+	// eviction deletes them (godoc case 1).
 	programMetrics sync.Map // key: program ID (string), value: *ProgramMetrics
 }
 

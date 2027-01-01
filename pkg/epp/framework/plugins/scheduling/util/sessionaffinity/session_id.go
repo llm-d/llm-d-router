@@ -152,7 +152,9 @@ type SessionIDHeader struct {
 	sweepInterval time.Duration
 	// mu serializes each bind/migrate/refresh/evict sequence so a first-bind
 	// cannot race a concurrent sweep and leave the binding store inconsistent.
-	mu       sync.Mutex
+	mu sync.Mutex
+	// sync.Map: neither godoc case applies. A binding is stored again, under mu, as the requests of
+	// its session start and finish, and boundPod loads it without mu.
 	bindings sync.Map // session identifier -> binding
 	// running counts the requests running for a session on a pod. Guarded by mu.
 	running     map[placement]int

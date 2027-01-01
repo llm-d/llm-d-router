@@ -35,7 +35,9 @@ var _ fwkdl.CrossReplicaSyncer = (*LocalSyncer)(nil)
 type LocalSyncer struct {
 	typedName fwkplugin.TypedName
 	replicaID string
-	data      sync.Map
+	// sync.Map: the first GetOrSet for a key stores it and later calls only read it (godoc case 1).
+	// Nothing deletes entries.
+	data sync.Map
 }
 
 func NewLocalSyncer(name, replicaID string) *LocalSyncer {

@@ -140,6 +140,7 @@ type Plugin struct {
 	defaultTeam  *teamState
 	now          func() time.Time
 
+	// sync.Map: each request stores, loads and removes only its own hold (godoc case 2).
 	holds sync.Map // key: RequestID, value: *hold
 }
 

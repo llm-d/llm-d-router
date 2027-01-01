@@ -64,6 +64,8 @@ type priorityBand struct {
 	// flows) with a snapshot. The view is eventually consistent: a queue is always present here by
 	// the time an Add returns, but may linger briefly after draining; readers must tolerate
 	// observing an empty queue.
+	// sync.Map: each queue stores and deletes under its own flow ID, so flows write disjoint keys
+	// (godoc case 2).
 	activeQueues sync.Map
 }
 

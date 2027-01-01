@@ -286,7 +286,9 @@ type InFlightLoadProducer struct {
 	// ttftPrediction is nil unless TTFT prediction metrics are configured.
 	ttftPrediction *TTFTPredictionMetricsConfig
 	// now is the clock for TTFT measurements; tests replace it.
-	now                 func() time.Time
+	now func() time.Time
+	// sync.Map: only Extract uses it, and it can run for several endpoints at once, each under its
+	// own key (godoc case 2).
 	registeredEndpoints sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
 	// outlenBucketMissingWarn gates a single warning when AddEstimatedOutputTokens is
 	// enabled but no outlen-bucket attribute is present on requests (the outlen-bucket

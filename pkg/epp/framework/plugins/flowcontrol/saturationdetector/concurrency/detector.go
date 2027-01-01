@@ -87,10 +87,12 @@ type detector struct {
 	inFlightLoadDataKey          fwkplugin.DataKey
 	uncachedRequestTokensDataKey fwkplugin.DataKey
 	engineCapacityDataKey        fwkplugin.DataKey
-	dispatchReservations         sync.Map
-	pendingDispatches            atomic.Int64
-	peers                        atomic.Pointer[peerSource]
-	handle                       fwkplugin.Handle
+	// sync.Map: each request stores and deletes only its own ID, so concurrent requests use
+	// disjoint keys (godoc case 2).
+	dispatchReservations sync.Map
+	pendingDispatches    atomic.Int64
+	peers                atomic.Pointer[peerSource]
+	handle               fwkplugin.Handle
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
 	warnedConfigFallback atomic.Bool

@@ -95,6 +95,8 @@ type dataProducer struct {
 	recent                *recentWindow
 	// registeredEndpoints maps endpointID to the registeredEndpoint last seen on
 	// AddOrUpdate so Extract can ignore stale deletes for a replaced object.
+	// sync.Map: an Endpoint is stored when it registers and only read until it is replaced or
+	// deleted (godoc case 1). Writes hold lifecycleMu; ImportCrossReplica reads without it.
 	registeredEndpoints sync.Map
 	// epoch counts registrations of a new Endpoint object. Produce records it as
 	// the request's ScheduledEpoch, and index writes for the request skip an
@@ -112,6 +114,8 @@ type dataProducer struct {
 	// request. Each merge replaces the set with the active peer-only window so
 	// the map stays bounded and prompts that leave and return can be re-indexed.
 	// Values are *mergedKeySet.
+	// sync.Map: an endpoint's set is stored at its first import and then only loaded until the
+	// endpoint is removed (godoc case 1).
 	peerMerged sync.Map
 	// estimateTokens is set during startup dependency validation when the
 	// token-producer this plugin consumes is the estimate backend.

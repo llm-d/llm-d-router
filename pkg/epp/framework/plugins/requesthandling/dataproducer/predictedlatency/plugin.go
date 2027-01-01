@@ -70,8 +70,8 @@ const (
 type PredictedLatency struct {
 	typedName        plugin.TypedName
 	latencypredictor latencypredictor.PredictorInterface
-	// runningRequestLists uses sync.Map because the scheduling path reads it lock-free
-	// while writes are serialized by runningRequestsMu.
+	// sync.Map: neither godoc case applies. An endpoint's queue is deleted when it empties and stored
+	// again on the next dispatch; the scheduling path loads it without runningRequestsMu.
 	runningRequestLists sync.Map // Key: types.NamespacedName, Value: *requestPriorityQueue
 	// runningRequestsMu serializes writers of runningRequestLists. Reads stay lock-free,
 	// but add (get-or-create + Add) and remove (Remove + delete-if-empty) are compound

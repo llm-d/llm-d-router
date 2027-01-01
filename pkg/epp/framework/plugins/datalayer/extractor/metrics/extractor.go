@@ -76,6 +76,7 @@ type Extractor struct {
 	// skippedMetricLogged deduplicates the first V(logutil.DEFAULT) log per
 	// configured optional *Spec so missing optional metrics surface config
 	// typos without per-scrape log spam or unbounded pod-churn memory growth.
+	// sync.Map: a spec is stored at its first skip and only read after that (godoc case 1).
 	skippedMetricLogged sync.Map
 }
 

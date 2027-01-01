@@ -64,6 +64,8 @@ type InferenceRequest struct {
 	// attributes holds per-request data produced and consumed across plugins.
 	// Access via PutAttribute, GetAttribute, AttributeKeys, and ReadRequestAttribute.
 	// A nil pointer is valid; the store is lazily allocated on first write.
+	// sync.Map: a key is normally written by one plugin and read by later ones (godoc case 1). A
+	// data producer abandoned at its timeout can still write while scheduling reads.
 	attributes *sync.Map
 
 	// scope confines attribute access to the keys one plugin declares. Nil on

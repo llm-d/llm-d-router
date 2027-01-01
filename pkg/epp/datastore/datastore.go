@@ -142,6 +142,8 @@ type datastore struct {
 	// modelRewrites store for InferenceModelRewrite objects.
 	modelRewrites *modelRewriteStore
 	// key: types.NamespacedName, value: fwkdl.Endpoint
+	// sync.Map: mostly godoc case 1: an endpoint is stored, then loaded until it is removed or its
+	// address or port changes. Pod and endpoint events write it without mu.
 	pods *sync.Map
 	epf  datalayer.EndpointFactory
 	// podsVersion is bumped on every pods mutation. PodList compares it against

@@ -199,6 +199,8 @@ type Director struct {
 	// Each request gets a dedicated channel and goroutine to ensure chunks are processed in order while not blocking the
 	// streaming response path. The request context key avoids coupling independent streams that reuse the same
 	// x-request-id header.
+	// sync.Map: each request stores, loads and deletes only the entry under its own *RequestContext
+	// (godoc case 2).
 	responseBodyQueues sync.Map
 
 	// requestEvictor, when set, tracks dispatched requests for demand-driven in-flight eviction.

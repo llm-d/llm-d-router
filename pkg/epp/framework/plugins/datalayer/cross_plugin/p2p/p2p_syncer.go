@@ -211,6 +211,8 @@ type P2PSyncer struct {
 	// version increments on every peer aggregate transition for CrossReplicaPeerReader.
 	version uint64
 
+	// sync.Map: neither godoc case applies. Peer updates store a new aggregate under the same key
+	// again and again, and Get and PeerSnapshot load it without recvMu or sendMu.
 	cache sync.Map
 
 	// lastSend is the UnixNano time of the last message queued for every link

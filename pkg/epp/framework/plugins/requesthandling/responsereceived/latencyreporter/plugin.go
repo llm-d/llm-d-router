@@ -82,6 +82,8 @@ type Plugin struct {
 	prefillProfile string
 	priorities     map[int]struct{} // nil records every priority
 
+	// sync.Map: a request stores its status at the response headers and removes it at end of
+	// stream, so requests use disjoint keys (godoc case 2).
 	statuses sync.Map // key: RequestID, value: HTTP status string
 }
 
