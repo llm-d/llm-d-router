@@ -128,6 +128,38 @@ func TestExtractorExtract(t *testing.T) {
 			errContains: "no samples",
 		},
 		{
+			name: "nan_value",
+			data: sourcemetrics.PrometheusMetricMap{
+				gpuUtilMetricName: makeGauge(math.NaN()),
+			},
+			wantErr:     true,
+			errContains: "non-finite",
+		},
+		{
+			name: "pos_inf_value",
+			data: sourcemetrics.PrometheusMetricMap{
+				gpuUtilMetricName: makeGauge(math.Inf(1)),
+			},
+			wantErr:     true,
+			errContains: "non-finite",
+		},
+		{
+			name: "neg_inf_value",
+			data: sourcemetrics.PrometheusMetricMap{
+				gpuUtilMetricName: makeGauge(math.Inf(-1)),
+			},
+			wantErr:     true,
+			errContains: "non-finite",
+		},
+		{
+			name: "multi_gpu_with_nan",
+			data: sourcemetrics.PrometheusMetricMap{
+				gpuUtilMetricName: makeGauge(50, math.NaN()),
+			},
+			wantErr:     true,
+			errContains: "non-finite",
+		},
+		{
 			name: "single GPU",
 			data: sourcemetrics.PrometheusMetricMap{
 				gpuUtilMetricName: makeGauge(73),
@@ -155,6 +187,18 @@ func TestExtractorExtract(t *testing.T) {
 			},
 			updated:  true,
 			wantUtil: 0.80,
+		},
+		{
+			name:    "daemonset_ignores_unrelated_pod_nan",
+			podName: "vllm-pod-2",
+			data: sourcemetrics.PrometheusMetricMap{
+				gpuUtilMetricName: makeLabeledGauge(
+					labeledSample{pod: "vllm-pod-1", value: math.NaN()},
+					labeledSample{pod: "vllm-pod-2", value: 40},
+				),
+			},
+			updated:  true,
+			wantUtil: 0.40,
 		},
 		{
 			name:    "DaemonSet multi-GPU for same pod takes max",
