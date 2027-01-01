@@ -1535,7 +1535,7 @@ func TestScanGenerateResponse(t *testing.T) {
 			},
 			want: ResponseInfo{
 				HasPromptInfo: true, NumPromptTokens: 64, HasOutputs: true,
-				HasFinishInfo: true, NumOutputTokens: 1,
+				HasFinishInfo: true, FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1,
 				HasCachedTokens: true, NumCachedTokens: 0, hasKVTransferParams: true, hasECTransferParams: true,
 			},
 		},
@@ -1544,7 +1544,7 @@ func TestScanGenerateResponse(t *testing.T) {
 			resp: &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{
 				FinishInfo: &vllmpb.FinishInfo{NumOutputTokens: 7, FinishReason: vllmpb.FinishInfo_STOP},
 			}},
-			want: ResponseInfo{HasOutputs: true, HasFinishInfo: true, NumOutputTokens: 7},
+			want: ResponseInfo{HasOutputs: true, HasFinishInfo: true, FinishReason: vllmpb.FinishInfo_STOP, NumOutputTokens: 7},
 		},
 	}
 
@@ -1610,6 +1610,7 @@ func TestScanGenerateResponse(t *testing.T) {
 		"outputs varint":     protowire.AppendVarint(protowire.AppendTag(nil, respOutputs, protowire.VarintType), 1),
 		"num_prompt bytes":   protowire.AppendBytes(protowire.AppendTag(nil, respPromptInfo, protowire.BytesType), protowire.AppendString(protowire.AppendTag(nil, promptNumTokens, protowire.BytesType), "x")),
 		"finish varint":      wrapOutputs(protowire.AppendVarint(protowire.AppendTag(nil, seqFinishInfo, protowire.VarintType), 1)),
+		"reason bytes":       wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishReason, protowire.BytesType), "x")),
 		"num_output bytes":   wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumOutputTokens, protowire.BytesType), "x")),
 		"cached bytes":       wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumCachedTokens, protowire.BytesType), "x")),
 		"kv varint":          wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishKVTransferParams, protowire.VarintType), 1)),

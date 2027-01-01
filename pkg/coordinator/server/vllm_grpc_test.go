@@ -1083,6 +1083,39 @@ func TestVLLMGRPC_ErrorPropagationTruncationAndCancellation(t *testing.T) {
 	})
 }
 
+// The worker answers an aborted prefill with an OK status, so only the finish
+// reason tells the coordinator that the prefill failed.
+func TestVLLMGRPC_AbortedPrefillIsUnavailable(t *testing.T) {
+	var decodes atomic.Int32
+	gw := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhaseDecode {
+			decodes.Add(1)
+		}
+		writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
+			Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_ABORTED}},
+		})
+	}))
+	gwClient := gateway.New(config.GatewayConfig{Address: gw.URL})
+	addr := startCoordinatorH2C(t, config.ServerConfig{}, newVLLMPDPipeline(t, gwClient, kv.NIXL), gwClient,
+		server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+	_, err := dialVLLMClient(t, addr).Generate(testCtx(t), &vllmpb.GenerateRequest{
+		Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}},
+	})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+
+	httpReq, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate,
+		strings.NewReader(`{"token_ids":[1,2,3],"sampling_params":{"max_tokens":4}}`))
+	require.NoError(t, err)
+	httpReq.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	resp, err := http.DefaultClient.Do(httpReq)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+
+	require.Zero(t, decodes.Load(), "decode does not compute the prompt of an aborted prefill")
+}
+
 func TestVLLMGRPC_PromptTokenParityMismatch(t *testing.T) {
 	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
 

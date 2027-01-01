@@ -41,6 +41,7 @@ type ResponseInfo struct {
 	HasOutputs bool
 
 	HasFinishInfo   bool
+	FinishReason    vllmpb.FinishInfo_FinishReason
 	NumOutputTokens uint32
 	HasCachedTokens bool
 	NumCachedTokens uint32
@@ -258,6 +259,12 @@ func scanSequenceOutput(b []byte, info *ResponseInfo) error {
 func scanFinishInfo(b []byte, info *ResponseInfo) error {
 	return protoscan.ForEachField(b, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
 		switch num {
+		case finishReason:
+			if wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			v, _ := protowire.ConsumeVarint(value)
+			info.FinishReason = vllmpb.FinishInfo_FinishReason(v) //#nosec G115 -- enum field, protobuf truncates the same way
 		case finishNumOutputTokens:
 			if wt != protowire.VarintType {
 				return ErrMalformed

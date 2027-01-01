@@ -117,6 +117,7 @@ var (
 
 	seqFinishInfo = protoscan.FieldNum(&vllmpb.SequenceOutput{}, "finish_info")
 
+	finishReason               = protoscan.FieldNum(&vllmpb.FinishInfo{}, "finish_reason")
 	finishNumOutputTokens      = protoscan.FieldNum(&vllmpb.FinishInfo{}, "num_output_tokens")
 	finishKVTransferParams     = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params")
 	finishKVTransferParamsJSON = protoscan.FieldNum(&vllmpb.FinishInfo{}, "kv_transfer_params_json")

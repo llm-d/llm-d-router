@@ -377,7 +377,7 @@ draining.
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
    - an `UpstreamError` carrying `503` (a service or worker did not take the request, a
-     gRPC worker answered `UNAVAILABLE`, or an HTTP `prefill` leg with `kv-nixl` finished as
+     gRPC worker answered `UNAVAILABLE`, or a vLLM `prefill` leg with `kv-nixl` finished as
      `abort` without a KV handoff; see [Step re-runs](#step-re-runs)), and a step error
      wrapping `ErrServiceUnavailable` (the `render` step could not connect to the render
      service), return `503 Service Unavailable` with a message that names the step's service;
@@ -1370,8 +1370,8 @@ conditions is true:
   can wait as long again.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
-- With `kv-nixl`, a vLLM HTTP `prefill` leg returns `200` with a choice whose
-  `finish_reason` is `abort` and no `kv_transfer_params.remote_block_ids`.
+- With `kv-nixl`, a vLLM `prefill` leg succeeds with the finish reason `abort` (`ABORTED`
+  on gRPC) and no `kv_transfer_params.remote_block_ids`.
 
 `cmd/router` sends each call to the worker pod itself, so a failed HTTP call is a failure of
 the pod, and the re-run follows the `vllm.Inference` rows below. Behind a gateway, the
@@ -1388,7 +1388,8 @@ cancels the peer leg and starts both `prefill` and `decode` again with a new
 
 A vLLM engine that drains for shutdown answers a new request `503`
 ([vllm-project/vllm#75328](https://github.com/vllm-project/vllm/pull/75328)) and finishes a
-request still running at the deadline as `abort`, with HTTP `200` and no KV handoff.
+request still running at the deadline as `abort`, with HTTP `200` or gRPC `OK` and no KV
+handoff.
 The coordinator does not re-run an HTTP leg on `503` or another `5xx`: a Gateway that
 sheds load answers `5xx` too, and the coordinator cannot tell that from a worker's `5xx`.
 The client gets the `503`. SGLang's native `/generate` leg, which also carries
@@ -1409,9 +1410,9 @@ that earlier step:
 When the earlier step did not run for the request, only the failed step runs again. The
 gateway schedules each leg of a re-run, so a leg can reach a different worker. A re-run
 does not relay response headers from the failed attempt it replaces. After the last
-re-run, the client gets the error of the worker. An aborted HTTP `prefill` leg answers
-the client `503`, also when re-runs are disabled. The `step_reruns_total` metric counts
-the re-runs.
+re-run, the client gets the error of the worker. An aborted `prefill` leg answers an HTTP
+client `503` and a gRPC client `UNAVAILABLE`, also when re-runs are disabled. The
+`step_reruns_total` metric counts the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
