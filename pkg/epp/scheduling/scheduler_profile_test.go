@@ -1044,7 +1044,7 @@ func TestRunScorer_ScopesTheWrappedPluginDeclarations(t *testing.T) {
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{scorer})
 	ctx := context.Background()
 	scores := runScorer(ctx, log.FromContext(ctx), nil, false, &datalayer.ScopeBuffer{},
-		NewWeightedScorer(scorer, 1), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint})
+		NewWeightedScorer(scorer, 1), &fwksched.InferenceRequest{}, []fwksched.Endpoint{endpoint}, nil)
 
 	assert.True(t, scorer.reads["ep-1"], "a weighted scorer must still reach the key it declares")
 	assert.Len(t, scores, 1)

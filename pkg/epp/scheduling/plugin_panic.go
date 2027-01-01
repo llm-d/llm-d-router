@@ -62,8 +62,12 @@ func callFilter(ctx context.Context, logger logr.Logger, filter fwksched.Filter,
 }
 
 func callScorer(ctx context.Context, logger logr.Logger, scorer *WeightedScorer, name fwkplugin.TypedName,
-	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, dst []float64) map[fwksched.Endpoint]float64 {
 	defer guardPlugin(logger, scorerExtensionPoint, name)
+	if dst != nil {
+		scorer.Scorer.(indexedScorer).ScoreInto(ctx, request, endpoints, dst)
+		return nil
+	}
 	return scorer.Score(ctx, request, endpoints)
 }
 

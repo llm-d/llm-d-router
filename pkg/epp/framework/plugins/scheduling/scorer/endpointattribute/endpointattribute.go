@@ -26,6 +26,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/internal/scoreindex"
 )
 
 const (
@@ -166,48 +167,73 @@ func (s *EndpointAttributeScorer) Consumes() fwkplugin.DataDependencies {
 // Score returns the scoring result for the given list of endpoints based on the
 // configured endpoint attribute. Endpoints missing the attribute score 0.
 func (s *EndpointAttributeScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
-	if s.fixedRange != nil {
-		return s.scoreFixedRange(endpoints)
-	}
-	return s.scoreAdaptiveRange(endpoints)
-}
-
-// scoreFixedRange normalizes each endpoint's attribute value against the
-// configured [min, max] range, clamping values outside the range.
-func (s *EndpointAttributeScorer) scoreFixedRange(endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
-	for _, endpoint := range endpoints {
-		value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
-		if !ok {
-			scores[endpoint] = 0.0
-			continue
+	if s.fixedRange != nil {
+		for _, ep := range endpoints {
+			scores[ep] = s.fixedScore(ep)
 		}
-		normalized := (float64(value) - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
-		normalized = math.Max(0.0, math.Min(1.0, normalized))
-		if s.lowerIsBetter {
-			normalized = 1.0 - normalized
-		}
-		scores[endpoint] = normalized
+		return scores
+	}
+	values := make([]float64, len(endpoints))
+	s.scoreAdaptiveRange(endpoints, values)
+	for i, ep := range endpoints {
+		scores[ep] = values[i]
 	}
 	return scores
+}
+
+// IsIndexedScorer reports whether scorer is s itself rather than a type
+// embedding s.
+func (s *EndpointAttributeScorer) IsIndexedScorer(scorer fwksched.Scorer) bool {
+	self, ok := scorer.(*EndpointAttributeScorer)
+	return ok && self == s
+}
+
+// ScoreInto writes scores in candidate order, including zero for missing values.
+func (s *EndpointAttributeScorer) ScoreInto(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, scores scoreindex.Scores) {
+	if s.fixedRange == nil {
+		s.scoreAdaptiveRange(endpoints, scores)
+		return
+	}
+	for i, ep := range endpoints {
+		scores[i] = s.fixedScore(ep)
+	}
+}
+
+func (s *EndpointAttributeScorer) fixedScore(endpoint fwksched.Endpoint) float64 {
+	value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
+	if !ok {
+		return 0
+	}
+	normalized := (float64(value) - s.fixedRange.Min) / (s.fixedRange.Max - s.fixedRange.Min)
+	normalized = math.Max(0.0, math.Min(1.0, normalized))
+	if s.lowerIsBetter {
+		return 1.0 - normalized
+	}
+	return normalized
 }
 
 // scoreAdaptiveRange normalizes each endpoint's attribute value against the
 // [min, max] range observed across the candidates. Endpoints missing the
 // attribute do not participate in the range. If all endpoints that have the
 // attribute share the same value, they all receive a neutral score of 1.0.
-func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
-	values := make(map[fwksched.Endpoint]float64, len(endpoints))
+func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoint, scores scoreindex.Scores) {
+	var local [128]bool
+	present := local[:]
+	if len(endpoints) > len(local) {
+		present = make([]bool, len(endpoints))
+	}
 	minValue := math.Inf(1)
 	maxValue := math.Inf(-1)
 
-	for _, endpoint := range endpoints {
+	for i, endpoint := range endpoints {
 		value, ok := attrmetrics.ReadScalarMetricValue(endpoint, s.dataKey)
 		if !ok {
 			continue
 		}
 		floatValue := float64(value)
-		values[endpoint] = floatValue
+		scores[i] = floatValue
+		present[i] = true
 		if floatValue < minValue {
 			minValue = floatValue
 		}
@@ -216,23 +242,20 @@ func (s *EndpointAttributeScorer) scoreAdaptiveRange(endpoints []fwksched.Endpoi
 		}
 	}
 
-	scores := make(map[fwksched.Endpoint]float64, len(endpoints))
-	for _, endpoint := range endpoints {
-		value, ok := values[endpoint]
-		if !ok {
-			scores[endpoint] = 0.0
+	for i, value := range scores[:len(endpoints)] {
+		if !present[i] {
+			scores[i] = 0.0
 			continue
 		}
 		if maxValue == minValue {
 			// All endpoints with the attribute have the same value, return a neutral score.
-			scores[endpoint] = 1.0
+			scores[i] = 1.0
 			continue
 		}
 		normalized := (value - minValue) / (maxValue - minValue)
 		if s.lowerIsBetter {
 			normalized = 1.0 - normalized
 		}
-		scores[endpoint] = normalized
+		scores[i] = normalized
 	}
-	return scores
 }

@@ -1,5 +1,9 @@
 # Update Log
 
+## 2026-12-29
+
+* **Update**: Route `pkg/epp/internal/scoreindex` with the scheduler in [the review playbook](playbooks/review_a_pull_request.md) for the score buffer change (#6357). Regenerated [the compiled guide](../review_playbook.md).
+
 ## 2026-12-28
 
 * **Update**: Revised [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md), [decisions/index.md](decisions/index.md), and `pkg/epp/flowcontrol/doc.go` to Position C (Hybrid: named wrappers on core per-request and data-layer hooks, `EvictionQueue` panic isolation for `EvictionFilterPolicy` and `EvictionOrderingPolicy`, `streamRecoveryInterceptor` on the `ext_proc` gRPC server with failure recording in `StreamingServer.Process` before `Session.Close`, and fail-stop for processor-loop flow-control, health-probe, and startup hooks), reverted the waiting-queue half of `#5902`, and verified [`docs/review_playbook.md`](../review_playbook.md) (`#6302`, `#5567`).

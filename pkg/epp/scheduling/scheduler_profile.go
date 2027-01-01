@@ -314,6 +314,7 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 	storage := make([]fwksched.ScoredEndpoint, len(endpoints))
 	var indexByEndpoint map[fwksched.Endpoint]int
 
+	var scratch []float64
 	collector := decisionhistory.CollectorFromContext(ctx)
 	// Iterate through each scorer in the chain and accumulate the weighted scores.
 	for _, scorer := range p.scorers {
@@ -321,7 +322,22 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 		if verboseEnabled {
 			verbose.Info("Running scorer plugin", "plugin", typedName)
 		}
-		scores := runScorer(ctx, logger, tracer, tracingActive, scopeBuf, scorer, request, endpoints)
+		// Diagnostics consume the map. Reuse a per-call buffer only when
+		// no observer needs the individual scorer's map.
+		var dst []float64
+		if scorer.usesIndex() && collector == nil && !debugEnabled && !tracingActive {
+			if scratch == nil {
+				scratch = make([]float64, len(endpoints))
+			}
+			dst = scratch
+		}
+		scores := runScorer(ctx, logger, tracer, tracingActive, scopeBuf, scorer, request, endpoints, dst)
+		if dst != nil {
+			for i, score := range dst {
+				storage[i].Score += enforceScoreRange(score) * scorer.Weight()
+			}
+			continue
+		}
 		if collector != nil {
 			collector.ScorerRan(typedName, scorer.Weight(), endpointScoresByID(scores))
 		}
@@ -364,14 +380,15 @@ func (p *SchedulerProfile) runScorerPlugins(ctx context.Context, logger logr.Log
 }
 
 // runScorer invokes a single weighted scorer and records its latency metric.
-// The returned map is the scorer's own, keyed by scoped endpoints; the caller
+// With a non-nil dst the scorer writes in input order and returns no map.
+// Otherwise the returned map is keyed by scoped endpoints; the caller
 // unwraps each key with datalayer.UnscopeEndpoint.
 // When tracing is active it wraps the call in a scorer.<type> span
 // annotated with the scorer's identity, weight, candidate count, and aggregate
 // score signals; aggregates are derived from the returned score map only, with
 // no per-endpoint attribute keys, to keep span cardinality bounded. When
 // tracing is inactive no span or attribute work is performed.
-func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tracingActive bool, scopeBuf *datalayer.ScopeBuffer, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tracingActive bool, scopeBuf *datalayer.ScopeBuffer, scorer *WeightedScorer, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint, dst []float64) map[fwksched.Endpoint]float64 {
 	typedName := scorer.TypedName()
 
 	// Scope against the wrapped plugin, not the WeightedScorer: the wrapper
@@ -382,7 +399,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 
 	if !tracingActive {
 		before := time.Now()
-		scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped)
+		scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped, dst)
 		metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 		return scores
 	}
@@ -397,7 +414,7 @@ func runScorer(ctx context.Context, logger logr.Logger, tracer trace.Tracer, tra
 	)
 
 	before := time.Now()
-	scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped)
+	scores := callScorer(ctx, logger, scorer, typedName, scopedRequest, scoped, nil)
 	metrics.RecordPluginProcessingLatency(scorerExtensionPoint, typedName.Type, typedName.Name, time.Since(before))
 
 	if len(scores) > 0 {
