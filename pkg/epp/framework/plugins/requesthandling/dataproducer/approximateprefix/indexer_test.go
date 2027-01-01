@@ -396,3 +396,23 @@ func TestPodCacheIsOneCacheLine(t *testing.T) {
 		t.Fatalf("podCache is %d bytes, want 64", got)
 	}
 }
+
+func TestCandidateCachesAcrossPodReplacement(t *testing.T) {
+	idx := newIndexer(t.Context(), 8, "test-name", "test-type").(*indexer)
+	pod := server{ServerID: ServerID{Namespace: "default", Name: "pod1"}}
+	candidates := []ServerID{pod.ServerID}
+	first := []blockHash{1, 2, 3}
+	second := []blockHash{4, 5}
+	idx.Add(first, pod)
+	var buf [1]*podCache
+	caches := idx.candidateCaches(candidates, buf[:])
+	lengths := make([]int, 1)
+	matchLongestPrefixInto(first, caches, lengths)
+	assert.Equal(t, []int{3}, lengths)
+	idx.RemovePod(pod.ServerID)
+	idx.Add(second, pod)
+	matchLongestPrefixInto(second, caches, lengths)
+	assert.Equal(t, []int{0}, lengths)
+	assert.Equal(t, []int{2}, idx.MatchLongestPrefix(second, candidates))
+	assert.Equal(t, []int{0}, idx.MatchLongestPrefix(first, candidates))
+}

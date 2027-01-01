@@ -191,33 +191,40 @@ func (i *indexer) Remove(hashes []blockHash, pod ServerID) {
 // LRU.
 func (i *indexer) MatchLongestPrefix(hashes []blockHash, candidates []ServerID) []int {
 	res := make([]int, len(candidates))
-	i.matchLongestPrefixInto(hashes, candidates, res)
+	if len(hashes) > 0 {
+		var buf [stackCandidateLimit]*podCache
+		matchLongestPrefixInto(hashes, i.candidateCaches(candidates, buf[:]), res)
+	}
 	return res
 }
 
-// matchLongestPrefixInto writes each candidate's matched prefix length into res.
-// res must have length len(candidates).
-func (i *indexer) matchLongestPrefixInto(hashes []blockHash, candidates []ServerID, res []int) {
-	clear(res)
-	if len(hashes) == 0 || len(candidates) == 0 {
-		return
+// candidateCaches resolves each pod once per request. A removal and
+// re-registration during matching cannot mix two caches for the same ID.
+// Release i.mu before taking any pod lock so a busy pod cannot stall discovery.
+func (i *indexer) candidateCaches(candidates []ServerID, buf []*podCache) []*podCache {
+	if len(candidates) > len(buf) {
+		buf = make([]*podCache, len(candidates))
 	}
-	// Release i.mu before waiting on pod locks, so a pending RemovePod or new
-	// pod does not stall other queries behind an in-progress Add.
-	var stackCaches [stackCandidateLimit]*podCache
-	var caches []*podCache
-	if len(candidates) <= len(stackCaches) {
-		caches = stackCaches[:len(candidates)]
-	} else {
-		caches = make([]*podCache, len(candidates))
-	}
+	caches := buf[:len(candidates)]
 	i.mu.RLock()
 	for j, c := range candidates {
 		caches[j] = i.pods[c]
 	}
 	i.mu.RUnlock()
+	return caches
+}
 
-	for j, pc := range caches {
+func matchLongestPrefixInto(hashes []blockHash, caches []*podCache, res []int) {
+	if len(res) != len(caches) {
+		clear(res)
+		return
+	}
+	clear(res)
+	if len(hashes) == 0 {
+		return
+	}
+	for j := 0; j < len(caches) && j < len(res); j++ {
+		pc := caches[j]
 		if pc == nil {
 			continue
 		}
