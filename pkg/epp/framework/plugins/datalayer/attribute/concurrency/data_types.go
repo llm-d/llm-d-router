@@ -35,6 +35,11 @@ var InFlightLoadDataKey = plugin.NewDataKey("InFlightLoadDataKey", inflightloadc
 // on a specific endpoint. Populated statically during scheduling.
 var UncachedRequestTokensDataKey = plugin.NewDataKey("UncachedRequestTokensDataKey", inflightloadconstants.InFlightLoadProducerType)
 
+// RestoreRequestTokensDataKey carries RestoreRequestTokens. Populated during
+// scheduling on endpoints where the count is positive; an absent attribute
+// means zero.
+var RestoreRequestTokensDataKey = plugin.NewDataKey("RestoreRequestTokensDataKey", inflightloadconstants.InFlightLoadProducerType)
+
 // InFlightLoad captures the current real-time load of an endpoint as tracked
 // by the EPP.
 type InFlightLoad struct {
@@ -98,5 +103,27 @@ func (u *UncachedRequestTokens) Clone() fwkdl.Cloneable {
 		return nil
 	}
 	cp := *u
+	return &cp
+}
+
+// RestoreRequestTokens represents the cached prompt tokens the current request
+// would restore on a specific endpoint.
+type RestoreRequestTokens struct {
+	// Tokens counts the request's prompt tokens the engine confirmed in a
+	// cache tier below GPU memory, past both the prefix held in GPU memory
+	// and the prefix an in-flight request is computing, which reaches GPU
+	// memory without a restore. The engine loads them instead of computing
+	// them, so UncachedRequestTokens excludes them and they are never
+	// committed to InFlightLoad. Requires a prefix producer that reports
+	// per-tier block counts.
+	Tokens int64
+}
+
+// Clone returns an independent copy of the RestoreRequestTokens.
+func (r *RestoreRequestTokens) Clone() fwkdl.Cloneable {
+	if r == nil {
+		return nil
+	}
+	cp := *r
 	return &cp
 }
