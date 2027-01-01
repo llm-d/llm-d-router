@@ -65,6 +65,7 @@ jobs:
               - pkg/common/observability/semconv/registry/**
               - docs/telemetry.md
               - docs/metrics.md
+              - docs/names.yaml
               - test/**
               - .github/actions/merge-pr-onto-base/action.yml
               - .github/scripts/merge-pr-onto-base.*
@@ -140,6 +141,12 @@ jobs:
         env:
           GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
         run: go test -count=1 ./test/integration/deps/
+
+      # Coordinator-only changes can add metrics too.
+      - name: Verify docs/names.yaml
+        env:
+          GOMODCACHE: ${{ steps.go-cache.outputs.mod }}
+        run: go test -count=1 ./tools/names
 
       - name: Verify copyright notices
         run: make verify-boilerplate

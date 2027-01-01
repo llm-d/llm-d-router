@@ -257,6 +257,10 @@ verify-telemetry: image-build-builder ## Check the telemetry registry and genera
 test-telemetry: image-build-builder ## Test telemetry generation and drift detection.
 	$(BUILDER_RUN) 'bash hack/test-telemetry.sh && go test ./pkg/common/observability/semconv ./pkg/epp/scheduling ./pkg/epp/metrics'
 
+.PHONY: update-names
+update-names: ## Update docs/names.yaml, the metric and header names that other repositories check.
+	go run ./tools/names
+
 .PHONY: git-branch-check
 git-branch-check:
 	@branch=$$(git rev-parse --abbrev-ref HEAD); \
