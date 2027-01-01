@@ -30,8 +30,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,8 +41,6 @@ import (
 	apilabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -80,8 +76,8 @@ import (
 const (
 	haReplicas = 2
 
-	// logStallTimeout is how long a stream of a followed log may deliver
-	// nothing, once it has delivered data, before the capture reads it again.
+	// logStallTimeout is how long a followed log may deliver nothing before
+	// the capture reads it again.
 	logStallTimeout = 3 * time.Second
 
 	// revisionLabelKey is the screener's default revisionLabelKey.
@@ -1055,11 +1051,6 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 				stallOnce.Do(func() { close(stalled) })
 				_ = cur.Close()
 			})
-			// The kubelet reads the log file from its first byte and skips
-			// the lines before since, so on a long log a stream opened again
-			// delivers nothing for longer than logStallTimeout. The first
-			// data starts the watchdog.
-			watchdog.Stop()
 			var err error
 			for err == nil {
 				var n int
@@ -1234,96 +1225,3 @@ const (
 	haImageA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATUlEQVR42u3PQQkAAAgAseufzFhG8C0MVmBNvZaAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAwGUBXXKAtcSdyf4AAAAASUVORK5CYII="
 	haImageB = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAATElEQVR42u3PQQkAAAgAseufzFhG8C0MVmDVPCcgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgcFhb+4C1rLBtyQAAAABJRU5ErkJggg=="
 )
-
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-// TestFollowReadsReopenedLogAfterKubeletSeek follows a log whose first stream
-// stalls once. The fake API server serves the log the way the kubelet does: it
-// reads the file from its first byte and skips the lines before sinceTime, so
-// each stream opened again delivers its first line only after a seek that
-// takes longer than logStallTimeout on a long log.
-func TestFollowReadsReopenedLogAfterKubeletSeek(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const (
-			interval = 100 * time.Millisecond
-			stallAt  = 20
-			seek     = 2 * logStallTimeout
-		)
-		start := time.Now().UTC()
-		at := func(i int) time.Time { return start.Add(time.Duration(i) * interval) }
-		line := func(i int) string { return at(i).Format(time.RFC3339Nano) + " line " + strconv.Itoa(i) + "\n" }
-		pod, err := json.Marshal(&corev1.Pod{
-			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
-			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
-				{Name: "vllm", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
-			}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		opens := 0
-		transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			resp := &http.Response{StatusCode: http.StatusOK, Request: req,
-				Header: http.Header{"Content-Type": []string{"application/json"}}}
-			if !strings.HasSuffix(req.URL.Path, "/log") {
-				resp.Body = io.NopCloser(bytes.NewReader(pod))
-				return resp, nil
-			}
-			opens++
-			first := 0
-			if since := req.URL.Query().Get("sinceTime"); since != "" {
-				from, err := time.Parse(time.RFC3339, since)
-				if err != nil {
-					return nil, err
-				}
-				first = int(from.Sub(start) / interval)
-			}
-			r, w := io.Pipe()
-			go func(stalls, seeks bool) {
-				defer w.Close()
-				wait := func(d time.Duration) bool {
-					select {
-					case <-time.After(d):
-						return true
-					case <-req.Context().Done():
-						return false
-					}
-				}
-				if seeks && !wait(seek) {
-					return
-				}
-				for i := first; (!stalls || i != stallAt) && wait(time.Until(at(i))); i++ {
-					if _, err := io.WriteString(w, line(i)); err != nil {
-						return
-					}
-				}
-				<-req.Context().Done()
-			}(opens == 1, opens > 1)
-			resp.Body = r
-			return resp, nil
-		})
-		cs, err := kubernetes.NewForConfig(&rest.Config{Host: "http://kube.invalid", Transport: transport})
-		if err != nil {
-			t.Fatal(err)
-		}
-		prev := testConfig
-		testConfig = &testutils.TestConfig{KubeCli: cs}
-		t.Cleanup(func() { testConfig = prev })
-
-		ctx, cancel := context.WithCancel(t.Context())
-		c := newPodLogCapture()
-		if err := c.follow(ctx, "ns", "pod", "vllm", nil, bylabel.RoleDecode, workerRevisions[0]); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(30 * time.Second)
-		got := c.textOf("pod")
-		cancel()
-		c.wait()
-		if want := line(200); !strings.Contains(got, want) {
-			last, _ := lastLineTime([]byte(got))
-			t.Errorf("after %d opens the capture ends at +%s, want it to hold %q", opens, last.Sub(start), want)
-		}
-	})
-}
