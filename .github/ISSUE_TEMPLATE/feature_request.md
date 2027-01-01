@@ -7,8 +7,8 @@ assignees: ''
 
 ---
 
-<!-- Please only use this template for submitting enhancement requests -->
+**Who needs this, and in which configuration?**
 
-**What would you like to be added**:
+**What can they not do today?**
 
-**Why is this needed**:
+**What observable result would satisfy that need?**

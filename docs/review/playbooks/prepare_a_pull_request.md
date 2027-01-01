@@ -8,7 +8,7 @@ status: stable
 
 # Procedure
 
-1. Confirm non-trivial changes link a public GitHub issue (`Part of #` for multi-slice work, `Fixes #` only for complete issue resolution).
+1. [Verify issue acceptance](../../issue_triage.md#before-implementation-or-review) before implementing non-trivial work. Check the scope again before requesting review.
 2. Read sibling implementations and callers across the repository, and grep any newly declared string or numeric constant before adding a duplicate.
 3. Self-check new or modified tests against the `Testing` section of [AGENTS.md](../../../AGENTS.md#testing) and confirm new assertions fail when the guarded production branch is inverted.
 4. Before requesting review, complete the applicable author checklist:

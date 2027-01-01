@@ -66,3 +66,13 @@ Before applying `good first issue`, verify that the issue has no open design que
 1. Target package or file path.
 2. Verification command.
 3. Reviewer `@handle`.
+
+## Before implementation or review
+
+We decide which problems the router should solve before spending contributor and reviewer time on a patch. This applies equally to work produced by people and agents.
+
+For non-trivial work, check that each tracking issue is open in this repository, has `triage/accepted`, `kind/*` and `area/*`, and covers the proposed behavior. Use one line per issue in the PR description. Use `Part of #123` for a slice and `Fixes #123` only when merging the PR resolves the issue.
+
+While an issue awaits triage, reproduce the failure, identify affected users or compare existing proposals. Leave implementation, substantive review and approval until acceptance. Return a change in scope to triage. Recheck when a link, label or scope changes.
+
+A spelling correction that changes no meaning can proceed without an issue. A one-line change to a default, API or routing decision affects users and requires triage. Ask a maintainer when the distinction is unclear.

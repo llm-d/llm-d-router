@@ -17,12 +17,8 @@ Optionally add one or more of the following kinds if applicable:
 **What this PR does / why we need it**:
 <!-- Plugin, hot-path, or core framework PRs: complete the pre-review checklist in docs/review/playbooks/prepare_a_pull_request.md. -->
 
-**Which issue(s) this PR fixes**:
-<!--
-*Automatically closes linked issue when PR is merged.
-Usage: `Fixes #<issue number>`, or `Fixes (paste link of issue)`.
--->
-Fixes #
+**Which accepted issue does this address, and what part of it changes?**
+<!-- One line per issue. Use Part of #123 for a slice or Fixes #123 for a complete fix. -->
 
 **Release note** _(write `NONE` if no user-facing change)_:
 ```release-note
