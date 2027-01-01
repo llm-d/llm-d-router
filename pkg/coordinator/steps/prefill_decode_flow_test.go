@@ -1276,3 +1276,65 @@ func TestEncodeToDecode_ECTransferParamsFlow(t *testing.T) {
 		})
 	}
 }
+
+func TestCompletionsPromptList_PrefillLeg(t *testing.T) {
+	stringList := []any{"first prompt", "second prompt"}
+	tokenIDLists := []any{[]any{1, 2}, []any{3, 4}}
+
+	for _, tc := range []struct {
+		name         string
+		kvConnector  string
+		workerFormat string
+		prompt       any
+		wantPrefills int
+		// wantRemoteBlocks is whether decode names blocks to pull from prefill.
+		wantRemoteBlocks bool
+	}{
+		{name: "string_list", kvConnector: kv.NIXL, prompt: stringList},
+		{name: "token_id_lists", kvConnector: kv.NIXL, prompt: tokenIDLists},
+		{name: "string_list_tokens_in_format", kvConnector: kv.NIXL, workerFormat: config.WorkerFormatTokens, prompt: stringList},
+		{name: "one_element_list", kvConnector: kv.NIXL, prompt: []any{"first prompt"}, wantPrefills: 1, wantRemoteBlocks: true},
+		{name: "token_ids", kvConnector: kv.NIXL, prompt: []any{1, 2}, wantPrefills: 1, wantRemoteBlocks: true},
+		{name: "shared_storage_string_list", kvConnector: kv.SharedStorage, prompt: stringList, wantPrefills: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var prefills int
+			var decodeBody map[string]any
+			gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhasePrefill {
+					prefills++
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						reqcommon.FieldKVTransferParams: map[string]any{reqcommon.FieldRemoteBlockIDs: []any{1}},
+					})
+					return
+				}
+				_ = json.NewDecoder(r.Body).Decode(&decodeBody)
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			defer gwServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
+			params := map[string]any{ParamKVConnector: tc.kvConnector}
+			prefillParams := map[string]any{ParamKVConnector: tc.kvConnector}
+			if tc.workerFormat != "" {
+				prefillParams[config.ParamWorkerFormat] = tc.workerFormat
+			}
+			prefillStep, err := NewPrefillStep(gwClient, prefillParams)
+			require.NoError(t, err)
+			decodeStep, err := NewDecodeStep(gwClient, params)
+			require.NoError(t, err)
+
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath:   reqcommon.PathCompletions,
+				Body:           map[string]any{"model": "m", "prompt": tc.prompt},
+				ResponseWriter: httptest.NewRecorder(),
+			}
+			require.NoError(t, prefillStep.Execute(t.Context(), reqCtx))
+			require.NoError(t, decodeStep.Execute(t.Context(), reqCtx))
+
+			require.Equal(t, tc.wantPrefills, prefills)
+			kvParams, _ := decodeBody[reqcommon.FieldKVTransferParams].(map[string]any)
+			require.Equal(t, tc.wantRemoteBlocks, kv.NIXLHasRemoteBlockIDs(kvParams))
+		})
+	}
+}
