@@ -154,6 +154,11 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 
 	var err error
 	maxBytes := s.maxRequestBodySize * config.BytesPerMB
+	if r.ContentLength > maxBytes {
+		recordRequestError(coordmetrics.ErrorCodeBadRequest)
+		reject(http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
 	body, err = readRequestBody(r.Body, r.ContentLength, maxBytes)
 	if err != nil {
 		recordRequestError(coordmetrics.ErrorCodeBadRequest)
