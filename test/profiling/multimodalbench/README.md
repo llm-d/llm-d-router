@@ -54,14 +54,3 @@ go test -race -v ./test/profiling/multimodalbench/
 ```
 
 `cpu-ms/op` is process CPU time from `getrusage` and is only reported on Unix.
-
-## Routing capture
-
-`TestRoutingCapture` compares routing instead of speed. For each topology it builds an engine from the same EPP config, with five mock workers, and sends 60 chat and completions requests through `[render, prefill, decode]`, one at a time. It writes a [scheduling capture](../../../docs/scheduling_capture.md) of both runs, the request list and the EPP config. The test is skipped unless `CAPTURE_DIR` is set:
-
-```sh
-CAPTURE_DIR=/tmp/capture go test -run TestRoutingCapture ./test/profiling/multimodalbench/
-go run ./tools/doctor compare /tmp/capture/ext_proc.ndjson /tmp/capture/linked.ndjson
-```
-
-`doctor compare` fails when the prompt blocks, the candidates, the picked endpoint or the predicted cached tokens of a decision differ. The pickers break ties at random, so the config gives every pod a score of its own.
