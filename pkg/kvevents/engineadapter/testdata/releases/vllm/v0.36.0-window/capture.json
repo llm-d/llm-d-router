@@ -1,0 +1,8 @@
+{
+  "engine": "vllm",
+  "version": "0.36.0",
+  "image": "vllm/vllm-openai-cpu@sha256:285fc0a44769c35eb97b5e8f024fd3d7226fa3a59c7fff2a3cfdad77e7838d12",
+  "model": "unsloth/gemma-3-270m",
+  "topic": "kv@capture:8000@unsloth/gemma-3-270m",
+  "captured": "2026-12-30T07:40:51Z"
+}

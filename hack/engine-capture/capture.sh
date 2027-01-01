@@ -22,7 +22,10 @@
 # Usage: hack/engine-capture/capture.sh <vllm|sglang> <image> [model]
 # Env: OUT_ROOT (default: the repository root), DOCKER_ARGS (for example
 # "--gpus all"), ENGINE_ARGS (extra engine flags), EXPECT_VERSION (stop when the
-# image reports another version), HF_HOME (model cache, default ~/.cache/huggingface).
+# image reports another version), HF_HOME (model cache, default ~/.cache/huggingface),
+# VARIANT (records the KV events of a further model into v<version>-<VARIANT>, without
+# /metrics), MAX_TOKENS (generated tokens per request, default 8), MAX_BATCHES and
+# MAX_SECONDS (limits of the recording, default 8 and 60; it fails when it reaches one).
 
 set -euo pipefail
 
@@ -35,6 +38,8 @@ hf_home=${HF_HOME:-${HOME}/.cache/huggingface}
 name="engine-capture-${engine}-$$"
 work=$(mktemp -d)
 topic="kv@capture:8000@${model}"
+variant=${VARIANT:-} max_tokens=${MAX_TOKENS:-8}
+max_batches=${MAX_BATCHES:-8} max_seconds=${MAX_SECONDS:-60}
 kv_publisher="\"publisher\": \"zmq\", \"endpoint\": \"tcp://*:5557\", \"topic\": \"${topic}\""
 
 cleanup() { docker rm -f "${name}" >/dev/null 2>&1 || true; rm -rf "${work}"; }
@@ -75,7 +80,7 @@ if [[ -n ${EXPECT_VERSION:-} && ${version} != "${EXPECT_VERSION}" ]]; then
   exit 1
 fi
 
-docker exec "${name}" python3 /kit/subscribe.py tcp://127.0.0.1:5557 /capture/kv 8 60 \
+docker exec "${name}" python3 /kit/subscribe.py tcp://127.0.0.1:5557 /capture/kv "${max_batches}" "${max_seconds}" \
   >"${work}/subscribe.log" 2>&1 &
 sub_pid=$!
 sleep 3
@@ -83,23 +88,32 @@ sleep 3
 prompt=$(printf 'The quick brown fox jumps over the lazy dog. %.0s' $(seq 1 60))
 for _ in 1 2; do
   curl -sf "${url}/v1/completions" -H 'Content-Type: application/json' \
-    -d "{\"model\": \"${model}\", \"prompt\": \"${prompt}\", \"max_tokens\": 8}" >/dev/null
+    -d "{\"model\": \"${model}\", \"prompt\": \"${prompt}\", \"max_tokens\": ${max_tokens}, \"ignore_eos\": true}" >/dev/null
 done
+# A subscriber that is gone by now missed the end of the last request.
+kill -0 "${sub_pid}" 2>/dev/null || { cat "${work}/subscribe.log" >&2; echo "the recording is cut off: raise MAX_BATCHES or MAX_SECONDS" >&2; exit 1; }
 wait "${sub_pid}" || { cat "${work}/subscribe.log" >&2; exit 1; }
 docker exec "${name}" chmod -R a+rwX /capture
 ls "${work}"/kv/*.msgpack >/dev/null 2>&1 || { echo "no KV event batch received" >&2; exit 1; }
+if (($(ls "${work}"/kv/*.msgpack | wc -l) >= max_batches)); then
+  echo "the recording reached its limit of ${max_batches} batches: raise MAX_BATCHES" >&2
+  exit 1
+fi
 # The topic on the wire: SGLang appends /owner/<sha256> to the configured one.
 wire_topic=$(<"${work}/kv/topic")
 
 metrics_dir="${out_root}/pkg/epp/framework/plugins/datalayer/extractor/metrics/testdata/releases/${engine}/v${version}"
-kv_dir="${out_root}/pkg/kvevents/engineadapter/testdata/releases/${engine}/v${version}"
-mkdir -p "${metrics_dir}" "${kv_dir}"
+kv_dir="${out_root}/pkg/kvevents/engineadapter/testdata/releases/${engine}/v${version}${variant:+-${variant}}"
+mkdir -p "${kv_dir}"
 digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "${image}" 2>/dev/null || echo "${image}")
 captured=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-{
-  echo "# Captured from ${engine} ${version} (${digest}), model ${model}, on ${captured} by hack/engine-capture/capture.sh."
-  curl -sf "${url}/metrics"
-} >"${metrics_dir}/metrics.prom"
+if [[ -z ${variant} ]]; then
+  mkdir -p "${metrics_dir}"
+  {
+    echo "# Captured from ${engine} ${version} (${digest}), model ${model}, on ${captured} by hack/engine-capture/capture.sh."
+    curl -sf "${url}/metrics"
+  } >"${metrics_dir}/metrics.prom"
+fi
 rm -f "${kv_dir}"/*.msgpack
 cp "${work}"/kv/*.msgpack "${kv_dir}/"
 cat >"${kv_dir}/capture.json" <<JSON
@@ -112,4 +126,5 @@ cat >"${kv_dir}/capture.json" <<JSON
   "captured": "${captured}"
 }
 JSON
-echo "wrote ${metrics_dir} and ${kv_dir} ($(ls "${kv_dir}"/*.msgpack | wc -l | tr -d ' ') KV event batches)"
+[[ -n ${variant} ]] || echo "wrote ${metrics_dir}"
+echo "wrote ${kv_dir} ($(ls "${kv_dir}"/*.msgpack | wc -l | tr -d ' ') KV event batches)"
