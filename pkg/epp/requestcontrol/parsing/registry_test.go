@@ -18,9 +18,11 @@ package parsing
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -39,8 +41,9 @@ import (
 
 // testParser is a simple mock parser for testing routing logic.
 type testParser struct {
-	name  string
-	paths []string
+	name     string
+	paths    []string
+	segments []string
 }
 
 func (tp *testParser) TypedName() fwkplugin.TypedName {
@@ -48,8 +51,9 @@ func (tp *testParser) TypedName() fwkplugin.TypedName {
 }
 func (tp *testParser) Claims() fwkrh.Claims {
 	return fwkrh.Claims{
-		Paths:     tp.paths,
-		Protocols: nil,
+		Paths:        tp.paths,
+		PathSegments: tp.segments,
+		Protocols:    nil,
 	}
 }
 func (tp *testParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
@@ -351,4 +355,108 @@ func TestParserRegistryAllowsGRPCMethod(t *testing.T) {
 			require.Equal(t, tt.want, tt.registry.AllowsGRPCMethod(tt.path))
 		})
 	}
+}
+
+func TestParserRegistryPathSegments(t *testing.T) {
+	// The segment parser is registered last, and its segment is shorter than every
+	// suffix below: neither order nor length may decide the result.
+	openai := &testParser{name: "openai", paths: []string{"v1/chat/completions", "v1/completions", "v1/embeddings"}}
+	vertex := &testParser{name: "vertex", paths: []string{"predict"}, segments: []string{"invoke"}}
+	passthrough := &testParser{name: "passthrough"}
+	registry := NewParserRegistry([]fwkrh.Parser{openai, vertex, passthrough}, logr.Discard())
+
+	const endpoint = "/v1/projects/p/locations/l/endpoints/e"
+	tests := []struct {
+		name        string
+		requestPath string
+		wantParser  string
+	}{
+		{"segment followed by a container path", endpoint + "/invoke/predict", "vertex"},
+		{"segment beats a longer suffix claim", endpoint + "/invoke/v1/completions", "vertex"},
+		{"segment beats an exact suffix claim", endpoint + "/invoke/v1/chat/completions", "vertex"},
+		{"segment under a deployed model", endpoint + "/deployedModels/1/invoke/v2/models/m:infer", "vertex"},
+		{"segment with a query string", endpoint + "/invoke/generate?alt=sse", "vertex"},
+		{"segment with nothing after it", endpoint + "/invoke", "passthrough"},
+		{"segment with only a trailing slash", endpoint + "/invoke/", "passthrough"},
+		{"segment as part of a longer name", endpoint + "/reinvoke/x", "passthrough"},
+		{"suffix claims are unaffected", "/v1/chat/completions", "openai"},
+		{"suffix claim on the segment parser", endpoint + "/predict", "vertex"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser, err := registry.Resolve(tt.requestPath)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantParser, parser.TypedName().Name, "Resolve(%q)", tt.requestPath)
+		})
+	}
+
+	t.Run("a segment-only parser is not a fallback", func(t *testing.T) {
+		r := NewParserRegistry([]fwkrh.Parser{&testParser{name: "seg", segments: []string{"invoke"}}, openai}, logr.Discard())
+		parser, err := r.Resolve("/v1/chat/completions")
+		require.NoError(t, err)
+		require.Equal(t, "openai", parser.TypedName().Name)
+		_, err = r.Resolve("/unclaimed")
+		require.Error(t, err)
+	})
+
+	t.Run("segment claims authorize HTTP paths", func(t *testing.T) {
+		require.True(t, registry.AllowsHTTPPath(endpoint+"/invoke/predict"))
+		require.False(t, registry.AllowsHTTPPath(endpoint+"/invoke"))
+	})
+
+	t.Run("earliest matching segment wins across parsers", func(t *testing.T) {
+		a := &testParser{name: "a", segments: []string{"models"}}
+		b := &testParser{name: "b", segments: []string{"invoke"}}
+		r := NewParserRegistry([]fwkrh.Parser{a, b}, logr.Discard())
+		parser, err := r.Resolve("/x/invoke/v1/models/m")
+		require.NoError(t, err)
+		require.Equal(t, "b", parser.TypedName().Name)
+	})
+}
+
+func TestParserRegistryClaimWarnings(t *testing.T) {
+	newRegistry := func(parsers ...fwkrh.Parser) []string {
+		var logs []string
+		logger := funcr.New(func(prefix, args string) { logs = append(logs, args) }, funcr.Options{})
+		NewParserRegistry(parsers, logger)
+		return logs
+	}
+	contains := func(logs []string, substr string) bool {
+		for _, l := range logs {
+			if strings.Contains(l, substr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("identical suffix claims across parsers", func(t *testing.T) {
+		logs := newRegistry(
+			&testParser{name: "openai", paths: []string{"/v1/chat/completions"}},
+			&testParser{name: "vertex", paths: []string{"v1/chat/completions/"}},
+		)
+		require.True(t, contains(logs, "duplicates another parser's claim"), "logs: %v", logs)
+		require.True(t, contains(logs, `"firstParser"="openai"`), "logs: %v", logs)
+	})
+
+	t.Run("identical segment claims across parsers", func(t *testing.T) {
+		logs := newRegistry(
+			&testParser{name: "a", segments: []string{"invoke"}},
+			&testParser{name: "b", segments: []string{"/invoke/"}},
+		)
+		require.True(t, contains(logs, `"kind"="segment"`), "logs: %v", logs)
+	})
+
+	t.Run("a segment and a suffix with the same text do not conflict", func(t *testing.T) {
+		logs := newRegistry(
+			&testParser{name: "a", segments: []string{"generate"}},
+			&testParser{name: "b", paths: []string{"generate"}},
+		)
+		require.False(t, contains(logs, "duplicates"), "logs: %v", logs)
+	})
+
+	t.Run("multi-segment claims are rejected", func(t *testing.T) {
+		logs := newRegistry(&testParser{name: "a", segments: []string{"v1/invoke"}})
+		require.True(t, contains(logs, "invalid path segment claim"), "logs: %v", logs)
+	})
 }

@@ -28,9 +28,15 @@ This directory contains parser plugins used to parse and understand the payloads
 
 Parsers are configured via the `requestHandler.parsers` list in the `EndpointPickerConfig` YAML file. You must first instantiate the parser plugin in the `plugins` section, and then reference its name in the `requestHandler.parsers` list.
 
-The EPP resolves incoming request paths to the matching parser using longest-suffix matching. Suffixes are defined by each parser plugin's claims. If a parser does not define specific paths, it acts as a fallback for any unmatched traffic.
+The EPP resolves each incoming request path to a parser from the parsers' claims, in a fixed order:
 
-Registration stops at the first parser claiming no paths. Any parser listed after it is skipped, so a fallback belongs last.
+1. **Path segments.** A parser can claim a path segment (`Claims.PathSegments`, e.g. `invoke`), which matches any path containing `/<segment>/` followed by anything. Use it for APIs that forward an arbitrary, caller-defined sub-path, where a suffix carries no meaning. A segment claim owns every path below it, so it is checked before any suffix claim; if segments of several parsers match, the one that occurs first in the path wins.
+2. **Path suffixes.** Otherwise the longest matching suffix claim (`Claims.Paths`) wins, regardless of registration order.
+3. **Fallback.** If no claim matches, a parser that claims neither paths nor segments acts as the fallback.
+
+The EPP logs a warning at startup when two parsers make the identical claim, since only the first registered of them can ever match it.
+
+Registration stops at the first parser claiming no paths or segments. Any parser listed after it is skipped, so a fallback belongs last.
 
 If no parsers are specified, `openai-parser`, `anthropic-parser`, `vllmhttp-parser`, `systemone-parser`, and `passthrough-parser` are used by default. The trailing `passthrough-parser` forwards unmatched HTTP paths in the built-in client route allowlist or `requestHandler.httpAllowedPaths` and unmatched gRPC methods in the built-in health checks or `requestHandler.grpcAllowedMethods` without payload-derived signals; unlisted HTTP paths are rejected with `403` and unlisted gRPC methods with `PERMISSION_DENIED`.
 
