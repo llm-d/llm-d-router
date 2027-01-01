@@ -61,6 +61,11 @@ type InferenceRequest struct {
 	// SchedulingResult captures the scheduling decisions made during the cycle.
 	SchedulingResult *SchedulingResult
 
+	// servedPriority holds the flow-control priority band that dispatched the
+	// request when it differs from Objectives.Priority (for example, priority 0
+	// after a missing-band fallback). Nil means Objectives.Priority applies.
+	servedPriority *int
+
 	// attributes holds per-request data produced and consumed across plugins.
 	// Access via PutAttribute, GetAttribute, AttributeKeys, and ReadRequestAttribute.
 	// A nil pointer is valid; the store is lazily allocated on first write.
@@ -79,6 +84,24 @@ func (r *InferenceRequest) String() string {
 
 	return fmt.Sprintf("RequestID: %s, TargetModel: %s, Body: %v, Headers: %v",
 		r.RequestID, r.TargetModel, r.Body, r.Headers)
+}
+
+// SetServedPriority records the flow-control priority band that dispatched the
+// request when it differs from Objectives.Priority.
+func (r *InferenceRequest) SetServedPriority(priority int) {
+	if r == nil {
+		return
+	}
+	r.servedPriority = &priority
+}
+
+// ServedPriority returns the served-priority override when present, or
+// (0, false) when unset and Objectives.Priority applies.
+func (r *InferenceRequest) ServedPriority() (int, bool) {
+	if r == nil || r.servedPriority == nil {
+		return 0, false
+	}
+	return *r.servedPriority, true
 }
 
 type Endpoint interface {

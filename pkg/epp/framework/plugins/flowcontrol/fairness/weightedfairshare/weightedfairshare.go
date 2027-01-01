@@ -275,7 +275,7 @@ func (p *weightedFairShare) ResponseBody(
 	if cost == 0 {
 		return
 	}
-	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
+	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: servedPriorityFor(request)}
 	vs := p.stateFor(key).charge(cost/p.weightFor(key), time.Now())
 	setFlowGauge(p.vserviceGauge, key, vs)
 }
@@ -392,6 +392,16 @@ func fairnessIDFor(req *fwksched.InferenceRequest) string {
 		return reqcommon.DefaultFairnessID
 	}
 	return req.FairnessID
+}
+
+func servedPriorityFor(req *fwksched.InferenceRequest) int {
+	if req == nil {
+		return 0
+	}
+	if priority, ok := req.ServedPriority(); ok {
+		return priority
+	}
+	return req.Objectives.Priority
 }
 
 func newCollectors(name string) (vservice, weight *prometheus.GaugeVec) {
