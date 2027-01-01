@@ -1676,6 +1676,24 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   echo "Metrics authentication RBAC checks passed for ${chart}."
 done
 
+echo "Verifying monitoring provider names..."
+for chart in llm-d-router-gateway llm-d-router-standalone; do
+  expect_reject "${chart}" 'router.monitoring.provider.name must be one of [gmp, prometheusoperator], got "prometheus-operator"' \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=prometheus-operator
+  verify_metrics_auth_rbac "${chart}" true false --set router.monitoring.provider.name=prometheus-operator
+  if grep -Eq '^kind: (ServiceMonitor|PodMonitoring)$' "${TEMP_DIR}/${chart}-metrics-auth.yaml"; then
+    echo "${chart}: monitoring is disabled but a monitor was rendered"
+    exit 1
+  fi
+  verify_metrics_auth_rbac "${chart}" true true --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=PrometheusOperator
+  verify_metrics_auth_rbac "${chart}" true false --set provider.name=gke --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=GMP
+  if ! grep -q '^kind: PodMonitoring$' "${TEMP_DIR}/${chart}-metrics-auth.yaml" || grep -q '^kind: ServiceMonitor$' "${TEMP_DIR}/${chart}-metrics-auth.yaml"; then
+    echo "${chart}: provider name GMP must render PodMonitoring and no ServiceMonitor"
+    exit 1
+  fi
+done
+
 echo "Verifying cluster RBAC names..."
 render_cluster_rbac_name() {
   local chart="$1" release="$2" namespace="$3"
@@ -1756,6 +1774,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     echo "${chart}: expected the secretName override custom-reader, got ${metrics_reader_secret}"
     exit 1
   fi
+  render_metrics_reader_secret "${chart}" alpha --set router.monitoring.provider.name=PrometheusOperator
 done
 
 echo "Running llm-d-router-standalone negative validation tests..."
@@ -3874,6 +3893,7 @@ fi
 
 echo "Verifying the llm-d-router-linked chart rejects values that have no effect on cmd/router..."
 expect_reject "${linked_chart}" ".Values.router.modelServers.matchLabels is required"
+expect_reject "${linked_chart}" ".Values.router.monitoring.provider.name must be one of" "${linked_args[@]}" --set router.monitoring.prometheus.enabled=true --set router.monitoring.provider.name=prometheus-operator
 expect_reject "${linked_chart}" ".Values.router.linked.mode must be one of" "${linked_args[@]}" --set router.linked.mode=loopback
 expect_reject "${linked_chart}" ".Values.router.linked.port must be an integer from 1 to 65535" "${linked_args[@]}" --set router.linked.port=0
 expect_reject "${linked_chart}" ".Values.router.linked.port 9090 collides" "${linked_args[@]}" --set router.linked.port=9090

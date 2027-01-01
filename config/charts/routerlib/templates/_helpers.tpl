@@ -97,13 +97,17 @@ llm-d.ai/igw-mode: llm-d-router-gateway
 Return the monitoring provider name.
 
 If router.monitoring.provider.name is unset/empty, default to
-prometheusoperator.
+prometheusoperator. With monitoring enabled, a string other than gmp or
+prometheusoperator fails the render, because no monitor template matches it.
 */}}
 {{- define "llm-d-router.monitoring.provider.name" -}}
 {{- $monitoring := .Values.router.monitoring | default dict -}}
 {{- $mp := index $monitoring "provider" | default dict -}}
 {{- $mpName := index $mp "name" | default "" -}}
 {{- if and (kindIs "string" $mpName) (ne (trim $mpName) "") -}}
+{{- if and .Values.router.monitoring.prometheus.enabled (not (has (lower $mpName) (list "gmp" "prometheusoperator"))) -}}
+{{- fail (printf ".Values.router.monitoring.provider.name must be one of [gmp, prometheusoperator], got %q" $mpName) -}}
+{{- end -}}
 {{- $mpName -}}
 {{- else -}}
 prometheusoperator
