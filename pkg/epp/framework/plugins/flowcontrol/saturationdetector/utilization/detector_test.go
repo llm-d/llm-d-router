@@ -468,7 +468,9 @@ func TestDetector_SaturationHoldPolicy(t *testing.T) {
 		{name: "held_with_room", pods: []fwkdl.Endpoint{makePodMetric("pod1", 2, 0.1, held)}, wantSaturation: 0.4},
 		{name: "held_and_full", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, held)}, wantSaturation: 1.0},
 		{name: "held_counts_requests_sent_since", pods: []fwkdl.Endpoint{withInFlightLoad(makePodMetric("pod1", 2, 0.1, held), 5)}, wantSaturation: 1.0},
-		{name: "held_and_fresh_are_averaged", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, held), makePodMetric("pod2", 0, 0.2, fresh)}, wantSaturation: 0.6},
+		{name: "full_held_next_to_an_idle_fresh_one", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, held), makePodMetric("pod2", 0, 0.2, fresh)}, wantSaturation: 0.2},
+		{name: "idle_held_next_to_a_full_fresh_one", pods: []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, held), makePodMetric("pod2", 5, 0.1, fresh)}, wantSaturation: 1.0},
+		{name: "two_held_are_averaged", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, held), makePodMetric("pod2", 0, 0.2, held)}, wantSaturation: 0.6},
 		{name: "expired_is_excluded", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, expired), makePodMetric("pod2", 0, 0.2, fresh)}, wantSaturation: 0.2},
 		{name: "all_expired", pods: []fwkdl.Endpoint{makePodMetric("pod1", 5, 0.1, expired)}, wantSaturation: 0},
 		{name: "never_scraped", pods: []fwkdl.Endpoint{makePodMetric("pod1", 0, 0, time.Time{})}, wantSaturation: 0},
@@ -1210,8 +1212,8 @@ func TestDetector_Saturation_DispatchReservationHeldEndpoints(t *testing.T) {
 			pods: []fwkdl.Endpoint{makePodMetric("held", 2, 0.1, held)},
 		},
 		{
-			// Filter drops the held endpoint, so its KV cache usage leaves no room for the pending
-			// requests: 0.6 for them and 0.6 for the held endpoint.
+			// Next to a fresh endpoint the held one is out of the average: three pending requests on
+			// the one queue of five.
 			name: "held_endpoint_next_to_a_fresh_one", pending: 3, want: 0.6,
 			pods: []fwkdl.Endpoint{makePodMetric("held", 0, 0.6, held), makePodMetric("fresh", 0, 0, now)},
 		},

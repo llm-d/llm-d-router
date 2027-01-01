@@ -50,12 +50,13 @@ except `saturationDetector` (which the legacy admission path also uses) is ignor
 
 Operationally, dispatch decisions depend on fresh endpoint metrics: saturation detection reads the
 model-server metrics that the EPP's own data layer scrapes from endpoints. By default,
-`utilization-detector` keeps the last score of an endpoint whose metrics are older than
-`metricsStalenessThreshold` for `stalenessHoldDuration`, and then no longer counts the endpoint. So if
-the EPP loses its scrape path to all endpoints (network policy, metrics port change, a starved refresh
-loop), it dispatches without backpressure. With `stalenessPolicy: "saturated"`, such endpoints count as
-fully saturated (`1.0`) instead: dispatch halts and queued requests eventually shed at their TTL. Keep
-the refresh interval comfortably inside the staleness threshold and monitor scrape health.
+`utilization-detector` doesn't count an endpoint whose metrics are older than
+`metricsStalenessThreshold`. Only while those of all endpoints are, it keeps their last scores for
+`stalenessHoldDuration`. So if the EPP loses its scrape path to all endpoints (network policy, metrics
+port change, a starved refresh loop), it dispatches without backpressure after that time. With
+`stalenessPolicy: "saturated"`, such endpoints count as fully saturated (`1.0`) instead: dispatch halts
+and queued requests eventually shed at their TTL. Keep the refresh interval comfortably inside the
+staleness threshold and monitor scrape health.
 
 Tuning knobs, all under the `flowControl:` config section:
 

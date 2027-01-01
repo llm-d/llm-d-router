@@ -1400,8 +1400,8 @@ These metrics are owned by the EPP Flow Control layer.
     labels) all endpoints land in the decode stage. 1.0 is the gating set point; values above 1.0
     indicate the magnitude of oversubscription past it (deliberately not clamped). An empty pool
     reads as 1.0. The utilization detector scores endpoints with missing or stale metrics
-    according to `stalenessPolicy`: the default `hold` uses their last metrics for
-    `stalenessHoldDuration` and then leaves them out.
+    according to `stalenessPolicy`: the default `hold` leaves them out. While no endpoint has fresh
+    metrics, it uses the last ones of each for `stalenessHoldDuration`.
 *   **Usage:** When the effective saturation reaches the usage limit threshold, the dispatch cycle
     skips dispatching and requests remain queued. A reading pinned at exactly 1.0 can be an empty
     pool, or stale metrics under `stalenessPolicy: saturated`, rather than genuine overload (which
