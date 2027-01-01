@@ -25,6 +25,18 @@ Once attempts of a key have failed on more than `maxExcludedEndpoints` distinct 
 
 A key's failures are remembered for `ttl` after its latest failure, for at most `maxKeys` keys. When full, the least recently used key is dropped. Failed endpoints that leave the pool are dropped within a minute. The failure history belongs to the endpoint's address: an endpoint recreated under the same name at another address, such as a restarted pod, is not excluded.
 
+## Rejecting a request
+
+When a request triggers a model server bug, retries can cause the same failure on other servers.
+
+With `rejectAfterInternalErrors` set to N, the filter records the distinct endpoints that returned `500` for each retry key. Once the count reaches N, the EPP rejects subsequent attempts of that key with `400` and `x-llm-d-request-dropped-reason: rejected-failed-attempts`. The rejection ends `ttl` after the Nth distinct endpoint returned `500`, or sooner if the record is evicted.
+
+Enabling rejection adds `500` to `failureCodes`. The existing exclusion rules still apply, including the fallback when every candidate has failed. Only HTTP `500` and gRPC statuses that map to it count toward N. A disconnect without a status does not count.
+
+Other requests running on a server when it exits can also receive `500`. If that happens on N distinct endpoints for the same key while the filter retains the failures, the EPP rejects retries of that request too.
+
+Use a request key. With a session key or a trace ID, the rejection applies to every request that shares the key.
+
 ## Choosing the key
 
 The key decides the scope of an exclusion.
@@ -51,6 +63,7 @@ Requests with the same key share failure history. Choose keys that are unique ac
 | `ttl` | duration | `2m` | How long a key's failures are remembered after its latest failure. Set it above the client's longest deadline plus its retry backoff. |
 | `maxKeys` | int | `10000` | Most keys remembered at once. |
 | `maxExcludedEndpoints` | int | `2` | Most endpoints excluded for one key. Once attempts of a key fail on one endpoint more, the filter stops excluding for it until it expires. |
+| `rejectAfterInternalErrors` | int | `0` | Reject a request once this many distinct endpoints answered attempts of its key with `500`, as described in [Rejecting a request](#rejecting-a-request). `0` never rejects. |
 
 ### Request key with disconnect tracking
 
@@ -85,7 +98,7 @@ When an attempt ran disaggregated prefill or encode in the same scheduling resul
 
 ## Multiple EPP replicas
 
-The failure history is held in memory per EPP replica. With leader election, one replica serves all traffic and sees every attempt. With several active replicas, a retry that reaches a replica other than the one that saw the failed attempt is not affected.
+The failure history is held in memory per EPP replica. With leader election, one replica serves all traffic and sees every attempt. With several active replicas, a retry that reaches a replica other than the one that saw the failed attempt is not affected. Each replica counts toward `rejectAfterInternalErrors` on its own, so it rejects a request after N endpoints answered `500` to attempts that this replica served.
 
 ## Metrics
 

@@ -698,6 +698,7 @@ client disconnect before any response body arrived.
 | `llm_d_epp_retry_avoidance_failures_total` | Counter | `plugin_name`, `reason` | Failed attempts recorded against the endpoint that served them. |
 | `llm_d_epp_retry_avoidance_exclusions_total` | Counter | `plugin_name` | Candidates removed because an earlier attempt of the request failed on them. |
 | `llm_d_epp_retry_avoidance_keys_exhausted_total` | Counter | `plugin_name` | Retry keys whose attempts failed on more than `maxExcludedEndpoints` endpoints, after which the filter stopped excluding for them. |
+| `llm_d_epp_retry_avoidance_rejections_total` | Counter | `plugin_name` | Requests rejected because `rejectAfterInternalErrors` endpoints answered earlier attempts of their key with `500`. |
 | `llm_d_epp_retry_avoidance_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate had failed an earlier attempt of the request and all were kept. |
 
 ### Models responder

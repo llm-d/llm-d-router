@@ -53,6 +53,7 @@ const (
 	RequestDroppedReasonInternal         RequestDroppedReason = "rejected-internal"
 	RequestDroppedReasonOverQuota        RequestDroppedReason = "rejected-over-quota"
 	RequestDroppedReasonSizeLimit        RequestDroppedReason = "rejected-size-limit"
+	RequestDroppedReasonFailedAttempts   RequestDroppedReason = "rejected-failed-attempts"
 
 	// Evicted — request was dispatched to an inference server and then killed.
 	// The generic "evicted" reason is the current default used by ImmediateResponseEvictor.Evict().
