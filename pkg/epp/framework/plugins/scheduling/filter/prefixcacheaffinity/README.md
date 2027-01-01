@@ -60,7 +60,7 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
 - With probability `explorationProbability` (default 0, disabled), skip the gate entirely for exploration
 - Queue cap: an engine with a cap on its waiting queue (SGLang `--max-queued-requests`, vLLM
   `--max-num-queued-reqs`) rejects a request that finds the queue full. With an
-  `engine-capacity-extractor` configured under its default name, the filter drops a sticky endpoint
+  `engine-capacity-extractor` configured, the filter drops a sticky endpoint
   whose queue has four fifths of its places taken. The rest, at least one place of a queue with
   several, is for requests that are being placed at the same moment and are not counted yet. When every
   sticky endpoint is full in this sense, only the non-sticky endpoints that are not full and are below
@@ -160,6 +160,7 @@ documents the strategy and its calibration.
 | `prefixMatchInfoProducerName` | `string` | No | (empty) | Name of the prefix cache producer to read `PrefixCacheMatchInfo` from; empty reads `approx-prefix-cache-producer` |
 | `inFlightLoadProducerName` | `string` | No | (empty) | Name of the `inflight-load-producer` to read `InFlightLoad` (and `UncachedRequestTokens` when `ttftEstimate` is `full`) from when `maxTTFTPenaltyMs` > 0 and `ttftSource` is `prefillThroughput`; empty reads the default producer |
 | `latencyPredictionInfoProducerName` | `string` | No | (empty) | Name of the `predicted-latency-producer` to read `LatencyPredictionInfo` from when `ttftSource` is `latencyPredictor`; empty reads the default producer |
+| `engineCapacityExtractorName` | `string` | No | (empty) | Name of the `engine-capacity-extractor` to read `EngineCapacity` from for the queue cap; empty reads the instance named `engine-capacity-extractor` |
 | `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
 | `ttftEstimate` | `string` | No | `full` | TTFT estimation method with `prefillThroughput` source: `full` or `backlog` |
 | `maxNumSeqs` | `int` | No | `0` | Model server's running-request limit (vLLM `max_num_seqs`); with `ttftEstimate: full`, a value > 0 adds the slot queue wait to the estimate |

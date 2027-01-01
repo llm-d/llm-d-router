@@ -655,6 +655,36 @@ func TestPodUpdate_RestampsEndpoints(t *testing.T) {
 	}
 }
 
+// TestEndpointDelete_RestampsTheLastEndpoint checks that an SGLang pod whose ranks end up behind one
+// endpoint gets the queues of all of them.
+func TestEndpointDelete_RestampsTheLastEndpoint(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+	ep0, ep1 := newRankEndpoint("worker-sglang", 0), newRankEndpoint("worker-sglang", 1)
+	pod := makePod("worker-sglang", true, container(nil, []string{"--max-queued-requests", "5", "--dp-size", "2"}))
+	if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	for _, step := range []struct {
+		event fwkdl.EndpointEvent
+		want  int64
+	}{
+		{event: epEvent(fwkdl.EventAddOrUpdate, ep0), want: 10},
+		{event: epEvent(fwkdl.EventAddOrUpdate, ep1), want: 5},
+		{event: epEvent(fwkdl.EventDelete, ep1), want: 10},
+	} {
+		if err := epH.Extract(t.Context(), step.event); err != nil {
+			t.Fatalf("epH.Extract: %v", err)
+		}
+		got, ok := readCapacity(ep0)
+		if !ok {
+			t.Fatal("expected EngineCapacity attribute")
+		}
+		if got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != step.want {
+			t.Errorf("after %v: MaxQueuedRequests = %v, want %d", step.event.Type, ptrStr(got.MaxQueuedRequests), step.want)
+		}
+	}
+}
+
 func TestEndpointDelete_RemovesFromMap(t *testing.T) {
 	ext, epH, _ := getHandlers(t)
 

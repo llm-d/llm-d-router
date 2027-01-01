@@ -256,6 +256,8 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 		if len(eps) == 0 {
 			delete(h.ext.endpoints, key)
 		}
+		// The last endpoint left carries the queues of all ranks of the pod.
+		h.ext.stampLocked(key)
 		return nil
 	}
 

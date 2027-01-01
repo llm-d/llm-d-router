@@ -19,9 +19,11 @@ package prefixcacheaffinity
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
@@ -67,6 +69,7 @@ func newTestPlugin(config Config) *Plugin {
 		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName("test"),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		engineCapacityDataKey:        attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(config.EngineCapacityExtractorName),
 	}
 }
 
@@ -904,6 +907,27 @@ func TestFilter_QueueCap(t *testing.T) {
 
 // An empty ttftSource is rejected rather than silently defaulted: the default is
 // supplied by DefaultConfig, so an explicit empty value is a configuration error.
+// TestFilter_QueueCapOfNamedExtractor reads the cap of an extractor with a name of its own.
+func TestFilter_QueueCapOfNamedExtractor(t *testing.T) {
+	key := attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName("capacity")
+	warm, cold := cappedEndpoint("warm-full", 100, 18, 8, 0, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1)
+	for _, ep := range []fwksched.Endpoint{warm, cold} {
+		withCapacity(ep, &attrenginecapacity.EngineCapacity{})
+		ep.Put(key, &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(10))})
+	}
+	for name, want := range map[string]string{"": "warm-full", "capacity": "cold"} {
+		raw := fmt.Sprintf(`{"engineCapacityExtractorName": %q}`, name)
+		p, err := Factory("affinity", fwkplugin.StrictDecoder([]byte(raw)), nil)
+		require.NoError(t, err)
+		kept := p.(*Plugin).Filter(t.Context(), nil, []fwksched.Endpoint{warm, cold})
+		require.Len(t, kept, 1, "extractor %q", name)
+		require.Equal(t, want, kept[0].GetMetadata().ID.Name, "extractor %q", name)
+	}
+	p, err := Factory("affinity", fwkplugin.StrictDecoder([]byte(`{"engineCapacityExtractorName": "capacity"}`)), nil)
+	require.NoError(t, err)
+	require.Contains(t, p.(*Plugin).Consumes().Optional, key)
+}
+
 func TestFactory_EmptyTTFTSourceRejected(t *testing.T) {
 	_, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftSource": ""}`)), nil)
 	assert.Error(t, err)
