@@ -110,8 +110,9 @@ router:
 
     # How long Envoy keeps an idle connection to a model server. Keep it below the
     # model server's HTTP keep-alive: when the server closes first, a request sent on
-    # the connection as it closes fails with a 503. Empty uses Envoy's default (1h).
-    upstreamIdleTimeout: ""
+    # the connection as it closes fails with a 503. vLLM's keep-alive is 5s by default
+    # (VLLM_HTTP_TIMEOUT_KEEP_ALIVE). Empty uses Envoy's default (1h).
+    upstreamIdleTimeout: 4s
 
     # Keep the x-request-id that a client sends, unchanged, so that EPP and the
     # model servers log the client's ID. Otherwise Envoy replaces it: it sets
