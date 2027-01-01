@@ -658,37 +658,6 @@ func coerceParamsMap(logger logr.Logger, v any, label string) map[string]any {
 	}
 }
 
-// parseTokenIDs converts a JSON-unmarshalled []any of numeric elements to
-// token IDs (see reqcommon.ParseTokenIDs). The returned error wraps
-// pipeline.ErrBadRequest.
-func parseTokenIDs(values []any) ([]uint32, error) {
-	ids, err := reqcommon.ParseTokenIDs(values)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", err, pipeline.ErrBadRequest)
-	}
-	return ids, nil
-}
-
-// extractTokenIDs converts body["token_ids"] from a JSON-unmarshalled value to
-// token IDs. Returns ErrBadRequest when the field is absent, not an array,
-// empty, or contains an element that is not a uint32-range integer.
-func extractTokenIDs(raw any) ([]uint32, error) {
-	if raw == nil {
-		return nil, fmt.Errorf("token_ids is required: %w", pipeline.ErrBadRequest)
-	}
-	if ids, ok := raw.([]uint32); ok && len(ids) > 0 {
-		return ids, nil
-	}
-	arr, ok := raw.([]any)
-	if !ok {
-		return nil, fmt.Errorf("token_ids must be an array, got %T: %w", raw, pipeline.ErrBadRequest)
-	}
-	if len(arr) == 0 {
-		return nil, fmt.Errorf("token_ids must not be empty: %w", pipeline.ErrBadRequest)
-	}
-	return parseTokenIDs(arr)
-}
-
 // mmModalityArray reads features[field][modality] as a JSON array. present is
 // false when field or its per-modality entry is absent or null, a valid "no
 // such modality" state rather than an error. A present value of the wrong type

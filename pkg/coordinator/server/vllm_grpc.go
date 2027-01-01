@@ -400,7 +400,7 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 		return 0, errors.New("cannot specify both token_ids and prompt")
 	}
 	if rawTokens != nil {
-		ids, err := parseUint32Array(rawTokens, "token_ids", false)
+		ids, err := reqcommon.ParseTokenIDField(rawTokens, "token_ids", false)
 		if err != nil {
 			return 0, err
 		}
@@ -415,7 +415,7 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 			pbReq.Prompt = &vllmpb.GenerateRequest_Text{Text: p}
 			return -1, nil
 		case []any, []uint32:
-			ids, err := parseUint32Array(p, "prompt", false)
+			ids, err := reqcommon.ParseTokenIDField(p, "prompt", false)
 			if err != nil {
 				return 0, err
 			}
@@ -673,7 +673,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			hasDecoding = true
 		}
 		if rawAllowed, present := sp["allowed_token_ids"]; present && rawAllowed != nil {
-			allowedIDs, err := parseUint32Array(rawAllowed, "sampling_params.allowed_token_ids", true)
+			allowedIDs, err := reqcommon.ParseTokenIDField(rawAllowed, "sampling_params.allowed_token_ids", true)
 			if err != nil {
 				return false, err
 			}
@@ -725,7 +725,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			}
 		}
 		if rawStopIDs, present := sp["stop_token_ids"]; present && rawStopIDs != nil {
-			stopIDs, err := parseUint32Array(rawStopIDs, "sampling_params.stop_token_ids", true)
+			stopIDs, err := reqcommon.ParseTokenIDField(rawStopIDs, "sampling_params.stop_token_ids", true)
 			if err != nil {
 				return false, err
 			}
@@ -924,7 +924,7 @@ func extractPromptLogprobs(sp map[string]any) (bool, *vllmpb.CandidateTokens, er
 			return false, nil, errors.New("sampling_params.prompt_logprob_token_ids must be an array")
 		}
 		if hasVal {
-			ids, err := parseUint32Array(val, "sampling_params.prompt_logprob_token_ids", false)
+			ids, err := reqcommon.ParseTokenIDField(val, "sampling_params.prompt_logprob_token_ids", false)
 			if err != nil {
 				return false, nil, err
 			}
@@ -1035,7 +1035,7 @@ func parseTokenIDSequenceList(m map[string]any, field, qualified string, rejectS
 				return nil, false, fmt.Errorf("%s requires token ID sequences (use bad_words_token_ids)", qualified)
 			}
 		}
-		seq, seqErr := parseUint32Array(elem, fmt.Sprintf("%s[%d]", qualified, i), false)
+		seq, seqErr := reqcommon.ParseTokenIDField(elem, fmt.Sprintf("%s[%d]", qualified, i), false)
 		if seqErr != nil {
 			return nil, false, seqErr
 		}
@@ -1511,24 +1511,6 @@ func partTypeToProtoModality(partType string) (vllmpb.Modality, bool, error) {
 	default:
 		return vllmpb.Modality_MODALITY_UNSPECIFIED, false, errors.New("unsupported content_parts type")
 	}
-}
-
-func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, error) {
-	if ids, ok := raw.([]uint32); ok && (allowEmpty || len(ids) > 0) {
-		return ids, nil
-	}
-	arr, ok := raw.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%s must be an array", fieldName)
-	}
-	if !allowEmpty && len(arr) == 0 {
-		return nil, fmt.Errorf("%s must not be empty", fieldName)
-	}
-	ids, err := reqcommon.ParseTokenIDs(arr)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", fieldName, err)
-	}
-	return ids, nil
 }
 
 func parseStopStrings(raw any) ([]string, error) {
