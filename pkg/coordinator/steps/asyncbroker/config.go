@@ -74,13 +74,14 @@ const (
 	defaultShadowTimeoutSecs = 3600
 )
 
-// asyncRoute maps a request to a broker queue and tier. Empty Model or Tenant
-// matches anything; the first matching route wins.
+// asyncRoute maps a request to a broker queue and tier. Empty Mode, Model or
+// Tenant matches anything; the first matching route wins.
 type asyncRoute struct {
-	Model  string `json:"model,omitempty"`
-	Tenant string `json:"tenant,omitempty"`
-	Queue  string `json:"queue,omitempty"`
-	Tier   string `json:"tier,omitempty"`
+	Mode   asyncMode `json:"mode,omitempty"`
+	Model  string    `json:"model,omitempty"`
+	Tenant string    `json:"tenant,omitempty"`
+	Queue  string    `json:"queue,omitempty"`
+	Tier   string    `json:"tier,omitempty"`
 }
 
 // asyncMirroringConfig configures one asynchronous shadow traffic mirror target
@@ -94,8 +95,8 @@ type asyncMirroringConfig struct {
 	// name is in this list (enabling multiple independent model A/B pairs behind
 	// one coordinator). Empty matches all models.
 	Models []string `json:"models,omitempty"`
-	// Routes selects the shadow queue and tier per (model, tenant); first match
-	// wins and empty fields match anything.
+	// Routes selects the shadow queue and tier per (mode, model, tenant); first
+	// match wins and empty fields match anything.
 	Routes       []asyncRoute `json:"routes,omitempty"`
 	DefaultQueue string       `json:"default_queue,omitempty"`
 	DefaultTier  string       `json:"default_tier,omitempty"`
@@ -125,8 +126,8 @@ func (m *asyncMirroringConfig) trafficFraction() float64 {
 	return *m.TrafficFraction
 }
 
-func (m *asyncMirroringConfig) route(model, tenant string) (queue, tier string) {
-	return matchAsyncRoute(m.Routes, m.DefaultQueue, m.DefaultTier, model, tenant)
+func (m *asyncMirroringConfig) route(mode asyncMode, model, tenant string) (queue, tier string) {
+	return matchAsyncRoute(m.Routes, m.DefaultQueue, m.DefaultTier, mode, model, tenant)
 }
 
 func (m *asyncMirroringConfig) matchesModel(model string) bool {
@@ -368,6 +369,9 @@ func (c *asyncBrokerConfig) validate() error {
 			return fmt.Errorf("timeouts.%s: default_seconds %d exceeds max_seconds %d", mode, b.DefaultSeconds, b.MaxSeconds)
 		}
 	}
+	if err := validateAsyncRoutes("routes", c.Routes); err != nil {
+		return err
+	}
 	if c.Quota.WindowSeconds < 0 {
 		return fmt.Errorf("quota.window_seconds must not be negative, got %d", c.Quota.WindowSeconds)
 	}
@@ -425,6 +429,9 @@ func (c *asyncBrokerConfig) validate() error {
 				return fmt.Errorf("%s.eval_queue must differ from %s, both are %q", prefix, other, m.EvalQueue)
 			}
 			seenEvalQueues[m.EvalQueue] = prefix + ".eval_queue"
+			if err := validateAsyncRoutes(prefix+".routes", m.Routes); err != nil {
+				return err
+			}
 			for idx, modelName := range m.Models {
 				if strings.TrimSpace(modelName) == "" {
 					return fmt.Errorf("%s.models[%d] must not be empty", prefix, idx)
@@ -435,6 +442,19 @@ func (c *asyncBrokerConfig) validate() error {
 					return fmt.Errorf("%s.headers must not include %s", prefix, k)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// validateAsyncRoutes rejects a route whose mode no request can have, which
+// would otherwise never match.
+func validateAsyncRoutes(field string, routes []asyncRoute) error {
+	for i, r := range routes {
+		switch r.Mode {
+		case "", asyncModePassthrough, asyncModeEnqueue, asyncModeWait:
+		default:
+			return fmt.Errorf("%s[%d].mode must be passthrough, enqueue, or wait, got %q", field, i, r.Mode)
 		}
 	}
 	return nil
@@ -502,14 +522,14 @@ func (c *asyncBrokerConfig) timeoutBounds(m asyncMode) asyncTimeoutBounds {
 	return b
 }
 
-// route returns the queue and tier for a (model, tenant) pair.
-func (c *asyncBrokerConfig) route(model, tenant string) (queue, tier string) {
-	return matchAsyncRoute(c.Routes, c.DefaultQueue, c.DefaultTier, model, tenant)
+// route returns the queue and tier for a request's mode, model and tenant.
+func (c *asyncBrokerConfig) route(mode asyncMode, model, tenant string) (queue, tier string) {
+	return matchAsyncRoute(c.Routes, c.DefaultQueue, c.DefaultTier, mode, model, tenant)
 }
 
-func matchAsyncRoute(routes []asyncRoute, defaultQueue, defaultTier, model, tenant string) (queue, tier string) {
+func matchAsyncRoute(routes []asyncRoute, defaultQueue, defaultTier string, mode asyncMode, model, tenant string) (queue, tier string) {
 	for _, r := range routes {
-		if (r.Model == "" || r.Model == model) && (r.Tenant == "" || r.Tenant == tenant) {
+		if (r.Mode == "" || r.Mode == mode) && (r.Model == "" || r.Model == model) && (r.Tenant == "" || r.Tenant == tenant) {
 			q, t := r.Queue, r.Tier
 			if q == "" {
 				q = defaultQueue

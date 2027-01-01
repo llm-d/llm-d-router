@@ -178,6 +178,9 @@ pipeline:
             traffic_fraction: 0.5
             timeout_seconds: 120
             routes:
+              - mode: "enqueue"
+                queue: "shadow-background"
+                tier: "batch"
               - model: "qwen"
                 tenant: "gold"
                 queue: "shadow-gold"
@@ -207,9 +210,12 @@ pipeline:
 	assert.Equal(t, int64(120), m.TimeoutSeconds)
 	assert.Equal(t, "shadow", m.Headers["x-llm-d-pool"])
 	assert.Equal(t, "qwen-v2", m.targetModel("qwen"))
-	q, tier := m.route("qwen", "gold")
+	q, tier := m.route(asyncModeWait, "qwen", "gold")
 	assert.Equal(t, "shadow-gold", q)
 	assert.Equal(t, "interactive", tier)
+	q, tier = m.route(asyncModeEnqueue, "qwen", "gold")
+	assert.Equal(t, "shadow-background", q)
+	assert.Equal(t, "batch", tier)
 
 	// Validation error cases
 	invalidCases := []struct {
@@ -249,6 +255,14 @@ pipeline:
 			name:      "negative timeout_seconds",
 			mirrorCfg: []any{map[string]any{"redis_url": "redis://" + shadowMR.Addr(), "timeout_seconds": -5}},
 			wantErr:   "timeout_seconds",
+		},
+		{
+			name: "route_with_unknown_mode",
+			mirrorCfg: []any{map[string]any{
+				"redis_url": "redis://" + shadowMR.Addr(),
+				"routes":    []any{map[string]any{"mode": "Enqueue"}},
+			}},
+			wantErr: `mirroring_config[0].routes[0].mode must be passthrough, enqueue, or wait, got "Enqueue"`,
 		},
 		{
 			name: "banned mode header in mirroring headers",
