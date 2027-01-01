@@ -19,6 +19,10 @@ package latencypredictorclient
 import (
 	"slices"
 	"testing"
+	"testing/synctest"
+
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 )
 
 // An empty entry would become a load-balancing target with no scheme or host.
@@ -45,4 +49,43 @@ func TestConfigFromEnvPredictionURLs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigFromEnvMaxBulkSize(t *testing.T) {
+	defaults := DefaultConfig().MaxBulkSize
+	tests := []struct {
+		name string
+		env  string
+		want int
+	}{
+		{name: "small", env: "75", want: 75},
+		{name: "above_100", env: "500", want: 500},
+		{name: "server_limit", env: "10000", want: 10000},
+		{name: "above_server_limit", env: "10001", want: defaults},
+		{name: "zero", env: "0", want: defaults},
+		{name: "not_a_number", env: "many", want: defaults},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("LATENCY_MAX_BULK_SIZE", tt.env)
+			require.Equal(t, tt.want, ConfigFromEnv().MaxBulkSize)
+		})
+	}
+}
+
+// The producer sends one row per endpoint of the pool in a single call.
+func TestPredictBulkStrictLargePool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New(DefaultConfig(), logr.Discard())
+		defer p.Stop(t.Context())
+		p.httpClient.Transport = &predictionRecorder{}
+
+		endpoints := make([]int, 250)
+		for i := range endpoints {
+			endpoints[i] = i + 1
+		}
+		got := <-submitPrediction(t.Context(), p, endpoints...)
+		require.NoError(t, got.err)
+		require.Len(t, got.response.Predictions, len(endpoints))
+	})
 }

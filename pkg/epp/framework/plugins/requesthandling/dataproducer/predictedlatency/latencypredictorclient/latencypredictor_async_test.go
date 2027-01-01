@@ -2208,8 +2208,8 @@ func TestConfigurationHandling(t *testing.T) {
 
 	// Test default configuration
 	defaultConfig := DefaultConfig()
-	if defaultConfig.MaxBulkSize != 100 {
-		t.Errorf("Expected default MaxBulkSize to be 100, got %d", defaultConfig.MaxBulkSize)
+	if defaultConfig.MaxBulkSize != 10000 {
+		t.Errorf("Expected default MaxBulkSize to be 10000, got %d", defaultConfig.MaxBulkSize)
 	}
 
 	if defaultConfig.UseNativeXGBoost != true {

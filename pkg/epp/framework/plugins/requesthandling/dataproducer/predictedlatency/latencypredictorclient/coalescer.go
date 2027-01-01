@@ -50,8 +50,9 @@ type batchResult struct {
 
 // coalesceDispatcher is a background goroutine that accumulates PredictBulkStrict
 // submissions and dispatches them as a single mega-batch HTTP call once either:
-//   - the coalesce window expires (e.g. 5ms since first queued item), or
-//   - the accumulated row count reaches MaxCoalescedRows (if > 0).
+//   - the coalesce window expires (e.g. 5ms since first queued item),
+//   - the accumulated row count reaches MaxCoalescedRows (if > 0), or
+//   - the next submission would take the batch over serverMaxBulkSize.
 //
 // Batches are dispatched asynchronously (in a goroutine) so the dispatcher
 // never blocks waiting for an HTTP response. Concurrency is capped by
@@ -92,6 +93,14 @@ func (p *Predictor) coalesceDispatcher() {
 	for {
 		select {
 		case sub := <-p.coalesceCh:
+			// The server rejects a larger batch, which would fail every caller in it.
+			if len(pending) > 0 && totalRows+len(sub.requests) > serverMaxBulkSize {
+				timer.Stop()
+				timer = nil
+				timerCh = nil
+				dispatch()
+			}
+
 			pending = append(pending, sub)
 			totalRows += len(sub.requests)
 

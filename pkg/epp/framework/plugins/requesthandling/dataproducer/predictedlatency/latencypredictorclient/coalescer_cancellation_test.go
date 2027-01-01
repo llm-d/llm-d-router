@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -127,4 +128,44 @@ func TestCoalescedCancellationPreservesLivePredictions(t *testing.T) {
 		require.Len(t, c.response.Predictions, 1)
 		require.Equal(t, 31.0, c.response.Predictions[0].TTFT)
 	})
+}
+
+// The server rejects a batch over its limit, which would fail every caller in it.
+func TestCoalescedBatchWithinServerLimit(t *testing.T) {
+	tests := []struct {
+		name    string
+		callers []int
+		batches []int
+	}{
+		{name: "at_the_limit", callers: []int{serverMaxBulkSize - 1, 1}, batches: []int{serverMaxBulkSize}},
+		{name: "over_the_limit", callers: []int{serverMaxBulkSize - 1, 2, 3}, batches: []int{serverMaxBulkSize - 1, 5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.MaxConcurrentDispatches = 1
+				p := New(cfg, logr.Discard())
+				defer p.Stop(t.Context())
+				recorder := &predictionRecorder{}
+				p.httpClient.Transport = recorder
+
+				results := make([]<-chan batchResult, 0, len(tt.callers))
+				for _, rows := range tt.callers {
+					results = append(results, submitPrediction(t.Context(), p, slices.Repeat([]int{rows}, rows)...))
+				}
+				for i, rows := range tt.callers {
+					got := <-results[i]
+					require.NoError(t, got.err)
+					require.Len(t, got.response.Predictions, rows)
+					require.Equal(t, float64(rows), got.response.Predictions[0].TTFT)
+				}
+				batches := make([]int, 0, len(recorder.batches))
+				for _, batch := range recorder.batches {
+					batches = append(batches, len(batch))
+				}
+				require.Equal(t, tt.batches, batches)
+			})
+		})
+	}
 }
