@@ -111,7 +111,7 @@ An engine with a cap on its waiting queue rejects a request that finds the queue
 | vLLM | `--max-num-queued-reqs`, a cap on the waiting and running requests of all engines behind the port | The value less `--max-num-seqs` times those engines |
 | `llm-d-inference-sim` | `--max-waiting-queue-length` | The value |
 
-With an `engine-capacity-extractor` configured under its default name, the filter compares `MaxQueueLimit` every 30 seconds with the cap on the command line of its candidate pods and logs a warning with both numbers, once for each distinct cap. The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. This configuration keeps `MaxQueueLimit` at 6 for SGLang with `--max-queued-requests 8`:
+With an `engine-capacity-extractor` configured under its default name, the filter compares `MaxQueueLimit` every 30 seconds with the cap on the command line of its candidate pods and logs a warning with both numbers, once for each distinct cap. This configuration keeps `MaxQueueLimit` at 6 for SGLang with `--max-queued-requests 8`:
 
 ```yaml
 plugins:

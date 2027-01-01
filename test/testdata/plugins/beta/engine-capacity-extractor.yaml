@@ -1,0 +1,20 @@
+# Runnable example for the engine-capacity-extractor Beta graduation, listed in
+# ../beta_maturity.yaml. With maxConcurrency unset, concurrency-detector takes the
+# request limit of each endpoint from the --max-num-seqs of its pod, and headroom
+# leaves room for a few waiting requests. See the README of the EngineCapacity
+# attribute for the flags.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: single-profile-handler
+- type: max-score-picker
+- type: inflight-load-producer
+- type: engine-capacity-extractor
+- type: concurrency-detector
+  parameters:
+    headroom: 0.5
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: concurrency-detector
+  - pluginRef: max-score-picker
