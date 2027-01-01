@@ -21,16 +21,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
@@ -159,4 +163,75 @@ schedulingProfiles:
 		Name:    "default",
 		Plugins: []configapiv1.SchedulingPlugin{{PluginRef: "picker-b"}, {PluginRef: "utilization-detector"}},
 	}}, applied)
+}
+
+// countingReserver counts ReserveProfileResult calls.
+type countingReserver struct{ calls atomic.Int64 }
+
+func (r *countingReserver) ReserveProfileResult(context.Context, string, string, *fwksched.ProfileRunResult) {
+	r.calls.Add(1)
+}
+
+// TestRunConfigWatcherKeepsReservers checks that a reloaded scheduler still
+// reserves its picks: without ConfigReloaderConfig.Reservers, a reload would
+// silently turn reserve-at-pick off.
+func TestRunConfigWatcherKeepsReservers(t *testing.T) {
+	const initialYAML = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - name: picker-a
+    type: random-picker
+  - name: picker-b
+    type: max-score-picker
+  - name: handler
+    type: single-profile-handler
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: picker-a
+`
+	ctx := t.Context()
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(initialYAML), 0o600))
+
+	loaded, err := LoadRawConfig(ctx, &Config{ConfigFile: cfgPath, WatchConfigFile: true})
+	require.NoError(t, err)
+	dlRuntime := datalayer.NewRuntime(50 * time.Millisecond)
+	ds := datastore.NewDatastore(ctx, dlRuntime)
+	eppCfg, handle, _, err := InstantiateConfig(ctx, loaded.RawConfig, ds, dlRuntime, 50*time.Millisecond, nil, nil)
+	require.NoError(t, err)
+
+	reserver := &countingReserver{}
+	reservers := []fwksched.EndpointReserver{reserver}
+	_, reloadable := NewRuntimeScheduler(true,
+		scheduling.NewSchedulerWithConfig(eppCfg.SchedulerConfig.WithReservers(reservers)))
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- RunConfigWatcher(watchCtx, ConfigReloaderConfig{
+			ConfigFile:          cfgPath,
+			StartupSourceConfig: loaded.StartupSourceConfig,
+			StartupConfigBytes:  loaded.StartupConfigBytes,
+			Profiles:            loaded.RawConfig.SchedulingProfiles,
+			PluginHandle:        handle,
+			Scheduler:           reloadable,
+			Reservers:           reservers,
+		})
+	}()
+
+	updatedYAML := strings.Replace(initialYAML, "pluginRef: picker-a", "pluginRef: picker-b", 1)
+	require.NoError(t, os.WriteFile(cfgPath, []byte(updatedYAML), 0o600))
+	require.Eventually(t, func() bool {
+		return reloadable.Generation() == 2
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
+
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"},
+	}, &fwkdl.Metrics{}, fwkdl.NewAttributes())
+	_, err = reloadable.Schedule(ctx, &fwksched.InferenceRequest{RequestID: "after-reload"}, []fwksched.Endpoint{endpoint})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), reserver.calls.Load(), "the reloaded scheduler must reserve through the startup reservers")
 }

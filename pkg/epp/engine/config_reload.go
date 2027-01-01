@@ -28,6 +28,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -58,6 +59,10 @@ type ConfigReloaderConfig struct {
 	PluginHandle        fwkplugin.Handle
 	Scheduler           *scheduling.ReloadableScheduler
 	DecisionRecorder    *decisionhistory.Recorder
+	// Reservers are wired into every reloaded scheduler, as at startup: without
+	// them a reload would silently stop reserving picks, and a scoreAtPick
+	// scorer would read load that no longer changes at pick time.
+	Reservers []fwksched.EndpointReserver
 	// OnReload, when set, receives the scheduling profiles of each applied reload.
 	OnReload func(profiles []configapiv1.SchedulingProfile)
 }
@@ -96,7 +101,7 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 		}
 
 		hash := hex.EncodeToString(attempt.Hash[:6])
-		reload, buildErr := loader.BuildReload(attempt.Content, cfg.StartupSourceConfig, profiles, cfg.PluginHandle, cfg.FeatureGates...)
+		reload, buildErr := loader.BuildReload(attempt.Content, cfg.StartupSourceConfig, profiles, cfg.PluginHandle, cfg.Reservers, cfg.FeatureGates...)
 		if buildErr != nil {
 			result := "invalid"
 			if errors.Is(buildErr, loader.ErrUnsupportedReload) {

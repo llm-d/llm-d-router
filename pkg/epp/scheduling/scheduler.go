@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -49,10 +50,48 @@ const (
 )
 
 // NewSchedulerWithConfig returns a new scheduler with the given scheduler plugins configuration.
+// Every SchedulerProfile is bound to the configured reservers, so it reserves
+// its pick as soon as its picker returns, and to a pick mutex shared by all
+// profiles of the scheduler, which serializes their pick-time critical
+// sections (see SchedulerProfile.pickWithLiveLoad).
 func NewSchedulerWithConfig(config *SchedulerConfig) *Scheduler {
+	pickMu := &sync.Mutex{}
+	logger := log.FromContext(context.Background())
+	// lockOnReserve is true only when some profile re-reads the live load inside
+	// pickMu (a pick-time scorer): a reserve made outside a pick critical
+	// section must then be serialized against that reader. With no such reader
+	// the reserve stays lock-free, because holding pickMu for it only delays
+	// each reservation's visibility.
+	lockOnReserve := false
+	for name, profile := range config.profiles {
+		if schedulerProfile, ok := profile.(*SchedulerProfile); ok {
+			// Defense in depth for a misconfiguration that would otherwise be
+			// silent: a scorer opted into pick-time scoring re-reads the live
+			// load inside the pick critical section, but with no reserver
+			// wired that load never changes at pick time (only at dispatch),
+			// so pick-time scoring has no effect. Point the operator at the
+			// missing producer instead of letting the herd come back
+			// unexplained.
+			if schedulerProfile.hasPickTimeScorers && len(config.reservers) > 0 {
+				lockOnReserve = true
+			}
+			if schedulerProfile.hasPickTimeScorers && len(config.reservers) == 0 {
+				logger.Info("profile has a scorer with scoreAtPick enabled but no EndpointReserver is wired: "+
+					"pick-time scoring will read load that does not change at pick time. "+
+					"Configure the inflight-load-producer so picks can be reserved.",
+					"profile", name)
+			}
+		}
+	}
+	for name, profile := range config.profiles {
+		if schedulerProfile, ok := profile.(*SchedulerProfile); ok {
+			schedulerProfile.bindReservations(name, config.reservers, pickMu, lockOnReserve)
+		}
+	}
 	return &Scheduler{
 		profileHandler: config.profileHandler,
 		profiles:       config.profiles,
+		pickMu:         pickMu,
 	}
 }
 
@@ -60,6 +99,12 @@ type Scheduler struct {
 	profileHandler  fwksched.ProfileHandler
 	profiles        map[string]fwksched.SchedulerProfile
 	decisionHistory *decisionhistory.Recorder
+	// pickMu is the mutex shared with the scheduler's SchedulerProfiles, so a
+	// profile without pick-time scorers cannot reserve while another
+	// profile's pickWithLiveLoad re-scores the live load before that
+	// reservation lands (the burst race would reopen across profiles in
+	// mixed configurations).
+	pickMu *sync.Mutex
 }
 
 // WithDecisionRecorder sets the recorder that retains recent scheduling

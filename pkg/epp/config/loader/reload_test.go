@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
 func reloadStartup(t *testing.T, text string) (*configapiv1.EndpointPickerConfig, []configapiv1.SchedulingProfile, fwkplugin.Handle) {
@@ -59,7 +61,7 @@ func TestBuildReload(t *testing.T) {
 
 	t.Run("profile change", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "weight: 50", "weight: 25", 1)
-		reload, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		reload, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.NoError(t, err)
 		require.NotNil(t, reload.Scheduler)
 		require.NotNil(t, reload.SchedulerConfig)
@@ -67,33 +69,33 @@ func TestBuildReload(t *testing.T) {
 
 	t.Run("static change", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "blockSize: 32", "blockSize: 64", 1)
-		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("profile rename", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "name: default", "name: renamed", 1)
-		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("explicit profile removed", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "schedulingProfiles:\n- name: default\n  plugins:\n  - pluginRef: testScorer\n    weight: 50\n  - pluginRef: maxScorePicker\n", "", 1)
 		require.NotEqual(t, successSchedulerConfigText, candidate)
-		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("duplicate profile name", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "dataLayer:\n", "- name: default\n  plugins:\n  - pluginRef: maxScorePicker\ndataLayer:\n", 1)
-		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.ErrorContains(t, err, "duplicate name")
 	})
 
 	t.Run("duplicate pluginRef in profile", func(t *testing.T) {
 		candidate := strings.Replace(successSchedulerConfigText, "  - pluginRef: maxScorePicker\n", "  - pluginRef: testScorer\n    weight: 1\n  - pluginRef: maxScorePicker\n", 1)
 		require.NotEqual(t, successSchedulerConfigText, candidate)
-		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.ErrorContains(t, err, "lists plugin 'testScorer' more than once")
 	})
 
@@ -102,12 +104,12 @@ func TestBuildReload(t *testing.T) {
 		largeSource, largeProfiles, largeHandle := reloadStartup(t, startupText)
 
 		candidate := strings.Replace(startupText, "blockSize: 9007199254740992", "blockSize: 9007199254740993", 1)
-		_, err := BuildReload([]byte(candidate), largeSource, largeProfiles, largeHandle)
+		_, err := BuildReload([]byte(candidate), largeSource, largeProfiles, largeHandle, nil)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("empty file", func(t *testing.T) {
-		_, err := BuildReload(nil, startupSource, startupProfiles, handle)
+		_, err := BuildReload(nil, startupSource, startupProfiles, handle, nil)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrUnsupportedReload)
 	})
@@ -117,7 +119,7 @@ func TestBuildReload(t *testing.T) {
 		require.NotEqual(t, successSchedulerConfigText, startupText)
 		weightedSource, weightedProfiles, weightedHandle := reloadStartup(t, startupText)
 
-		_, err := BuildReload([]byte(startupText), weightedSource, weightedProfiles, weightedHandle)
+		_, err := BuildReload([]byte(startupText), weightedSource, weightedProfiles, weightedHandle, nil)
 		require.NoError(t, err)
 	})
 }
@@ -139,7 +141,7 @@ func TestBuildReloadRetainsSaturationFilter(t *testing.T) {
 
 	candidate := strings.Replace(startupText, "weight: 50", "weight: 25", 1)
 	require.NotEqual(t, startupText, candidate)
-	reload, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+	reload, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 	require.NoError(t, err)
 	scheduler := reload.Scheduler
 
@@ -214,6 +216,66 @@ func TestApplySchedulingDefaultsForReloadReusesInjectedPicker(t *testing.T) {
 	require.Empty(t, candidate.Plugins)
 }
 
+// TestBuildReloadPreservesReservers verifies that the reservers passed to
+// BuildReload are wired into the reloaded scheduler:
+// without them, a config reload would silently disable reserve-at-pick and
+// any scoreAtPick scorer would read load that never changes at pick time.
+// The fake reserver records ReserveProfileResult calls; the reloaded
+// scheduler must invoke it when a profile run completes.
+func TestBuildReloadPreservesReservers(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+
+	startupSource, startupProfiles, handle := reloadStartup(t, successSchedulerConfigText)
+
+	reserver := &recordingReserver{reserved: map[string]int{}}
+	reload, err := BuildReload(
+		[]byte(successSchedulerConfigText), startupSource, startupProfiles, handle, []fwksched.EndpointReserver{reserver})
+	require.NoError(t, err)
+	require.NotNil(t, reload.Scheduler)
+
+	// Schedule one request through the reloaded scheduler; the profile
+	// picks an endpoint and the reserver must be called with that result.
+	endpoints := []fwksched.Endpoint{newReloadTestEndpoint("pod-a")}
+	result, err := reload.Scheduler.Schedule(context.Background(),
+		&fwksched.InferenceRequest{RequestID: "reload-reserve-1"}, endpoints)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.ProfileResults)
+	require.Equal(t, 1, reserver.total(),
+		"the reloaded scheduler must reserve through the passed reserver")
+}
+
+// recordingReserver is a fwksched.EndpointReserver that records calls.
+type recordingReserver struct {
+	mu       sync.Mutex
+	reserved map[string]int
+}
+
+func (r *recordingReserver) ReserveProfileResult(_ context.Context, requestID, profileName string, result *fwksched.ProfileRunResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reserved[requestID+"|"+profileName]++
+}
+
+func (r *recordingReserver) total() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, v := range r.reserved {
+		n += v
+	}
+	return n
+}
+
+// newReloadTestEndpoint builds a minimal scheduling endpoint for the
+// reload tests' picker.
+func newReloadTestEndpoint(name string) fwksched.Endpoint {
+	return fwksched.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: name}},
+		&fwkdl.Metrics{}, fwkdl.NewAttributes())
+}
+
 const testReconfigurableType = "test-reconfigurable"
 
 // mockReconfigurable accepts any "level" and refuses a change of "fixed".
@@ -262,7 +324,7 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 	require.Equal(t, 1, instance.level)
 
 	t.Run("parameter_change_applies_only_on_apply", func(t *testing.T) {
-		reload, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: 5", 1)), startupSource, startupProfiles, handle)
+		reload, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: 5", 1)), startupSource, startupProfiles, handle, nil)
 		require.NoError(t, err)
 		require.Equal(t, 1, instance.level, "BuildReload must not change the plugin")
 		reload.Apply()
@@ -270,19 +332,19 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 	})
 
 	t.Run("plugin_refuses_a_startup_only_parameter", func(t *testing.T) {
-		_, err := BuildReload([]byte(strings.Replace(startupText, "fixed: a", "fixed: b", 1)), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(strings.Replace(startupText, "fixed: a", "fixed: b", 1)), startupSource, startupProfiles, handle, nil)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 		require.ErrorIs(t, err, fwkplugin.ErrStartupOnlyParameter)
 	})
 
 	t.Run("invalid_parameters_are_rejected_not_unsupported", func(t *testing.T) {
-		_, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: -1", 1)), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: -1", 1)), startupSource, startupProfiles, handle, nil)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrUnsupportedReload)
 	})
 
 	t.Run("unknown_parameter_is_rejected", func(t *testing.T) {
-		_, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: 1\n    typo: 1", 1)), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(strings.Replace(startupText, "level: 1", "level: 1\n    typo: 1", 1)), startupSource, startupProfiles, handle, nil)
 		require.ErrorContains(t, err, "unknown field")
 		require.NotErrorIs(t, err, ErrUnsupportedReload)
 	})
@@ -291,7 +353,7 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 		before := instance.applied
 		candidate := strings.Replace(startupText, "level: 1", "level: 9", 1)
 		candidate = strings.Replace(candidate, "name: default", "name: renamed", 1)
-		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 		require.Equal(t, before, instance.applied)
 	})
@@ -299,7 +361,7 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 	t.Run("other_plugins_stay_startup_only", func(t *testing.T) {
 		candidate := strings.Replace(startupText, "level: 1", "level: 2", 1)
 		candidate = strings.Replace(candidate, "blockSize: 32", "blockSize: 64", 1)
-		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle, nil)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
 }

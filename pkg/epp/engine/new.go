@@ -463,8 +463,12 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	}
 	eppConfig, handle, rcCfg, disc := checked.eppConfig, checked.handle, checked.requestControlConfig, checked.endpointDiscovery
 	logger.Info("parsed config", "scheduler-config", eppConfig.SchedulerConfig)
+	// The reservers wire pick-time accounting into the scheduler. Every reload
+	// rebuilds the scheduler with them too (see ConfigReloaderConfig.Reservers),
+	// so reserve-at-pick survives config changes.
+	reservers := rcCfg.EndpointReservers()
 	scheduler, reloadable := NewRuntimeScheduler(cfg.WatchConfigFile,
-		scheduling.NewSchedulerWithConfig(eppConfig.SchedulerConfig).WithDecisionRecorder(o.decisionRecorder))
+		scheduling.NewSchedulerWithConfig(eppConfig.SchedulerConfig.WithReservers(reservers)).WithDecisionRecorder(o.decisionRecorder))
 
 	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(da.datastore,
 		requestcontrol.WithDisableEndpointSubsetFilter(cfg.DisableEndpointSubsetFilter)))
@@ -538,6 +542,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	}
 	eng.endpointDiscovery = disc
 	eng.reloadableScheduler = reloadable
+	eng.endpointReservers = reservers
 	eng.runMode = da.mode
 	eng.startCrossReplicaPublisher = startCrossReplicaPublisher
 	eng.ctx = ctx

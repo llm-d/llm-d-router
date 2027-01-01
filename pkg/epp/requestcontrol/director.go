@@ -118,6 +118,7 @@ func NewDirectorWithConfig(
 		requestControlPlugins: *config,
 		defaultPriority:       0, // define default priority explicitly
 		poolName:              poolName,
+		reservesAtPick:        len(config.EndpointReservers()) > 0,
 	}
 }
 
@@ -221,6 +222,15 @@ type Director struct {
 	// dropped routing headers, ensuring each reason logs at most once per
 	// Director.
 	warnedCoordinatorStrip atomic.Uint32
+
+	// reservesAtPick records whether a data producer implements
+	// EndpointReserver, so the scheduler reserves each pick and the request is
+	// visible in the in-flight load before PreRequest. The director then hands
+	// the flow-control dispatch reservation off to the pick reservation right
+	// after scheduling instead of after PreRequest, keeping the request counted
+	// exactly once. Resolved once here: the reservers come from the startup
+	// request-control config, which the reload path reads too.
+	reservesAtPick bool
 }
 
 // getInferenceObjective fetches the inferenceObjective from the datastore otherwise creates a new one based on reqCtx.
@@ -546,6 +556,18 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 
 	reqCtx.SchedulingRequest.SchedulingResult = result
 	reqCtx.Capture = d.captureDecision(ctx, reqCtx.SchedulingRequest, result)
+
+	// When the scheduler reserves at pick time, the request is already
+	// visible in the in-flight load the moment its pick lands. Hand off
+	// from the flow-control dispatch reservation now instead of after
+	// PreRequest, so the pick-to-PreRequest window is not counted by both
+	// the dispatch reservation and the pick reservation. Configurations
+	// without pick-time reservations keep the release after PreRequest,
+	// where the request's in-flight load is published.
+	if reservationPending && d.reservesAtPick {
+		reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+		reservationPending = false
+	}
 
 	// Prepare Request (Populates RequestContext and call PreRequest plugins)
 	// Insert target endpoint to instruct Envoy to route requests to the specified target pod and attach the port number.

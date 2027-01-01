@@ -654,6 +654,7 @@ func (r *Runner) runConfigWatcher(ctx context.Context, opts *runserver.Options) 
 		PluginHandle:        r.PluginHandle,
 		Scheduler:           r.reloadableScheduler,
 		DecisionRecorder:    r.decisionRecorder,
+		Reservers:           r.requestControlConfig.EndpointReservers(),
 	})
 }
 

@@ -792,6 +792,67 @@ func TestInFlightLoadProducer_EngineLoadCrossReplicaRuntimeIntegration(t *testin
 	})
 }
 
+// TestInFlightLoadProducer_EngineLoadCrossReplicaIncludesReservations reads
+// the load between a pick-time reservation and its dispatch, with an engine
+// load sample and cross-replica sync both active. The anchored Tokens must
+// include this replica's reservation; otherwise a pick-time re-score on this
+// replica misses the pick just made. After PreRequest converts the
+// reservation into a dispatch, the tokens must be counted once, not twice.
+func TestInFlightLoadProducer_EngineLoadCrossReplicaIncludesReservations(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+
+		syncer := &stubPeerSyncer{
+			peerLoad: &attrconcurrency.InFlightLoad{Requests: 3, Tokens: 9000, PendingRequests: 2},
+		}
+		handle := testutils.NewTestHandle(ctx)
+		p := newEngineLoadTestProducerWithHandle(t, handle, Config{
+			EngineLoadAttributeKey: testEngineLoadAttrKey,
+		})
+		handle.SetCrossReplicaSyncer(syncer)
+
+		rt := datagraph.NewRuntime(50 * time.Millisecond)
+		require.NoError(t, p.RegisterDependencies(rt))
+		require.NoError(t, rt.Configure(&datagraph.Config{Syncer: syncer}, logr.Discard()))
+
+		prefillEp := rt.NewEndpoint(ctx, &datalayer.EndpointMetadata{
+			ID:     types.NamespacedName{Name: "prefill-reserved", Namespace: "default"},
+			Labels: map[string]string{bylabel.RoleLabel: bylabel.RolePrefill},
+		})
+		setEngineLoadSample(prefillEp, testEngineLoadAttrKey, 4000, time.Now())
+		time.Sleep(50 * time.Millisecond)
+
+		res := makePrefillSchedulingResult(prefillEp)
+		schedEp := res.ProfileResults["prefill"].TargetEndpoints[0]
+		schedEp.Put(p.uncachedRequestTokensDk, &attrconcurrency.UncachedRequestTokens{Tokens: 600})
+
+		// Picked and reserved, not yet dispatched.
+		p.ReserveProfileResult(ctx, "req-reserved", "prefill", res.ProfileResults["prefill"])
+		reserved := readInFlightLoad(t, prefillEp, p.dk)
+		require.Equal(t, int64(4600), reserved.Tokens,
+			"anchored Tokens must add this replica's reservation (engine 4000 + reserved 600)")
+		require.Equal(t, int64(4), reserved.Requests, "synced Requests: 1 reservation + 3 peer")
+
+		// Dispatched: the reservation becomes a post-scrape dispatch.
+		req := makeTokenRequest("req-reserved", 600)
+		require.NoError(t, p.PreRequest(ctx, req, res))
+		dispatched := readInFlightLoad(t, prefillEp, p.dk)
+		require.Equal(t, int64(4600), dispatched.Tokens,
+			"after dispatch the 600 tokens must be counted once (post-scrape dispatch, no reservation)")
+		require.Equal(t, int64(4), dispatched.Requests, "synced Requests: 1 dispatched + 3 peer")
+
+		req.SchedulingResult = res
+		p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
+		rt.ReleaseEndpoint(prefillEp)
+	})
+}
+
 func TestInFlightLoadProducer_EngineLoadFlapAndMaxAgePruning(t *testing.T) {
 	t.Parallel()
 

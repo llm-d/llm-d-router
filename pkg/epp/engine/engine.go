@@ -50,6 +50,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -105,6 +106,7 @@ type Engine struct {
 	flowControlSyncer                fwkdl.CrossReplicaSyncer
 	endpointDiscovery                fwkdl.EndpointDiscovery
 	reloadableScheduler              *scheduling.ReloadableScheduler
+	endpointReservers                []fwksched.EndpointReserver // passed to every config reload; see ConfigReloaderConfig.Reservers
 	runMode                          RunMode
 	startCrossReplicaPublisher       func()
 	ctx                              context.Context
@@ -415,6 +417,7 @@ func (e *Engine) runConfigWatcher(ctx context.Context) error {
 		PluginHandle:        e.PluginHandle(),
 		Scheduler:           e.reloadableScheduler,
 		DecisionRecorder:    e.decisionRecorder,
+		Reservers:           e.endpointReservers,
 		OnReload:            e.publishReloadedConfig,
 	})
 }
