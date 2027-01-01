@@ -68,8 +68,8 @@ Tuning knobs, all under the `flowControl:` config section:
   and on each dispatch tick (1ms with queued work, 100ms when idle). Without a reported capacity
   the band default of 5000 applies. An explicitly configured value is authoritative. The global
   `flowControl.maxRequests` applies only when configured, so a backlog in one band does not use up
-  the queue room of another. With a global byte limit, an unset per-band `maxBytes` is an
-  equal share of it, recomputed on each read because bands come and go at runtime; see
+  the queue room of another. An unset per-band `maxBytes` is an equal share of the
+  global `flowControl.maxBytes`, recomputed on each read because bands come and go at runtime; see
   [Memory Allocation](../../../docs/operations.md#memory-allocation).
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the

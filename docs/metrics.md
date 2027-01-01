@@ -1497,9 +1497,9 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Description:** Byte-size counterpart of `llm_d_epp_flow_control_capacity_utilization_requests`: the
     fraction of a priority band's effective byte-size capacity currently occupied,
     aggregated over every flow in the band. For a band that does not configure `maxBytes`, the
-    denominator is its share of the global `flowControl.maxBytes` (1G without a global byte limit), so
-    the ratio moves when a band is added or removed. It can exceed 1.0 when that share shrinks below
-    the queued bytes, or when an empty band accepts a request larger than its share.
+    denominator is its share of the global `flowControl.maxBytes`, so the ratio moves when
+    a band is added or removed. It can exceed 1.0 when that share shrinks below the queued bytes, or
+    when an empty band accepts a request larger than its share.
 *   **Usage:** Memory-pressure equivalent of the request-count ratio; a band can hit its `maxBytes`
     ceiling long before its `maxRequests` one when payloads are large. The same global-cap caveat
     applies — compare against `llm_d_epp_flow_control_global_capacity_utilization_bytes`.

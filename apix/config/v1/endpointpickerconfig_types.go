@@ -826,8 +826,8 @@ type PriorityBandConfig struct {
 	// If omitted or "0", the band gets an equal share of the global maxBytes: the global limit
 	// divided by the current number of priority bands, including bands that set their own maxBytes.
 	// The share does not refuse a request while the band is empty; the global and per-flow limits
-	// still apply. If the EPP runs without a global byte limit, 1G applies. Per-band limits are
-	// always bounded; to effectively remove the bound, set an explicit large value.
+	// still apply. Per-band limits are always bounded; to effectively remove the bound, set an
+	// explicit large value.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 
 	// +optional
