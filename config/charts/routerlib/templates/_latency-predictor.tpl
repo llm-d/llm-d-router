@@ -127,6 +127,30 @@ training Deployment in service mode.
 {{- end }}
 
 {{/*
+Prediction server probe. Takes a dict with "probe" (the values) and "port".
+Each server is checked over HTTP on its own port, so the host, the port and
+other handlers in the values are ignored. A string, such as one from
+--set-string, is read as YAML, so "8", "08" and "8.0" are numbers, "" is null
+and quotes inside a path are dropped. int64 would turn "08" into 0. A string
+that is not valid YAML stays as it is.
+*/}}
+{{- define "llm-d-router.latencyPredictor.predictionProbe" -}}
+{{- $probe := omit .probe "httpGet" "exec" "grpc" "tcpSocket" }}
+{{- $httpGet := merge (dict "port" .port) (omit .probe.httpGet "host") }}
+{{- range $fields := list $probe $httpGet }}
+{{- range $field, $value := $fields }}
+{{- if kindIs "string" $value }}
+{{- $parsed := fromYaml (printf "v: %s" $value) }}
+{{- if hasKey $parsed "v" }}
+{{- $_ := set $fields $field $parsed.v }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- toYaml (set $probe "httpGet" $httpGet) }}
+{{- end }}
+
+{{/*
 Prediction server container. Takes a dict with "root" (the chart context) and
 "index" (0-based ordinal that selects the listen port and the storage volume).
 */}}
@@ -155,18 +179,9 @@ Prediction server container. Takes a dict with "root" (the chart context) and
   - containerPort: {{ $port }}
     name: predict-port-{{ $ordinal }}
   livenessProbe:
-    httpGet:
-      path: {{ $ps.livenessProbe.httpGet.path }}
-      port: {{ $port }}
-    initialDelaySeconds: {{ $ps.livenessProbe.initialDelaySeconds }}
-    periodSeconds: {{ $ps.livenessProbe.periodSeconds }}
+    {{- include "llm-d-router.latencyPredictor.predictionProbe" (dict "probe" $ps.livenessProbe "port" $port) | nindent 4 }}
   readinessProbe:
-    httpGet:
-      path: {{ $ps.readinessProbe.httpGet.path }}
-      port: {{ $port }}
-    initialDelaySeconds: {{ $ps.readinessProbe.initialDelaySeconds }}
-    periodSeconds: {{ $ps.readinessProbe.periodSeconds }}
-    failureThreshold: {{ $ps.readinessProbe.failureThreshold }}
+    {{- include "llm-d-router.latencyPredictor.predictionProbe" (dict "probe" $ps.readinessProbe "port" $port) | nindent 4 }}
   resources:
     {{- toYaml $ps.resources | nindent 4 }}
   envFrom:
