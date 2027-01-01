@@ -1,0 +1,64 @@
+# EPP config of the replay rig. rig.sh renders __RUN_DIR__ and writes the result
+# next to the endpoint file, because file-discovery takes an absolute path.
+#
+# header-profile-handler runs the profile named by the coordinator's
+# x-llm-d-epp-profile header, so the prefill step of the pipeline schedules the
+# prefill profile and lands on a prefill endpoint. disagg-profile-handler sets
+# its primary profile to decode, which sends both pipeline steps to the decode
+# endpoint, so it is the wrong handler behind cmd/router.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- type: file-discovery
+  name: file-discovery
+  parameters:
+    path: __RUN_DIR__/endpoints.yaml
+    watchFile: true
+- type: header-profile-handler
+  parameters:
+    prefillProfile: prefill
+    defaultProfile: decode
+- type: prefill-filter
+- type: decode-filter
+- type: inflight-load-producer
+- type: max-score-picker
+- name: prefill-concurrency
+  type: concurrency-detector
+  parameters:
+    concurrencyMode: requests
+    maxConcurrency: 4
+- name: decode-concurrency
+  type: concurrency-detector
+  parameters:
+    concurrencyMode: requests
+    maxConcurrency: 8
+- name: pd-saturation
+  type: max-saturation-detector
+  parameters:
+    detectors: [prefill-concurrency, decode-concurrency]
+    stages:
+      prefill-concurrency: [prefill]
+      decode-concurrency: [decode]
+schedulingProfiles:
+- name: prefill
+  plugins:
+  - pluginRef: prefill-filter
+  - pluginRef: prefill-concurrency
+  - pluginRef: max-score-picker
+- name: decode
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: decode-concurrency
+  - pluginRef: max-score-picker
+dataLayer:
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+flowControl:
+  maxBytes: "10Gi"
+  maxRequests: "1k"
+  defaultRequestTTL: "60s"
+  saturationDetector:
+    pluginRef: pd-saturation

@@ -1,0 +1,16 @@
+# cmd/router config of the replay rig. rig.sh renders __RUN_DIR__.
+server:
+  listen_addr: :8080
+  metrics_port: 9090
+  metrics_endpoint_auth: false
+  secure_serving: false
+pipeline:
+  kv_connector: kv-nixl
+  steps:
+  - type: prefill
+  - type: decode
+epp:
+  config_file: __RUN_DIR__/epp-config.yaml
+  allow_experimental_plugins: true
+  endpoint_target_ports:
+  - 8001
