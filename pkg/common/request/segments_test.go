@@ -19,6 +19,7 @@ package request
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -463,6 +464,65 @@ func BenchmarkSegmentedBody(b *testing.B) {
 				if _, ok := SegmentedBody(tc.req); ok != tc.wantOK {
 					b.Fatalf("SegmentedBody ok = %v, want %v", ok, tc.wantOK)
 				}
+			}
+		})
+	}
+}
+
+func TestVisitSegmentedJSONObject(t *testing.T) {
+	messages := json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("a", segmentSplitThreshold) + `"}]`)
+	segments, err := MarshalRequestBodySegments(map[string]any{
+		"model": "m", "n": 2, "stream": nil, "k\"\u00e9": true, "small": json.RawMessage(`{"a":[1]}`),
+		"messages": messages,
+		"template": json.RawMessage(`"` + strings.Repeat(`\n`, segmentSplitThreshold) + `"`),
+		"xargs":    map[string]any{"ids": strings.Repeat("b", segmentSplitThreshold)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) != 7 {
+		t.Fatalf("got %d segments, want three split values between four others", len(segments))
+	}
+
+	var want, got [][2]string
+	if ok, _, err := VisitJSONObjectNumbers(JoinSegments(segments), nil, func(key []byte, raw json.RawMessage, _ bool) error {
+		want = append(want, [2]string{string(key), string(raw)})
+		return nil
+	}); !ok || err != nil {
+		t.Fatalf("joined body: ok = %v, err = %v", ok, err)
+	}
+	ok, float64Safe, err := VisitSegmentedJSONObject(segments, func(key []byte, raw json.RawMessage, _ bool) error {
+		got = append(got, [2]string{string(key), string(raw)})
+		if string(key) == FieldMessages && (&raw[0] != &messages[0] || cap(raw) != len(raw)) {
+			t.Error("a split value must share memory with its segment, and an append to it must not reach past it")
+		}
+		return nil
+	})
+	if !ok || !float64Safe || err != nil {
+		t.Fatalf("ok = %v, float64Safe = %v, err = %v", ok, float64Safe, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("members differ from those of the joined body:\n got %.300v\nwant %.300v", got, want)
+	}
+}
+
+func TestVisitSegmentedJSONObject_Rejects(t *testing.T) {
+	for name, segments := range map[string][]string{
+		"nested_value":    {`{"a":{"b":`, `[1]`, `}}`},
+		"key":             {`{`, `"a"`, `:1}`},
+		"split_anywhere":  {`{"messages":[{"role":`, `"user"}]}`},
+		"grpc_frame":      {"\x00\x00\x00\x00\x02", "\x0a\x00"},
+		"truncated":       {`{"a":`, `[1]`},
+		"value_then_junk": {`{"a":`, `[1]`, `}x`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var raw [][]byte
+			for _, s := range segments {
+				raw = append(raw, []byte(s))
+			}
+			ok, _, _ := VisitSegmentedJSONObject(raw, func([]byte, json.RawMessage, bool) error { return nil })
+			if ok {
+				t.Error("ok = true, want false")
 			}
 		})
 	}

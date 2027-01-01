@@ -356,6 +356,14 @@ func TestRepackagePreservesNativeRenderContent(t *testing.T) {
 	}
 }
 
+// A body read from its segments has no RawBody, so the received size must stay.
+func TestRepackage_KeepsSizeWithoutRawBody(t *testing.T) {
+	dir := &Director{}
+	reqCtx := &RequestContext{Request: &Request{}, RequestSize: 42}
+	require.NoError(t, dir.repackage(t.Context(), reqCtx, &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadMap{"model": "m"}}))
+	require.Equal(t, 42, reqCtx.RequestSize)
+}
+
 func TestRepackageProtoPayload(t *testing.T) {
 	msg := &sglangapiv1.GenerateRequest{
 		Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "prompt"}},

@@ -143,6 +143,46 @@ func parseChatCompletionsFast(body []byte) (*request.ChatCompletionsRequest, req
 	return chat, payload, true
 }
 
+// chatCompletionsFromEnvelope builds a chat request from an envelope whose
+// values are valid JSON. The first call of Messages reads the messages.
+func chatCompletionsFromEnvelope(payload map[string]any) (*request.InferenceRequestBody, bool) {
+	chat := new(request.ChatCompletionsRequest)
+	messages, ok := payload[reqcommon.FieldMessages].(json.RawMessage)
+	if !ok || messages[0] != '[' || len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 ||
+		!decodeChatFields(chat, payload) {
+		return nil, false
+	}
+	if chat.Tools, ok = rawElements(payload[reqcommon.FieldTools]); !ok {
+		return nil, false
+	}
+	if chat.Documents, ok = rawElements(payload["documents"]); !ok {
+		return nil, false
+	}
+	chat.WithLazyMessages(func() []request.Message {
+		s := chatScanner{data: messages}
+		if !s.scanMessages() {
+			var decoded []request.Message
+			_ = request.UnmarshalExactCase(messages, &decoded)
+			return decoded
+		}
+		finishTexts(s.messages, messages, s.texts.inline[:s.texts.n])
+		finishTexts(s.messages, messages, s.texts.more)
+		return s.messages
+	})
+	return &request.InferenceRequestBody{ChatCompletions: chat}, true
+}
+
+// rawElements returns the elements of a JSON array without copying them, or nil
+// for a missing or null value. It returns false for any other value.
+func rawElements(value any) ([]json.RawMessage, bool) {
+	raw, ok := value.(json.RawMessage)
+	if !ok {
+		return nil, value == nil
+	}
+	s := chatScanner{data: raw}
+	return s.scanRawArray(2)
+}
+
 // decodeChatFields sets the fields of chat that scanField does not read. It
 // returns false if a value has the wrong type.
 func decodeChatFields(chat *request.ChatCompletionsRequest, payload map[string]any) bool {

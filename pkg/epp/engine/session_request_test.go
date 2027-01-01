@@ -57,6 +57,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/passthrough"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -2320,4 +2321,80 @@ func BenchmarkSessionBuildRequestDynamicMetadata(b *testing.B) {
 			}
 		})
 	}
+}
+
+// embeddingParser is a custom parser that inherits the methods of a built-in one.
+type embeddingParser struct{ *openai.OpenAIParser }
+
+func newSegmentsSession(t *testing.T, deps SessionDeps, trusted bool) *Session {
+	t.Helper()
+	sess := NewSession(t.Context(), deps)
+	t.Cleanup(func() { sess.Close(context.WithoutCancel(t.Context())) })
+	_, err := sess.OnRequestHeaders(t.Context(), RequestHeadersInput{
+		Method:        http.MethodPost,
+		Path:          reqcommon.PathChatCompletions,
+		Headers:       map[string]string{":method": http.MethodPost, ":path": reqcommon.PathChatCompletions},
+		HasBody:       true,
+		TrustedCaller: trusted,
+	})
+	require.NoError(t, err)
+	return sess
+}
+
+func chatSegments(t *testing.T) [][]byte {
+	t.Helper()
+	segments, err := reqcommon.MarshalRequestBodySegments(map[string]any{
+		"model": "m", "messages": []any{map[string]any{"role": "user", "content": strings.Repeat("a", 8192)}},
+	})
+	require.NoError(t, err)
+	require.Len(t, segments, 3)
+	return segments
+}
+
+func TestSessionParseSegments_Eligibility(t *testing.T) {
+	segments := chatSegments(t)
+	for name, tc := range map[string]struct {
+		parser    fwkrh.Parser
+		segments  [][]byte
+		untrusted bool
+		telemetry bool
+		want      bool
+	}{
+		"trusted_caller":         {segments: segments, want: true},
+		"untrusted_caller":       {segments: segments, untrusted: true},
+		"tool_calling_telemetry": {segments: segments, telemetry: true},
+		"single_segment":         {segments: [][]byte{reqcommon.JoinSegments(segments)}},
+		"custom_parser":          {segments: segments, parser: embeddingParser{openai.NewOpenAIParser()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parser := tc.parser
+			if parser == nil {
+				parser = openai.NewOpenAIParser()
+			}
+			sess := newSegmentsSession(t, SessionDeps{
+				Director:                    &noopDirector{},
+				ParserRegistry:              parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard()),
+				ToolCallingTelemetryEnabled: tc.telemetry,
+			}, !tc.untrusted)
+			require.Equal(t, tc.want, sess.ParseSegments(tc.segments) != nil)
+		})
+	}
+}
+
+func TestSessionOnParsedSegments(t *testing.T) {
+	segments := chatSegments(t)
+	director := &schedulingSessionDirector{}
+	sess := newSegmentsSession(t, SessionDeps{
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	}, true)
+
+	decision, err := sess.OnParsedSegments(sess.CallContext(), sess.ParseSegments(segments), nil)
+	require.NoError(t, err)
+	require.Equal(t, DecisionRoute, decision.Kind)
+	require.Nil(t, decision.MutatedBody, "the caller forwards its own segments")
+	require.Equal(t, int(reqcommon.SegmentsLen(segments)), sess.RequestSize)
+	require.Equal(t, "m", director.handleRequestBody.Model)
+	require.Len(t, director.handleRequestBody.ChatCompletions.Messages(), 1, "plugins get the typed body")
+	require.Nil(t, director.handleRequestBody.RawBody)
 }

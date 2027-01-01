@@ -81,6 +81,7 @@ type director struct {
 	pod           *fwkdl.EndpointMetadata
 	answer        int
 	answerHeaders map[string]string
+	setRawBody    []byte
 	err           error
 	incoming      string
 	target        string
@@ -117,6 +118,9 @@ func (d *director) HandleRequest(ctx context.Context, reqCtx *requestcontrol.Req
 	d.trusted = reqCtx.TrustedCaller
 	d.headers = maps.Clone(reqCtx.Request.Headers)
 	d.rawBody = reqCtx.Request.RawBody
+	if d.setRawBody != nil {
+		reqCtx.Request.RawBody = d.setRawBody
+	}
 	hook := d.onRequestHook
 	d.traceID = trace.SpanContextFromContext(ctx).TraceID().String()
 	d.baggage = baggage.FromContext(ctx).Member("tenant").Value()
@@ -1017,6 +1021,57 @@ func TestRoundTrip_MultiSegmentJoinsUnderBudgetAndReplaysSegments(t *testing.T) 
 	require.Zero(t, eng.RequestBodyBudget().UsedBytes())
 	_, unread := reqcommon.SegmentedBody(req)
 	require.True(t, unread, "the proxy must not re-read the original segments")
+}
+
+// A trusted caller's segments are routed and forwarded without a joined copy.
+func TestRoundTrip_TrustedMultiSegmentNotJoined(t *testing.T) {
+	t.Parallel()
+	const size = 4 << 20
+	segments, err := reqcommon.MarshalRequestBodySegments(map[string]any{
+		"model": "m", "messages": []any{map[string]any{"role": "user", "content": strings.Repeat("a", size)}},
+	})
+	require.NoError(t, err)
+	want := reqcommon.JoinSegments(segments)
+	for name, tc := range map[string]struct{ set, want []byte }{
+		"unchanged": {want: want},
+		"changed":   {set: []byte(`{"model":"other"}`), want: []byte(`{"model":"other"}`)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var eng *engine.Engine
+			var got []byte
+			var length, budgetDuringHandle, budgetAtUpstream int64
+			pod := podFunc(func(r *http.Request) (*http.Response, error) {
+				budgetAtUpstream, length = eng.RequestBodyBudget().UsedBytes(), r.ContentLength
+				defer r.Body.Close() // a transport closes the body, which releases the reservation of a changed one
+				got = make([]byte, r.ContentLength)
+				_, err := io.ReadFull(r.Body, got)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"choices":[]}`))}, err
+			})
+			d := &director{pod: &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}, setRawBody: tc.set}
+			eng = newEngine(t, d, engine.Config{MaxRequestBodySize: 2 * size, RequestBodyMemoryLimit: 2 * size})
+			d.onRequestHook = func() { budgetDuringHandle = eng.RequestBodyBudget().UsedBytes() }
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://gateway"+chatPath, nil)
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.TrustedCallerAuthHeaderKey, "token")
+			total := reqcommon.SetInProcessSegmentedBody(req, segments)
+
+			resp, err := NewRoundTripper(eng, Config{PodTransport: pod, TrustToken: "token"}).RoundTrip(req)
+			require.NoError(t, err)
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			require.Nil(t, d.rawBody, "the proxy must not join the segments")
+			require.Equal(t, total, budgetDuringHandle)
+			require.Equal(t, int64(len(tc.want)), length)
+			require.True(t, bytes.Equal(tc.want, got), "the pod must get the routed body")
+			if tc.set == nil {
+				require.Zero(t, budgetAtUpstream, "the reservation must be released before the send")
+			}
+			require.Zero(t, eng.RequestBodyBudget().UsedBytes())
+		})
+	}
 }
 
 func TestRoundTrip_SegmentedBodyCanceledCaller(t *testing.T) {

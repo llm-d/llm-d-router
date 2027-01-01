@@ -19,6 +19,7 @@ package request
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 )
@@ -169,6 +170,39 @@ func JoinSegments(segments [][]byte) []byte {
 		return single
 	}
 	return bytes.Join(segments, nil)
+}
+
+// VisitSegmentedJSONObject is VisitJSONObjectNumbers for an object that
+// MarshalRequestBodySegments split. It passes the values in segments of their own
+// to fn without scanning or joining them: they were valid JSON when that function
+// wrote them. Do not use it for segments from any other source. ok is false when
+// such a segment is not the value of a top-level member.
+func VisitSegmentedJSONObject(segments [][]byte,
+	fn func(key []byte, raw json.RawMessage, plainASCII bool) error) (ok, float64Safe bool, err error) {
+	// Scan the small rest of the object with null in place of each split value.
+	var rest []byte
+	split := make(map[int]json.RawMessage, len(segments)/2)
+	for i, segment := range segments {
+		if i%2 == 1 {
+			split[len(rest)] = segment
+			segment = jsonNull
+		}
+		rest = append(rest, segment...)
+	}
+	var value json.RawMessage
+	found := 0
+	atValue := func(_ []byte, i int) (int, bool) {
+		value = split[i]
+		return i, true
+	}
+	ok, float64Safe, err = VisitJSONObjectNumbers(rest, atValue, func(key []byte, raw json.RawMessage, plainASCII bool) error {
+		if value == nil {
+			return fn(key, raw, plainASCII)
+		}
+		found++
+		return fn(key, value[:len(value):len(value)], false)
+	})
+	return ok && found == len(split), float64Safe, err
 }
 
 // NewSegmentsReader returns a reader over the concatenation of segments. It
