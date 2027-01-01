@@ -2977,6 +2977,46 @@ for pb in none gke-preferred-backends; do
   fi
 done
 
+echo "Verifying Istio Gateway request ID preservation..."
+gateway_chart="${SCRIPT_ROOT}/config/charts/llm-d-router-gateway"
+gateway_request_id_output="${TEMP_DIR}/istio-gateway-request-id.yaml"
+for gateway_namespace in "" istio-system; do
+  "${HELM}" template request-id "${gateway_chart}" --namespace routing \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway --set provider.name=istio \
+    --set httpRoute.create=true --set httpRoute.inferenceGatewayName=test-gateway \
+    --set "httpRoute.inferenceGatewayNamespace=${gateway_namespace}" > "${gateway_request_id_output}" || exit 1
+  if ! EXPECTED_NAMESPACE="${gateway_namespace:-routing}" "${YQ}" ea -e '
+    [select(.kind == "EnvoyFilter")] | select(length == 1) | .[0]
+    | .spec.configPatches[0] as $patch
+    | .spec.targetRefs[0] as $target
+    | (.metadata.namespace == strenv(EXPECTED_NAMESPACE)
+      and (.spec | has("workloadSelector") | not)
+      and (.spec.targetRefs | length) == 1
+      and $target.group == "gateway.networking.k8s.io"
+      and $target.kind == "Gateway"
+      and $target.name == "test-gateway"
+      and $patch.applyTo == "NETWORK_FILTER"
+      and $patch.match.context == "GATEWAY"
+      and $patch.match.listener.filterChain.filter.name == "envoy.filters.network.http_connection_manager"
+      and $patch.patch.operation == "MERGE"
+      and $patch.patch.value.typed_config.preserve_external_request_id == true
+      and $patch.patch.value.typed_config.request_id_extension.typed_config.pack_trace_reason == false)
+  ' "${gateway_request_id_output}" >/dev/null; then
+    echo "Expected request ID preservation on the Istio Gateway in ${gateway_namespace:-routing}"
+    exit 1
+  fi
+done
+for settings in "provider.name=istio,httpRoute.create=false" "provider.name=gke,httpRoute.create=true" "provider.name=none,httpRoute.create=true"; do
+  "${HELM}" template request-id "${gateway_chart}" \
+    --set router.modelServers.matchLabels.app=llm-instance-gateway \
+    --set "${settings}" > "${gateway_request_id_output}" || exit 1
+  envoy_filter=$("${YQ}" -N 'select(.kind == "EnvoyFilter") | .metadata.name' "${gateway_request_id_output}") || exit 1
+  if [ -n "${envoy_filter}" ]; then
+    echo "Unexpected EnvoyFilter for ${settings}"
+    exit 1
+  fi
+done
+
 echo "Verifying Envoy preserveExternalRequestId..."
 for preserve in false true; do
   envoy_request_id_output="${TEMP_DIR}/llm-d-router-standalone-envoy-request-id-${preserve}.yaml"
