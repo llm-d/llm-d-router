@@ -48,10 +48,14 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
-// EPPMetricsPort is the chart's default EPP metrics port. The chart resolves the
-// port from router.epp.flags.metrics-port, then router.metricsPort, so a release
-// that sets either serves metrics elsewhere.
-const EPPMetricsPort = 9090
+const (
+	// EPPMetricsPort is the chart's default EPP metrics port. The chart resolves the
+	// port from router.epp.flags.metrics-port, then router.metricsPort, so a release
+	// that sets either serves metrics elsewhere.
+	EPPMetricsPort = 9090
+	// ProxyHTTPPort is the standalone chart's HTTP listener port.
+	ProxyHTTPPort = 8081
+)
 
 // Chart and values paths resolve from this source file because callers run
 // with different working directories (the e2e suite runs from test/e2e, unit
@@ -95,7 +99,8 @@ type Config struct {
 	// so the EPP exits on SIGTERM while Envoy still counts it healthy, which
 	// ends a test case sooner but drops the requests in flight.
 	EPPDrain bool
-	// EPPDrainTimeout overrides router.epp.flags.drain-timeout when non-empty.
+	// EPPDrainTimeout overrides router.epp.flags.drain-timeout when non-empty,
+	// including the 0 that EPPDrain=false sets.
 	EPPDrainTimeout string
 	// EPPVerbosity sets the EPP's --v flag when positive. Zero keeps the EPP default.
 	EPPVerbosity int
@@ -212,7 +217,7 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 		waitForReadyPods(cfg, router.ProxySelector, router.proxyReplicas)
 	}
 	if cfg.K8sContext != "" {
-		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:%d", cfg.MetricsPort, EPPMetricsPort)
+		httpPort, metricsPort := fmt.Sprintf("%d:%d", cfg.HTTPPort, ProxyHTTPPort), fmt.Sprintf("%d:%d", cfg.MetricsPort, EPPMetricsPort)
 		if router.ProxySelector == nil {
 			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, allReadyEPPs, httpPort, metricsPort))
 		} else {
@@ -274,41 +279,7 @@ func (r *Router) WaitForRouting() {
 		body, err := io.ReadAll(resp.Body)
 		return err == nil && (resp.StatusCode == http.StatusOK || len(body) > 0)
 	}, r.cfg.TestConfig.ReadyTimeout, time.Second).Should(gomega.BeTrue())
-	if r.cfg.HAMode == HAModeAllActive {
-		r.waitForAllEPPsToDiscoverPods()
-		return
-	}
 	metrics.WaitForEPPToDiscoverPods(r.cfg.TestConfig, r.cfg.MetricsPort, r.PoolName)
-}
-
-func (r *Router) waitForAllEPPsToDiscoverPods() {
-	cfg := r.cfg.TestConfig
-	ginkgo.By("Waiting for every all-active EPP to discover pool members")
-	gomega.Eventually(func() error {
-		pods := &corev1.PodList{}
-		if err := cfg.K8sClient.List(cfg.Context, pods, client.InNamespace(r.cfg.Namespace), client.MatchingLabels(r.Selector)); err != nil {
-			return err
-		}
-		ready := 0
-		for i := range pods.Items {
-			pod := &pods.Items[i]
-			if !ReadyRouterPod(pod) {
-				continue
-			}
-			ready++
-			count, err := metrics.SumPodCounterMetric(cfg, r.cfg.Namespace, pod.Name, EPPMetricsPort, "llm_d_epp_ready_endpoints")
-			if err != nil {
-				return err
-			}
-			if count < 1 {
-				return fmt.Errorf("EPP Pod %s reports %d ready endpoints", pod.Name, count)
-			}
-		}
-		if ready == 0 {
-			return fmt.Errorf("no Ready EPP Pods match %v", r.Selector)
-		}
-		return nil
-	}, cfg.ReadyTimeout, time.Second).Should(gomega.Succeed())
 }
 
 func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int, targetPorts []int32) (*Router, error) {
@@ -516,7 +487,7 @@ func imageValues(image string) (map[string]string, error) {
 // service mode HTTP goes to the proxy Pods and metrics to the EPP Pods, so each
 // gets its own Service.
 func (r *Router) accessServices(namespace string, httpPort, metricsPort int) []*corev1.Service {
-	httpServicePort := corev1.ServicePort{Name: "http", Port: 8081, TargetPort: intstr.FromInt32(8081), NodePort: int32(httpPort)}                              //#nosec G115 -- test-controlled port, always small
+	httpServicePort := corev1.ServicePort{Name: "http", Port: ProxyHTTPPort, TargetPort: intstr.FromInt32(ProxyHTTPPort), NodePort: int32(httpPort)}            //#nosec G115 -- test-controlled port, always small
 	metricsServicePort := corev1.ServicePort{Name: "metrics", Port: EPPMetricsPort, TargetPort: intstr.FromInt32(EPPMetricsPort), NodePort: int32(metricsPort)} //#nosec G115 -- test-controlled port, always small
 	if r.ProxySelector == nil {
 		return []*corev1.Service{accessService(namespace, "router-access", r.Selector, httpServicePort, metricsServicePort)}

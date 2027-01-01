@@ -123,37 +123,11 @@ func runP2PUpgrade() {
 	gomega.Expect(logs).To(gomega.HaveLen(3 * haReplicas))
 	scanStart := time.Now()
 	for _, log := range logs {
-		if line := p2pRouterLogError(log.text()); line != "" {
+		if line := testutils.P2PLogError(log.text()); line != "" {
 			ginkgo.Fail(fmt.Sprintf("router %s: %s", log.pod, line))
 		}
 	}
 	ginkgo.GinkgoWriter.Printf("scanned %d router logs in %s\n", len(logs), time.Since(scanStart))
-}
-
-func p2pRouterLogError(logs string) string {
-	for line := range strings.SplitSeq(logs, "\n") {
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "unmarshal") && strings.Contains(lower, "error") {
-			return line
-		}
-		for _, marker := range []string{
-			"cannot marshal", "cannot unmarshal", "error while marshaling", "no codec registered",
-			"decode message failed", "decode value failed", "failed to unmarshal", "failed to decode",
-			"create sequenced value failed", "trim sequenced value failed", "advance sequenced value failed",
-			"v2 handshake timed out", "first v2 message must be hello", "first v2 response must be hello_ack",
-			"peer does not support v2, falling back to v1", "skipped oversized value for v1 peer",
-			"p2p-syncer: dropped a delete batch",
-			"cross-replica publish failed", "cross-replica batch publish failed",
-			"cross-replica batch delete failed", "cross-replica batch republish failed",
-			"cross-replica read after publish failed", "failed to delete cross-replica state",
-			"open peer link failed", "panic:", "runtime error:",
-		} {
-			if strings.Contains(lower, marker) {
-				return line
-			}
-		}
-	}
-	return ""
 }
 
 func deployP2PRouters(ns string) {

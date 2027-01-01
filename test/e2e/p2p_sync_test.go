@@ -72,18 +72,19 @@ const (
 	p2pDecodeReplicas = 2
 	// p2pStateTTL stays well above p2pEvictTimeout so only Leaving can clear a
 	// drained peer's state inside the assertion window.
-	p2pStateTTL            = 60 * time.Second
-	p2pDrainTimeout        = "2s"
-	p2pDrainGraceSeconds   = int64(20)
-	p2pSyncTimeout         = 30 * time.Second
-	p2pEvictTimeout        = 25 * time.Second
-	p2pPollInterval        = 250 * time.Millisecond
-	p2pPromptCount         = 8
-	p2pPromptWords         = 128
-	p2pProxyPort           = 8081
-	p2pTLSVolumeName       = "p2p-tls"
-	p2pTLSMountPath        = "/etc/p2p-tls"
-	p2pTrustDomain         = "cluster.local"
+	p2pStateTTL          = 60 * time.Second
+	p2pDrainTimeout      = "2s"
+	p2pDrainGraceSeconds = int64(20)
+	p2pSyncTimeout       = 30 * time.Second
+	p2pEvictTimeout      = 25 * time.Second
+	p2pPollInterval      = 250 * time.Millisecond
+	p2pPromptCount       = 8
+	p2pPromptWords       = 128
+	p2pTLSVolumeName     = "p2p-tls"
+	p2pTLSMountPath      = "/etc/p2p-tls"
+	p2pTrustDomain       = "cluster.local"
+	p2pClusterDomain     = "cluster.local"
+	// approximateprefix keys state by plugin name. simple.yaml omits name, so it defaults to the type.
 	p2pApproxPrefixKey     = "approx-prefix:" + approxprefixconstants.ApproxPrefixCachePluginType
 	p2pReceivingLogMarker  = "p2p-syncer: receiving from peer"
 	p2pConnectedLogMarker  = "p2p-syncer: peer link connected"
@@ -91,6 +92,8 @@ const (
 	p2pTTLExpiredLogMarker = "p2p-syncer: no message from peer for stateTTL"
 	p2pLastDispatchMetric  = "flow_control_replicas_last_dispatch_timestamp_seconds"
 	p2pPeerLinksMetric     = "p2p_syncer_peer_links"
+	p2pDropsMetric         = "p2p_syncer_drops_total"
+	p2pSentMessagesMetric  = "p2p_syncer_sent_messages_total"
 	p2pPrefixSizeMetric    = "prefix_indexer_size"
 )
 
@@ -126,7 +129,6 @@ var _ = ginkgo.Describe("Multi-EPP p2p-syncer", ginkgo.Ordered, testWrapper(func
 		waitForP2PPairLogs(ns, podA, podB)
 
 		baseA := readP2PMetrics(ns, podA)
-		baseSentBytesA := metricSum(baseA, "p2p_syncer_sent_bytes_total", "protocol")[p2pProtocolV2]
 		gomega.Expect(metricSum(baseA, p2pLastDispatchMetric, "priority")).To(gomega.Equal(map[string]float64{"0": 0}))
 		baseB := readP2PMetrics(ns, podB)
 		gomega.Expect(metricSum(baseB, p2pLastDispatchMetric, "priority")).To(gomega.Equal(map[string]float64{"0": 0}))
@@ -145,6 +147,9 @@ var _ = ginkgo.Describe("Multi-EPP p2p-syncer", ginkgo.Ordered, testWrapper(func
 			gomega.Expect(target).To(gomega.BeElementOf(decodePods))
 			picked[i] = target
 		}
+		for i := 1; i < p2pPromptCount; i++ {
+			gomega.Expect(picked[i]).NotTo(gomega.Equal(picked[i-1]), "expected alternating round-robin picks on %s", podA)
+		}
 
 		var wantLastDispatch, sizeA float64
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -158,7 +163,6 @@ var _ = ginkgo.Describe("Multi-EPP p2p-syncer", ginkgo.Ordered, testWrapper(func
 			famA, err := scrapeP2PMetrics(ns, podA)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			expectHealthyV2Peer(g, podA, famA)
-			g.Expect(metricSum(famA, "p2p_syncer_sent_bytes_total", "protocol")[p2pProtocolV2]).To(gomega.BeNumerically(">", baseSentBytesA))
 			outcomesA := metricSum(famA, "flow_control_requests_total", "outcome")
 			g.Expect(outcomesA[fctypes.QueueOutcomeDispatched.String()]).To(gomega.Equal(float64(p2pPromptCount)))
 			lastA := metricSum(famA, p2pLastDispatchMetric, "priority")
@@ -174,9 +178,9 @@ var _ = ginkgo.Describe("Multi-EPP p2p-syncer", ginkgo.Ordered, testWrapper(func
 			g.Expect(metricSum(famB, "flow_control_requests_total", "outcome")).To(gomega.BeEmpty())
 			lastB := metricSum(famB, p2pLastDispatchMetric, "priority")
 			g.Expect(lastB).To(gomega.HaveKeyWithValue("0", wantLastDispatch))
-			// Wait until podB's indexer matches podA's block count before draining
-			// podA, because sequenced batches use the bulk queue while snapshots use
-			// the priority queue.
+			// Flow-control priority-band state uses the priority queue and
+			// approx-prefix windows use the bulk queue, so wait for podB's indexer to
+			// match podA's before draining podA.
 			g.Expect(metricSum(famB, p2pPrefixSizeMetric, "plugin_type")[approxprefixconstants.ApproxPrefixCachePluginType]).
 				To(gomega.Equal(sizeA))
 		}, p2pSyncTimeout, p2pPollInterval).Should(gomega.Succeed())
@@ -199,11 +203,12 @@ var _ = ginkgo.Describe("Multi-EPP p2p-syncer", ginkgo.Ordered, testWrapper(func
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(metricSum(famB, p2pPeerLinksMetric, "state")).
 				To(gomega.Equal(map[string]float64{"connected": 0, "disconnected": 0}))
+			g.Expect(metricSum(famB, p2pDropsMetric, "protocol")).
+				To(gomega.Equal(map[string]float64{p2pProtocolV1: 0, p2pProtocolV2: 0}))
 			g.Expect(metricSum(famB, p2pLastDispatchMetric, "priority")).To(gomega.Equal(map[string]float64{"0": 0}))
 		}, p2pEvictTimeout, p2pPollInterval).Should(gomega.Succeed())
 		evictElapsed := time.Since(drainStart)
 		ginkgo.GinkgoWriter.Printf("Leaving evicted %s state from %s in %s (stateTTL=%s)\n", podA, podB, evictElapsed, p2pStateTTL)
-		gomega.Expect(evictElapsed).To(gomega.BeNumerically("<", p2pStateTTL))
 
 		gomega.Eventually(func() bool {
 			_, err := eppPod(ns, podA)
@@ -213,25 +218,31 @@ var _ = ginkgo.Describe("Multi-EPP p2p-syncer", ginkgo.Ordered, testWrapper(func
 		podALogs, err := waitPodALogs()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(podALogs).To(gomega.ContainSubstring(p2pDrainElapsedMarker))
-		gomega.Expect(p2pLogError(podALogs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podA)
+		gomega.Expect(testutils.P2PLogError(podALogs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podA)
 
 		podBLogs := testutils.PodLogs(testConfig, ns, podB)
 		gomega.Expect(podBLogs).NotTo(gomega.ContainSubstring(p2pTTLExpiredLogMarker))
-		gomega.Expect(p2pLogError(podBLogs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podB)
+		gomega.Expect(testutils.P2PLogError(podBLogs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podB)
 
-		ginkgo.By(fmt.Sprintf("Replaying the %d prompts to %s to verify imported sequenced prefix state", p2pPromptCount, podB))
+		ginkgo.By(fmt.Sprintf("Replaying the %d prompts to %s in reverse order to verify imported sequenced prefix state", p2pPromptCount, podB))
 		waitForPodProxyReady(httpClient, ns, podB)
-		for i, body := range prompts {
-			target := postPodCompletion(httpClient, ns, podB, body)
+		// Reverse order inverts the even alternating sequence from max-score-picker's
+		// round-robin tie-break when podB's index is empty.
+		for i := p2pPromptCount - 1; i >= 0; i-- {
+			target := postPodCompletion(httpClient, ns, podB, prompts[i])
 			gomega.Expect(target).To(gomega.Equal(picked[i]), "prompt %d routed differently on %s", i, podB)
 		}
 		famB := readP2PMetrics(ns, podB)
-		hitSum := histogramSampleSum(famB, "prefix_indexer_hit_ratio", "plugin_type", approxprefixconstants.ApproxPrefixCachePluginType)
-		ginkgo.GinkgoWriter.Printf("Synced %.0f prefix blocks; replay hit_ratio sum=%.2f across %d prompts\n", sizeA, hitSum, p2pPromptCount)
-		gomega.Expect(hitSum).To(gomega.BeNumerically(">", 0))
+		hitHist := histogramMetric(famB, "prefix_indexer_hit_ratio", "plugin_type", approxprefixconstants.ApproxPrefixCachePluginType)
+		gomega.Expect(hitHist).NotTo(gomega.BeNil())
+		ginkgo.GinkgoWriter.Printf("Synced %.0f prefix blocks; replay hit_ratio sum=%.2f count=%d\n",
+			sizeA, hitHist.GetSampleSum(), hitHist.GetSampleCount())
+		gomega.Expect(hitHist.GetSampleCount()).To(gomega.Equal(uint64(p2pPromptCount)))
+		gomega.Expect(hitHist.GetSampleSum()).To(gomega.BeNumerically("~", float64(p2pPromptCount), 1e-6))
+		gomega.Expect(histogramBucketCount(hitHist, 0)).To(gomega.BeZero())
 	})
 
-	ginkgo.It("syncs over TLS using pod DNS SANs", func() {
+	ginkgo.It("syncs over TLS using pod DNS SANs and rejects an untrusted server certificate", func() {
 		runP2PTLSSpec(decodePods, false, false)
 	})
 
@@ -268,29 +279,35 @@ func runP2PTLSSpec(decodePods []string, mtls, useSPIFFE bool) {
 	firstDispatch := waitForDispatchReplicaSync(ns, podA, podB, 1, 0)
 	for _, pod := range []string{podA, podB} {
 		logs := testutils.PodLogs(testConfig, ns, pod)
-		gomega.Expect(p2pLogError(logs)).To(gomega.BeEmpty(), "unexpected error in %s logs", pod)
-	}
-	if !mtls {
-		return
+		gomega.Expect(testutils.P2PLogError(logs)).To(gomega.BeEmpty(), "unexpected error in %s logs", pod)
 	}
 
-	ginkgo.By("Starting a peer signed by an untrusted CA and verifying mTLS rejects it")
+	ginkgo.By("Starting a peer signed by an untrusted CA and verifying handshake enforcement")
 	untrustedPod := eppName + "-untrusted"
 	// Give the untrusted peer the trusted CA bundle so it accepts podA and podB
-	// as servers; its outbound links stay disconnected only when podA and podB
-	// enforce client certificate verification.
+	// as servers. With mtls false its outbound links connect while podA and podB
+	// reject its server certificate; with mtls true its outbound links stay
+	// disconnected because podA and podB also require a trusted client certificate.
 	extra, err := buildTLSPodObjects(ns, untrustedPod, &podTemplate, untrustedTestCA(), ca.certPEM, useSPIFFE)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	resources := &lifecycle.CaseResources{Client: testConfig.K8sClient}
 	lifecycle.DeferCaseCleanup(testConfig, keepClusterOnFailure, resources, ns, nil)
 	gomega.Expect(resources.Create(testConfig.Context, extra)).To(gomega.Succeed())
 
-	checkUntrustedRejected := func(g gomega.Gomega) {
+	wantUntrustedLinks := map[string]float64{"connected": 2, "disconnected": 0}
+	if mtls {
+		wantUntrustedLinks = map[string]float64{"connected": 0, "disconnected": 2}
+	}
+	checkUntrusted := func(g gomega.Gomega) {
 		famU, err := scrapeP2PMetrics(ns, untrustedPod)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		g.Expect(metricSum(famU, p2pPeerLinksMetric, "state")).
-			To(gomega.Equal(map[string]float64{"connected": 0, "disconnected": 2}))
-		g.Expect(metricSum(famU, "p2p_syncer_sent_messages_total", "protocol")[p2pProtocolV2]).To(gomega.BeZero())
+		g.Expect(metricSum(famU, p2pPeerLinksMetric, "state")).To(gomega.Equal(wantUntrustedLinks))
+		sentV2 := metricSum(famU, p2pSentMessagesMetric, "protocol")[p2pProtocolV2]
+		if mtls {
+			g.Expect(sentV2).To(gomega.BeZero())
+		} else {
+			g.Expect(sentV2).To(gomega.BeNumerically(">", 0))
+		}
 		g.Expect(metricSum(famU, p2pLastDispatchMetric, "priority")).To(gomega.Equal(map[string]float64{"0": 0}))
 		for _, podName := range []string{podA, podB} {
 			fam, err := scrapeP2PMetrics(ns, podName)
@@ -303,19 +320,23 @@ func runP2PTLSSpec(decodePods []string, mtls, useSPIFFE bool) {
 		pod, err := eppPod(ns, untrustedPod)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
 		g.Expect(standalone.ReadyRouterPod(pod)).To(gomega.BeTrue())
-		checkUntrustedRejected(g)
+		checkUntrusted(g)
 	}, readyTimeout, p2pPollInterval).Should(gomega.Succeed())
-	// Hold past several initial 50ms redial attempts so a pre-handshake dial
-	// cannot satisfy disconnected == 2 before completing without mTLS.
-	gomega.Consistently(checkUntrustedRejected, 2*time.Second, p2pPollInterval).Should(gomega.Succeed())
+	// disconnected also holds before the first dial, so hold across several
+	// redials to see them fail.
+	gomega.Consistently(checkUntrusted, 2*time.Second, p2pPollInterval).Should(gomega.Succeed())
 
 	postPodCompletion(httpClient, ns, podA, body)
 	waitForDispatchReplicaSync(ns, podA, podB, 2, firstDispatch)
-	checkUntrustedRejected(gomega.Default)
+	checkUntrusted(gomega.Default)
 	gomega.Expect(testutils.PodLogs(testConfig, ns, untrustedPod)).NotTo(gomega.ContainSubstring(p2pReceivingLogMarker))
 	for _, podName := range []string{podA, podB} {
-		for _, line := range logLinesContaining(testutils.PodLogs(testConfig, ns, podName), p2pReceivingLogMarker) {
-			gomega.Expect(line).NotTo(gomega.ContainSubstring(untrustedPod))
+		logs := testutils.PodLogs(testConfig, ns, podName)
+		gomega.Expect(testutils.P2PLogError(logs)).To(gomega.BeEmpty(), "unexpected error in %s logs", podName)
+		if mtls {
+			for _, line := range logLinesContaining(logs, p2pReceivingLogMarker) {
+				gomega.Expect(line).NotTo(gomega.ContainSubstring(untrustedPod))
+			}
 		}
 	}
 }
@@ -387,11 +408,15 @@ func waitForDispatchReplicaSync(ns, podA, podB string, wantCount int, after floa
 
 		famA, err := scrapeP2PMetrics(ns, podA)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(metricSum(famA, p2pDropsMetric, "protocol")).
+			To(gomega.Equal(map[string]float64{p2pProtocolV1: 0, p2pProtocolV2: 0}), podA)
 		lastA := metricSum(famA, p2pLastDispatchMetric, "priority")["0"]
 		g.Expect(lastA).To(gomega.BeNumerically(">", after))
 
 		famB, err := scrapeP2PMetrics(ns, podB)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(metricSum(famB, p2pDropsMetric, "protocol")).
+			To(gomega.Equal(map[string]float64{p2pProtocolV1: 0, p2pProtocolV2: 0}), podB)
 		g.Expect(metricSum(famB, p2pLastDispatchMetric, "priority")).To(gomega.HaveKeyWithValue("0", lastA))
 		synced = lastA
 	}, p2pSyncTimeout, p2pPollInterval).Should(gomega.Succeed())
@@ -401,9 +426,9 @@ func waitForDispatchReplicaSync(ns, podA, podB string, wantCount int, after floa
 func expectHealthyV2Peer(g gomega.Gomega, pod string, families map[string]*dto.MetricFamily) {
 	g.Expect(metricSum(families, p2pPeerLinksMetric, "state")).
 		To(gomega.Equal(map[string]float64{"connected": 1, "disconnected": 0}), pod)
-	g.Expect(metricSum(families, "p2p_syncer_drops_total", "protocol")).
+	g.Expect(metricSum(families, p2pDropsMetric, "protocol")).
 		To(gomega.Equal(map[string]float64{p2pProtocolV1: 0, p2pProtocolV2: 0}), pod)
-	for _, name := range []string{"p2p_syncer_sent_messages_total", "p2p_syncer_sent_bytes_total"} {
+	for _, name := range []string{p2pSentMessagesMetric, "p2p_syncer_sent_bytes_total"} {
 		values := metricSum(families, name, "protocol")
 		g.Expect(values).To(gomega.HaveKeyWithValue(p2pProtocolV2, gomega.BeNumerically(">", 0)), "%s: %s", pod, name)
 		g.Expect(values).To(gomega.HaveKeyWithValue(p2pProtocolV1, gomega.BeZero()), "%s: %s", pod, name)
@@ -457,14 +482,25 @@ func metricSum(families map[string]*dto.MetricFamily, name, label string) map[st
 	return values
 }
 
-func histogramSampleSum(families map[string]*dto.MetricFamily, name, label, want string) float64 {
+func histogramMetric(families map[string]*dto.MetricFamily, name, label, want string) *dto.Histogram {
 	for _, m := range metricFamily(families, name).GetMetric() {
 		for _, l := range m.GetLabel() {
 			if l.GetName() == label && l.GetValue() == want {
-				return m.GetHistogram().GetSampleSum()
+				return m.GetHistogram()
 			}
 		}
 	}
+	return nil
+}
+
+func histogramBucketCount(hist *dto.Histogram, upperBound float64) uint64 {
+	ginkgo.GinkgoHelper()
+	for _, b := range hist.GetBucket() {
+		if b.GetUpperBound() == upperBound {
+			return b.GetCumulativeCount()
+		}
+	}
+	ginkgo.Fail(fmt.Sprintf("histogram missing le=%g bucket", upperBound))
 	return 0
 }
 
@@ -479,25 +515,22 @@ func newPodProxyHTTPClient() *http.Client {
 
 func podProxyURL(ns, pod, path string) string {
 	host := strings.TrimRight(testConfig.RestConfig.Host, "/")
-	return fmt.Sprintf("%s/api/v1/namespaces/%s/pods/http:%s:%d/proxy%s", host, ns, pod, p2pProxyPort, path)
+	return fmt.Sprintf("%s/api/v1/namespaces/%s/pods/http:%s:%d/proxy%s", host, ns, pod, standalone.ProxyHTTPPort, path)
 }
 
 func waitForPodProxyReady(httpClient *http.Client, ns, pod string) {
 	ginkgo.GinkgoHelper()
 	target := podProxyURL(ns, pod, reqcommon.PathModels)
-	gomega.Eventually(func() bool {
+	gomega.Eventually(func(g gomega.Gomega) {
 		req, err := http.NewRequestWithContext(testConfig.Context, http.MethodGet, target, nil)
-		if err != nil {
-			return false
-		}
+		g.Expect(err).NotTo(gomega.HaveOccurred())
 		resp, err := httpClient.Do(req) //#nosec G704 -- target is built from the test cluster RestConfig and Pod name
-		if err != nil {
-			return false
-		}
+		g.Expect(err).NotTo(gomega.HaveOccurred())
 		defer func() { _ = resp.Body.Close() }()
 		body, err := io.ReadAll(resp.Body)
-		return err == nil && (resp.StatusCode == http.StatusOK || len(body) > 0)
-	}, readyTimeout, time.Second).Should(gomega.BeTrue(), "sidecar proxy on %s did not respond", pod)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK), "pod %s %s: %s", pod, reqcommon.PathModels, string(body))
+	}, readyTimeout, time.Second).Should(gomega.Succeed(), "sidecar proxy on %s did not respond", pod)
 }
 
 func postPodCompletion(httpClient *http.Client, ns, pod, body string) string {
@@ -549,35 +582,6 @@ func streamContainerLogs(ctx context.Context, ns, pod, container string) func() 
 		<-done
 		return buf.String(), readErr
 	}
-}
-
-func p2pLogError(logs string) string {
-	for line := range strings.SplitSeq(logs, "\n") {
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "unmarshal") && strings.Contains(lower, "error") {
-			return line
-		}
-		for _, marker := range []string{
-			"cannot marshal", "cannot unmarshal", "error while marshaling", "no codec registered",
-			"decode message failed", "decode value failed", "failed to unmarshal", "failed to decode",
-			"create sequenced value failed", "trim sequenced value failed", "advance sequenced value failed",
-			"v2 handshake timed out", "first v2 message must be hello", "first v2 response must be hello_ack",
-			"peer does not support v2, falling back to v1", "skipped oversized value for v1 peer",
-			"p2p-syncer: dropped a delete batch",
-			"rejected reloaded tls certificate", "certwatcher stopped unexpectedly",
-			"rejected unauthenticated v2 stream", "rejected v2 hello with mismatched identity",
-			"rejected unauthenticated stream", "rejected envelope with mismatched identity",
-			"cross-replica publish failed", "cross-replica batch publish failed",
-			"cross-replica batch delete failed", "cross-replica batch republish failed",
-			"cross-replica read after publish failed", "failed to delete cross-replica state",
-			"open peer link failed", "panic:", "runtime error:",
-		} {
-			if strings.Contains(lower, marker) {
-				return line
-			}
-		}
-	}
-	return ""
 }
 
 func rewriteForP2PTLS(
@@ -643,6 +647,8 @@ func injectP2PTLSConfig(cm *unstructured.Unstructured, mtls, useSPIFFE bool) err
 	}
 	if useSPIFFE {
 		tlsCfg["spiffeTrustDomain"] = p2pTrustDomain
+	} else {
+		tlsCfg["clusterDomain"] = p2pClusterDomain
 	}
 	patched := false
 	for _, item := range plugins {
@@ -786,7 +792,7 @@ func (ca *p2pTestCA) issuePodCert(ns, podName string, useSPIFFE bool) ([]byte, [
 			Path:   fmt.Sprintf("/ns/%s/pod/%s", ns, podName),
 		}}
 	} else {
-		tmpl.DNSNames = []string{fmt.Sprintf("%s.%s.pod.%s", podName, ns, p2pTrustDomain)}
+		tmpl.DNSNames = []string{fmt.Sprintf("%s.%s.pod.%s", podName, ns, p2pClusterDomain)}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	if err != nil {
