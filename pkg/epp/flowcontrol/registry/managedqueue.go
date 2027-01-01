@@ -18,6 +18,7 @@ limitations under the License.
 package registry
 
 import (
+	"reflect"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -107,11 +108,29 @@ func (mq *managedQueue) FlowQueueAccessor() flowcontrol.FlowQueueAccessor {
 
 // Add enqueues an item into the underlying queue and propagates the measured statistics delta.
 func (mq *managedQueue) Add(item flowcontrol.QueueItemAccessor) error {
+	if displaced := mq.addAndFindDisplaced(item); displaced != nil {
+		displaced.ClearDispatchHold()
+	}
+	mq.logger.V(logging.TRACE).Info("Request added to queue", "requestID", item.OriginalRequest().ID())
+	return nil
+}
+
+type dispatchHoldClearer interface {
+	ClearDispatchHold()
+}
+
+// addAndFindDisplaced checks for displacement before Cleanup can remove the new request.
+// Release mu before taking the displaced item's lock.
+func (mq *managedQueue) addAndFindDisplaced(item flowcontrol.QueueItemAccessor) dispatchHoldClearer {
 	mq.mu.Lock()
 	defer mq.mu.Unlock()
 
+	previous := mq.queue.Peek()
 	mq.applyAndPropagateLocked(func() { mq.queue.Add(item) })
-	mq.logger.V(logging.TRACE).Info("Request added to queue", "requestID", item.OriginalRequest().ID())
+	held, ok := previous.(dispatchHoldClearer)
+	if ok && reflect.TypeOf(previous).Kind() == reflect.Pointer && mq.queue.Peek() != previous {
+		return held
+	}
 	return nil
 }
 
