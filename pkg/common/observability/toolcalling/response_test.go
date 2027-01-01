@@ -84,6 +84,11 @@ func TestResponseDetectorJSON(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "messages_object_type_then_nested_tool_use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[{"type":{},"input":{"type":"tool_use"}}]}`,
+		},
+		{
 			name:    "messages tool use",
 			surface: reqcommon.APITypeMessages,
 			body:    `{"content":[{"type":"tool_use","name":"sentinel_name","input":{"secret":"sentinel_arguments"}}]}`,
