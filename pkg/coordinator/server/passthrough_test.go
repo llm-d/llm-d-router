@@ -17,6 +17,7 @@ limitations under the License.
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -1250,6 +1251,7 @@ func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
 
 	tests := []struct {
 		name           string
+		method         string // empty means GET
 		gatewayPrefix  string
 		target         string
 		wantStatus     int
@@ -1270,6 +1272,10 @@ func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
 		{name: "dollar_literal", target: "/v1/m$1", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/m$1"},
 		{name: "at_literal", target: "/v1/abc@x", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/abc@x"},
 		{name: "ampersand_literal", target: "/v1/abc&d", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/abc&d"},
+		{name: "responses_render_slash", method: http.MethodPost, target: "/v1/responses/render/", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/responses/render/"},
+		{name: "responses_compact_slash", method: http.MethodPost, target: "/v1/responses/compact/", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/responses/compact/"},
+		{name: "responses_input_tokens_slash", method: http.MethodPost, target: "/v1/responses/input_tokens/", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/responses/input_tokens/"},
+		{name: "responses_id_slash_rejected", method: http.MethodPost, target: "/v1/responses/resp-1/", wantStatus: http.StatusForbidden, wantHits: 0},
 		{name: "percent_encoded_unreserved_normalized", target: "/v1/mod%65ls", wantStatus: http.StatusOK, wantHits: 1, wantRequestURI: "/v1/models"},
 		{name: "percent_encoded_parentheses_rejected", target: "/v1/items%2842%29", wantStatus: http.StatusForbidden, wantHits: 0},
 	}
@@ -1285,7 +1291,7 @@ func TestPassthrough_LiteralHTTPAllowedPaths(t *testing.T) {
 			frontend := httptest.NewServer(srv.httpServer.Handler)
 			t.Cleanup(frontend.Close)
 
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, frontend.URL+tt.target, nil)
+			req, err := http.NewRequestWithContext(t.Context(), cmp.Or(tt.method, http.MethodGet), frontend.URL+tt.target, nil)
 			require.NoError(t, err)
 			client := frontend.Client()
 			client.CheckRedirect = reqcommon.RejectRedirect
