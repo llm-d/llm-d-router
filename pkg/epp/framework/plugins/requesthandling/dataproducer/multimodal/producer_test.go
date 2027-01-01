@@ -30,6 +30,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -565,6 +566,213 @@ func TestPluginStateEvictionDoesNotBlockOnProducerLock(t *testing.T) {
 		defer producer.mutex.RUnlock()
 		return producer.caches[endpoint.GetMetadata().ID.String()].freeable.Len() == 1
 	}, time.Second, time.Millisecond)
+}
+
+func TestRequestOutcomeDecidesMatch(t *testing.T) {
+	type event struct {
+		request string
+		// response is nil when the event sends the request to the endpoint.
+		response *fwkrh.Response
+	}
+	end := func(cause fwkrh.TerminationCause) *fwkrh.Response {
+		return &fwkrh.Response{StartOfStream: true, EndOfStream: true, TerminationCause: cause}
+	}
+	status := func(header, value string) *fwkrh.Response {
+		response := end(fwkrh.TerminationCauseNatural)
+		response.Headers = map[string]string{header: value}
+		return response
+	}
+	succeed := status(reqcommon.PseudoHeaderStatus, "200")
+	fail := status(reqcommon.PseudoHeaderStatus, "503")
+	unknown := end(fwkrh.TerminationCauseNotObserved)
+
+	tests := []struct {
+		name      string
+		events    []event
+		wantMatch bool
+	}{
+		{name: "success", events: []event{{"a", nil}, {"a", succeed}}, wantMatch: true},
+		{name: "error_status", events: []event{{"a", nil}, {"a", fail}}},
+		{name: "error_status_on_first_of_many_chunks", events: []event{{"a", nil}, {"a", &fwkrh.Response{
+			Headers:       map[string]string{reqcommon.PseudoHeaderStatus: "503"},
+			StartOfStream: true,
+		}}}},
+		{name: "grpc_error_status", events: []event{{"a", nil}, {"a", status(grpcframe.HeaderStatus, "14")}}},
+		{name: "client_disconnect_before_first_chunk", events: []event{{"a", nil}, {"a", end(fwkrh.TerminationCauseClientDisconnect)}}},
+		{name: "client_disconnect_after_first_chunk", events: []event{
+			{"a", nil},
+			{"a", &fwkrh.Response{StartOfStream: true}},
+			{"a", &fwkrh.Response{EndOfStream: true, TerminationCause: fwkrh.TerminationCauseClientDisconnect}},
+		}, wantMatch: true},
+		{name: "evicted_before_first_chunk", events: []event{{"a", nil}, {"a", end(fwkrh.TerminationCauseEvicted)}}},
+		{name: "stream_error_before_first_chunk", events: []event{{"a", nil}, {"a", end(fwkrh.TerminationCauseError)}}},
+		{name: "answered_without_forwarding", events: []event{{"a", nil}, {"a", end(fwkrh.TerminationCauseAnswered)}}},
+		{name: "response_not_observed", events: []event{{"a", nil}, {"a", unknown}}, wantMatch: true},
+		{name: "failure_after_success", events: []event{{"a", nil}, {"a", succeed}, {"b", nil}, {"b", fail}}, wantMatch: true},
+		{name: "failure_after_not_observed", events: []event{{"a", nil}, {"a", unknown}, {"b", nil}, {"b", fail}}, wantMatch: true},
+		{name: "success_after_failure", events: []event{{"a", nil}, {"a", fail}, {"b", nil}, {"b", succeed}}, wantMatch: true},
+		{name: "failure_while_shared", events: []event{{"a", nil}, {"b", nil}, {"a", fail}}, wantMatch: true},
+		{name: "failure_then_success_while_shared", events: []event{{"a", nil}, {"b", nil}, {"a", fail}, {"b", succeed}}, wantMatch: true},
+		{name: "success_then_failure_while_shared", events: []event{{"a", nil}, {"b", nil}, {"a", succeed}, {"b", fail}}, wantMatch: true},
+		{name: "both_fail_while_shared", events: []event{{"a", nil}, {"b", nil}, {"a", fail}, {"b", fail}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			producer := newTestProducer(t, nil, nil)
+			endpoint := newEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"})
+			for _, e := range tt.events {
+				request := requestWithHashes(e.request, map[string]int{"img": 1})
+				if e.response != nil {
+					producer.ResponseBody(context.Background(), request, e.response, nil)
+					continue
+				}
+				require.NoError(t, producer.Produce(context.Background(), request, []scheduling.Endpoint{endpoint}))
+				require.NoError(t, producer.PreRequest(context.Background(), request, schedulingResult(endpoint)))
+			}
+
+			item := attrmm.MatchItem{Hash: "img", Size: 1, Modality: string(reqcommon.ModalityImage)}
+			var matched []attrmm.MatchItem
+			wantUsed := 0
+			if tt.wantMatch {
+				matched, wantUsed = []attrmm.MatchItem{item}, 1
+			}
+			require.NoError(t, producer.Produce(context.Background(), requestWithHashes("next", map[string]int{"img": 1}), []scheduling.Endpoint{endpoint}))
+			assertMatchInfo(t, producer, endpoint, matched, []attrmm.MatchItem{item})
+			assert.Equal(t, wantUsed, producer.caches[endpoint.GetMetadata().ID.String()].used)
+		})
+	}
+}
+
+func TestRequestAbandonedAfterPreRequestDropsEntry(t *testing.T) {
+	producer := newTestProducer(t, nil, nil)
+	endpoint := newEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"})
+	request := requestWithHashes("abandoned", map[string]int{"img": 1})
+	require.NoError(t, producer.Produce(context.Background(), request, []scheduling.Endpoint{endpoint}))
+	require.NoError(t, producer.PreRequest(context.Background(), request, schedulingResult(endpoint)))
+
+	producer.RequestAbandoned(context.Background(), request)
+
+	assert.NotContains(t, producer.cacheSnapshot(), "img")
+}
+
+func TestLateSuccessDoesNotKeepEntryOfReplacedPod(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// first is the image that fills the one-image cache of the old pod.
+		first string
+	}{
+		{name: "acquired_on_old_pod", first: "img"},
+		{name: "pending_on_old_pod", first: "other"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			otherPod := k8stypes.NamespacedName{Namespace: "default", Name: "pod-b"}
+			producer := newTestProducer(t, &Parameters{CacheSizeInEmbeddingsPerServer: 512},
+				func() []k8stypes.NamespacedName { return []k8stypes.NamespacedName{otherPod} })
+			endpoint := newEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"})
+			send := func(id, hash string) *scheduling.InferenceRequest {
+				request := requestWithHashes(id, map[string]int{hash: 512})
+				require.NoError(t, producer.Produce(context.Background(), request, []scheduling.Endpoint{endpoint}))
+				require.NoError(t, producer.PreRequest(context.Background(), request, schedulingResult(endpoint)))
+				return request
+			}
+
+			send("first", tt.first)
+			old := send("old", "img")
+			producer.removeStalePods()
+			replacement := send("replacement", "img")
+			producer.ResponseBody(context.Background(), old, &fwkrh.Response{StartOfStream: true}, nil)
+			producer.ResponseBody(context.Background(), replacement, &fwkrh.Response{
+				StartOfStream:    true,
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseError,
+			}, nil)
+
+			assert.NotContains(t, producer.cacheSnapshot(), "img")
+		})
+	}
+}
+
+func TestFailedRequestKeepsEntryCommittedFromPending(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// commitFirst commits the pending item before the failing request is sent.
+		commitFirst bool
+	}{
+		{name: "commit_adds_entry", commitFirst: true},
+		{name: "commit_finds_entry"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			producer := newTestProducer(t, &Parameters{CacheSizeInEmbeddingsPerServer: 512}, nil)
+			endpoint := newEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"})
+			send := func(id, hash string) *scheduling.InferenceRequest {
+				request := requestWithHashes(id, map[string]int{hash: 512})
+				require.NoError(t, producer.Produce(context.Background(), request, []scheduling.Endpoint{endpoint}))
+				require.NoError(t, producer.PreRequest(context.Background(), request, schedulingResult(endpoint)))
+				return request
+			}
+			firstChunk := func(request *scheduling.InferenceRequest) {
+				producer.ResponseBody(context.Background(), request, &fwkrh.Response{StartOfStream: true}, nil)
+			}
+
+			active := send("active", "active")
+			pending := send("pending", "shared")
+			firstChunk(active)
+			if tt.commitFirst {
+				firstChunk(pending)
+			}
+			failed := send("failed", "shared")
+			if !tt.commitFirst {
+				firstChunk(pending)
+			}
+			producer.ResponseBody(context.Background(), failed, &fwkrh.Response{
+				StartOfStream:    true,
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseError,
+			}, nil)
+
+			assert.Contains(t, producer.cacheSnapshot(), "shared")
+			send("next", "next")
+			assert.Contains(t, producer.cacheSnapshot(), "next", "the kept entry must be reclaimable")
+		})
+	}
+}
+
+func TestConcurrentOutcomesForSharedEntry(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		statuses  []string
+		wantMatch bool
+	}{
+		{name: "one_succeeds", statuses: []string{"200", "503"}, wantMatch: true},
+		{name: "all_fail", statuses: []string{"503", "503"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			producer := newTestProducer(t, nil, nil)
+			endpoint := newEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "pod-a"})
+			requests := make([]*scheduling.InferenceRequest, len(tt.statuses))
+			for i := range requests {
+				requests[i] = requestWithHashes(fmt.Sprintf("request-%d", i), map[string]int{"img": 1})
+				require.NoError(t, producer.Produce(context.Background(), requests[i], []scheduling.Endpoint{endpoint}))
+				require.NoError(t, producer.PreRequest(context.Background(), requests[i], schedulingResult(endpoint)))
+			}
+
+			var wg sync.WaitGroup
+			for i, status := range tt.statuses {
+				wg.Go(func() {
+					producer.ResponseBody(context.Background(), requests[i], &fwkrh.Response{
+						Headers:          map[string]string{reqcommon.PseudoHeaderStatus: status},
+						StartOfStream:    true,
+						EndOfStream:      true,
+						TerminationCause: fwkrh.TerminationCauseNatural,
+					}, nil)
+				})
+			}
+			wg.Wait()
+
+			_, match := producer.cacheSnapshot()["img"]
+			assert.Equal(t, tt.wantMatch, match)
+		})
+	}
 }
 
 func TestStalePodCleanup(t *testing.T) {

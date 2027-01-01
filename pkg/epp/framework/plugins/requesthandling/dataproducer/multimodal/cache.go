@@ -36,6 +36,8 @@ type cacheEntry struct {
 	item            attrmm.MatchItem
 	references      map[string]struct{}
 	freeableElement *list.Element
+	// keep is set once a request that used the item ends without failing.
+	keep bool
 }
 
 func newPodCache(capacity int) *podCache {
@@ -75,17 +77,24 @@ func (c *podCache) acquire(requestID string, item attrmm.MatchItem) bool {
 }
 
 // release removes one request reference. Once the last reference is gone, the
-// entry becomes the most recently used reclaimable item.
-func (c *podCache) release(requestID, hash string) {
+// entry becomes the most recently used reclaimable item, or is dropped when
+// every request that used it failed.
+func (c *podCache) release(requestID, hash string, failed bool) {
 	entry, ok := c.entries[hash]
 	if !ok {
 		return
 	}
 	delete(entry.references, requestID)
+	if !failed {
+		entry.keep = true
+	}
 	if len(entry.references) != 0 || entry.freeableElement != nil {
 		return
 	}
 	entry.freeableElement = c.freeable.PushBack(hash)
+	if !entry.keep {
+		c.remove(entry.freeableElement)
+	}
 }
 
 // commit records an encoder output that completed without a prior cache hit.
@@ -93,6 +102,7 @@ func (c *podCache) release(requestID, hash string) {
 // finished by the time it is committed.
 func (c *podCache) commit(item attrmm.MatchItem) bool {
 	if entry, ok := c.entries[item.Hash]; ok {
+		entry.keep = true
 		if len(entry.references) == 0 {
 			if entry.freeableElement != nil {
 				c.freeable.MoveToBack(entry.freeableElement)
@@ -107,7 +117,7 @@ func (c *podCache) commit(item attrmm.MatchItem) bool {
 	if !c.makeRoom(item.Size) {
 		return false
 	}
-	entry := &cacheEntry{item: item, references: make(map[string]struct{})}
+	entry := &cacheEntry{item: item, references: make(map[string]struct{}), keep: true}
 	entry.freeableElement = c.freeable.PushBack(item.Hash)
 	c.entries[item.Hash] = entry
 	c.used += item.Size
@@ -133,14 +143,16 @@ func (c *podCache) makeRoom(size int) bool {
 	}
 
 	for c.used+size > c.capacity {
-		element := c.freeable.Front()
-		hash := element.Value.(string)
-		entry := c.entries[hash]
-		c.freeable.Remove(element)
-		delete(c.entries, hash)
-		c.used -= entry.item.Size
+		c.remove(c.freeable.Front())
 	}
 	return true
+}
+
+// remove drops the unreferenced entry that element stands for.
+func (c *podCache) remove(element *list.Element) {
+	hash := c.freeable.Remove(element).(string)
+	c.used -= c.entries[hash].item.Size
+	delete(c.entries, hash)
 }
 
 func (c *podCache) contains(hash string) bool {
