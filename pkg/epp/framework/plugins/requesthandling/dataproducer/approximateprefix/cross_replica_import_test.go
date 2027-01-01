@@ -195,11 +195,11 @@ func TestMergeRemoteHashesSkipsEndpointBeingImported(t *testing.T) {
 	ep.Put(producer.syncHashDK, &attrprefix.PrefixHashSet{Prompts: [][]uint64{{1, 2, 3}}})
 	keys := producer.mergedKeys(importPodID.String())
 	keys.importMu.Lock()
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	keys.importMu.Unlock()
 	require.Equal(t, 0, matchLen(producer, 1, 2, 3))
 
-	producer.mergeRemoteHashes([]fwksched.Endpoint{ep})
+	require.NoError(t, producer.mergeRemoteHashes(t.Context(), []fwksched.Endpoint{ep}))
 	require.Equal(t, 3, matchLen(producer, 1, 2, 3), "a skipped endpoint is merged by a later request")
 }
 
