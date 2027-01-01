@@ -111,9 +111,14 @@ func Factory(name string, params *json.Decoder, handle fwkplugin.Handle) (fwkplu
 
 // request is what the hooks remember about one routed LoRA request.
 type request struct {
-	pod, adapter string
-	errorStatus  bool
-	started      bool
+	adapter string
+	// pod is the primary endpoint, or "" if the route to it is not recorded.
+	pod string
+	// prefillPod is the endpoint that prefills for pod, or "" if there is
+	// none, the route to it is not recorded, or its prefill is over.
+	prefillPod  string
+	errorStatus bool
+	started     bool
 }
 
 // Plugin is the scorer and its feeding hooks.
@@ -251,31 +256,46 @@ func (s *Plugin) Score(ctx context.Context, req *fwksched.InferenceRequest, endp
 	return out
 }
 
-// PreRequest records the routed request against the pod finally picked.
+// PreRequest records the routed request against the pod finally picked, and
+// against the pod picked to prefill for it.
 func (s *Plugin) PreRequest(ctx context.Context, req *fwksched.InferenceRequest, result *fwksched.SchedulingResult) error {
 	if req == nil || req.RequestID == "" || s.isBase(req.TargetModel) {
 		return nil
 	}
-	pod := endpointID(result.PrimaryEndpoint())
-	if pod == "" {
-		return nil
-	}
-	logger := log.FromContext(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, dup := s.requests[req.RequestID]; dup {
-		logger.V(logging.DEBUG).Info("Ignoring a repeated PreRequest", "requestId", req.RequestID)
+		log.FromContext(ctx).V(logging.DEBUG).Info("Ignoring a repeated PreRequest", "requestId", req.RequestID)
 		return nil
 	}
-	if !s.current(result.PrimaryEndpoint(), pod) {
-		logger.V(logging.DEBUG).Info("Not recording a route to a deleted or replaced endpoint", "requestId", req.RequestID, "endpoint", pod)
+	r := &request{
+		adapter:    req.TargetModel,
+		pod:        s.routed(ctx, req, result.PrimaryEndpoint()),
+		prefillPod: s.routed(ctx, req, result.PrefillProfile().FirstEndpoint()),
+	}
+	if r.pod == "" && r.prefillPod == "" {
 		return nil
 	}
-	s.requests[req.RequestID] = &request{pod: pod, adapter: req.TargetModel}
-	s.pod(pod).Routed(req.TargetModel)
+	s.requests[req.RequestID] = r
 	s.demand.Observe(req.TargetModel, s.now())
-	logger.V(logging.TRACE).Info("Routed", "requestId", req.RequestID, "endpoint", pod, "adapter", req.TargetModel)
 	return nil
+}
+
+// routed records req as pending on ep and returns ep's ID, or "" if ep is nil
+// or is not a live endpoint. Callers hold s.mu.
+func (s *Plugin) routed(ctx context.Context, req *fwksched.InferenceRequest, ep fwksched.Endpoint) string {
+	id := endpointID(ep)
+	if id == "" {
+		return ""
+	}
+	logger := log.FromContext(ctx)
+	if !s.current(ep, id) {
+		logger.V(logging.DEBUG).Info("Not recording a route to a deleted or replaced endpoint", "requestId", req.RequestID, "endpoint", id)
+		return ""
+	}
+	s.pod(id).Routed(req.TargetModel)
+	logger.V(logging.TRACE).Info("Routed", "requestId", req.RequestID, "endpoint", id, "adapter", req.TargetModel)
+	return id
 }
 
 // ResponseHeader notes an error status, so that its body is not mistaken for
@@ -298,7 +318,9 @@ func (s *Plugin) ResponseHeader(_ context.Context, req *fwksched.InferenceReques
 }
 
 // ResponseBody turns the first successful chunk into Started and the end of
-// the stream, however it ended, into Finished.
+// the stream, however it ended, into Finished. On the prefill pod the first
+// successful chunk is both: decode output needs the prefill's result, so the
+// prefill ran and is over.
 //
 // A call with both StartOfStream and EndOfStream is either a complete one-shot
 // response or the server's cleanup for a request that exited before any body,
@@ -320,13 +342,25 @@ func (s *Plugin) ResponseBody(ctx context.Context, req *fwksched.InferenceReques
 		(!resp.EndOfStream || resp.TerminationCause == fwkrh.TerminationCauseNatural)
 	if firstChunk && !r.started && !r.errorStatus {
 		r.started = true
-		s.pod(r.pod).Started(r.adapter, now)
-		logger.Info("Started", "requestId", req.RequestID, "endpoint", r.pod, "adapter", r.adapter)
+		if r.pod != "" {
+			s.pod(r.pod).Started(r.adapter, now)
+			logger.Info("Started", "requestId", req.RequestID, "endpoint", r.pod, "adapter", r.adapter)
+		}
+		if r.prefillPod != "" {
+			s.pod(r.prefillPod).Started(r.adapter, now)
+			s.pod(r.prefillPod).Finished(r.adapter, now, true)
+			logger.Info("Prefilled", "requestId", req.RequestID, "endpoint", r.prefillPod, "adapter", r.adapter)
+			r.prefillPod = ""
+		}
 	}
 	if resp.EndOfStream {
-		s.pod(r.pod).Finished(r.adapter, now, r.started)
+		for _, id := range []string{r.pod, r.prefillPod} {
+			if id != "" {
+				s.pod(id).Finished(r.adapter, now, r.started)
+				logger.Info("Finished", "requestId", req.RequestID, "endpoint", id, "adapter", r.adapter, "started", r.started)
+			}
+		}
 		delete(s.requests, req.RequestID)
-		logger.Info("Finished", "requestId", req.RequestID, "endpoint", r.pod, "adapter", r.adapter, "started", r.started)
 	}
 }
 
@@ -346,8 +380,8 @@ func (s *Plugin) RegisterDependencies(r fwkdl.Registrar) error {
 // Extract tracks endpoint lifecycle by endpoint object. Runtime.NewEndpoint
 // builds a fresh object for each add, and Runtime.UpdateEndpoint re-dispatches
 // the existing one. An add carrying a different object under an ID, or a
-// delete, forgets the pod's estimate and every request record on it, so a pod
-// recreated under the same name starts empty. A delete for an object already
+// delete, forgets the pod's estimate and takes it out of every request record,
+// so a pod recreated under the same name starts empty. A delete for an object already
 // replaced is ignored.
 func (s *Plugin) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if event.Endpoint == nil || event.Endpoint.GetMetadata() == nil {
@@ -409,11 +443,17 @@ func (s *Plugin) pod(id string) *residency.Pod {
 	return p
 }
 
-// forget drops pod id's estimate and every request record on it. Callers hold
-// s.mu.
+// forget drops pod id's estimate and takes it out of every request record,
+// dropping the records left with no pod. Callers hold s.mu.
 func (s *Plugin) forget(id string) {
 	for rid, r := range s.requests {
 		if r.pod == id {
+			r.pod = ""
+		}
+		if r.prefillPod == id {
+			r.prefillPod = ""
+		}
+		if r.pod == "" && r.prefillPod == "" {
 			delete(s.requests, rid)
 		}
 	}

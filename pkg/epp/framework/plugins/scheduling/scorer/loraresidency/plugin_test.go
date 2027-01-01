@@ -244,6 +244,34 @@ func (r *rig) route(model, pod string) *fwksched.InferenceRequest {
 	return req
 }
 
+// routePD runs Score and PreRequest for a request for adapter a that a
+// disaggregating profile handler sends to prefill and decode, and returns it.
+func (r *rig) routePD(prefill, decode string) *fwksched.InferenceRequest {
+	r.t.Helper()
+	req := r.scoreReq("a")
+	r.preRequestPD(req, prefill, decode)
+	return req
+}
+
+// preRequestPD delivers a scheduling result picking prefill and decode from
+// the snapshot req was scored on. The prefill profile does not have the default
+// name, since the name is configurable.
+func (r *rig) preRequestPD(req *fwksched.InferenceRequest, prefill, decode string) {
+	r.t.Helper()
+	snap := r.held[req.RequestID]
+	req.SchedulingResult = &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		PrefillProfileName: "my-prefill",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode":     {TargetEndpoints: []fwksched.Endpoint{snap[decode]}},
+			"my-prefill": {TargetEndpoints: []fwksched.Endpoint{snap[prefill]}},
+		},
+	}
+	if err := r.p.PreRequest(ctx, req, req.SchedulingResult); err != nil {
+		r.t.Fatalf("PreRequest: %v", err)
+	}
+}
+
 // header delivers response headers as the EPP does: Envoy's header keys
 // copied verbatim, so the status is under the ":status" pseudo-header.
 func (r *rig) header(req *fwksched.InferenceRequest, status string) {
@@ -863,6 +891,131 @@ func TestScoreAfterDeleteDoesNotRecreatePod(t *testing.T) {
 	r.scoreOn("a", snap)
 	if r.tracked("p0") {
 		t.Fatal("Score recreated an estimate for a deleted pod")
+	}
+}
+
+// The prefill pod loads the adapter to compute the prompt, so it holds it as
+// much as the decode pod does.
+func TestPrefillPodAttractsItsNextRequest(t *testing.T) {
+	r := newRig(t, nil, 1, "p0", "p1", "d0", "d1")
+	r.succeed(r.routePD("p1", "d1"))
+	s := r.score("a")
+	if !(s["p1"] > s["p0"]) || !(s["d1"] > s["d0"]) {
+		t.Fatalf("want p1 and d1 preferred for a, got %v", s)
+	}
+	if len(r.p.requests) != 0 {
+		t.Fatalf("request state leaked: %v", r.p.requests)
+	}
+}
+
+// A routed prefill is pending until the first output. The prefill is over by
+// then, so its pod can evict the adapter while the decode pod still runs it.
+func TestPrefillPodIdleAfterFirstOutput(t *testing.T) {
+	r := newRig(t, nil, 1, "p0", "d0")
+	req := r.routePD("p0", "d0")
+	r.header(req, "200")
+	if got := r.admit("p0", "a"); !got.Pending || got.Tier != residency.Absent {
+		t.Fatalf("Admit(p0, a) = %+v, want pending and absent before the first output", got)
+	}
+	r.chunk(req, true)
+	if got := r.tier("p0", "a"); got != residency.GPU {
+		t.Fatalf("Tier(p0, a) = %v, want GPU after the first output", got)
+	}
+	if got := r.admit("p0", "b"); got.Blocked {
+		t.Fatalf("Admit(p0, b) = %+v, want a idle on the prefill pod during decode", got)
+	}
+	if got := r.admit("d0", "b"); !got.Blocked {
+		t.Fatalf("Admit(d0, b) = %+v, want a running on the decode pod during decode", got)
+	}
+	r.serve("b", "p0")
+	r.end(req, false, fwkrh.TerminationCauseNatural)
+	if got := r.tier("p0", "a"); got != residency.Absent {
+		t.Fatalf("Tier(p0, a) = %v, want Absent: the end of decode touched the prefill pod", got)
+	}
+}
+
+// A request that ends without a successful output leaves neither pod pending
+// nor holding the adapter.
+func TestFailedDisaggregatedRequestLeavesNoTrace(t *testing.T) {
+	for status, cause := range map[string]fwkrh.TerminationCause{
+		"503": fwkrh.TerminationCauseNatural, "200": fwkrh.TerminationCauseClientDisconnect,
+	} {
+		r := newRig(t, nil, 1, "p0", "d0")
+		req := r.routePD("p0", "d0")
+		r.header(req, status)
+		r.end(req, true, cause)
+		for _, pod := range []string{"p0", "d0"} {
+			if got := r.admit(pod, "a"); got.Tier != residency.Absent || got.Pending {
+				t.Errorf("%s, %s: Admit(%s, a) = %+v, want absent and not pending", status, cause, pod, got)
+			}
+		}
+		if len(r.p.requests) != 0 {
+			t.Errorf("%s, %s: request state leaked: %v", status, cause, r.p.requests)
+		}
+	}
+}
+
+// For a prefill request, header-profile-handler reports one profile as both the
+// primary and the prefill profile, and a pod serving both roles can be picked
+// for both. The adapter runs on the pod until the stream ends.
+func TestPodPickedForBothStagesRunsUntilEnd(t *testing.T) {
+	r := newRig(t, nil, 1, "p0")
+	r.end(r.routePD("p0", "p0"), true, fwkrh.TerminationCauseClientDisconnect)
+	if got := r.admit("p0", "a"); got.Pending {
+		t.Fatalf("Admit(a) = %+v, want no pending request after the abort", got)
+	}
+	req := r.routePD("p0", "p0")
+	r.chunk(req, true)
+	if got := r.admit("p0", "b"); !got.Blocked {
+		t.Fatalf("Admit(b) = %+v, want a running before the stream ends", got)
+	}
+	r.end(req, false, fwkrh.TerminationCauseNatural)
+	if got := r.admit("p0", "b"); got.Blocked {
+		t.Fatalf("Admit(b) = %+v, want a idle after the stream ends", got)
+	}
+}
+
+func TestDisaggregatedRequestCountedOnceInDemand(t *testing.T) {
+	r := newRig(t, nil, 1, "p0", "d0")
+	r.routePD("p0", "d0")
+	r.route("b", "d0")
+	if got := r.p.demand.Shares([]string{"a"}, r.now)["a"]; got != 0.5 {
+		t.Fatalf("Share(a) = %v, want 1/2 after one request for each adapter", got)
+	}
+}
+
+// Deleting one of a request's pods keeps the record on the other one, and
+// later callbacks do not recreate the deleted pod.
+func TestDeletingOneStagePodKeepsTheOther(t *testing.T) {
+	for deleted, kept := range map[string]string{"p0": "d0", "d0": "p0"} {
+		r := newRig(t, nil, 1, "p0", "d0")
+		req := r.routePD("p0", "d0")
+		r.del(deleted)
+		r.succeed(req)
+		if got := r.tier(kept, "a"); got != residency.GPU {
+			t.Errorf("deleted %s: Tier(%s, a) = %v, want GPU", deleted, kept, got)
+		}
+		if r.tracked(deleted) || len(r.p.requests) != 0 {
+			t.Errorf("deleted %s: tracked=%v requests=%v, want neither", deleted, r.tracked(deleted), r.p.requests)
+		}
+	}
+}
+
+// A replacement of one picked pod between Score and PreRequest rejects the
+// route to that pod only.
+func TestReplacedStagePodNotRecorded(t *testing.T) {
+	for replaced, kept := range map[string]string{"p0": "d0", "d0": "p0"} {
+		r := newRig(t, nil, 1, "p0", "d0")
+		req := r.scoreReq("a")
+		r.replace(replaced)
+		r.preRequestPD(req, "p0", "d0")
+		r.succeed(req)
+		if got := r.tier(replaced, "a"); got != residency.Absent {
+			t.Errorf("replaced %s: Tier = %v, want Absent: a pre-replacement decision was recorded", replaced, got)
+		}
+		if got := r.tier(kept, "a"); got != residency.GPU {
+			t.Errorf("replaced %s: Tier(%s, a) = %v, want GPU", replaced, kept, got)
+		}
 	}
 }
 
