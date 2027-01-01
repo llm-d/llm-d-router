@@ -18,13 +18,16 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -702,6 +705,256 @@ func TestGenerateSGLangRoomIDIsUniqueAndFloat64Exact(t *testing.T) {
 		_, dup := seen[room]
 		require.False(t, dup, "room %d repeated", room)
 		seen[room] = struct{}{}
+	}
+}
+
+// Serves one SGLang gRPC request through the sidecar routes with the given legs.
+func serveSGLangGRPC(ctx context.Context, t *testing.T, frame []byte, prefillRank, decodeRank *int64, prefill, decode http.HandlerFunc) *httptest.ResponseRecorder {
+	t.Helper()
+	decoderURL, err := url.Parse("http://127.0.0.1:8000")
+	require.NoError(t, err)
+	s := NewProxy(Config{DecoderURL: decoderURL, KVConnector: constants.KVConnectorSGLang})
+	s.allowlistValidator = &AllowlistValidator{}
+	s.prefillerProxies.Add("127.0.0.1:9000", prefill)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, sglangapiv1.SglangService_Generate_FullMethodName, bytes.NewReader(frame))
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	req.Header.Set(routing.PrefillEndpointHeader, "127.0.0.1:9000")
+	if prefillRank != nil {
+		req.Header.Set(routing.PrefillDataParallelRankHeader, strconv.FormatInt(*prefillRank, 10))
+	}
+	if decodeRank != nil {
+		req.Header.Set(routing.DataParallelRankHeader, strconv.FormatInt(*decodeRank, 10))
+	}
+	routes := s.createRoutes()
+	s.decoderProxy = decode // createRoutes installs its own
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	return rec
+}
+
+type sglangLeg struct {
+	body, replay  []byte
+	contentLength int64
+	err           error
+}
+
+// Each leg receives the client payload followed by its own bootstrap fields,
+// and can replay it, while the other leg reads the shared payload.
+func TestSGLangGRPCLegWireBytes(t *testing.T) {
+	payload, err := proto.Marshal(&sglangapiv1.GenerateRequest{
+		Stream: proto.Bool(true),
+		Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "prompt"}},
+	})
+	require.NoError(t, err)
+	emptyPayload, err := proto.Marshal(&sglangapiv1.GenerateRequest{})
+	require.NoError(t, err)
+	optInt := func(v int64) *sglangapiv1.OptionalInt64OrList {
+		return &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{One: &sglangapiv1.OptionalInt64{Value: &v}}}
+	}
+	cases := []struct {
+		name                    string
+		prefillRank, decodeRank *int64
+		payload                 []byte
+	}{
+		{name: "equal_ranks", prefillRank: proto.Int64(3), decodeRank: proto.Int64(3), payload: payload},
+		{name: "different_ranks", prefillRank: proto.Int64(3), decodeRank: proto.Int64(1), payload: payload},
+		{name: "prefill_only_rank", prefillRank: proto.Int64(3), payload: payload},
+		{name: "decode_only_rank", decodeRank: proto.Int64(1), payload: payload},
+		{name: "no_ranks", payload: payload},
+		{name: "empty_payload", prefillRank: proto.Int64(3), decodeRank: proto.Int64(1), payload: emptyPayload},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			meet := make(chan struct{})
+			capture := func(out chan<- sglangLeg, leg string) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case meet <- struct{}{}:
+					case <-meet:
+					case <-ctx.Done():
+					}
+					body, bodyErr := io.ReadAll(r.Body)
+					again, getErr := r.GetBody()
+					if getErr != nil {
+						again = http.NoBody
+					}
+					replay, replayErr := io.ReadAll(again)
+					out <- sglangLeg{body: body, replay: replay, contentLength: r.ContentLength, err: errors.Join(bodyErr, getErr, replayErr)}
+					w.Header().Set("X-Leg", leg)
+					w.Header().Set(grpcframe.HeaderStatus, grpcframe.StatusOK)
+					w.WriteHeader(http.StatusOK)
+				}
+			}
+			prefillOut, decodeOut := make(chan sglangLeg, 1), make(chan sglangLeg, 1)
+			rec := serveSGLangGRPC(ctx, t, grpctest.FramePayload(t, tc.payload), tc.prefillRank, tc.decodeRank, capture(prefillOut, "prefill"), capture(decodeOut, "decode"))
+			require.NoError(t, ctx.Err(), "both legs must run concurrently")
+			resp := rec.Result()
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, grpcframe.StatusOK, resp.Header.Get(grpcframe.HeaderStatus))
+			require.Equal(t, "decode", resp.Header.Get("X-Leg"))
+			var prefill, decode sglangLeg
+			select {
+			case prefill = <-prefillOut:
+			case <-ctx.Done():
+				t.Fatal("missing prefill result")
+			}
+			select {
+			case decode = <-decodeOut:
+			case <-ctx.Done():
+				t.Fatal("missing decode result")
+			}
+
+			require.NoError(t, prefill.err)
+			var sent sglangapiv1.GenerateRequest
+			grpctest.Unmarshal(t, prefill.body, &sent)
+			for _, want := range []struct {
+				name string
+				leg  sglangLeg
+				rank *int64
+			}{{"prefill", prefill, tc.prefillRank}, {"decode", decode, tc.decodeRank}} {
+				suffix, err := proto.Marshal(&sglangapiv1.GenerateRequest{
+					BootstrapHost: &sglangapiv1.OptionalStringOrList{Value: &sglangapiv1.OptionalStringOrList_One{
+						One: &sglangapiv1.OptionalString{Value: proto.String("127.0.0.1")}}},
+					BootstrapPort:       optInt(int64(sglangBootstrapPort)),
+					BootstrapRoom:       optInt(sent.GetBootstrapRoom().GetOne().GetValue()),
+					RoutedDpRank:        want.rank,
+					DisaggPrefillDpRank: tc.prefillRank,
+				})
+				require.NoError(t, err)
+				expected := grpctest.FramePayload(t, append(bytes.Clone(tc.payload), suffix...))
+				require.NoError(t, want.leg.err, want.name)
+				require.Equal(t, expected, want.leg.body, want.name)
+				require.Equal(t, expected, want.leg.replay, "%s GetBody", want.name)
+				require.Equal(t, int64(len(expected)), want.leg.contentLength, want.name)
+			}
+		})
+	}
+}
+
+// Dispatching both legs must not cost a copy of the prompt beyond reading it.
+func TestSGLangGRPCLegsDoNotCopyPayload(t *testing.T) {
+	const size = 8 << 20
+	payload, err := proto.Marshal(&sglangapiv1.GenerateRequest{
+		Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: strings.Repeat("p", size)}},
+	})
+	require.NoError(t, err)
+	frame := grpctest.FramePayload(t, payload)
+	for _, tc := range []struct {
+		name                    string
+		prefillRank, decodeRank *int64
+	}{
+		{name: "equal_ranks", prefillRank: proto.Int64(3), decodeRank: proto.Int64(3)},
+		{name: "different_ranks", prefillRank: proto.Int64(3), decodeRank: proto.Int64(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			received := make(chan int64, 2)
+			drain := func(w http.ResponseWriter, r *http.Request) {
+				n, _ := io.Copy(io.Discard, r.Body)
+				w.Header().Set(grpcframe.HeaderStatus, grpcframe.StatusOK)
+				w.WriteHeader(http.StatusOK)
+				received <- n
+			}
+			handled := allocedBytesPerRun(func() {
+				serveSGLangGRPC(ctx, t, frame, tc.prefillRank, tc.decodeRank, drain, drain)
+				for range 2 {
+					select {
+					case n := <-received:
+						require.Greater(t, n, int64(len(frame)))
+					case <-ctx.Done():
+						require.FailNow(t, "leg did not run")
+					}
+				}
+			})
+			read := allocedBytesPerRun(func() {
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(frame))
+				_, _, err := grpcframe.ReadUnaryRequest(req, grpcframe.MaxPayloadLen)
+				require.NoError(t, err)
+			})
+			extra := int64(handled) - int64(read) //#nosec G115 -- allocation counts fit int64
+			t.Logf("handler %d, frame read %d, extra %d bytes per run", handled, read, extra)
+			require.Less(t, extra, int64(size/2), "extra bytes allocated per request for a %d byte payload", size)
+		})
+	}
+}
+
+// Mean bytes allocated by f, after a warm-up run.
+func allocedBytesPerRun(f func()) uint64 {
+	const runs = 5
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	f()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		f()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / runs
+}
+
+func BenchmarkHandleSGLangGRPC(b *testing.B) {
+	sizes := []struct {
+		name string
+		size int
+	}{
+		{name: "24B", size: 24},
+		{name: "1MiB", size: 1 << 20},
+		{name: "8MiB", size: 8 << 20},
+	}
+	ranks := []struct {
+		name                    string
+		prefillRank, decodeRank string
+	}{
+		{name: "3to3", prefillRank: "3", decodeRank: "3"},
+		{name: "3to1", prefillRank: "3", decodeRank: "1"},
+		{name: "3to128", prefillRank: "3", decodeRank: "128"},
+	}
+	for _, sz := range sizes {
+		for _, rk := range ranks {
+			b.Run(sz.name+"/"+rk.name, func(b *testing.B) {
+				frame, err := grpcframe.MarshalProto(&sglangapiv1.GenerateRequest{
+					Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: strings.Repeat("p", sz.size)}},
+					Stream: proto.Bool(true),
+				})
+				require.NoError(b, err)
+				minDrain := int64(len(frame))
+				s := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}})
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					n, err := io.Copy(io.Discard, r.Body)
+					if err != nil {
+						b.Error("body read:", err)
+						return
+					}
+					if n < minDrain {
+						b.Errorf("handler drained %d bytes, want >= %d", n, minDrain)
+					}
+					w.Header().Set(grpcframe.HeaderStatus, grpcframe.StatusOK)
+					w.WriteHeader(http.StatusOK)
+				})
+				s.prefillerProxies.Add("prefill:8000", handler)
+				s.decoderProxy = handler
+				ctx := context.WithValue(b.Context(), prefillDPRankKey, rk.prefillRank)
+				b.ReportAllocs()
+				b.SetBytes(int64(len(frame)))
+				for b.Loop() {
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequestWithContext(ctx, http.MethodPost, sglangapiv1.SglangService_Generate_FullMethodName, bytes.NewReader(frame))
+					req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+					req.Header.Set(routing.DataParallelRankHeader, rk.decodeRank)
+					s.handleSGLangGRPC(rec, req, "prefill:8000")
+					if rec.Code != http.StatusOK {
+						b.Errorf("HTTP %d, want 200", rec.Code)
+					}
+					if gs := rec.Header().Get(grpcframe.HeaderStatus); gs != grpcframe.StatusOK {
+						b.Errorf("grpc-status %q, want %q", gs, grpcframe.StatusOK)
+					}
+				}
+			})
+		}
 	}
 }
 
