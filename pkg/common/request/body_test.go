@@ -141,7 +141,7 @@ func TestDecodeRequestBody(t *testing.T) {
 			},
 		},
 		{
-			name:      "fallback_decodes_token_ids_to_uint32",
+			name:      "duplicate_overflow_keeps_token_ids",
 			raw:       `{"a":[1,2],"model":1e1000,"model":"ok"}`,
 			inspected: map[string]struct{}{"a": {}, "model": {}},
 			want:      map[string]any{"a": []uint32{1, 2}, "model": "ok"},

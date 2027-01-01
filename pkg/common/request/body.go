@@ -48,8 +48,6 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 		return decoded
 	})
 	if !ok {
-		// DecodeFields accepts every object that encoding/json accepts, so null is
-		// the only value without an error here.
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &fields); err != nil {
 			return nil, err
@@ -70,9 +68,11 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 // stores what decode returns for each. The last value of a repeated key wins.
 // decode gets valid JSON, and the plainASCII that DecodeValidJSONString takes.
 //
-// ok is false if data is not a valid JSON object. strict also requires that no
-// key repeats and that every number fits in float64, except in the values that
-// scan reads (see VisitJSONObjectNumbers).
+// ok is false if data is not a valid JSON object or scan rejects a value.
+// When ok is false, callers must discard fields because it can be partial. With
+// a nil scan, ok is true for every JSON object that json.Unmarshal accepts.
+// strict also requires that no key repeats and that every number fits in
+// float64, except in values scan reads (see VisitJSONObjectNumbers).
 func DecodeFields(data []byte, scan FieldScanner,
 	decode func(key string, value json.RawMessage, plainASCII bool) any) (fields map[string]any, strict, ok bool) {
 	fields = make(map[string]any, 8)

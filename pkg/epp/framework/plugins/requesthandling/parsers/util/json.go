@@ -54,11 +54,12 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 		return result, nil
 	}
 
-	// The scan accepts every object that encoding/json accepts, so null is the only
-	// value without an error here.
 	var fields map[string]json.RawMessage
 	if err := Unmarshal(data, &fields); err != nil {
 		return nil, err
+	}
+	if fields != nil {
+		return nil, errors.New("envelope scanner rejected a valid JSON object")
 	}
 	return map[string]any{}, nil
 }
