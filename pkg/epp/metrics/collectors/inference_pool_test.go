@@ -43,7 +43,8 @@ import (
 var (
 	pod1 = &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod1",
+			Name:      "pod1",
+			Namespace: "default",
 		},
 	}
 	pod1NamespacedName = types.NamespacedName{Name: pod1.Name + "-rank-0", Namespace: pod1.Namespace}
@@ -113,7 +114,7 @@ func TestMetricsCollected(t *testing.T) {
 		err := promtestutil.CollectAndCompare(collector, strings.NewReader(`
 		# HELP llm_d_epp_per_endpoint_queue_size [ALPHA] The total number of requests pending in the model server queue for each underlying endpoint.
 		# TYPE llm_d_epp_per_endpoint_queue_size gauge
-		llm_d_epp_per_endpoint_queue_size{model_server_endpoint="pod1-rank-0",name="test-pool"} 100
+		llm_d_epp_per_endpoint_queue_size{model_server_endpoint="pod1-rank-0",name="test-pool",namespace="default"} 100
 `), "llm_d_epp_per_endpoint_queue_size")
 		if err != nil {
 			t.Fatal(err)
@@ -127,7 +128,8 @@ func TestMetricsCollected(t *testing.T) {
 func TestNixlFailureCountersCollected(t *testing.T) {
 	pod2 := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod2",
+			Name:      "pod2",
+			Namespace: "default",
 		},
 	}
 	inferencePool := &v1.InferencePool{
@@ -164,18 +166,68 @@ func TestNixlFailureCountersCollected(t *testing.T) {
 	err := promtestutil.CollectAndCompare(collector, strings.NewReader(`
 		# HELP llm_d_epp_per_endpoint_nixl_failed_notifications_total [ALPHA] The number of failed NIXL KV cache notifications reported by each underlying endpoint.
 		# TYPE llm_d_epp_per_endpoint_nixl_failed_notifications_total counter
-		llm_d_epp_per_endpoint_nixl_failed_notifications_total{model_server_endpoint="pod1-rank-0",name="test-pool"} 22
+		llm_d_epp_per_endpoint_nixl_failed_notifications_total{model_server_endpoint="pod1-rank-0",name="test-pool",namespace="default"} 22
 		# HELP llm_d_epp_per_endpoint_nixl_failed_transfers_total [ALPHA] The number of failed NIXL KV cache transfers reported by each underlying endpoint.
 		# TYPE llm_d_epp_per_endpoint_nixl_failed_transfers_total counter
-		llm_d_epp_per_endpoint_nixl_failed_transfers_total{model_server_endpoint="pod1-rank-0",name="test-pool"} 44
+		llm_d_epp_per_endpoint_nixl_failed_transfers_total{model_server_endpoint="pod1-rank-0",name="test-pool",namespace="default"} 44
 		# HELP llm_d_epp_per_endpoint_nixl_kv_expired_requests_total [ALPHA] The number of requests whose KV cache expired before it was read, reported by each underlying endpoint.
 		# TYPE llm_d_epp_per_endpoint_nixl_kv_expired_requests_total counter
-		llm_d_epp_per_endpoint_nixl_kv_expired_requests_total{model_server_endpoint="pod1-rank-0",name="test-pool"} 3
+		llm_d_epp_per_endpoint_nixl_kv_expired_requests_total{model_server_endpoint="pod1-rank-0",name="test-pool",namespace="default"} 3
 `),
 		"llm_d_epp_per_endpoint_nixl_failed_transfers_total",
 		"llm_d_epp_per_endpoint_nixl_failed_notifications_total",
 		"llm_d_epp_per_endpoint_nixl_kv_expired_requests_total",
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSameEndpointNameInTwoNamespaces verifies that endpoints sharing a name in
+// different namespaces, which file discovery accepts, are exposed as separate series.
+func TestSameEndpointNameInTwoNamespaces(t *testing.T) {
+	ctx := context.Background()
+	ds := datastore.NewDatastore(ctx, datalayer.NewTestRuntime(t, time.Second)).
+		WithEndpointPool(datalayer.NewEndpointPool("pool-ns", "test-pool"))
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: "vllm-0", Namespace: "team-a"}, Address: "10.0.0.1", Port: "8000",
+	})
+	ds.EndpointUpsert(ctx, &fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Name: "vllm-0", Namespace: "team-b"}, Address: "10.0.0.2", Port: "8000",
+	})
+
+	base := map[string]int{"team-a": 10, "team-b": 20}
+	endpoints := ds.PodList(datastore.AllPodsPredicate)
+	if len(endpoints) != len(base) {
+		t.Fatalf("expected %d endpoints, got %d", len(base), len(endpoints))
+	}
+	for _, ep := range endpoints {
+		value := base[ep.GetMetadata().ID.Namespace]
+		ep.UpdateMetrics(&fwkdl.Metrics{WaitingQueueSize: value})
+		attrs := ep.GetAttributes()
+		attrs.Put(attrmetrics.NixlFailedTransfersDataKey, attrmetrics.ScalarMetricValue(value+1))
+		attrs.Put(attrmetrics.NixlFailedNotificationsDataKey, attrmetrics.ScalarMetricValue(value+2))
+		attrs.Put(attrmetrics.NixlKVExpiredRequestsDataKey, attrmetrics.ScalarMetricValue(value+3))
+	}
+
+	err := promtestutil.CollectAndCompare(NewInferencePoolMetricsCollector(ds), strings.NewReader(`
+		# HELP llm_d_epp_per_endpoint_nixl_failed_notifications_total [ALPHA] The number of failed NIXL KV cache notifications reported by each underlying endpoint.
+		# TYPE llm_d_epp_per_endpoint_nixl_failed_notifications_total counter
+		llm_d_epp_per_endpoint_nixl_failed_notifications_total{model_server_endpoint="vllm-0",name="test-pool",namespace="team-a"} 12
+		llm_d_epp_per_endpoint_nixl_failed_notifications_total{model_server_endpoint="vllm-0",name="test-pool",namespace="team-b"} 22
+		# HELP llm_d_epp_per_endpoint_nixl_failed_transfers_total [ALPHA] The number of failed NIXL KV cache transfers reported by each underlying endpoint.
+		# TYPE llm_d_epp_per_endpoint_nixl_failed_transfers_total counter
+		llm_d_epp_per_endpoint_nixl_failed_transfers_total{model_server_endpoint="vllm-0",name="test-pool",namespace="team-a"} 11
+		llm_d_epp_per_endpoint_nixl_failed_transfers_total{model_server_endpoint="vllm-0",name="test-pool",namespace="team-b"} 21
+		# HELP llm_d_epp_per_endpoint_nixl_kv_expired_requests_total [ALPHA] The number of requests whose KV cache expired before it was read, reported by each underlying endpoint.
+		# TYPE llm_d_epp_per_endpoint_nixl_kv_expired_requests_total counter
+		llm_d_epp_per_endpoint_nixl_kv_expired_requests_total{model_server_endpoint="vllm-0",name="test-pool",namespace="team-a"} 13
+		llm_d_epp_per_endpoint_nixl_kv_expired_requests_total{model_server_endpoint="vllm-0",name="test-pool",namespace="team-b"} 23
+		# HELP llm_d_epp_per_endpoint_queue_size [ALPHA] The total number of requests pending in the model server queue for each underlying endpoint.
+		# TYPE llm_d_epp_per_endpoint_queue_size gauge
+		llm_d_epp_per_endpoint_queue_size{model_server_endpoint="vllm-0",name="test-pool",namespace="team-a"} 10
+		llm_d_epp_per_endpoint_queue_size{model_server_endpoint="vllm-0",name="test-pool",namespace="team-b"} 20
+`))
 	if err != nil {
 		t.Fatal(err)
 	}

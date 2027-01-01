@@ -79,6 +79,7 @@ func (c *inferencePoolMetricsCollector) Collect(ch chan<- prometheus.Metric) {
 			float64(pod.GetMetrics().WaitingQueueSize),
 			pool.Name,
 			pod.GetMetadata().ID.Name,
+			pod.GetMetadata().ID.Namespace,
 		)
 		// An endpoint carries these attributes once its model server has reported the counters.
 		for _, counter := range nixlFailureCounters {
@@ -92,6 +93,7 @@ func (c *inferencePoolMetricsCollector) Collect(ch chan<- prometheus.Metric) {
 				float64(value),
 				pool.Name,
 				pod.GetMetadata().ID.Name,
+				pod.GetMetadata().ID.Namespace,
 			)
 		}
 	}

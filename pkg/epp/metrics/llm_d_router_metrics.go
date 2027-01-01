@@ -888,6 +888,7 @@ var (
 		[]string{
 			"name",
 			"model_server_endpoint",
+			"namespace",
 		}, nil,
 	)
 
@@ -898,6 +899,7 @@ var (
 		[]string{
 			"name",
 			"model_server_endpoint",
+			"namespace",
 		}, nil,
 	)
 	DescInferencePoolPerEndpointNixlFailedNotifications = prometheus.NewDesc(
@@ -906,6 +908,7 @@ var (
 		[]string{
 			"name",
 			"model_server_endpoint",
+			"namespace",
 		}, nil,
 	)
 	DescInferencePoolPerEndpointNixlKVExpiredRequests = prometheus.NewDesc(
@@ -914,6 +917,7 @@ var (
 		[]string{
 			"name",
 			"model_server_endpoint",
+			"namespace",
 		}, nil,
 	)
 )
