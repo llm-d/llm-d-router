@@ -61,7 +61,7 @@ grpcAllowedMethods:
       {{- $parsers = .Values.router.epp.parsers }}
     {{- else if and (eq $modelServerType "vllm") (eq $modelServerProtocol "grpc") }}
       {{- /* passthrough-parser claims no paths and terminates registration. Keep it last. */}}
-      {{- $parsers = list "vllminference-parser" "vllmgrpc-parser" "passthrough-parser" }}
+      {{- $parsers = list "vllminference-parser" "passthrough-parser" }}
     {{- else if and (eq $modelServerType "sglang") (eq $modelServerProtocol "grpc") }}
       {{- $parsers = list "sglanggrpc-parser" "passthrough-parser" }}
     {{- else if and (eq $modelServerType "sglang") (eq $modelServerProtocol "http") }}

@@ -923,7 +923,9 @@ metadata:
 
 The EPP forwards a gRPC call only when a parser claims the method, the method is a health check, or `router.epp.grpcAllowedMethods` names it. The EPP answers each other gRPC method with `PERMISSION_DENIED`. [Request Control](../../docs/architecture.md#request-control) lists the health checks.
 
-The parsers that the chart selects for a vLLM or SGLang gRPC pool claim the generate methods. Add each other method by its full name:
+The parsers that the chart selects for a vLLM or SGLang gRPC pool claim the generate methods. For vLLM these are the methods of `vllm.Inference`, which the Rust frontend serves on `--grpc-port`. A server started with `vllm serve --grpc` has `vllm.grpc.engine.VllmEngine` instead. Until `v1.3.0`, such a pool can set `router.epp.parsers` to `[vllmgrpc-parser, passthrough-parser]`; see [the migration](../../pkg/epp/framework/plugins/requesthandling/parsers/vllmgrpc/README.md#migration-to-vllminference-parser).
+
+Add each other method by its full name:
 
 ```yaml
 router:
