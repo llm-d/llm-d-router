@@ -186,7 +186,9 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 					}
 					prefillDone.Store(true)
 					writeGatewayVLLMFrames(t, w, &vllmpb.GenerateResponse{
-						PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 64},
+						PromptInfo: &vllmpb.PromptInfo{
+							NumPromptTokens: 64, NumCachedTokens: proto.Uint32(36), NumCacheCreationTokens: proto.Uint32(28),
+						},
 						Outputs: &vllmpb.SequenceOutput{
 							NumTokens: 1,
 							TokenIds:  []uint32{99},
@@ -213,8 +215,11 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 					w.Header().Set(reqcommon.PeerTopologyHeaderKey, "internal-must-be-stripped")
 					w.WriteHeader(http.StatusOK)
 
+					decodePrompt := &vllmpb.PromptInfo{
+						NumPromptTokens: 64, NumCachedTokens: proto.Uint32(64), NumCacheCreationTokens: proto.Uint32(0),
+					}
 					terminalFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{
-						PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 64},
+						PromptInfo: decodePrompt,
 						Outputs: &vllmpb.SequenceOutput{
 							NumTokens: 1,
 							TokenIds:  []uint32{102},
@@ -231,6 +236,7 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 					})
 
 					if r.URL.Path == vllmpb.Inference_GenerateStream_FullMethodName {
+						_, _ = w.Write(grpctest.Frame(t, &vllmpb.GenerateResponse{PromptInfo: decodePrompt}))
 						_, _ = w.Write(nonCanonicalIntermediateFrame)
 						_ = http.NewResponseController(w).Flush()
 					}
@@ -276,6 +282,8 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 			unaryResp, err := client.Generate(mdCtx, clientReq, grpc.Header(&respHeader))
 			require.NoError(t, err)
 			require.Equal(t, uint32(36), unaryResp.GetOutputs().GetFinishInfo().GetNumCachedTokens())
+			require.Equal(t, uint32(36), unaryResp.GetPromptInfo().GetNumCachedTokens())
+			require.Equal(t, uint32(28), unaryResp.GetPromptInfo().GetNumCacheCreationTokens())
 			require.Equal(t, []uint32{102}, unaryResp.GetOutputs().GetTokenIds())
 			require.Equal(t, []string{"decode-pod-7"}, respHeader.Get("x-worker-pod"))
 			require.Empty(t, respHeader.Get(reqcommon.PeerTopologyHeaderKey), "internal topology header must be stripped")
@@ -358,11 +366,15 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 			defer func() { _ = streamHTTPResp.Body.Close() }()
 
 			frames := grpctest.ReadFrames(t, streamHTTPResp.Body)
-			require.Len(t, frames, 2)
-			require.Equal(t, nonCanonicalIntermediateFrame, frames[0], "intermediate token frame must be forwarded verbatim without re-marshal")
+			require.Len(t, frames, 3)
+			var promptResp vllmpb.GenerateResponse
+			grpctest.Unmarshal(t, frames[0], &promptResp)
+			require.Equal(t, uint32(36), promptResp.GetPromptInfo().GetNumCachedTokens())
+			require.Equal(t, uint32(28), promptResp.GetPromptInfo().GetNumCacheCreationTokens())
+			require.Equal(t, nonCanonicalIntermediateFrame, frames[1], "intermediate token frame must be forwarded verbatim without re-marshal")
 
 			var termResp vllmpb.GenerateResponse
-			grpctest.Unmarshal(t, frames[1], &termResp)
+			grpctest.Unmarshal(t, frames[2], &termResp)
 			require.Equal(t, uint32(36), termResp.GetOutputs().GetFinishInfo().GetNumCachedTokens())
 
 			statusStr, ok := grpcframe.Status(streamHTTPResp.Trailer)

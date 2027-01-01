@@ -491,13 +491,13 @@ func TestVLLMGRPCRerun_NoRerunForOtherFailures(t *testing.T) {
 // A prefill that runs again must not leave the counts of its first attempt,
 // or decode reports them for a prefill that did not measure them.
 func TestVLLMGRPCRerun_PrefillRerunReplacesCounts(t *testing.T) {
-	kvParams, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true})
+	kvParams, err := structpb.NewStruct(map[string]any{"do_remote_prefill": true, "remote_block_ids": []any{1}})
 	require.NoError(t, err)
 	gwClient, gw := newRerunGateway(t, func(w http.ResponseWriter, phase string, attempt int) {
 		switch {
 		case phase == gateway.PhasePrefill && attempt == 1:
 			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
-				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4, NumCacheCreationTokens: proto.Uint32(1)},
 				Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
 					NumOutputTokens: 1, NumCachedTokens: proto.Uint32(3), KvTransferParams: kvParams,
 				}},
@@ -524,6 +524,7 @@ func TestVLLMGRPCRerun_PrefillRerunReplacesCounts(t *testing.T) {
 
 	require.Len(t, gw.requests(gateway.PhasePrefill), 2)
 	require.Nil(t, reqCtx.PrefillCachedTokens)
+	require.Nil(t, reqCtx.PrefillCreatedCacheTokens)
 	require.Nil(t, reqCtx.GRPC.(*pipeline.VLLMGRPCRequest).PrefillPromptTokens)
 	frames := grpctest.ReadFrames(t, rec.Body)
 	require.Len(t, frames, 1)

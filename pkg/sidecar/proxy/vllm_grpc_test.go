@@ -239,8 +239,8 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	assert.LessOrEqual(t, segAllocs, float64(2), "vectored leg segments must allocate at most 2 slices")
 
 	// Non-terminal chunk frames must pass through with 0 allocations.
+	counts := vllmwire.CacheCounts{CachedTokens: proto.Uint32(32), CacheCreationTokens: proto.Uint32(16)}
 	deltaFrame := grpctest.Frame(t, &vllmpb.GenerateResponse{
-		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 12},
 		Outputs: &vllmpb.SequenceOutput{
 			Text:      "hello ",
 			NumTokens: 1,
@@ -248,7 +248,7 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 		},
 	})
 	wireAllocs := testing.AllocsPerRun(100, func() {
-		got, rwErr := vllmwire.RewriteTerminalCachedTokens(deltaFrame, 32)
+		got, rwErr := vllmwire.RewriteCacheCounts(deltaFrame, counts)
 		if rwErr != nil || len(got) != len(deltaFrame) {
 			t.Fatal("unexpected rewrite failure")
 		}
@@ -256,7 +256,7 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 	assert.Equal(t, float64(0), wireAllocs, "non-terminal token frames must not allocate in wire rewriter")
 
 	sink := &noopFlushResponseWriter{header: make(http.Header)}
-	rw := newVLLMCachedTokensResponseWriter(sink, 32)
+	rw := newVLLMCachedTokensResponseWriter(sink, counts)
 	rw.WriteHeader(http.StatusOK)
 	// Warm internal bytes.Buffer once to steady-state stream capacity.
 	_, err = rw.Write(deltaFrame)
@@ -286,7 +286,7 @@ func TestVLLMGRPCWireRoundTripAndAllocations(t *testing.T) {
 		},
 	})
 	for _, targetCached := range []uint32{48, 0} {
-		rewritten, rwErr := vllmwire.RewriteTerminalCachedTokens(terminalFrame, targetCached)
+		rewritten, rwErr := vllmwire.RewriteCacheCounts(terminalFrame, vllmwire.CacheCounts{CachedTokens: &targetCached})
 		require.NoError(t, rwErr)
 		var got vllmpb.GenerateResponse
 		grpctest.Unmarshal(t, rewritten, &got)
@@ -553,8 +553,10 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 		moriWrite          bool
 		moriParallel       bool
 		promptIsText       bool
+		noHandoff          bool
 		prefillCachedCount uint32
 		wantCachedCount    uint32
+		wantCreatedCount   uint32
 		extraHeaders       func(prefillAddr string) map[string]string
 		verifyLegs         func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, prefillAddr string)
 	}{
@@ -563,6 +565,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			connector:          constants.KVConnectorNIXLV2,
 			prefillCachedCount: 24,
 			wantCachedCount:    24,
+			wantCreatedCount:   320,
 			verifyLegs: func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, _ string) {
 				require.NotEmpty(t, prefillCall.Request.GetRequestId())
 				assert.NotEqual(t, "client-req-99", prefillCall.Request.GetRequestId())
@@ -583,6 +586,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			promptIsText:       true,
 			prefillCachedCount: 0,
 			wantCachedCount:    0,
+			wantCreatedCount:   320,
 			verifyLegs: func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, _ string) {
 				require.NotEmpty(t, prefillCall.Request.GetRequestId())
 				assert.NotEqual(t, "client-req-99", prefillCall.Request.GetRequestId())
@@ -597,6 +601,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			moriWrite:          true,
 			prefillCachedCount: 18,
 			wantCachedCount:    18,
+			wantCreatedCount:   320,
 			verifyLegs: func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, _ string) {
 				require.NotEmpty(t, prefillCall.Request.GetRequestId())
 				assert.NotEqual(t, "client-req-99", prefillCall.Request.GetRequestId())
@@ -620,6 +625,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			moriParallel:       true,
 			prefillCachedCount: 12,
 			wantCachedCount:    12,
+			wantCreatedCount:   320,
 			verifyLegs: func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, prefillAddr string) {
 				pkv := prefillCall.Request.GetKv().GetKvTransferParams().AsMap()
 				dkv := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
@@ -633,10 +639,22 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			},
 		},
 		{
+			name:               "nixlv2_no_transfer_params",
+			connector:          constants.KVConnectorNIXLV2,
+			noHandoff:          true,
+			prefillCachedCount: 24,
+			wantCachedCount:    3, // decode computes the prompt itself
+			wantCreatedCount:   2,
+			verifyLegs: func(t *testing.T, _, decodeCall grpctest.VLLMCall, _ string) {
+				assert.Empty(t, decodeCall.Request.GetKv().GetKvTransferParams().AsMap())
+			},
+		},
+		{
 			name:               "mooncake",
 			connector:          constants.KVConnectorMooncake,
 			prefillCachedCount: 10,
 			wantCachedCount:    3, // concurrent P/D streams decode directly
+			wantCreatedCount:   2,
 			verifyLegs: func(t *testing.T, prefillCall, decodeCall grpctest.VLLMCall, _ string) {
 				pkv := prefillCall.Request.GetKv().GetKvTransferParams().AsMap()
 				dkv := decodeCall.Request.GetKv().GetKvTransferParams().AsMap()
@@ -653,6 +671,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			connector:          constants.KVConnectorOffloading,
 			prefillCachedCount: 40,
 			wantCachedCount:    40,
+			wantCreatedCount:   320,
 			extraHeaders: func(prefillAddr string) map[string]string {
 				return map[string]string{
 					routing.KVCachePrefillHeader:          net.JoinHostPort(routing.ExtractHost(prefillAddr), strconv.Itoa(p2pTierPort)),
@@ -679,6 +698,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 			connector:          constants.KVConnectorSharedStorage,
 			prefillCachedCount: 28,
 			wantCachedCount:    28,
+			wantCreatedCount:   320,
 			extraHeaders: func(string) map[string]string {
 				return map[string]string{
 					routing.DataParallelRankHeader:        "1",
@@ -709,24 +729,26 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 					"remote_host":       "10.9.0.1",
 					"remote_port":       5555,
 				}
-				if tc.connector != constants.KVConnectorNIXLV2 {
+				if tc.connector != constants.KVConnectorNIXLV2 || tc.noHandoff {
 					prefillKVOut = nil
 				}
 
+				prefillResp := makePrefillFinishResponse(t, prefillKVOut, nil, tc.prefillCachedCount)
+				prefillResp.PromptInfo.NumCachedTokens = &tc.prefillCachedCount
+				prefillResp.PromptInfo.NumCacheCreationTokens = proto.Uint32(320)
 				prefillSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
 					Respond: func(call grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
-						return []*vllmpb.GenerateResponse{
-							makePrefillFinishResponse(t, prefillKVOut, nil, tc.prefillCachedCount),
-						}, nil
+						return []*vllmpb.GenerateResponse{prefillResp}, nil
 					},
 				})
 				decodeCached := uint32(3)
+				decodePrompt := &vllmpb.PromptInfo{NumPromptTokens: 6, NumCachedTokens: &decodeCached, NumCacheCreationTokens: proto.Uint32(2)}
 				decodeSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
 					Respond: func(call grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
 						if !call.Stream {
 							return []*vllmpb.GenerateResponse{
 								{
-									PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 6},
+									PromptInfo: decodePrompt,
 									Outputs: &vllmpb.SequenceOutput{
 										Text:      "decoded-unary",
 										NumTokens: 2,
@@ -742,7 +764,7 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 						}
 						return []*vllmpb.GenerateResponse{
 							{
-								PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 6},
+								PromptInfo: decodePrompt,
 								Outputs:    &vllmpb.SequenceOutput{Text: "tok1-", NumTokens: 1, TokenIds: []uint32{501}},
 							},
 							{
@@ -829,12 +851,14 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 				}
 				callCtx := metadata.AppendToOutgoingContext(t.Context(), mdPairs...)
 
+				var promptInfo *vllmpb.PromptInfo
 				if !streamRPC {
 					resp, rpcErr := client.Generate(callCtx, req)
 					require.NoError(t, rpcErr)
 					assert.Equal(t, "decoded-unary", resp.GetOutputs().GetText())
 					require.NotNil(t, resp.GetOutputs().GetFinishInfo().NumCachedTokens)
 					assert.Equal(t, tc.wantCachedCount, resp.GetOutputs().GetFinishInfo().GetNumCachedTokens())
+					promptInfo = resp.GetPromptInfo()
 				} else {
 					st, rpcErr := client.GenerateStream(callCtx, req)
 					require.NoError(t, rpcErr)
@@ -845,7 +869,11 @@ func TestVLLMGRPCPDConnectorsUnaryAndStream(t *testing.T) {
 					assert.Equal(t, "tok2", frames[1].GetOutputs().GetText())
 					require.NotNil(t, frames[2].GetOutputs().GetFinishInfo().NumCachedTokens)
 					assert.Equal(t, tc.wantCachedCount, frames[2].GetOutputs().GetFinishInfo().GetNumCachedTokens())
+					promptInfo = frames[0].GetPromptInfo()
 				}
+				assert.Equal(t, uint32(6), promptInfo.GetNumPromptTokens())
+				assert.Equal(t, tc.wantCachedCount, promptInfo.GetNumCachedTokens())
+				assert.Equal(t, tc.wantCreatedCount, promptInfo.GetNumCacheCreationTokens())
 
 				// Mooncake runs prefill asynchronously. Wait briefly for prefill call capture.
 				require.Eventually(t, func() bool {
@@ -2444,7 +2472,7 @@ func TestVLLMCachedTokensResponseWriter(t *testing.T) {
 		stream := append(append([]byte{}, frame1...), frame2...)
 
 		rec := httptest.NewRecorder()
-		rw := newVLLMCachedTokensResponseWriter(rec, 37)
+		rw := newVLLMCachedTokensResponseWriter(rec, vllmwire.CacheCounts{CachedTokens: proto.Uint32(37)})
 		for i := 0; i < len(stream); i += 3 {
 			end := min(i+3, len(stream))
 			_, err := rw.Write(stream[i:end])
@@ -2462,7 +2490,7 @@ func TestVLLMCachedTokensResponseWriter(t *testing.T) {
 
 	t.Run("trailing_partial_frame_marks_unavailable", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		rw := newVLLMCachedTokensResponseWriter(rec, 10)
+		rw := newVLLMCachedTokensResponseWriter(rec, vllmwire.CacheCounts{CachedTokens: proto.Uint32(10)})
 		rec.Header().Set(http.TrailerPrefix+"Grpc-Status", grpcframe.StatusOK)
 		rw.WriteHeader(http.StatusOK)
 		_, err := rw.Write([]byte{0, 0, 0, 0, 20, 1, 2})
@@ -2479,7 +2507,7 @@ func TestVLLMCachedTokensResponseWriter(t *testing.T) {
 
 	t.Run("compressed_flag_falls_back_to_passthrough", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		rw := newVLLMCachedTokensResponseWriter(rec, 10)
+		rw := newVLLMCachedTokensResponseWriter(rec, vllmwire.CacheCounts{CachedTokens: proto.Uint32(10)})
 		compressed := []byte{1, 0, 0, 0, 2, 0xaa, 0xbb}
 		_, err := rw.Write(compressed)
 		require.NoError(t, err)

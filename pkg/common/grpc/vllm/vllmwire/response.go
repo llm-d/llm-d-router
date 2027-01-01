@@ -35,8 +35,10 @@ import (
 // holds sub-slices of the scanned payload, so call its accessors while the
 // payload is alive and unchanged.
 type ResponseInfo struct {
-	HasPromptInfo   bool
-	NumPromptTokens uint32
+	HasPromptInfo          bool
+	NumPromptTokens        uint32
+	HasCacheCreationTokens bool
+	NumCacheCreationTokens uint32
 
 	HasOutputs bool
 
@@ -45,6 +47,8 @@ type ResponseInfo struct {
 	HasCachedTokens bool
 	NumCachedTokens uint32
 
+	hasPromptCachedTokens   bool
+	promptCachedTokens      uint32
 	promptInfoRaw           []byte
 	hasKVTransferParams     bool
 	kvTransferRaw           []byte
@@ -55,11 +59,9 @@ type ResponseInfo struct {
 	hasECTransferParamsJSON bool
 	ecTransferJSON          []byte
 
-	outputsCount    int
-	finishInfoCount int
-	promptCopied    bool
-	kvCopied        bool
-	ecCopied        bool
+	promptCopied bool
+	kvCopied     bool
+	ecCopied     bool
 }
 
 // PreparedPrompt owns the token IDs and media an encoder returned in PromptInfo.
@@ -219,7 +221,6 @@ func ScanGenerateResponse(payload []byte) (ResponseInfo, error) {
 				return ErrMalformed
 			}
 			info.HasOutputs = true
-			info.outputsCount++
 			return scanSequenceOutput(value, &info)
 		default:
 			return nil
@@ -230,12 +231,27 @@ func ScanGenerateResponse(payload []byte) (ResponseInfo, error) {
 
 func scanPromptInfo(b []byte, info *ResponseInfo) error {
 	return protoscan.ForEachField(b, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
-		if num == promptNumTokens {
+		switch num {
+		case promptNumTokens:
 			if wt != protowire.VarintType {
 				return ErrMalformed
 			}
 			v, _ := protowire.ConsumeVarint(value)
 			info.NumPromptTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
+		case promptNumCachedTokens:
+			if wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			v, _ := protowire.ConsumeVarint(value)
+			info.hasPromptCachedTokens = true
+			info.promptCachedTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
+		case promptNumCacheCreationTokens:
+			if wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			v, _ := protowire.ConsumeVarint(value)
+			info.HasCacheCreationTokens = true
+			info.NumCacheCreationTokens = uint32(v) //#nosec G115 -- uint32 field, protobuf truncates the same way
 		}
 		return nil
 	})
@@ -250,7 +266,6 @@ func scanSequenceOutput(b []byte, info *ResponseInfo) error {
 			return ErrMalformed
 		}
 		info.HasFinishInfo = true
-		info.finishInfoCount++
 		return scanFinishInfo(value, info)
 	})
 }
@@ -309,13 +324,26 @@ func mergeRaw(cur, body []byte, seen bool, copied *bool) []byte {
 	return appendDetached(cur, body, copied)
 }
 
-// RewriteTerminalCachedTokens substitutes cachedTokens onto
-// outputs.finish_info.num_cached_tokens when frame is a terminal
-// GenerateResponse frame whose cached token count differs from cachedTokens.
+// CacheCounts holds the prompt-cache counts a prefill worker reported. A nil
+// count was not reported.
+type CacheCounts struct {
+	CachedTokens        *uint32
+	CacheCreationTokens *uint32
+}
+
+// maxCacheCountsGrowth bounds the bytes RewriteCacheCounts adds to a frame
+// with one prompt_info and one finish_info: three count fields of at most six
+// bytes and the longer length prefixes of the three messages around them.
+const maxCacheCountsGrowth = 32
+
+// RewriteCacheCounts writes counts into the messages of a GenerateResponse
+// frame that report them: the cached count into prompt_info and
+// outputs.finish_info, the creation count into prompt_info. In a stream the
+// first frame carries prompt_info and the last one finish_info. A nil count
+// leaves its fields as they are, and a missing message is not added.
 //
-// Non-terminal frames (no FinishInfo) and terminal frames that already carry
-// cachedTokens return frame itself with zero allocations.
-func RewriteTerminalCachedTokens(frame []byte, cachedTokens uint32) ([]byte, error) {
+// A frame that needs no change is returned as is, with zero allocations.
+func RewriteCacheCounts(frame []byte, counts CacheCounts) ([]byte, error) {
 	payload, err := grpcframe.ParsePayload(frame)
 	if err != nil {
 		return nil, err
@@ -324,91 +352,114 @@ func RewriteTerminalCachedTokens(frame []byte, cachedTokens uint32) ([]byte, err
 	if err != nil {
 		return nil, err
 	}
-	if !info.HasFinishInfo {
+	promptDiffers := info.HasPromptInfo &&
+		(countDiffers(counts.CachedTokens, info.hasPromptCachedTokens, info.promptCachedTokens) ||
+			countDiffers(counts.CacheCreationTokens, info.HasCacheCreationTokens, info.NumCacheCreationTokens))
+	finishDiffers := info.HasFinishInfo && countDiffers(counts.CachedTokens, info.HasCachedTokens, info.NumCachedTokens)
+	if !promptDiffers && !finishDiffers {
 		return frame, nil
 	}
-	if info.HasCachedTokens && info.NumCachedTokens == cachedTokens {
-		return frame, nil
-	}
-	if info.outputsCount == 1 && info.finishInfoCount == 1 {
-		if rewritten, ok := rewriteSingleTerminalFrame(payload, cachedTokens); ok {
-			return rewritten, nil
-		}
-	}
-	return rewriteFallback(frame, payload, cachedTokens)
-}
 
-// rewriteFallback handles wire inputs with repeated outputs or finish_info
-// messages through a full decode.
-func rewriteFallback(frame, payload []byte, cachedTokens uint32) ([]byte, error) {
-	var resp vllmpb.GenerateResponse
-	if err := proto.Unmarshal(payload, &resp); err != nil {
+	promptCounts := [...]countField{
+		{promptNumCachedTokens, counts.CachedTokens},
+		{promptNumCacheCreationTokens, counts.CacheCreationTokens},
+	}
+	out := make([]byte, grpcframe.HeaderLen, len(frame)+maxCacheCountsGrowth)
+	err = protoscan.ForEachField(payload, func(num protowire.Number, _ protowire.Type, value, field []byte) error {
+		switch num {
+		case respPromptInfo:
+			out = appendWithCounts(out, respPromptInfo, value, promptCounts[:])
+		case respOutputs:
+			out = appendOutputsWithCachedTokens(out, value, counts.CachedTokens)
+		default:
+			out = append(out, field...)
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	if resp.GetOutputs().GetFinishInfo() == nil {
-		return frame, nil
-	}
-	resp.Outputs.FinishInfo.NumCachedTokens = proto.Uint32(cachedTokens)
-	return grpcframe.MarshalProto(&resp)
+	return grpcframe.FinishFrame(out)
 }
 
-// fieldSpan locates the single field num in b and returns its start, end,
-// and (for BytesType) its body.
-func fieldSpan(b []byte, want protowire.Number) (start, end int, body []byte, ok bool) {
-	pos := 0
-	for pos < len(b) {
-		num, wt, n := protowire.ConsumeTag(b[pos:])
-		if n < 0 {
-			return 0, 0, nil, false
-		}
-		m := protowire.ConsumeFieldValue(num, wt, b[pos+n:])
-		if m < 0 {
-			return 0, 0, nil, false
-		}
-		if num == want {
-			if wt != protowire.BytesType {
-				return 0, 0, nil, false
-			}
-			body, _ = protowire.ConsumeBytes(b[pos+n : pos+n+m])
-			return pos, pos + n + m, body, true
-		}
-		pos += n + m
-	}
-	return 0, 0, nil, false
+func countDiffers(want *uint32, has bool, got uint32) bool {
+	return want != nil && (!has || got != *want)
 }
 
-func rewriteSingleTerminalFrame(payload []byte, cachedTokens uint32) ([]byte, bool) {
-	seqStart, seqEnd, seqBody, ok := fieldSpan(payload, respOutputs)
-	if !ok {
-		return nil, false
-	}
-	finStart, finEnd, finBody, ok := fieldSpan(seqBody, seqFinishInfo)
-	if !ok {
-		return nil, false
-	}
+// countField is an optional uint32 field to set. A nil value keeps the field
+// as the message has it.
+type countField struct {
+	num   protowire.Number
+	value *uint32
+}
 
-	keptFinLen, _ := protoscan.SizeWithout(finBody, finishNumCachedTokens)
-	newFinBodyLen := keptFinLen + protowire.SizeTag(finishNumCachedTokens) + protowire.SizeVarint(uint64(cachedTokens))
-	newFinFieldLen := protowire.SizeTag(seqFinishInfo) + protowire.SizeBytes(newFinBodyLen)
-	newSeqBodyLen := finStart + newFinFieldLen + (len(seqBody) - finEnd)
-	newSeqFieldLen := protowire.SizeTag(respOutputs) + protowire.SizeBytes(newSeqBodyLen)
-	newPayloadLen := seqStart + newSeqFieldLen + (len(payload) - seqEnd)
-	if newPayloadLen > grpcframe.MaxPayloadLen {
-		return nil, false
+// appendWithCounts appends message field num with the given body to dst, with
+// every non-nil count set. body must be well-formed.
+func appendWithCounts(dst []byte, num protowire.Number, body []byte, counts []countField) []byte {
+	dst = protowire.AppendTag(dst, num, protowire.BytesType)
+	dst = protoscan.AppendLen(dst, sizeWithCounts(body, counts))
+	_ = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
+		if !setsCount(counts, num) {
+			dst = append(dst, field...)
+		}
+		return nil
+	})
+	for _, c := range counts {
+		if c.value != nil {
+			dst = protowire.AppendTag(dst, c.num, protowire.VarintType)
+			dst = protowire.AppendVarint(dst, uint64(*c.value))
+		}
 	}
+	return dst
+}
 
-	out := make([]byte, grpcframe.HeaderLen, grpcframe.HeaderLen+newPayloadLen)
-	out = append(out, payload[:seqStart]...)
-	out = protowire.AppendTag(out, respOutputs, protowire.BytesType)
-	out = protoscan.AppendLen(out, newSeqBodyLen)
-	out = append(out, seqBody[:finStart]...)
-	out = protowire.AppendTag(out, seqFinishInfo, protowire.BytesType)
-	out = protoscan.AppendLen(out, newFinBodyLen)
-	out, _ = protoscan.AppendWithout(out, finBody, finishNumCachedTokens)
-	out = protowire.AppendTag(out, finishNumCachedTokens, protowire.VarintType)
-	out = protowire.AppendVarint(out, uint64(cachedTokens))
-	out = append(out, seqBody[finEnd:]...)
-	out = append(out, payload[seqEnd:]...)
-	out, err := grpcframe.FinishFrame(out)
-	return out, err == nil
+func sizeWithCounts(body []byte, counts []countField) int {
+	size := 0
+	_ = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, field []byte) error {
+		if !setsCount(counts, num) {
+			size += len(field)
+		}
+		return nil
+	})
+	for _, c := range counts {
+		if c.value != nil {
+			size += protowire.SizeTag(c.num) + protowire.SizeVarint(uint64(*c.value))
+		}
+	}
+	return size
+}
+
+func setsCount(counts []countField, num protowire.Number) bool {
+	for _, c := range counts {
+		if c.num == num {
+			return c.value != nil
+		}
+	}
+	return false
+}
+
+// appendOutputsWithCachedTokens appends an outputs field with the given body
+// to dst, with cachedTokens set in its finish_info.
+func appendOutputsWithCachedTokens(dst, body []byte, cachedTokens *uint32) []byte {
+	counts := [...]countField{{finishNumCachedTokens, cachedTokens}}
+	size := 0
+	_ = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, value, field []byte) error {
+		if num == seqFinishInfo {
+			size += protowire.SizeTag(num) + protowire.SizeBytes(sizeWithCounts(value, counts[:]))
+		} else {
+			size += len(field)
+		}
+		return nil
+	})
+	dst = protowire.AppendTag(dst, respOutputs, protowire.BytesType)
+	dst = protoscan.AppendLen(dst, size)
+	_ = protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, value, field []byte) error {
+		if num == seqFinishInfo {
+			dst = appendWithCounts(dst, num, value, counts[:])
+		} else {
+			dst = append(dst, field...)
+		}
+		return nil
+	})
+	return dst
 }

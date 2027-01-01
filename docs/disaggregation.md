@@ -885,8 +885,8 @@ new as the encoder's and upgrade them before the encoder.
 With `shared-storage` over gRPC, the sidecar always runs prefill before decode
 because `GenerateRequest` has no `cache_hit_threshold` field. For sequential
 gRPC connectors (`nixlv2`, `offloading`, and `shared-storage`), the sidecar
-rewrites `FinishInfo.num_cached_tokens` on the terminal decode frame with the
-prefiller count.
+replaces `num_cached_tokens` in the decode `PromptInfo` and `FinishInfo`, and
+`PromptInfo.num_cache_creation_tokens`, with the prefiller counts.
 
 ### General Sidecar Flags
 

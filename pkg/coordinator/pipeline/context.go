@@ -324,7 +324,8 @@ type RequestContext struct {
 	// PrefillCreatedCacheTokens is the KV/prefix-cache write count the prefill
 	// worker reported: at prompt_tokens_details.created_cache_tokens on the
 	// chat, completions, and generate routes, at
-	// input_tokens_details.cache_write_tokens on the Responses routes. The
+	// input_tokens_details.cache_write_tokens on the Responses routes, at
+	// PromptInfo.num_cache_creation_tokens on vllm.Inference. The
 	// decode step substitutes it into the usage block it streams to the
 	// client, because a decode worker never runs the prefill, so the count it
 	// reports describes nothing rather than the cache writes. It follows the
