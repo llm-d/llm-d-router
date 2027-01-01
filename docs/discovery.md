@@ -589,8 +589,8 @@ they run under the controller manager, but with these reconcilers off.
   [Kubernetes-backed discovery plugin](#kubernetes-backed-discovery-plugins)
   notification sources are bound to the controller manager as in the default
   Kubernetes mode.
-- **Peer discovery**, except `k8s-peer-discovery`, which needs the Kubernetes
-  API and is inactive here. Other peer discovery plugins, such as
+- **`k8s-peer-discovery`**, with cluster-free discovery plugins only. It needs
+  the Kubernetes API and is inactive here. Other peer discovery plugins, such as
   `dns-peer-discovery`, run, and a cross-replica syncer that consumes the peer
   set, such as `p2p-syncer`, works with them; see
   [Consuming the peer set](peer-discovery.md#consuming-the-peer-set).
