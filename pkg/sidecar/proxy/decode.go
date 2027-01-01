@@ -120,6 +120,13 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 	}
 
 	streamingEnabled, _ := body[reqcommon.FieldStream].(bool)
+	// Recorded before stream_options is removed from the chunk requests.
+	var includeUsage bool
+	if opts, ok := body[reqcommon.FieldStreamOptions].(map[string]any); ok {
+		includeUsage = reqcommon.BoolFieldEnabled(opts, reqcommon.FieldIncludeUsage)
+	}
+	// Envelope (id, created, model) of the first chunk, shared by every event.
+	var streamEnv map[string]any
 	originalMaxTokens := resolveMaxTokens(body)
 
 	span.SetAttributes(
@@ -355,7 +362,16 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 
 		if streamingEnabled {
 			last := terminal || empty || remainingTokens(originalMaxTokens, totalTokens) == 0
-			if err := emitSSEChunk(w, chunkResponse, last); err != nil {
+			first := streamEnv == nil
+			if first {
+				streamEnv = map[string]any{}
+				for _, k := range []string{"id", "created", reqcommon.FieldModel} {
+					if v, ok := chunkResponse[k]; ok {
+						streamEnv[k] = v
+					}
+				}
+			}
+			if err := emitSSEChunk(w, chunkResponse, streamEnv, first, last); err != nil {
 				logger.Error(err, "failed to write SSE chunk to client")
 				return
 			}
@@ -395,10 +411,14 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 	if streamingEnabled {
 		// Emit corrected cumulative usage as a final event before [DONE].
 		// Individual chunk events have usage stripped by emitSSEChunk.
-		if lastResponse != nil {
+		if lastResponse != nil && includeUsage {
 			usageEvent := map[string]any{
 				reqcommon.FieldUsage:   cumulativeUsage,
 				reqcommon.FieldChoices: []any{},
+			}
+			maps.Copy(usageEvent, streamEnv)
+			if obj, ok := lastResponse["object"].(string); ok {
+				usageEvent["object"] = streamObject(obj)
 			}
 			if data, err := json.Marshal(usageEvent); err == nil {
 				fmt.Fprintf(w, "%s%s\n\n", reqcommon.SSEDataPrefix, data)
@@ -510,8 +530,12 @@ func extractFinishReason(response map[string]any) string {
 // non-streaming response into a streaming delta event (chat or legacy).
 // Unless last is set, finish_reason is null: the decoder stopped that chunk at
 // its chunk budget, and the next chunk continues the response.
-func emitSSEChunk(w http.ResponseWriter, chunkResponse map[string]any, last bool) error {
+func emitSSEChunk(w http.ResponseWriter, chunkResponse, env map[string]any, first, last bool) error {
 	streamChunk := maps.Clone(chunkResponse)
+	maps.Copy(streamChunk, env)
+	if obj, ok := streamChunk["object"].(string); ok {
+		streamChunk["object"] = streamObject(obj)
+	}
 
 	if choices, _ := chunkResponse[reqcommon.FieldChoices].([]any); len(choices) > 0 {
 		streamChoices := make([]any, 0, len(choices))
@@ -528,7 +552,11 @@ func emitSSEChunk(w http.ResponseWriter, chunkResponse map[string]any, last bool
 			if last {
 				streamChoice[reqcommon.FieldFinishReason] = choice[reqcommon.FieldFinishReason]
 			}
-			streamChoice[reqcommon.FieldDelta] = map[string]any{reqcommon.FieldContent: text, reqcommon.FieldRole: reqcommon.RoleAssistant}
+			delta := map[string]any{reqcommon.FieldContent: text}
+			if first {
+				delta[reqcommon.FieldRole] = reqcommon.RoleAssistant
+			}
+			streamChoice[reqcommon.FieldDelta] = delta
 			streamChoices = append(streamChoices, streamChoice)
 		}
 		streamChunk[reqcommon.FieldChoices] = streamChoices
@@ -542,6 +570,14 @@ func emitSSEChunk(w http.ResponseWriter, chunkResponse map[string]any, last bool
 	}
 	_, err = fmt.Fprintf(w, "%s%s\n\n", reqcommon.SSEDataPrefix, data)
 	return err
+}
+
+// streamObject maps a non-streaming object type to its streaming form.
+func streamObject(obj string) string {
+	if obj == "chat.completion" {
+		return "chat.completion.chunk"
+	}
+	return obj
 }
 
 // firstChoice returns choices[0] from a response map, or nil.

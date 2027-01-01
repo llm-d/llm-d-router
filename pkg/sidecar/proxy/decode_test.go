@@ -794,7 +794,7 @@ var _ = Describe("Chunked Decode", func() {
 			defer ti.stop()
 
 			resp := doPost(ti.addr,
-				`{"messages":[{"role":"user","content":"Hi"}],"max_tokens":10,"stream":true}`)
+				`{"messages":[{"role":"user","content":"Hi"}],"max_tokens":10,"stream":true,"stream_options":{"include_usage":true}}`)
 			Expect(resp.StatusCode).To(Equal(http.StatusOK))
 			Expect(resp.Header.Get("Content-Type")).To(Equal("text/event-stream"))
 
@@ -826,6 +826,49 @@ var _ = Describe("Chunked Decode", func() {
 			Expect(completionTokens).To(Equal(10))
 			Expect(totalTokens).To(Equal(15))
 		})
+
+		DescribeTable("sends one chat.completion.chunk envelope for the whole stream",
+			func(streamOptions string, wantUsage bool) {
+				second := strings.NewReplacer(`"test-id"`, `"second-id"`, `1234567890`, `1234567899`).
+					Replace(chatResponse("world", "stop", 9, 5))
+				ti := newChunkedTestSetup(5, []string{chatResponse("hello ", finishReasonLength, 5, 5), second})
+				defer ti.stop()
+
+				resp := doPost(ti.addr,
+					`{"messages":[{"role":"user","content":"Hi"}],"max_tokens":10,"stream":true`+streamOptions+`}`)
+				Expect(resp.StatusCode).To(Equal(http.StatusOK))
+				body, err := io.ReadAll(resp.Body)
+				Expect(err).ToNot(HaveOccurred())
+
+				var deltas []any
+				usageEvents := 0
+				for _, line := range strings.Split(string(body), "\n") {
+					data, ok := strings.CutPrefix(line, reqcommon.SSEDataPrefix)
+					if !ok || line == reqcommon.SSEDone {
+						continue
+					}
+					var event map[string]any
+					Expect(json.Unmarshal([]byte(data), &event)).To(Succeed())
+					Expect(event).To(HaveKeyWithValue("object", "chat.completion.chunk"))
+					Expect(event).To(HaveKeyWithValue("id", "test-id"))
+					Expect(event).To(HaveKeyWithValue("created", float64(1234567890)))
+					Expect(event).To(HaveKeyWithValue(reqcommon.FieldModel, "test-model"))
+					if choice := firstChoice(event); choice != nil {
+						deltas = append(deltas, choice[reqcommon.FieldDelta])
+					} else {
+						usageEvents++
+					}
+				}
+				Expect(deltas).To(Equal([]any{
+					map[string]any{reqcommon.FieldRole: reqcommon.RoleAssistant, reqcommon.FieldContent: "hello "},
+					map[string]any{reqcommon.FieldContent: "world"},
+				}))
+				Expect(usageEvents == 1).To(Equal(wantUsage))
+			},
+			Entry("without stream_options", ``, false),
+			Entry("include_usage false", `,"stream_options":{"include_usage":false}`, false),
+			Entry("include_usage true", `,"stream_options":{"include_usage":true}`, true),
+		)
 
 		DescribeTable("reports a finish reason only on the last chunk",
 			func(maxTokens int, decodeResponses []string, wantFinishReasons []any) {
