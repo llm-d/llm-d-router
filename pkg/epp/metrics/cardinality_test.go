@@ -134,6 +134,31 @@ func TestPreAdmitModelLabelsSurvivesFlood(t *testing.T) {
 		"configured target emits its real label after the flood")
 }
 
+// Model servers report names at runtime, so the pinned set needs its own bound.
+func TestPreAdmitServedModelLabelBoundsPins(t *testing.T) {
+	const testCap = 5
+	oldModels, oldServed := modelLabelLimiter, servedModelLimiter
+	modelLabelLimiter = metricsutil.NewBoundedLabel(0)
+	servedModelLimiter = metricsutil.NewBoundedLabel(testCap)
+	t.Cleanup(func() { modelLabelLimiter, servedModelLimiter = oldModels, oldServed })
+
+	PreAdmitServedModelLabel("")
+	PreAdmitServedModelLabel("invalid\xff")
+	for i := range testCap + 1 {
+		PreAdmitServedModelLabel(fmt.Sprintf("served-%d", i))
+		PreAdmitServedModelLabel("served-0")
+	}
+
+	for i := range testCap {
+		name := fmt.Sprintf("served-%d", i)
+		require.Equal(t, name, boundModel(name))
+	}
+	require.Equal(t, metricsutil.OverflowValue, boundModel(fmt.Sprintf("served-%d", testCap)))
+
+	PreAdmitModelLabels("configured")
+	require.Equal(t, "configured", boundModel("configured"), "served names do not use up room for configured names")
+}
+
 // RecordRequestCounter draws its model_name label from the request body, so a
 // flood of distinct names must not grow the time series set without bound.
 func TestRecordRequestCounterBoundsModelCardinality(t *testing.T) {
