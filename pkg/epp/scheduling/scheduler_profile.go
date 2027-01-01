@@ -534,6 +534,17 @@ func endpointID(endpoint fwksched.Endpoint) string {
 	return ""
 }
 
+// endpointIDLess reports whether a's endpointID sorts before b's. Endpoints that
+// share a namespace compare by name, which gives the same order without building
+// the ID strings.
+func endpointIDLess(a, b fwksched.Endpoint) bool {
+	am, bm := a.GetMetadata(), b.GetMetadata()
+	if am != nil && bm != nil && am.ID.Namespace == bm.ID.Namespace {
+		return am.ID.Name < bm.ID.Name
+	}
+	return endpointID(a) < endpointID(b)
+}
+
 // endpointScoresByID rekeys a scorer's per-endpoint scores by endpoint ID for
 // decision recording. Only called when a decision collector is present.
 func endpointScoresByID(scores map[fwksched.Endpoint]float64) map[string]float64 {
@@ -554,7 +565,7 @@ func topScoredEndpoints(scored []*fwksched.ScoredEndpoint, limit int) ([]string,
 		if ranked[i].Score != ranked[j].Score {
 			return ranked[i].Score > ranked[j].Score
 		}
-		return endpointID(ranked[i]) < endpointID(ranked[j])
+		return endpointIDLess(ranked[i], ranked[j])
 	})
 	if limit < len(ranked) {
 		ranked = ranked[:limit]

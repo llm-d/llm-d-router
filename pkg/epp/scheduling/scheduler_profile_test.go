@@ -20,6 +20,7 @@ package scheduling
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -434,6 +435,53 @@ func TestEnforceScoreRange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTopScoredEndpoints(t *testing.T) {
+	scored := []*fwksched.ScoredEndpoint{
+		newScoredEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "a", Name: "z"}}, 1),
+		newScoredEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "b", Name: "a"}}, 1),
+		newScoredEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "a", Name: "b"}}, 1),
+		newScoredEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "c"}}, 1),
+		newScoredEndpoint(nil, 1),
+		newScoredEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "a-b", Name: "a"}}, 1),
+		newScoredEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "b", Name: "top"}}, 2),
+	}
+	// "a-b/a" sorts before "a/b" because '-' orders before '/'.
+	wantNames := []string{"b/top", "", "/c", "a-b/a", "a/b", "a/z", "b/a"}
+	wantScores := []float64{2, 1, 1, 1, 1, 1, 1}
+
+	for _, tt := range []struct {
+		name  string
+		limit int
+		want  int
+	}{
+		{name: "limit_zero", limit: 0, want: 0},
+		{name: "limit_below_count", limit: 5, want: 5},
+		{name: "limit_above_count", limit: 10, want: 7},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			names, scores := topScoredEndpoints(scored, tt.limit)
+			assert.Equal(t, wantNames[:tt.want], names)
+			assert.Equal(t, wantScores[:tt.want], scores)
+		})
+	}
+}
+
+func TestTopScoredEndpointsTieAllocations(t *testing.T) {
+	scored := make([]*fwksched.ScoredEndpoint, 100)
+	for i := range scored {
+		id := k8stypes.NamespacedName{Namespace: "default", Name: fmt.Sprintf("pod-%d", i*37%len(scored))}
+		scored[i] = newScoredEndpoint(&fwkdl.EndpointMetadata{ID: id}, 1)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		topScoredEndpoints(scored, maxTracedEndpointScores)
+	})
+	assert.Less(t, allocs, 20.0, "tie-breaks must not build an ID string per comparison")
+}
+
+func newScoredEndpoint(metadata *fwkdl.EndpointMetadata, score float64) *fwksched.ScoredEndpoint {
+	return &fwksched.ScoredEndpoint{Endpoint: fwksched.NewEndpoint(metadata, nil, nil), Score: score}
 }
 
 func TestRequestSpanAttributes(t *testing.T) {
