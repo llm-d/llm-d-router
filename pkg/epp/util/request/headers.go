@@ -34,6 +34,11 @@ import (
 // requestHandler.propagatePriority is on.
 const VllmPriorityHeader = "x-vllm-priority"
 
+// SGLangOverridePriorityHeader is SGLang's priority override header, read ahead
+// of body "priority" when SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES is set. Kept
+// outside InternalRoutingHeaders so it is stripped only when propagatePriority is on.
+const SGLangOverridePriorityHeader = "x-override-priority"
+
 var (
 	// InputControlHeaders are sent by the Gateway/User to control EPP behavior.
 	// We must extract these, then strip them so they don't leak to the backend.

@@ -57,11 +57,11 @@ dataLayer:
 `, propagate)
 }
 
-// TestVllmPriorityHeader_FollowsPropagatePriority sends a client
-// X-Vllm-Priority, which vLLM reads ahead of the body priority. With
-// propagatePriority on, EPP owns the body priority, so it removes the header;
-// with it off, the client body priority reaches vLLM unchanged, so the header
-// is forwarded too.
+// TestVllmPriorityHeader_FollowsPropagatePriority sends client X-Vllm-Priority
+// and X-Override-Priority headers, which vLLM and SGLang read ahead of the body
+// priority. With propagatePriority on, EPP owns the body priority, so it removes
+// both headers; with it off, the client body priority reaches the backend
+// unchanged, so both headers are forwarded too.
 func TestVllmPriorityHeader_FollowsPropagatePriority(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
 		"max_tokens": 100, "model": modelMyModelTarget, "prompt": "priority", "temperature": 0, "priority": 5,
@@ -92,6 +92,7 @@ func TestVllmPriorityHeader_FollowsPropagatePriority(t *testing.T) {
 				metadata.ObjectiveKey:        modelMyModel,
 				metadata.ModelNameRewriteKey: modelMyModelTarget,
 				"X-Vllm-Priority":            "-2147483648",
+				"X-Override-Priority":        "2147483647",
 			}
 			if tt.path != "" {
 				headers[":path"] = tt.path
@@ -104,11 +105,13 @@ func TestVllmPriorityHeader_FollowsPropagatePriority(t *testing.T) {
 			require.Len(t, responses, 2, "the request must be routed")
 
 			mutation := responses[0].GetRequestHeaders().GetResponse().GetHeaderMutation()
-			require.Empty(t, headerValue(mutation.GetSetHeaders(), requtil.VllmPriorityHeader), "EPP must not set the header")
-			if tt.wantRemoved {
-				require.Contains(t, mutation.GetRemoveHeaders(), requtil.VllmPriorityHeader)
-			} else {
-				require.NotContains(t, mutation.GetRemoveHeaders(), requtil.VllmPriorityHeader)
+			for _, header := range []string{requtil.VllmPriorityHeader, requtil.SGLangOverridePriorityHeader} {
+				require.Empty(t, headerValue(mutation.GetSetHeaders(), header), "EPP must not set %s", header)
+				if tt.wantRemoved {
+					require.Contains(t, mutation.GetRemoveHeaders(), header)
+				} else {
+					require.NotContains(t, mutation.GetRemoveHeaders(), header)
+				}
 			}
 		})
 	}
