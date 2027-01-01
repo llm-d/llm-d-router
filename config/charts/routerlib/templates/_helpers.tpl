@@ -1434,11 +1434,15 @@ defaulting to the render Service when it is enabled.
 {{- $_ = set $server "metrics_port" (include "llm-d-router.coordinator.metricsPort" . | int) -}}
 {{- $_ = set $server "secure_serving" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
 {{- if eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
-  {{- $_ = set $server "loopback" (dict
+  {{- $loopback := dict
         "engine" (include "llm-d-router.coordinator.frontend.engine" .)
         "frontend_addr" (printf "127.0.0.1:%s" (include "llm-d-router.coordinator.frontend.port" .))
         "callback_addr" (printf "127.0.0.1:%s" (include "llm-d-router.coordinator.frontend.callbackPort" .))
-        "max_inflight" (include "llm-d-router.coordinator.frontend.maxInflight" . | int)) -}}
+        "max_inflight" (include "llm-d-router.coordinator.frontend.maxInflight" . | int) -}}
+  {{- with ($coord.frontend | default dict).forwardMedia -}}
+    {{- $_ = set $loopback "forward_media" . -}}
+  {{- end -}}
+  {{- $_ = set $server "loopback" $loopback -}}
 {{- end -}}
 {{- $_ = set $cfg "server" $server -}}
 {{- $serviceDomain := printf "%s.svc.%s" .Release.Namespace (.Values.router.clusterDomain | default "cluster.local") -}}
@@ -1580,9 +1584,39 @@ Coordinator frontend validations.
   {{- if eq $port $callbackPort -}}
     {{- fail (printf ".Values.router.coordinator.frontend.port and callbackPort must differ, got %d for the two" $port) -}}
   {{- end -}}
+  {{- $forwardMedia := $frontend.forwardMedia -}}
+  {{- if not (kindIs "invalid" $forwardMedia) -}}
+    {{- if not (kindIs "slice" $forwardMedia) -}}
+      {{- fail (printf ".Values.router.coordinator.frontend.forwardMedia must be a list, got %v" $forwardMedia) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $forwardMedia -}}
+    {{- $seen := dict -}}
+    {{- range $forwardMedia -}}
+      {{- if ne (toString .) "image" -}}
+        {{- fail (printf ".Values.router.coordinator.frontend.forwardMedia supports only image, got %q" (toString .)) -}}
+      {{- end -}}
+      {{- if hasKey $seen (toString .) -}}
+        {{- fail (printf ".Values.router.coordinator.frontend.forwardMedia lists %q twice" (toString .)) -}}
+      {{- end -}}
+      {{- $_ := set $seen (toString .) true -}}
+    {{- end -}}
+    {{- if ne $engine "vllm" -}}
+      {{- fail (printf ".Values.router.coordinator.frontend.forwardMedia requires router.coordinator.frontend.engine=vllm, got %q" $engine) -}}
+    {{- end -}}
+    {{- $hasReplaceMediaURLs := false -}}
+    {{- range (index $pipeline "steps" | default list) -}}
+      {{- if eq (toString (index . "type")) "replace-media-urls" -}}
+        {{- $hasReplaceMediaURLs = true -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not $hasReplaceMediaURLs -}}
+      {{- fail ".Values.router.coordinator.frontend.forwardMedia requires a replace-media-urls step in router.coordinator.config.pipeline.steps" -}}
+    {{- end -}}
+  {{- end -}}
   {{- $server := index ($coord.config | default dict) "server" | default dict -}}
   {{- if hasKey $server "loopback" -}}
-    {{- fail ".Values.router.coordinator.config.server.loopback is set by the chart; use router.coordinator.frontend.engine, port, callbackPort and maxInflight" -}}
+    {{- fail ".Values.router.coordinator.config.server.loopback is set by the chart; use router.coordinator.frontend.engine, port, callbackPort, maxInflight and forwardMedia" -}}
   {{- end -}}
   {{- $drain := include "llm-d-router.coordinator.durationSeconds" (list "drain_timeout" $server.drain_timeout "0s") | float64 -}}
   {{- $shutdown := include "llm-d-router.coordinator.durationSeconds" (list "shutdown_timeout" $server.shutdown_timeout "25s") | float64 -}}

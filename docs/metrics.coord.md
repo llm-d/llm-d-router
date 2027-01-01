@@ -139,6 +139,7 @@ Recorded by the pipeline executor, which brackets every step it runs. This famil
 
 **Key details:**
 *   Only steps that actually executed are recorded. Trailing steps from early exits (e.g., conditional-decode hit) or failures are not emitted.
+*   A step that does not apply to a request is not run or recorded: `replace-media-urls` on gRPC requests, including vLLM loopback generation callbacks, and on `/inference/v1/generate`.
 *   A step that runs again records `step_duration_seconds` for each attempt. A failure that a re-run follows does not count in `step_errors_total`.
 
 ### Upstream call family

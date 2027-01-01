@@ -22,12 +22,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -779,6 +783,151 @@ func TestExecute_RecordsEncodeFanoutIncludingZero(t *testing.T) {
 	}
 	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "llm_d_coordinator_encode_subrequests", map[string]string{"route": coordmetrics.RouteUnknown}))
 	require.InDelta(t, 3.0, histogramSampleSum(t, reg, "llm_d_coordinator_encode_subrequests", map[string]string{"route": coordmetrics.RouteUnknown}), 1e-9)
+}
+
+func TestExecuteStep_RecordsStepMetrics(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name      string
+		ctx       context.Context
+		err       error
+		wantError string
+	}{
+		{name: "success", ctx: context.Background()},
+		{name: "bad_request", ctx: context.Background(), err: fmt.Errorf("bad media: %w", ErrBadRequest), wantError: coordmetrics.ErrorCodeBadRequest},
+		{name: "client_cancellation", ctx: cancelled, err: fmt.Errorf("download: %w", context.Canceled)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			step := &mockStep{name: "prefetch", fn: func(context.Context, *RequestContext) error { return tc.err }}
+			require.ErrorIs(t, ExecuteStep(tc.ctx, &RequestContext{}, step), tc.err)
+			require.Equal(t, uint64(1), histogramSampleCount(t, reg, stepDurationMetric, map[string]string{"step": "prefetch"}))
+			require.InDelta(t, 0.0, mustGauge(t, reg, "llm_d_coordinator_step_running", map[string]string{"step": "prefetch"}), 1e-9)
+			for _, code := range []string{coordmetrics.ErrorCodeBadRequest, coordmetrics.ErrorCodeInternal} {
+				want := 0.0
+				if code == tc.wantError {
+					want = 1
+				}
+				require.InDelta(t, want, stepErrorCount(t, reg, "prefetch", code), 1e-9, code)
+			}
+		})
+	}
+}
+
+// skipStep is a mockStep that implements Skipper.
+type skipStep struct {
+	mockStep
+	skip bool
+}
+
+func (s *skipStep) Skip(*RequestContext) bool { return s.skip }
+
+// stepSeries counts the series of the step_* metric name that carry the step
+// label value step.
+func stepSeries(t *testing.T, reg *prometheus.Registry, name, step string) int {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	n := 0
+	for _, mf := range mfs {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "step" && l.GetValue() == step {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+// A step that skips the request does not run and leaves no span, step_*
+// series or timing; one that does not skip runs as any step does.
+func TestExecute_SkipperStep(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		skip bool
+	}{
+		{"skipped", true},
+		{"not_skipped", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := setupSpanRecorder(t)
+			reg := newMetricsRegistry(t)
+			var logged []string
+			ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+				logged = append(logged, args)
+			}, funcr.Options{Verbosity: logutil.DEFAULT}))
+			calls := 0
+			prefetch := &skipStep{skip: tc.skip, mockStep: mockStep{name: "prefetch", fn: func(context.Context, *RequestContext) error {
+				calls++
+				time.Sleep(time.Millisecond)
+				return nil
+			}}}
+			decode := &mockStep{name: "decode", fn: func(context.Context, *RequestContext) error { return nil }}
+			reqCtx := &RequestContext{}
+
+			require.NoError(t, New([]Step{prefetch, decode}).Execute(ctx, reqCtx))
+
+			want := 1
+			if tc.skip {
+				want = 0
+			}
+			require.Equal(t, want, calls)
+			require.Equal(t, uint64(want), histogramSampleCount(t, reg, stepDurationMetric, map[string]string{"step": "prefetch"}))
+			require.Equal(t, want, stepSeries(t, reg, "llm_d_coordinator_step_running", "prefetch"))
+			require.Equal(t, want, strings.Count(strings.Join(spanNames(recorder), ","), "prefetch"))
+			require.Equal(t, want, strings.Count(strings.Join(logged, "\n"), `"prefetch"=`))
+			require.Equal(t, want == 1, reqCtx.StepDuration >= time.Millisecond)
+			require.Equal(t, uint64(1), histogramSampleCount(t, reg, stepDurationMetric, map[string]string{"step": "decode"}))
+		})
+	}
+}
+
+// A re-run that starts at a skipped step skips it again and re-runs the steps
+// after it.
+func TestExecute_StepRerunFromSkippedStep(t *testing.T) {
+	prefetchCalls, renderCalls, decodeCalls := 0, 0, 0
+	steps := []Step{
+		&skipStep{skip: true, mockStep: mockStep{name: "prefetch", fn: func(context.Context, *RequestContext) error {
+			prefetchCalls++
+			return nil
+		}}},
+		&mockStep{name: "render", fn: func(context.Context, *RequestContext) error {
+			renderCalls++
+			return nil
+		}},
+		&mockStep{name: "decode", fn: func(context.Context, *RequestContext) error {
+			decodeCalls++
+			if decodeCalls == 1 {
+				return &StepRerunError{Step: "decode", From: "prefetch", Cause: errors.New("retryable")}
+			}
+			return nil
+		}},
+	}
+	p := New(steps)
+	p.SetMaxStepReruns(1)
+	require.NoError(t, p.Execute(context.Background(), &RequestContext{}))
+	require.Zero(t, prefetchCalls)
+	require.Equal(t, 2, renderCalls)
+	require.Equal(t, 2, decodeCalls)
+}
+
+func TestExecuteStep_SkippedStepRecordsNothing(t *testing.T) {
+	reg := newMetricsRegistry(t)
+	calls := 0
+	step := &skipStep{skip: true, mockStep: mockStep{name: "prefetch", fn: func(context.Context, *RequestContext) error {
+		calls++
+		return errors.New("must not run")
+	}}}
+	require.NoError(t, ExecuteStep(context.Background(), &RequestContext{}, step))
+	require.Zero(t, calls)
+	require.Zero(t, stepSeries(t, reg, stepDurationMetric, "prefetch"))
+	require.Zero(t, stepSeries(t, reg, "llm_d_coordinator_step_running", "prefetch"))
 }
 
 func TestExecute_AccumulatesStepDuration(t *testing.T) {

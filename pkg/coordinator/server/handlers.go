@@ -307,7 +307,30 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		logger.V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", droppedFields)
 	}
 
-	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
+	// A request with media parts goes through the frontend only when
+	// server.loopback.forward_media lists all of its modalities.
+	var modalities []reqcommon.Modality
+	if s.frontendProxy != nil && textRoute {
+		modalities = steps.MediaModalities(reqCtx)
+		viaLoopback = len(modalities) == 0 || s.forwardsModalities(modalities)
+	}
+	// The media is fetched before the max_inflight slot is taken, so a slow
+	// media host does not hold a slot of the frontend.
+	forwardBody := [][]byte{reqCtx.OriginalBody}
+	if viaLoopback && len(modalities) > 0 {
+		forwardBody, err = s.prefetchMedia(ctx, reqCtx)
+		if err != nil {
+			if pipeline.IsClientCancellation(ctx, err) {
+				logger.V(logutil.VERBOSE).Info("media prefetch aborted: client cancelled", "error", err)
+				return
+			}
+			status, msg, code := classifyMediaPrefetchError(err, requestID)
+			logger.Error(err, "media prefetch before loopback forward failed", "status", status)
+			recordRequestError(code)
+			rejectInference(logger, cw, apiType, status, msg)
+			return
+		}
+	}
 	received := []any{"path", r.URL.Path, "model", model, "stream", stream}
 	frontendRequestID := requestID
 	var slot *renderSlot
@@ -333,7 +356,7 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 	logger.V(logutil.DEFAULT).Info("received request", received...)
 
 	if viaLoopback {
-		s.forwardToFrontend(ctx, r, reqCtx, frontendRequestID)
+		s.forwardToFrontend(ctx, r, reqCtx, frontendRequestID, forwardBody)
 		if cw.transportErr != nil {
 			if ctx.Err() != nil {
 				return
