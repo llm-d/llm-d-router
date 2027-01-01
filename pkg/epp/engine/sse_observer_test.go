@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/sglanghttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
@@ -450,6 +451,40 @@ func TestSession_SSEResponseObserver_SkipsOpeningComments(t *testing.T) {
 	sess.OnResponseBodyChunk(ctx, []byte("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"), false)
 	require.Equal(t, []bool{false}, dir.bodyCalls)
 	require.False(t, sess.FirstTokenTimestamp.IsZero())
+}
+
+// The observer reports an error event one read late, so the session learns of
+// it on the chunk after the one it timed.
+func TestSession_SSEResponseObserver_ErrorTokenLatency(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	obs := usage.NewSSEResponseObserver()
+	ctx := usage.WithSSEResponseObserver(t.Context(), obs)
+	sess := NewSession(ctx, SessionDeps{
+		Director:       &noopDirector{},
+		ParserRegistry: newTestSSEParserRegistry(t, openai.NewOpenAIParser()),
+	})
+	defer sess.Close(ctx)
+	_, err := sess.OnRequestHeaders(ctx, RequestHeadersInput{Method: http.MethodPost, Path: reqcommon.PathChatCompletions, HasBody: true, TrustedCaller: true})
+	require.NoError(t, err)
+	sess.IncomingModelName, sess.TargetModelName = "observed-error", "observed-error"
+	sess.RequestReceivedTimestamp = time.Now().Add(-time.Second)
+	action := sess.OnResponseHeaders(ctx, ResponseHeadersInput{StatusCode: http.StatusOK, Headers: map[string]string{":status": "200", "content-type": "text/event-stream"}})
+	require.True(t, action.FinishOnClose)
+
+	for _, chunk := range []string{"data: {\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n", "data: [DONE]\n\n"} {
+		sess.OnResponseBodyChunk(ctx, []byte(chunk), false)
+		obs.ObserveNonUsageChunk([]byte(chunk))
+	}
+	sess.OnResponseBodyCompleteAt(ctx, time.Now())
+
+	labels := map[string]string{"model_name": "observed-error"}
+	require.Equal(t, 503, sess.ResponseStreamErrorStatus)
+	require.Zero(t, histogramSampleCount(t, "llm_d_epp_request_ttft_seconds", labels))
+	require.Zero(t, histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", labels))
+	require.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds", labels))
 }
 
 func TestSession_SSEResponseObserver_CachedTokensChunkAllocs(t *testing.T) {

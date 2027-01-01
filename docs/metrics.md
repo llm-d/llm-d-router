@@ -189,6 +189,9 @@ sum by (api_surface) (rate(llm_d_epp_request_error_total[5m]))
 The request counter excludes parsing and scheduling failures; the error counter includes
 those failures. Their ratio does not represent the error fraction of all incoming requests.
 Latency observations require response completion and exclude interrupted requests.
+`llm_d_epp_request_ttft_seconds` and `llm_d_epp_request_streaming_itl_seconds` also exclude error
+responses: an HTTP or gRPC error status, or an error event in the stream. A stream that fails after
+its first token keeps the inter-token samples from before the error.
 Token usage is observed once on response completion, including usage accumulated across
 Messages streaming events. Input tokens include uncached and cached prompt tokens;
 `request_cached_tokens` records the cache-read subset reported by the model server.

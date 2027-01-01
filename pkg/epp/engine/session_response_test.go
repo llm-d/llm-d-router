@@ -1353,6 +1353,13 @@ func TestSessionHandleResponseBody_RecordsUsageAndTTFTOnRequestSpan(t *testing.T
 			want:      map[attribute.Key]attribute.Value{},
 		},
 		{
+			name:      "stream_opens_with_an_error",
+			chunks:    []string{`data: {"error":{"message":"x","code":500}}` + "\n\n", `data: [DONE]`},
+			streaming: true,
+			endStream: true,
+			want:      map[attribute.Key]attribute.Value{},
+		},
+		{
 			name:      "non_streaming_response",
 			chunks:    []string{`{"choices":[{"text":"Hello"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}`},
 			endStream: true,
@@ -1406,6 +1413,56 @@ func TestSessionHandleResponseBody_RecordsUsageAndTTFTOnRequestSpan(t *testing.T
 			} else {
 				assert.Equal(t, attribute.EMPTY, ttft.Type(), "unexpected TTFT")
 			}
+		})
+	}
+}
+
+// An error response adds no TTFT sample, and no inter-token latency sample from
+// the error on.
+func TestSessionErrorResponseTokenLatency(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+
+	const (
+		token     = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+		streamErr = "data: {\"error\":{\"message\":\"x\",\"code\":500}}\n\n"
+		done      = "data: [DONE]\n\n"
+	)
+	errorBody := []string{`{"error":`, `{"message":"queue full","code":503}}`}
+	tests := []struct {
+		name        string
+		status      string
+		contentType string
+		streaming   bool
+		chunks      []string
+		wantITL     uint64
+	}{
+		{name: "http_error_buffered", status: "503", contentType: reqcommon.ContentTypeJSON, chunks: errorBody},
+		{name: "http_error_streamed", status: "503", contentType: reqcommon.ContentTypeJSON, streaming: true, chunks: errorBody},
+		{name: "error_opens_stream", status: "200", contentType: reqcommon.MediaTypeEventStream, chunks: []string{streamErr, done}},
+		{name: "split_error_opens_stream", status: "200", contentType: reqcommon.MediaTypeEventStream, chunks: []string{streamErr[:12], streamErr[12:], done}},
+		{name: "error_after_tokens", status: "200", contentType: reqcommon.MediaTypeEventStream, chunks: []string{token, token, streamErr, done}, wantITL: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := logutil.NewTestLoggerIntoContext(t.Context())
+			sess := NewSession(ctx, SessionDeps{Director: &noopDirector{}, ParserRegistry: newTestParserRegistry()})
+			sess.IncomingModelName, sess.TargetModelName = tc.name, tc.name
+			sess.RequestReceivedTimestamp = time.Now().Add(-time.Second)
+			sess.ModelServerStreaming = tc.streaming
+			sess.OnResponseHeaders(ctx, ResponseHeadersInput{Headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: tc.status,
+				reqcommon.HeaderContentType:  tc.contentType,
+			}})
+			for i, chunk := range tc.chunks {
+				sess.OnResponseBodyChunk(ctx, []byte(chunk), i == len(tc.chunks)-1)
+			}
+
+			labels := map[string]string{"model_name": tc.name}
+			assert.Zero(t, histogramSampleCount(t, "llm_d_epp_request_ttft_seconds", labels), "TTFT samples")
+			assert.Equal(t, tc.wantITL, histogramSampleCount(t, "llm_d_epp_request_streaming_itl_seconds", labels), "inter-token samples")
+			assert.Equal(t, uint64(1), histogramSampleCount(t, "llm_d_epp_request_duration_seconds", labels), "duration samples")
 		})
 	}
 }
