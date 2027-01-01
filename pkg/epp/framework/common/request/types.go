@@ -331,14 +331,6 @@ type arrayInputResult struct {
 	TokenIDs [][]uint32
 }
 
-func parseTokenIDs(v []any, errorPrefix string) ([]uint32, error) {
-	ids, err := reqcommon.ParseTokenIDs(v)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", errorPrefix, err)
-	}
-	return ids, nil
-}
-
 func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 	if len(v) == 0 {
 		return arrayInputResult{}, nil
@@ -355,7 +347,7 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 		}
 		return arrayInputResult{Strings: strings}, nil
 	case float64:
-		ids, err := parseTokenIDs(v, errorPrefix)
+		ids, err := reqcommon.ParseTokenIDField(v, errorPrefix, true)
 		if err != nil {
 			return arrayInputResult{}, err
 		}
@@ -370,7 +362,7 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 			if len(inner) == 0 {
 				return arrayInputResult{}, fmt.Errorf("%s: empty sub-array at index %d", errorPrefix, i)
 			}
-			ids, err := parseTokenIDs(inner, errorPrefix)
+			ids, err := reqcommon.ParseTokenIDField(inner, errorPrefix, true)
 			if err != nil {
 				return arrayInputResult{}, err
 			}
@@ -1282,7 +1274,7 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt
-	ids, err := parseTokenIDs(raw.TokenIDs, "token_ids")
+	ids, err := reqcommon.ParseTokenIDField(raw.TokenIDs, "token_ids", true)
 	if err != nil {
 		return err
 	}

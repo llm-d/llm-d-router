@@ -1826,16 +1826,26 @@ func TestRenderStep_GenerateFormat_NullFeatures(t *testing.T) {
 
 func TestRenderStep_GenerateFormat_MissingTokenIDs(t *testing.T) {
 	step, _ := NewRenderStep(nil, map[string]any{})
-	reqCtx := &pipeline.RequestContext{
-		OriginalPath: reqcommon.PathVLLMGenerate,
-		Body:         map[string]any{"model": "test-model"},
-	}
-	err := step.Execute(context.Background(), reqCtx)
-	if err == nil {
-		t.Fatal("expected error for missing token_ids")
-	}
-	if !errors.Is(err, pipeline.ErrBadRequest) {
-		t.Errorf("expected ErrBadRequest, got %v", err)
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "absent", body: map[string]any{"model": "test-model"}},
+		{name: "empty", body: map[string]any{"model": "test-model", "token_ids": []any{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathVLLMGenerate,
+				Body:         tc.body,
+			}
+			err := step.Execute(context.Background(), reqCtx)
+			if err == nil {
+				t.Fatal("expected error for missing token_ids")
+			}
+			if !errors.Is(err, pipeline.ErrBadRequest) {
+				t.Errorf("expected ErrBadRequest, got %v", err)
+			}
+		})
 	}
 }
 

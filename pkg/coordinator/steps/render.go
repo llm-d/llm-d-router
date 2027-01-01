@@ -221,9 +221,9 @@ func (s *RenderStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
-	tokenIDs, err := extractTokenIDs(reqCtx.Body["token_ids"])
+	tokenIDs, err := reqcommon.ParseTokenIDField(reqCtx.Body["token_ids"], "token_ids", false)
 	if err != nil {
-		return fmt.Errorf("render: %w", err)
+		return fmt.Errorf("render: %w: %w", err, pipeline.ErrBadRequest)
 	}
 	if err := s.checkTokenLimit(len(tokenIDs)); err != nil {
 		return err
@@ -326,7 +326,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		}
 		switch p[0].(type) {
 		case float64, json.Number:
-			// Reject oversized arrays before iterating: parseTokenIDs does an
+			// Reject oversized arrays before iterating: ParseTokenIDField does an
 			// O(n) type-assert per element, so for a runaway prompt the
 			// length check saves real work.
 			if err := s.checkTokenLimit(len(p)); err != nil {
@@ -335,9 +335,9 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 			// Convert to token IDs for downstream steps and validate every
 			// element is numeric; a heterogeneous array fails fast here rather
 			// than reaching vLLM as garbage tokens.
-			tokenIDs, err := parseTokenIDs(p)
+			tokenIDs, err := reqcommon.ParseTokenIDField(p, reqcommon.FieldPrompt, false)
 			if err != nil {
-				return fmt.Errorf("render: %w", err)
+				return fmt.Errorf("render: %w: %w", err, pipeline.ErrBadRequest)
 			}
 			return s.usePromptTokenIDs(logger, reqCtx, tokenIDs)
 		case string:
