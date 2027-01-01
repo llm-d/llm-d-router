@@ -2554,6 +2554,73 @@ func TestVLLMHTTPGenerate_SamplingParityLogprobsAndUnknownKeyRejection(t *testin
 	require.Empty(t, calls[len(calls)-1].Request.GetMedia())
 }
 
+func TestVLLMHTTPGenerate_ForwardsWorkerRejection(t *testing.T) {
+	const (
+		unaryBody  = `{"model":"m","token_ids":[1,2]}`
+		streamBody = `{"model":"m","token_ids":[1,2],"stream":true}`
+		tooLong    = "maximum context length is 4096 tokens"
+	)
+	frame := grpctest.Frame(t, &vllmpb.GenerateResponse{
+		Outputs: &vllmpb.SequenceOutput{NumTokens: 1, TokenIds: []uint32{77}},
+	})
+	// A nil sent writes a trailers-only rejection. Any other value is the body
+	// that precedes the rejection in the trailers.
+	for _, tc := range []struct {
+		name       string
+		newStep    func(*gateway.Client, map[string]any) (pipeline.Step, error)
+		body       string
+		sent       []byte
+		code       codes.Code
+		message    string
+		wantStatus int
+		want       string
+	}{
+		{"decode_unary", steps.NewDecodeStep, unaryBody, nil, codes.InvalidArgument, tooLong, http.StatusBadRequest, tooLong},
+		{"decode_stream", steps.NewDecodeStep, streamBody, nil, codes.InvalidArgument, tooLong, http.StatusBadRequest, tooLong},
+		{"decode_unary_trailers", steps.NewDecodeStep, unaryBody, []byte{}, codes.InvalidArgument, tooLong, http.StatusBadRequest, tooLong},
+		{"decode_stream_trailers", steps.NewDecodeStep, streamBody, []byte{}, codes.InvalidArgument, tooLong, http.StatusBadRequest, tooLong},
+		{"decode_unary_trailers_after_message", steps.NewDecodeStep, unaryBody, frame, codes.InvalidArgument, tooLong, http.StatusBadRequest, tooLong},
+		{"prefill", steps.NewPrefillStep, unaryBody, nil, codes.NotFound, "The model `m` does not exist.", http.StatusNotFound, "The model `m` does not exist."},
+		{"prefill_trailers", steps.NewPrefillStep, unaryBody, []byte{}, codes.InvalidArgument, tooLong, http.StatusBadRequest, tooLong},
+		{"conditional_decode", steps.NewConditionalDecodeStep, unaryBody, nil, codes.InvalidArgument, tooLong, http.StatusBadRequest, tooLong},
+		{"percent_encoded", steps.NewDecodeStep, unaryBody, nil, codes.InvalidArgument, "50% \u00e9\n<b>", http.StatusBadRequest, "50% \u00e9\n<b>"},
+		{"epp_error_envelope", steps.NewDecodeStep, unaryBody, nil, codes.ResourceExhausted, `{"error":{"message":"queue full","type":"rate_limit_error","code":429}}`, http.StatusTooManyRequests, "queue full"},
+		{"no_message", steps.NewDecodeStep, unaryBody, nil, codes.InvalidArgument, "", http.StatusBadRequest, "decode rejected the request: HTTP 400"},
+		{"internal_hides_message", steps.NewDecodeStep, unaryBody, nil, codes.Internal, "10.0.0.7 crashed", http.StatusBadGateway, "internal error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.sent == nil {
+					grpcframe.WriteError(w, tc.code, tc.message)
+					return
+				}
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(tc.sent)
+				_ = http.NewResponseController(w).Flush()
+				grpctest.WriteStatusTrailer(w, tc.code, tc.message)
+			}))
+			gw := gateway.New(config.GatewayConfig{Address: upstream.URL})
+			step, err := tc.newStep(gw, nil)
+			require.NoError(t, err)
+			addr := startCoordinatorH2C(t, config.ServerConfig{}, pipeline.New([]pipeline.Step{step}), gw,
+				server.WithWorkerProtocol(config.WorkerProtocolGRPC))
+
+			req, err := http.NewRequestWithContext(testCtx(t), http.MethodPost, "http://"+addr+reqcommon.PathVLLMGenerate, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.RequestIDHeaderKey, "req-1")
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			var got reqcommon.OpenAIErrorResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.want+" (request_id: req-1)", got.Error.Message)
+		})
+	}
+}
+
 func TestVLLMHTTPGenerate_ConditionalDecodeHitMidStreamSSEErrorAndCancel(t *testing.T) {
 	t.Run("conditional-decode cache hit serves HTTP unary and SSE directly", func(t *testing.T) {
 		reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)

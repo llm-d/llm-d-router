@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -273,6 +274,16 @@ func EncodeStatusMessage(msg string) string {
 		b.WriteByte(hexUpper[c&0x0F])
 	}
 	return b.String()
+}
+
+// DecodeStatusMessage decodes a grpc-message value. A value with an invalid
+// escape is returned as is, as the gRPC over HTTP/2 specification allows.
+func DecodeStatusMessage(msg string) string {
+	decoded, err := url.PathUnescape(msg)
+	if err != nil {
+		return msg
+	}
+	return decoded
 }
 
 func parseFrameHeader(header []byte) (uint32, error) {

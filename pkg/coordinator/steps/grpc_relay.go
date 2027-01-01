@@ -18,6 +18,7 @@ package steps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -446,13 +447,27 @@ func isHTTPTranslatedGRPC(reqCtx *pipeline.RequestContext) bool {
 	return reqCtx != nil && reqCtx.GRPC != nil && !reqCtx.IsNativeGRPC()
 }
 
+// translatedGRPCError returns the error of a leg that failed with st, for a
+// client that gets an HTTP answer. Its Body is an error envelope with the
+// worker's message, as from an HTTP worker. When the EPP rejects a gRPC leg,
+// the gateway sends the EPP's envelope as the grpc-message.
+func translatedGRPCError(step string, st grpcStatusWire) error {
+	httpStatus := grpcStatusToHTTPStatus(st.status)
+	body := []byte(grpcframe.DecodeStatusMessage(st.message))
+	if len(body) > 0 && reqcommon.APIErrorMessage(body) == "" {
+		// A struct of strings and an int always marshals.
+		body, _ = json.Marshal(reqcommon.ErrorEnvelope(reqcommon.APITypeVLLMGenerate, httpStatus, string(body)))
+	}
+	return upstreamError(step, httpStatus, body)
+}
+
 func upstreamGRPCError(step string, reqCtx *pipeline.RequestContext, st grpcStatusWire) error {
 	if err := rerunOnUnavailable(step, reqCtx, st); err != nil {
 		return err
 	}
 	httpStatus := grpcStatusToHTTPStatus(st.status)
 	if isHTTPTranslatedGRPC(reqCtx) {
-		return &pipeline.UpstreamError{Step: step, StatusCode: httpStatus}
+		return translatedGRPCError(step, st)
 	}
 	writeRawGRPCError(reqCtx.ResponseWriter, st)
 	return &pipeline.ResponseWrittenError{
@@ -468,7 +483,7 @@ func decodePreCommitGRPCError(step string, reqCtx *pipeline.RequestContext, st g
 	}
 	httpStatus := grpcStatusToHTTPStatus(st.status)
 	if isHTTPTranslatedGRPC(reqCtx) {
-		return &pipeline.UpstreamError{Step: step, StatusCode: httpStatus}
+		return translatedGRPCError(step, st)
 	}
 	writeRawGRPCError(reqCtx.ResponseWriter, st)
 	return &pipeline.UpstreamStreamedError{Step: step, StatusCode: httpStatus}
