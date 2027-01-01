@@ -78,4 +78,5 @@ dataLayer:
 
 - [Architecture Overview](../../../../docs/architecture.md)
 - [Creating a new Filter guide](../../../../docs/create_new_filter.md)
+- [Creating a new Scorer guide](../../../../docs/create_new_scorer.md)
 
