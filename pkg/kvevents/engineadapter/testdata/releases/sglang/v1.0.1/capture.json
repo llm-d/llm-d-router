@@ -1,0 +1,8 @@
+{
+  "engine": "sglang",
+  "version": "1.0.1",
+  "image": "lmsysorg/sglang@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850",
+  "model": "Qwen/Qwen3-0.6B",
+  "topic": "kv@capture:8000@Qwen/Qwen3-0.6B",
+  "captured": "2027-01-01T00:21:32Z"
+}
