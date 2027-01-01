@@ -182,6 +182,22 @@ func SaturationStageFromContext(ctx context.Context) string {
 	return stage
 }
 
+type withoutStageHoldsKey struct{}
+
+// WithoutStageHolds returns a context for which SaturationDetector.Saturation leaves out the holds
+// and the run-ahead limit of a StageHoldTracker: load and dispatch reservations against the plain
+// capacity. It answers whether a request that already holds the stage can start there now. A
+// detector that counts no holds returns what it always returns.
+func WithoutStageHolds(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutStageHoldsKey{}, true)
+}
+
+// StageHoldsExcluded reports whether the context comes from WithoutStageHolds.
+func StageHoldsExcluded(ctx context.Context) bool {
+	excluded, _ := ctx.Value(withoutStageHoldsKey{}).(bool)
+	return excluded
+}
+
 // DispatchReservationTracker closes the observation gap between flow-control dispatch and the
 // request lifecycle hooks that publish in-flight load. A reservation is created immediately
 // before a request is released from the flow-control queue and removed after PreRequest hooks
@@ -212,6 +228,48 @@ type ReservationBoundedDetector interface {
 	// ReservationsBoundSaturation reports whether a reservation taken by ReserveDispatch is
 	// reflected, before ReserveDispatch returns, in every signal Saturation reports.
 	ReservationsBoundSaturation() bool
+}
+
+// StageHoldTracker is an optional interface for a SaturationDetector that can count an admitted
+// request against one stage before an endpoint of that stage has load for it. A gate that admits a
+// disaggregated request once, at its first worker call, holds the decode stage until the decode
+// call starts. A call to an endpoint that serves both stages is load on both, so the gate holds
+// decode only while no decode endpoint has load for the request.
+//
+// Unlike a dispatch reservation, a hold counts on its own stage only. requestID is the ID the
+// request was dispatched under: on the held stage, a request with a dispatch reservation and a hold
+// counts once. Taking the hold before ReleaseDispatch therefore narrows the reservation to the held
+// stage without moving that stage's count.
+//
+// A hold has no timeout. The caller releases it on every path that ends the request.
+//
+// The decode call of a request that holds decode must not wait for that hold. A caller that makes
+// such a call wait for room reads Saturation with WithoutStageHolds.
+//
+// Implementations MUST be goroutine-safe.
+type StageHoldTracker interface {
+	DispatchReservationTracker
+
+	// SetRunAheadLimit lets the load and the holds of a stage exceed its capacity by limit requests:
+	// Saturation reaches 1.0 for the stage at capacity plus limit. It returns an error when
+	// Saturation does not count holds on the stage. A gate that relies on holds must then not
+	// start, whatever its limit. It is called at most once for a stage, before the first Saturation
+	// call.
+	SetRunAheadLimit(stage string, limit int64) error
+
+	// AcquireHold counts the request against the stage in every Saturation call that starts after it
+	// returns. It returns false, and changes nothing, when the request already holds the stage.
+	AcquireHold(requestID, stage string) bool
+
+	// ReleaseHold ends a hold. It returns false, and changes nothing, when the request does not hold
+	// the stage, so releasing twice is safe. A released stage can be acquired again.
+	ReleaseHold(requestID, stage string) bool
+
+	// WithLoadTransition runs fn while no Saturation call on this detector is in progress. A caller
+	// that publishes a request's endpoint load and releases its hold in one fn keeps Saturation from
+	// counting the request twice or not at all. fn must not block, and must not call Saturation or
+	// WithLoadTransition.
+	WithLoadTransition(fn func())
 }
 
 // RequiredStagesDetector is an optional interface for a SaturationDetector configured with the
