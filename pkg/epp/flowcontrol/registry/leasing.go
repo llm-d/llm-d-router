@@ -78,10 +78,26 @@ func (ls *leasedState) isActive() bool {
 	return ls.leaseCount > 0
 }
 
+// tryMarkForDeletionIfIdle marks the resource for deletion if it has no active leases
+// and is not already marked for deletion.
+func (ls *leasedState) tryMarkForDeletionIfIdle() bool {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	if ls.leaseCount > 0 || ls.markedForDeletion {
+		return false
+	}
+	ls.markedForDeletion = true
+	return true
+}
+
 // checkAndMarkForDeletion returns true if the resource is idle and has exceeded the timeout.
 func (ls *leasedState) checkAndMarkForDeletion(timeout time.Duration, now time.Time) bool {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
+
+	if ls.markedForDeletion {
+		return false
+	}
 
 	active := ls.leaseCount > 0
 	if active {
@@ -121,9 +137,8 @@ func collectLeasedResources[K any, V interface {
 		v := value.(V)
 
 		if v.checkAndMarkForDeletion(timeout, now) {
-			if val, loaded := m.LoadAndDelete(k); loaded {
-				deletedVal := val.(V)
-				resourcesToClean = append(resourcesToClean, deletedVal)
+			if m.CompareAndDelete(k, v) {
+				resourcesToClean = append(resourcesToClean, v)
 			}
 		}
 		return true
@@ -142,14 +157,54 @@ func pinLeasedResource[K any, V interface {
 	createFn func() V,
 	clock clock.Clock,
 ) (V, bool) {
-	for {
-		val, ok := m.Load(key)
-		if !ok {
-			val, ok = m.LoadOrStore(key, createFn())
-		}
-		state := val.(V)
-		isNew := !ok
+	return pinLeasedResourceWithCleanup(m, key, createFn, nil, clock)
+}
 
+// pinLeasedResourceWithCleanup pins an existing resource or inserts a newly created one.
+// The candidate returned by createFn is pre-pinned before LoadOrStore so concurrent
+// idle-deletion checks cannot observe a freshly inserted resource with zero leases.
+// If the candidate is not stored because another goroutine won the race, discardFn is
+// called before returning so any prerequisite leases acquired by createFn can be released.
+func pinLeasedResourceWithCleanup[K any, V interface {
+	leasable
+	comparable
+}](
+	m *sync.Map,
+	key K,
+	createFn func() V,
+	discardFn func(V),
+	clock clock.Clock,
+) (V, bool) {
+	var (
+		candidate    V
+		hasCandidate bool
+	)
+	discardCandidate := func() {
+		if hasCandidate {
+			if discardFn != nil {
+				discardFn(candidate)
+			}
+			var zero V
+			candidate = zero
+			hasCandidate = false
+		}
+	}
+
+	for {
+		val, loaded := m.Load(key)
+		if !loaded {
+			if !hasCandidate {
+				candidate = createFn()
+				candidate.tryPin()
+				hasCandidate = true
+			}
+			val, loaded = m.LoadOrStore(key, candidate)
+			if !loaded {
+				return candidate, true
+			}
+		}
+
+		state := val.(V)
 		if state.tryPin() {
 			// Did the GC delete this object while we were acquiring it?
 			currentVal, ok := m.Load(key)
@@ -158,12 +213,12 @@ func pinLeasedResource[K any, V interface {
 				state.unpin(clock.Now())
 				continue
 			}
-			return state, isNew
+			discardCandidate()
+			return state, false
 		}
 
 		// The GC has marked this resource for deletion. Back off and allow it to die.
-		// We yield the processor to allow the GC goroutine to run and complete LoadAndDelete.
+		// We yield the processor to allow the GC goroutine to run and complete deletion.
 		runtime.Gosched()
-		continue
 	}
 }
