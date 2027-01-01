@@ -129,9 +129,13 @@ func (s *scopeDrain) projection(dim contracts.CapacityDimension, itemByteSize ui
 		}
 	}
 
-	dispatches := max(reqDispatches, byteDispatches)
+	return s.wait(max(reqDispatches, byteDispatches), now), true
+}
+
+// wait projects how long the given number of dispatches takes at the scope's contended pace.
+func (s *scopeDrain) wait(dispatches float64, now time.Time) float64 {
 	if dispatches == 0 || s == nil || s.isIdleExpired(now) {
-		return 0, true
+		return 0
 	}
 
 	var mean float64
@@ -143,9 +147,9 @@ func (s *scopeDrain) projection(dim contracts.CapacityDimension, itemByteSize ui
 	if mean > 0 {
 		// Apply the in-progress stall floor only to the first slot so a single gap does not
 		// inflate every subsequent dispatch when multiple slots must clear.
-		return slotSec + (dispatches-1)*mean, true
+		return slotSec + (dispatches-1)*mean
 	}
-	return dispatches * slotSec, true
+	return dispatches * slotSec
 }
 
 // drainEstimator maintains per-band and global contended drain-interval estimates to project
@@ -227,6 +231,22 @@ func (e *drainEstimator) recordDispatch(priority int, now time.Time) {
 	}
 	band.recordContendedDispatch(now)
 	e.global.recordContendedDispatch(now)
+}
+
+// queueWaits projects, per band, the wait of a request arriving now: the dispatches of the requests
+// the band holds, at its contended pace. Bands with no projection are left out.
+func (e *drainEstimator) queueWaits(priorities []int, registry contracts.FlowRegistry, now time.Time) map[int]float64 {
+	waits := make(map[int]float64, len(priorities))
+	for _, priority := range priorities {
+		snapshot, err := registry.CapacitySnapshot(priority)
+		if err != nil {
+			continue
+		}
+		if w := e.perBand[priority].wait(float64(snapshot.Band.Len), now); w > 0 {
+			waits[priority] = w
+		}
+	}
+	return waits
 }
 
 func (e *drainEstimator) retryAfterHint(

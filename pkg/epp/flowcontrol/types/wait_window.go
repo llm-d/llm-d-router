@@ -22,3 +22,7 @@ import "time"
 // exports it and on the multi-cluster hub that scrapes it. Scrapes are seconds apart and most see
 // no request leave a busy band, so a per-scrape mean would be 0 between departures and hide the backlog.
 const RecentWaitWindow = 30 * time.Second
+
+// PredictedWaitMinBusy is how long a band must hold requests within RecentWaitWindow before its
+// dispatches give a drain rate.
+const PredictedWaitMinBusy = 2 * time.Second
