@@ -331,7 +331,7 @@ When running multiple EPP replicas, plugins differ in whether and how they share
 | `lora-residency-scorer` | Local only | Tracks per-pod LoRA GPU and CPU LRU residency models and adapter demand rates in process memory. |
 | `session-state-producer` | Local only | Maintains `SessionStateRegistry` factual history for `agent-identity` sessions in process memory. |
 | `session-affinity-filter` and `session-affinity-scorer` with `strategy: session_id` | Local only | Maintains server-side TTL session-to-pod binding maps in process memory. (`session-id-producer` only extracts the session identifier attribute per request.) |
-| `latency-observer-producer-hub` | Local only | Keeps a rolling TTFT percentile window from responses observed by that hub replica. |
+| `latency-observer-producer-hub` | Local only | Keeps rolling TTFT and TPOT percentile windows from responses observed by that hub replica. |
 | `burst-prefix-cache-producer` | Local only | Tracks in-flight prompt-sharing burst windows in process memory. |
 | `mm-embeddings-cache-producer` | Local only | Tracks multimodal embeddings cache matches in process memory. |
 | `no-hit-lru-scorer` | Local only | Maintains the cold-request pod LRU ordering in process memory. |

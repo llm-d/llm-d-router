@@ -39,10 +39,17 @@ var (
 	_ fwkrh.ResponseBodyProcessor = &Observer{}
 )
 
+// loadAtDispatch is what an endpoint was carrying when this request was placed:
+// the two coordinates the observer buckets on.
+type loadAtDispatch struct {
+	tokens   int64
+	requests int64
+}
+
 // dispatchInfo links a dispatch to the response that answers it.
 type dispatchInfo struct {
 	endpointID   string
-	inflight     int64
+	load         loadAtDispatch
 	dispatchedAt time.Time
 }
 
@@ -58,7 +65,7 @@ func (d *dispatchInfo) Clone() fwkplugin.StateData {
 // inflightAtDispatch is what each candidate was carrying when Produce ran, keyed
 // by endpoint ID. It lives in PluginState, not on the endpoint: the data-parallel
 // and disaggregated profile handlers rebuild endpoints with empty attribute maps.
-type inflightAtDispatch map[string]int64
+type inflightAtDispatch map[string]loadAtDispatch
 
 // Clone implements [fwkplugin.StateData].
 func (m inflightAtDispatch) Clone() fwkplugin.StateData {
@@ -69,7 +76,12 @@ func (m inflightAtDispatch) Clone() fwkplugin.StateData {
 
 // Produces declares the percentile snapshot this producer publishes.
 func (p *Observer) Produces() map[fwkplugin.DataKey]any {
-	return map[fwkplugin.DataKey]any{p.percentilesDataKey: attrlatency.TTFTPercentiles{}}
+	return map[fwkplugin.DataKey]any{
+		p.percentilesByRequestsDataKey:     attrlatency.LoadBuckets{},
+		p.percentilesByTokensDataKey:       attrlatency.LoadBuckets{},
+		p.tpotPercentilesByRequestsDataKey: attrlatency.LoadBuckets{},
+		p.tpotPercentilesByTokensDataKey:   attrlatency.LoadBuckets{},
+	}
 }
 
 // Consumes declares the in-flight load as Required, so the DAG runs
@@ -93,7 +105,7 @@ func (p *Observer) Produce(_ context.Context, request *fwksched.InferenceRequest
 		if endpoint == nil || endpoint.GetMetadata() == nil {
 			continue
 		}
-		pinned[endpoint.GetMetadata().ID.String()] = readInFlightRequests(endpoint, p.inFlightLoadDataKey)
+		pinned[endpoint.GetMetadata().ID.String()] = readInFlightLoad(endpoint, p.inFlightLoadDataKey)
 	}
 	p.PluginState.Write(request.RequestID, inflightStateKey, pinned)
 	return nil
@@ -108,15 +120,15 @@ func (p *Observer) RequestAbandoned(_ context.Context, request *fwksched.Inferen
 	p.PluginState.Delete(request.RequestID)
 }
 
-// readInFlightRequests returns the endpoint's request count under key, or zero
+// readInFlightLoad returns what the endpoint was carrying under key, or zeroes
 // when the attribute is absent or malformed.
-func readInFlightRequests(endpoint fwksched.Endpoint, key fwkplugin.DataKey) int64 {
+func readInFlightLoad(endpoint fwksched.Endpoint, key fwkplugin.DataKey) loadAtDispatch {
 	if raw, ok := endpoint.Get(key); ok {
 		if load, ok := raw.(*attrconcurrency.InFlightLoad); ok && load != nil {
-			return load.Requests
+			return loadAtDispatch{tokens: load.Tokens, requests: load.Requests}
 		}
 	}
-	return 0
+	return loadAtDispatch{}
 }
 
 // PreRequest records which endpoint won, what it was carrying, and when the
@@ -137,25 +149,25 @@ func (p *Observer) PreRequest(ctx context.Context, request *fwksched.InferenceRe
 	endpointID := md.ID.String()
 	p.PluginState.Write(request.RequestID, dispatchStateKey, &dispatchInfo{
 		endpointID:   endpointID,
-		inflight:     p.pinnedInflight(request.RequestID, endpointID),
+		load:         p.pinnedLoad(request.RequestID, endpointID),
 		dispatchedAt: time.Now(),
 	})
 	return nil
 }
 
-// pinnedInflight returns what Produce recorded, or zero if it never ran.
-func (p *Observer) pinnedInflight(requestID, endpointID string) int64 {
+// pinnedLoad returns what Produce recorded, or zeroes if it never ran.
+func (p *Observer) pinnedLoad(requestID, endpointID string) loadAtDispatch {
 	pinned, err := fwkplugin.ReadPluginStateKey[inflightAtDispatch](p.PluginState, requestID, inflightStateKey)
 	if err != nil {
-		return 0
+		return loadAtDispatch{}
 	}
 	return pinned[endpointID]
 }
 
-// ResponseBody turns the first response chunk into a TTFT observation and
-// releases the dispatch record when the stream ends. The first chunk of a
-// stream is not the final chunk, so this runs on the director's async
-// response-body queue rather than in front of Envoy.
+// ResponseBody turns the first response chunk into a TTFT observation, the last
+// chunk into a TPOT observation, and releases the dispatch record when the stream
+// ends. The first chunk of a stream is not the final chunk, so this runs on the
+// director's async response-body queue rather than in front of Envoy.
 func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.InferenceRequest,
 	response *fwkrh.Response, _ *fwkdl.EndpointMetadata) {
 	if request == nil || response == nil || request.RequestID == "" || p.PluginState == nil {
@@ -165,7 +177,63 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 		p.observeFirstChunk(ctx, request.RequestID, response.EndOfStream)
 	}
 	if response.EndOfStream {
+		p.observeCompletedRequest(ctx, request.RequestID, response)
 		p.PluginState.Delete(request.RequestID)
+	}
+}
+
+// observeCompletedRequest records one time-per-output-token observation for a
+// completed streaming request. The value is the decode span over the token count:
+// (completion - first token) / (tokens - 1), so it excludes time to first token
+// and excludes the queueing before the request was dispatched.
+//
+// The denominator is the completion-token count the response reported when there
+// is one, else the number of stream events it delivered. Usage is present when
+// the client asks for it, when requestHandler.requestStreamUsage is enabled (the
+// EPP requests usage and strips that frame before it reaches the client), or with
+// vLLM's --enable-force-include-usage; otherwise the event count stands in,
+// which approximates the token count.
+func (p *Observer) observeCompletedRequest(ctx context.Context, requestID string, response *fwkrh.Response) {
+	if !response.Streaming {
+		return
+	}
+	// The engine stamps completion timestamps on every end-of-stream chunk, so a
+	// stream that ended on an error status or was cut short would otherwise be
+	// measured as a decode span. Only a naturally terminated, non-error stream
+	// yields an observation, matching the latency reporter's completed outcome.
+	if response.TerminationCause != fwkrh.TerminationCauseNatural || response.IsErrorResponse() {
+		return
+	}
+	// The usage block's count is a reported count whenever there is one, even 1
+	// token: a single-token response has no decode interval and is skipped. The
+	// stream-event count stands in only when the response reported no usage.
+	tokens := response.Usage.CompletionTokens
+	if tokens <= 0 {
+		tokens = response.StreamedEvents
+	}
+	if tokens <= 1 {
+		return
+	}
+	first, complete := response.FirstTokenTimestamp, response.CompleteTimestamp
+	if first.IsZero() || !complete.After(first) {
+		return
+	}
+	dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, requestID, dispatchStateKey)
+	if err != nil {
+		// PreRequest was skipped, or the janitor already reaped the request.
+		return
+	}
+	tpot := complete.Sub(first).Seconds() / float64(tokens-1)
+	recorded := p.recordTpot(ctx, dispatch.endpointID, tpot, dispatch.load)
+	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
+		if !recorded {
+			debugLogger.Info("Dropped TPOT observation for a deleted endpoint", "requestID", requestID,
+				"endpoint", dispatch.endpointID)
+			return
+		}
+		debugLogger.Info("tpot-observation", "requestID", requestID, "endpoint", dispatch.endpointID,
+			"tpotSeconds", tpot, "outputTokens", tokens,
+			"inflightRequests", dispatch.load.requests, "inflightTokens", dispatch.load.tokens)
 	}
 }
 
@@ -173,7 +241,7 @@ func (p *Observer) ResponseBody(ctx context.Context, request *fwksched.Inference
 //
 // A response whose first chunk is also its last is discarded: its latency is
 // end-to-end, which includes decode and sits far above the real TTFT, so
-// recording it would corrupt both the floor and the load anchors.
+// recording it would corrupt the floor and every bucket it landed in.
 func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endOfStream bool) {
 	if endOfStream {
 		return
@@ -186,7 +254,7 @@ func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endO
 
 	now := time.Now()
 	ttft := now.Sub(dispatch.dispatchedAt).Seconds()
-	recorded := p.record(dispatch.endpointID, ttft, dispatch.inflight, now)
+	recorded := p.record(ctx, dispatch.endpointID, ttft, dispatch.load)
 
 	if debugLogger := log.FromContext(ctx).V(logutil.DEBUG); debugLogger.Enabled() {
 		if !recorded {
@@ -195,6 +263,6 @@ func (p *Observer) observeFirstChunk(ctx context.Context, requestID string, endO
 			return
 		}
 		debugLogger.Info("ttft-observation", "requestID", requestID, "endpoint", dispatch.endpointID,
-			"ttftSeconds", ttft, "inflightAtDispatch", dispatch.inflight)
+			"ttftSeconds", ttft, "inflightRequests", dispatch.load.requests, "inflightTokens", dispatch.load.tokens)
 	}
 }
