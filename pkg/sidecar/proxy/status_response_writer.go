@@ -507,17 +507,27 @@ type responseWriterWithBuffer struct {
 	// in direct mode (Write and Flush).
 	buffering atomic.Bool
 
-	// mu protects buffer, statusCode, and wroteHeader during buffering mode
-	// and during the transition to direct mode.
+	// mu protects buffer, statusCode, wroteHeader, committed, initialHeader,
+	// and probe state during buffering mode and the transition to direct mode.
 	mu          sync.Mutex
 	buffer      bytes.Buffer
 	statusCode  int
 	wroteHeader bool
+	committed   bool
 
-	// header holds the headers set while buffering. They reach the underlying
-	// writer only on flushBufferAndGoDirect, so a response that is never
-	// flushed leaves the client's headers untouched.
-	header http.Header
+	// headersFrozen flips once when the first final status (or implicit 200
+	// from Write) snapshots header into initialHeader and publishes the
+	// trailers map reference with release-acquire ordering so Header() stays
+	// lock-free during downstream I/O in flushBufferAndGoDirect.
+	headersFrozen atomic.Bool
+
+	// header holds headers written before the final status freezes them.
+	// initialHeader holds the deep snapshot written on flushBufferAndGoDirect.
+	// trailers contents are owned by the single upstream handler goroutine
+	// until it exits (<-done), after which flushTrailers drains it under mu.
+	header        http.Header
+	initialHeader http.Header
+	trailers      http.Header
 
 	// The probe tracks offsets into buffer across writes under mu.
 	ready      chan struct{}
@@ -538,10 +548,31 @@ func newResponseWriterWithBuffer(w flushableResponseWriter) *responseWriterWithB
 }
 
 func (w *responseWriterWithBuffer) Header() http.Header {
-	if w.buffering.Load() {
-		return w.header
+	if w.headersFrozen.Load() {
+		return w.trailers
 	}
-	return w.writerFlusher.Header()
+	if !w.buffering.Load() {
+		return w.writerFlusher.Header()
+	}
+	return w.header
+}
+
+// freezeHeaderLocked captures the final status and deep-clones initial headers
+// once, isolating them from retained Header() maps and later trailer writes.
+// Caller must hold w.mu.
+func (w *responseWriterWithBuffer) freezeHeaderLocked(statusCode int) {
+	if w.headersFrozen.Load() {
+		return
+	}
+	w.statusCode = statusCode
+	if len(w.header) > 0 {
+		w.initialHeader = make(http.Header, len(w.header))
+		for key, values := range w.header {
+			w.initialHeader[key] = slices.Clone(values)
+		}
+	}
+	w.trailers = make(http.Header)
+	w.headersFrozen.Store(true)
 }
 
 func (w *responseWriterWithBuffer) Write(b []byte) (int, error) {
@@ -551,21 +582,20 @@ func (w *responseWriterWithBuffer) Write(b []byte) (int, error) {
 
 	// Buffering mode, need lock to protect buffer
 	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	// Double-check after acquiring lock (may have transitioned to direct mode)
 	if !w.buffering.Load() {
+		w.mu.Unlock()
 		return w.writerFlusher.Write(b)
 	}
 
-	if w.statusCode == 0 {
-		w.statusCode = http.StatusOK
-	}
+	w.freezeHeaderLocked(http.StatusOK)
 
 	// Write() always returns a nil error
 	n, _ := w.buffer.Write(b)
 
 	w.probeEvents(w.buffer.Bytes(), w.buffer.Len()-n)
+	w.mu.Unlock()
 
 	return n, nil
 }
@@ -577,18 +607,19 @@ func (w *responseWriterWithBuffer) WriteHeader(statusCode int) {
 	}
 
 	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	if !w.buffering.Load() {
+		w.mu.Unlock()
 		w.writerFlusher.WriteHeader(statusCode)
 		return
 	}
 
 	// A 1xx precedes the final status; recording it would hide that status
 	// and fail the attempt via isHTTPError before cache_threshold is checked.
-	if w.statusCode == 0 && !isInformationalStatus(statusCode) {
-		w.statusCode = statusCode
+	if statusCode != 0 && !isInformationalStatus(statusCode) {
+		w.freezeHeaderLocked(statusCode)
 	}
+	w.mu.Unlock()
 }
 
 // isInformationalStatus reports whether statusCode is a non-final 1xx status,
@@ -651,13 +682,37 @@ func (w *responseWriterWithBuffer) writeHeaderOnce() {
 		return
 	}
 	w.wroteHeader = true
+	src := w.initialHeader
+	if !w.headersFrozen.Load() {
+		src = w.header
+	}
 	dstHeader := w.writerFlusher.Header()
-	for key, values := range w.header {
-		dstHeader[key] = values
+	for key, values := range src {
+		dstHeader[key] = slices.Clone(values)
 	}
 	if w.statusCode != 0 {
 		w.writerFlusher.WriteHeader(w.statusCode)
 	}
+}
+
+// flushTrailers publishes post-header trailers to the underlying writer once
+// on a committed response. Call only after the upstream handler exits so no
+// concurrent Header() writes remain in flight.
+func (w *responseWriterWithBuffer) flushTrailers() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.committed || len(w.trailers) == 0 {
+		return
+	}
+	dstHeader := w.writerFlusher.Header()
+	for key, values := range w.trailers {
+		if len(dstHeader[key]) == 0 {
+			dstHeader[key] = slices.Clone(values)
+		} else {
+			dstHeader[key] = append(dstHeader[key], values...)
+		}
+	}
+	clear(w.trailers)
 }
 
 // buffered returns the currently buffered content for inspection.
@@ -699,7 +754,13 @@ func (w *responseWriterWithBuffer) flushBufferAndGoDirect() error {
 	// Flush BEFORE switching to direct mode.
 	// This prevents concurrent Flush() calls on the underlying writer,
 	// since the proxy goroutine's Flush() will no-op while buffering=true.
+	// startHTTP wraps routes in otelhttp.NewHandler (v0.71.0), whose httpsnoop
+	// Flush hook drops the inner function and swallows FlushError, making
+	// ResponseController.Flush() error handling unreachable in the running
+	// sidecar. Write failures above still return early before committed becomes
+	// true and skip trailer publication.
 	w.writerFlusher.Flush()
+	w.committed = true
 
 	// Switch to direct mode. After this, the proxy goroutine handles
 	// all writes and flushes directly (no concurrency with us).
