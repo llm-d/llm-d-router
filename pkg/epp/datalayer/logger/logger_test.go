@@ -232,12 +232,12 @@ func TestRefreshPrometheusMetricsNoFreshPods(t *testing.T) {
 		return 0
 	}
 
-	refreshPrometheusMetrics(logger, ds, 100*time.Millisecond)
+	refreshPrometheusMetrics(logger, ds, 100*time.Millisecond, map[string]bool{})
 	assert.InDelta(t, 15.0, findGauge("llm_d_epp_average_kv_cache_utilization"), 0.001)
 
 	// Every pod goes stale: the pool has no endpoint with fresh metrics.
 	ds.stale = true
-	refreshPrometheusMetrics(logger, ds, 100*time.Millisecond)
+	refreshPrometheusMetrics(logger, ds, 100*time.Millisecond, map[string]bool{})
 
 	for _, name := range []string{
 		"llm_d_epp_ready_endpoints",
