@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,7 +39,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/weightedfairshare"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -232,6 +235,39 @@ func TestConfigFileReloadAppliesReconfigurablePlugin(t *testing.T) {
 	require.NoError(t, os.Rename(path+".new", path))
 	require.Eventually(t, func() bool { return r.reloadableScheduler.Generation() == 2 }, 3*time.Second, 10*time.Millisecond)
 	require.Equal(t, int64(7), knob.level.Load())
+}
+
+func TestConfigFileReloadFlowWeights(t *testing.T) {
+	const params = `{"flowWeights":{"alpha":1}}`
+	reg := prometheus.NewRegistry()
+	handle := fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(reg))
+	policy, err := weightedfairshare.WeightedFairShareFairnessPolicyFactory("fair", fwkplugin.StrictDecoder([]byte(params)), handle)
+	require.NoError(t, err)
+	spec := fmt.Sprintf("- name: fair\n  type: %s\n  parameters: %s\n", policy.TypedName().Type, params)
+	configText := strings.Replace(reloadTestConfig, "- name: handler\n", spec+"- name: handler\n", 1)
+	r, path, _ := runConfigWatcherWithConfig(t, configText, map[string]fwkplugin.Plugin{"fair": policy})
+
+	processor := policy.(fwkrh.ResponseBodyProcessor)
+	req := &fwksched.InferenceRequest{FairnessID: "alpha"}
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = 300
+	processor.ResponseBody(t.Context(), req, resp, nil)
+	candidate := strings.Replace(configText, `"alpha":1`, `"alpha":3`, 1)
+	require.NoError(t, os.WriteFile(path+".new", []byte(candidate), 0o600))
+	require.NoError(t, os.Rename(path+".new", path))
+	require.Eventually(t, func() bool { return r.reloadableScheduler.Generation() == 2 }, 3*time.Second, 10*time.Millisecond)
+
+	processor.ResponseBody(t.Context(), req, resp, nil)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == "llm_d_epp_weighted_fair_share_virtual_service" {
+			require.Len(t, family.Metric, 1)
+			require.Equal(t, 400.0, family.Metric[0].GetGauge().GetValue(), "300/1 + 300/3")
+			return
+		}
+	}
+	t.Fatal("missing virtual service metric")
 }
 
 func reloadCounter(t *testing.T, result string) float64 {

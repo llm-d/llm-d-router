@@ -22,7 +22,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -105,13 +107,18 @@ func (c Config) validate() error {
 
 var (
 	_ flowcontrol.FairnessPolicy        = &weightedFairShare{}
+	_ fwkplugin.Reconfigurable          = &weightedFairShare{}
 	_ fwkrh.ResponseBodyProcessor       = &weightedFairShare{}
 	_ fwkrh.ResponseBodyEndOfStreamOnly = &weightedFairShare{}
 )
 
 type weightedFairShare struct {
 	name string
-	cfg  Config
+	cfg  Config // immutable startup parameters
+
+	weights atomic.Pointer[map[string]float64]
+	// Serialize weight gauge refreshes with flow creation and removal.
+	weightMu sync.Mutex
 
 	idleTTL time.Duration // zero turns pruning off
 	sweep   time.Duration
@@ -170,18 +177,56 @@ func WeightedFairShareFairnessPolicyFactory(
 	for id := range cfg.FlowWeights {
 		metricsutil.PinFairnessID(id)
 	}
-	return &weightedFairShare{
+	p := &weightedFairShare{
 		name:          name,
 		cfg:           cfg,
 		idleTTL:       idleTTL,
 		sweep:         sweep,
 		vserviceGauge: vservice,
 		weightGauge:   weight,
-	}, nil
+	}
+	p.weights.Store(&p.cfg.FlowWeights)
+	return p, nil
 }
 
 func (p *weightedFairShare) TypedName() fwkplugin.TypedName {
 	return fwkplugin.TypedName{Type: WeightedFairShareFairnessPolicyType, Name: p.name}
+}
+
+// PrepareReconfigure accepts weight changes for the fairness IDs pinned at startup.
+func (p *weightedFairShare) PrepareReconfigure(parameters *json.Decoder) (func(), error) {
+	candidate := DefaultConfig()
+	if err := parameters.Decode(&candidate); err != nil {
+		return nil, err
+	}
+	if _, _, err := candidate.pruneDurations(); err != nil {
+		return nil, err
+	}
+	if err := candidate.validate(); err != nil {
+		return nil, err
+	}
+
+	weights := candidate.FlowWeights
+	candidate.FlowWeights = p.cfg.FlowWeights
+	sameIDs := maps.EqualFunc(weights, p.cfg.FlowWeights, func(float64, float64) bool { return true })
+	if !sameIDs || !reflect.DeepEqual(candidate, p.cfg) {
+		return nil, fmt.Errorf("only flowWeights values for existing fairness IDs can change while running: %w", fwkplugin.ErrStartupOnlyParameter)
+	}
+	return func() {
+		p.weightMu.Lock()
+		defer p.weightMu.Unlock()
+		current := *p.weights.Load()
+		if maps.Equal(weights, current) {
+			return
+		}
+		p.weights.Store(&weights)
+		p.state.Range(func(key, _ any) bool {
+			if fk, ok := key.(flowcontrol.FlowKey); ok && current[fk.ID] != weights[fk.ID] {
+				setFlowGauge(p.weightGauge, fk, weights[fk.ID])
+			}
+			return true
+		})
+	}, nil
 }
 
 // minVirtualService is the virtual service of the flow a band last picked. It never decreases.
@@ -320,6 +365,8 @@ func (p *weightedFairShare) stateFor(key flowcontrol.FlowKey) *flowState {
 			return st
 		}
 	}
+	p.weightMu.Lock()
+	defer p.weightMu.Unlock()
 	candidate := &flowState{}
 	actual, loaded := p.state.LoadOrStore(key, candidate)
 	st, ok := actual.(*flowState)
@@ -327,7 +374,6 @@ func (p *weightedFairShare) stateFor(key flowcontrol.FlowKey) *flowState {
 		return candidate
 	}
 	if !loaded {
-		// The weight is fixed for the policy's lifetime, so it is published once per flow.
 		setFlowGauge(p.weightGauge, key, p.weightFor(key))
 		setFlowGauge(p.vserviceGauge, key, 0)
 	}
@@ -336,7 +382,7 @@ func (p *weightedFairShare) stateFor(key flowcontrol.FlowKey) *flowState {
 
 // weightFor looks up the weight by fairness ID only, so it is the same at every priority.
 func (p *weightedFairShare) weightFor(key flowcontrol.FlowKey) float64 {
-	if w, ok := p.cfg.FlowWeights[key.ID]; ok && w > 0 {
+	if w, ok := (*p.weights.Load())[key.ID]; ok && w > 0 {
 		return w
 	}
 	return p.cfg.DefaultFlowWeight
@@ -369,6 +415,8 @@ func (p *weightedFairShare) prune(now time.Time) {
 		if touched := st.lastTouch(); touched.IsZero() || now.Sub(touched) <= p.idleTTL {
 			return true
 		}
+		p.weightMu.Lock()
+		defer p.weightMu.Unlock()
 		p.state.Delete(key)
 		if fk, ok := key.(flowcontrol.FlowKey); ok {
 			priority := strconv.Itoa(fk.Priority)

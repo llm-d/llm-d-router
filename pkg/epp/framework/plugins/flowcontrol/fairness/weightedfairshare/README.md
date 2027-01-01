@@ -86,7 +86,9 @@ The default `0 / 1 / 2` weights an output token at twice an input token. The coe
 
 All three cost coefficients must be `>= 0` and not all zero. With all-zero coefficients nothing is charged and every flow's virtual service stays at zero, so that configuration is rejected at startup.
 
-A weight change takes effect for cost charged after the change. Virtual service already accumulated is not rescaled.
+With `--watch-config-file`, you can change the `flowWeights` values for fairness IDs listed at startup. Adding or removing IDs or changing any other policy parameter requires a restart.
+
+Each request uses the weight in effect when its cost is charged at completion, including requests in flight during a reload. The policy preserves queued requests, accumulated virtual service and each band's minimum virtual service.
 
 ### Choosing the cost coefficients
 
