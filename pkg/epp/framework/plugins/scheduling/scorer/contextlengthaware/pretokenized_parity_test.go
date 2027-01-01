@@ -440,7 +440,7 @@ func TestPreTokenizedRoutingParity(t *testing.T) {
 				Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: largeSpanLen},
 			}},
 			ECTransferParams: []map[string]any{
-				{imgHash: map[string]any{"addr": "ec-1"}},
+				{imgHash: map[string]any{"peer_host": "ec-1"}},
 			},
 		}
 		require.NoError(t, step.Execute(context.Background(), reqCtx))

@@ -279,7 +279,7 @@ type RequestContext struct {
 	// carry kwargs_data or render did not populate them.
 	MMPayload string
 	// ECTransferParams is an ordered list (one entry per encode response).
-	// Each entry is a single-key map: mm_hash -> opaque per-encoding transfer
+	// Each entry is a single-key map: mm_hash -> per-encoding transfer
 	// descriptor (see the ec.Connector interface doc for the descriptor shape).
 	// Populated by EncodeStep when the EC connector is ec-nixl; empty for
 	// ec-shared-storage.

@@ -120,7 +120,7 @@ func writeLegOK(t *testing.T, w http.ResponseWriter, phase string, attempt int) 
 			}},
 		}}
 		finish.EcTransferParams, err = structpb.NewStruct(map[string]any{
-			rerunMediaHash: map[string]any{"remote_host": host},
+			rerunMediaHash: map[string]any{"peer_host": host},
 		})
 	case gateway.PhasePrefill:
 		finish.KvTransferParams, err = structpb.NewStruct(map[string]any{
@@ -343,7 +343,7 @@ func TestVLLMGRPCRerun_PrefillUnavailable(t *testing.T) {
 			require.Len(t, prefills[1].GetMedia(), 1)
 			require.Equal(t, attemptHost(gateway.PhaseEncode, 2), prefills[1].GetMedia()[0].GetFeatures().GetMmHash())
 			require.Equal(t,
-				map[string]any{rerunMediaHash: map[string]any{"remote_host": attemptHost(gateway.PhaseEncode, 2)}},
+				map[string]any{rerunMediaHash: map[string]any{"peer_host": attemptHost(gateway.PhaseEncode, 2)}},
 				prefills[1].GetKv().GetEcTransferParams().AsMap(),
 				"the second prefill loads only the encoder cache of the second encode")
 			decodes := gw.requests(gateway.PhaseDecode)
@@ -401,7 +401,7 @@ func TestVLLMGRPCRerun_DecodeUnavailableWithoutPrefill(t *testing.T) {
 	decodes := gw.requests(gateway.PhaseDecode)
 	require.Len(t, decodes, 2)
 	require.Equal(t,
-		map[string]any{rerunMediaHash: map[string]any{"remote_host": attemptHost(gateway.PhaseEncode, 2)}},
+		map[string]any{rerunMediaHash: map[string]any{"peer_host": attemptHost(gateway.PhaseEncode, 2)}},
 		decodes[1].GetKv().GetEcTransferParams().AsMap(),
 		"the second decode loads only the encoder cache of the second encode")
 	require.Equal(t, grpcframe.StatusOK, rec.Header().Get(http.TrailerPrefix+grpcframe.HeaderStatus))

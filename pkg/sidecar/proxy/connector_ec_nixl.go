@@ -31,12 +31,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
-// fanoutEncoderCollect fans out per-image encoder requests and merges
-// each response's ec_transfer_params into a flat hash-keyed map. Returns
-// the merged map, the count of items that contributed metadata, and the
-// total item count.
+// fanoutEncoderCollect fans out per-image encoder requests and merges each
+// response's usable ec_transfer_params descriptors (see
+// reqcommon.NIXLECDescriptor) into a flat hash-keyed map. Returns the merged
+// map, the count of items whose response contributed at least one usable
+// descriptor, and the total item count.
 //
-// Missing/non-object/empty ec_transfer_params is warn-and-skip.
+// Missing, non-object, or empty ec_transfer_params and unusable entries are
+// skipped.
 func (s *Server) fanoutEncoderCollect(
 	ctx context.Context,
 	baseReq *http.Request,
@@ -89,14 +91,24 @@ func (s *Server) fanoutEncoderCollect(
 		}
 		paramsMu.Lock()
 		defer paramsMu.Unlock()
-		for k, v := range ecMap {
+		merged := false
+		for k := range ecMap {
+			desc, usable := reqcommon.NIXLECDescriptor(ecMap, k)
+			if !usable {
+				logger.V(logging.DEBUG).Info("dropping unusable ec_transfer_params entry",
+					"item", idx, "requestID", requestID)
+				continue
+			}
 			if _, exists := params[k]; exists {
 				logger.V(logging.DEBUG).Info("duplicate ec_transfer_params key across encoder responses; overwriting",
 					"item", idx, "requestID", requestID)
 			}
-			params[k] = v
+			params[k] = desc
+			merged = true
 		}
-		contributed++
+		if merged {
+			contributed++
+		}
 		return nil
 	})
 	if err != nil {
@@ -159,12 +171,12 @@ func (s *Server) handleECNIXL(w http.ResponseWriter, r *http.Request, prefillEnd
 			// All-missing degrades silently to primer-mode; warn so the
 			// operator sees the regression.
 			if contributed == 0 {
-				logger.Info("warning: no encoder response carried ec_transfer_params; forwarding prefill request without it",
+				logger.Info("warning: no encoder response carried a usable EC-NIXL descriptor; forwarding request without ec_transfer_params",
 					"requestID", requestID, "items", total)
 			} else {
 				body[reqcommon.FieldECTransferParams] = params
 				if contributed < total {
-					logger.Info("warning: ec_transfer_params partially populated; some items missing transfer metadata",
+					logger.Info("warning: some encoder responses carried no usable EC-NIXL descriptor",
 						"requestID", requestID, "contributed", contributed, "items", total)
 				}
 			}

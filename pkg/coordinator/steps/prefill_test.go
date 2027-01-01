@@ -215,8 +215,8 @@ func TestPrefillStep_SendsCorrectGenerateRequest(t *testing.T) {
 			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3, IsEmbed: []bool{true, true, false}}},
 		},
 		ECTransferParams: []map[string]any{
-			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
-			{"hash-b": map[string]any{"peer_port": 5502, "size_bytes": 1228800, "nixl_agent_metadata_b64": "QWdlbnQ..."}},
+			{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
+			{"hash-b": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5502, "size_bytes": 1228800, "nixl_agent_metadata_b64": "QWdlbnQ..."}},
 		},
 		KVTransferParams: make(map[string]any),
 	}
@@ -352,7 +352,7 @@ func TestPrefillStep_GenerateUsesMMMetadataWhenECPresent(t *testing.T) {
 			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, MMMetadata: testMetadataA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2}},
 		},
 		ECTransferParams: []map[string]any{
-			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
+			{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
 		},
 		KVTransferParams: make(map[string]any),
 	}
@@ -488,7 +488,7 @@ func TestPrefillStep_GeneratePartialECCoverage_SplitsPerEntry(t *testing.T) {
 		},
 		// A is covered, B is not: encode returned a descriptor for A only.
 		ECTransferParams: []map[string]any{
-			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800}},
+			{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "size_bytes": 1228800}},
 		},
 		KVTransferParams: make(map[string]any),
 	}
@@ -523,6 +523,162 @@ func TestPrefillStep_GeneratePartialECCoverage_SplitsPerEntry(t *testing.T) {
 	if md[1] != nil {
 		t.Errorf("mm_metadata[1] = %#v, want null (no EC coverage)", md[1])
 	}
+}
+
+// An entry whose descriptor has no peer_host keeps its tensors: the encoder
+// cannot serve that encoding, so mm_metadata alone would leave prefill without
+// encoder input.
+func TestPrefillStep_GenerateUnavailableDescriptorKeepsKwargs(t *testing.T) {
+	var prefillBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
+	})
+	require.NoError(t, err)
+
+	usable := map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)}
+	reqCtx := &pipeline.RequestContext{
+		RequestID: "req-unavailable",
+		Model:     "llama-3",
+		TokenIDs:  []uint32{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345},
+		MultimodalEntries: []pipeline.MultimodalEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: testKwargsA, MMMetadata: testMetadataA, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-b", KwargsData: testKwargsB, MMMetadata: testMetadataB, Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
+		},
+		ECTransferParams: []map[string]any{
+			{"hash-a": usable},
+			{"hash-b": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}}},
+		},
+	}
+	require.NoError(t, step.Execute(t.Context(), reqCtx))
+
+	features, _ := prefillBody["features"].(map[string]any)
+	require.Equal(t, map[string]any{"image": []any{nil, testKwargsB}}, features["kwargs_data"])
+	require.Equal(t, map[string]any{"image": []any{testMetadataA, nil}}, features["mm_metadata"])
+	require.Equal(t, map[string]any{"hash-a": usable}, prefillBody[reqcommon.FieldECTransferParams])
+}
+
+// With mm_payload: none, an entry whose descriptor has no peer_host has no
+// EC coverage, so prefill gets the client's media even though render returned
+// mm_metadata.
+func TestPrefillStep_MMPayloadNoneUnavailableDescriptorFallsBackToContentParts(t *testing.T) {
+	var prefillBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
+	})
+	require.NoError(t, err)
+
+	reqCtx := renderWithMetadata(t)
+	reqCtx.ECTransferParams = []map[string]any{
+		{"h-img": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}}},
+	}
+	require.NoError(t, step.Execute(t.Context(), reqCtx))
+
+	require.NotContains(t, prefillBody, "features")
+	require.Len(t, prefillBody["content_parts"], 1)
+	require.Equal(t, []any{float64(1), float64(9), float64(2)}, prefillBody["token_ids"])
+	require.NotContains(t, prefillBody, reqcommon.FieldECTransferParams)
+}
+
+// With mm_payload: none and partial EC coverage, prefill falls back to
+// content_parts with collapsed token_ids while forwarding usable descriptors.
+func TestPrefillStep_MMPayloadNonePartialUnavailableForwardsUsable(t *testing.T) {
+	var prefillBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		config.ParamWorkerFormat: config.WorkerFormatTokens,
+		ParamECConnector:         ec.NIXL,
+	})
+	require.NoError(t, err)
+
+	usable := map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)}
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-partial-none",
+		OriginalPath: reqcommon.PathChatCompletions,
+		Model:        "m",
+		MMPayload:    mmPayloadNone,
+		TokenIDs:     []uint32{1, 9, 9, 9, 10, 9, 9, 9, 2},
+		Body: map[string]any{
+			"model": "m",
+			"messages": []any{map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": testImageURL}},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": testImageURL}},
+				},
+			}},
+		},
+		MultimodalEntries: []pipeline.MultimodalEntry{
+			{Modality: reqcommon.ModalityImage, Hash: "hash-a", MMMetadata: vllmGridThwMetadata, Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
+			{Modality: reqcommon.ModalityImage, Hash: "hash-b", MMMetadata: vllmGridThwMetadata, Placeholder: pipeline.PlaceholderRange{Offset: 5, Length: 3}},
+		},
+		ECTransferParams: []map[string]any{
+			{"hash-a": usable},
+			{"hash-b": map[string]any{"modality": "image", "item_indices": []any{1}, "metadata": map[string]any{"image_grid_thw": []any{float64(1), float64(16), float64(16)}}}},
+		},
+	}
+	require.NoError(t, step.Execute(t.Context(), reqCtx))
+
+	require.NotContains(t, prefillBody, "features")
+	require.Len(t, prefillBody["content_parts"], 2)
+	require.Equal(t, []any{float64(1), float64(9), float64(10), float64(9), float64(2)}, prefillBody["token_ids"])
+	require.Equal(t, map[string]any{"hash-a": usable}, prefillBody[reqcommon.FieldECTransferParams])
+}
+
+func TestPrefillStep_PassthroughUnavailableOmitsECTransferParams(t *testing.T) {
+	var prefillBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &prefillBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": map[string]any{}})
+	}))
+	defer server.Close()
+
+	step, err := NewPrefillStep(gateway.New(config.GatewayConfig{Address: server.URL}), map[string]any{
+		ParamECConnector: ec.NIXL,
+	})
+	require.NoError(t, err)
+
+	reqCtx := &pipeline.RequestContext{
+		RequestID:    "req-passthrough-unavailable",
+		OriginalPath: reqcommon.PathChatCompletions,
+		Model:        "m",
+		Body: map[string]any{
+			"model": "m",
+			"messages": []any{map[string]any{
+				"role":    "user",
+				"content": []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": testImageURL}}},
+			}},
+		},
+		ECTransferParams: []map[string]any{
+			{"hash-a": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}}},
+		},
+	}
+	require.NoError(t, step.Execute(t.Context(), reqCtx))
+
+	require.Contains(t, prefillBody, reqcommon.FieldMessages)
+	require.NotContains(t, prefillBody, reqcommon.FieldECTransferParams)
 }
 
 func TestPrefillStep_CompletionsFormat(t *testing.T) {
@@ -732,7 +888,7 @@ func TestPrefillStep_ChatCompletionsFormat(t *testing.T) {
 			{Modality: reqcommon.ModalityImage, Hash: "hash-a", KwargsData: "dGVuc29y", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 3}},
 		},
 		ECTransferParams: []map[string]any{
-			{"hash-a": map[string]any{"peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
+			{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501, "size_bytes": 1228800, "nixl_agent_metadata_b64": "bml4..."}},
 		},
 		KVTransferParams: make(map[string]any),
 	}
@@ -1171,8 +1327,8 @@ func TestPrefillStep_ConflictingECParams_RejectsRequest(t *testing.T) {
 			{Modality: reqcommon.ModalityImage, Hash: "hash-a", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 1}},
 		},
 		ECTransferParams: []map[string]any{
-			{"hash-a": map[string]any{"peer_port": 5501}},
-			{"hash-a": map[string]any{"peer_port": 5599}},
+			{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501}},
+			{"hash-a": map[string]any{"peer_host": "10.0.0.1", "peer_port": 5599}},
 		},
 		KVTransferParams: make(map[string]any),
 	}

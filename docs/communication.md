@@ -830,8 +830,8 @@ Identical to Option B.
 
 ### Response fields (all formats)
 
-The `ec_transfer_params` map is keyed by mm_hash, with each value containing:
-- `peer_host` - the host where the encoded embedding is stored
+The `ec_transfer_params` map is keyed by mm_hash. An `ec-nixl` descriptor is usable when it carries a non-empty string `peer_host` (vLLM omits `peer_host` when the encoder cannot serve the encoding); the coordinator drops unusable entries. Typical `ec-nixl` descriptor fields:
+- `peer_host` - host address where the encoded embedding is stored
 - `peer_port` - the port for the EC transfer
 - `size_bytes` - size of the encoded embedding in bytes
 - `nixl_agent_metadata_b64` - base64-encoded NIXL agent metadata for direct transfer
@@ -860,7 +860,7 @@ Two request formats are supported (see [Request Format Configuration](#request-f
 
 **Common notes:**
 - For HTTP JSON and vLLM gRPC, the coordinator limits each encode and prefill response to 8 MiB. Decode keeps the client's options for prompt text, token IDs, and log probabilities. Its responses are exempt from this limit.
-- `ec_transfer_params` is a flat map keyed by mm_hash (same format as the encode response), merging all per-image entries from the encode stage
+- `ec_transfer_params` is a flat map keyed by mm_hash (same format as the encode response), merging the usable descriptors from the encode stage
 - `kv_transfer_params.do_remote_decode = true, do_remote_prefill = false` tells the prefill worker to store KV cache for remote decode
 - In the generate format, `mm_placeholders` use the original offsets from the render response (positions in the full token sequence) and carry the entry's `is_embed` mask, from render or the client's `features`, when one is set
 - Every coordinator phase request carries the same coordinator-owned `x-llm-d-revision-decision-id`. Revision-aware EPP plugins can use it to coordinate one revision across parallel encode requests. A client-provided value is always replaced.
@@ -1120,9 +1120,8 @@ always present in the prefill body with complementary nulls so vLLM's
 per-item zip merge (`merge_mm_kwargs_items`) reconstructs each entry from
 whichever side is non-null.
 
-A single encode sub-request can return no descriptor for one image while
-another image in the same batch is covered (`nixlEC.MergeEncodeResponse`
-logs a warning and continues rather than failing the request). The per-entry
+A single encode sub-request can return no usable descriptor for one image while
+another image in the same batch is covered. The per-entry
 decision handles this: the covered entry takes the metadata path and the
 uncovered entry keeps its pixel tensor. vLLM's `_require_ec_for_metadata_only`
 is a request-level check and does not catch partial coverage, so the
@@ -1145,8 +1144,8 @@ Prefill (fallback)  = kwargs_data + mm_metadata (all null)
 2. **Encode step** (`pkg/coordinator/steps/encode.go`): unchanged; encode still
    sends full `kwargs_data`.
 3. **Prefill step** (`pkg/coordinator/steps/prefill.go`): per entry, ship
-   `mm_metadata[i]` with a null `kwargs_data[i]` when the entry has both an EC
-   descriptor and render metadata; ship `kwargs_data[i]` with a null
+   `mm_metadata[i]` with a null `kwargs_data[i]` when the entry has both a usable
+   EC descriptor and render metadata; ship `kwargs_data[i]` with a null
    `mm_metadata[i]` otherwise. Both fields stay present so vLLM's per-item
    merge can reassemble each entry.
 

@@ -678,7 +678,8 @@ func TestSidecarTraceLogPrivacy(t *testing.T) {
 		for _, verbosity := range []int{logging.DEBUG, logging.TRACE} {
 			t.Run(fmt.Sprintf("%s/verbosity=%d", connector, verbosity), func(t *testing.T) {
 				prefill := httptest.NewServer(statusHandler(http.StatusOK, fmt.Sprintf(
-					`{"kv_transfer_params":{"opaque":"%s"},"ec_transfer_params":{"%s":{"opaque":"%s"}}}`, responseSecret, responseSecret, responseSecret)))
+					`{"kv_transfer_params":{"opaque":"%s"},"ec_transfer_params":{"%s":{"peer_host":"10.0.0.1","opaque":"%s"},"unavailable-%s":{"opaque":"%s"}}}`,
+					responseSecret, responseSecret, responseSecret, responseSecret, responseSecret)))
 				defer prefill.Close()
 				prefillURL, err := url.Parse(prefill.URL)
 				require.NoError(t, err)

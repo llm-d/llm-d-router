@@ -153,6 +153,7 @@ type preparedPromptFixture struct {
 	endsInNonEmbed, crossedKeys         *vllmpb.PromptInfo
 	single, full, partial, partialSent  *structpb.Struct
 	crossedEC, blocks, noBlocks         *structpb.Struct
+	partialUnavailable, allUnavailable  *structpb.Struct
 }
 
 func newPreparedPromptFixture(t *testing.T) preparedPromptFixture {
@@ -201,12 +202,15 @@ func newPreparedPromptFixture(t *testing.T) preparedPromptFixture {
 		require.NoError(t, err)
 		return s
 	}
-	desc := map[string]any{"remote_host": "10.9.0.1", "remote_port": 5555}
+	desc := map[string]any{"peer_host": "10.9.0.1", "peer_port": 5555}
+	unavailable := map[string]any{"modality": "image", "item_indices": []any{1}, "metadata": map[string]any{}}
 	f.single = newStruct(map[string]any{"image-1": desc})
 	f.full = newStruct(map[string]any{"image-1": desc, "hash-2": desc})
 	f.partial = newStruct(map[string]any{"image-1": desc, "other": desc, "hash-2": map[string]any{}})
-	// PreparePrefillECParams drops the empty hash-2 descriptor.
+	// PreparePrefillECParams drops the hash-2 descriptor, which has no peer_host.
 	f.partialSent = newStruct(map[string]any{"image-1": desc, "other": desc})
+	f.partialUnavailable = newStruct(map[string]any{"image-1": desc, "other": desc, "hash-2": unavailable})
+	f.allUnavailable = newStruct(map[string]any{"image-1": unavailable, "hash-2": unavailable})
 	f.crossedEC = newStruct(map[string]any{"hash-1": desc})
 	f.blocks = newStruct(map[string]any{"remote_block_ids": []any{[]any{1}}})
 	f.noBlocks = newStruct(map[string]any{"remote_host": "10.0.0.2"})
@@ -291,6 +295,14 @@ func TestVLLMGRPC_PreparedPromptEncodePrefillDecode(t *testing.T) {
 			wantPrefill: f.client, wantDecode: f.expanded, wantEC: f.partialSent, wantKV: true,
 		},
 		{
+			name: "partial_unavailable_ec", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.prompt, ecOut: f.partialUnavailable, kvOut: f.blocks,
+			wantPrefill: f.client, wantDecode: f.expanded, wantEC: f.partialSent, wantKV: true,
+		},
+		{
+			name: "all_unavailable_ec", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.prompt, ecOut: f.allUnavailable, kvOut: f.blocks,
+			wantPrefill: f.client, wantDecode: f.expanded, wantKV: true,
+		},
+		{
 			name: "ends_in_media", ecName: ec.NIXL, kvName: kv.NIXL, prompt: f.endsInMedia, ecOut: f.full, kvOut: f.blocks,
 			wantPrefill: &vllmpb.GenerateRequest{Prompt: f.expanded.Prompt, Media: f.endsInMedia.Media},
 			wantDecode:  f.client, wantEC: f.full, wantKV: true,
@@ -365,6 +377,8 @@ func TestVLLMGRPC_PreparedPromptEncodeDecode(t *testing.T) {
 		{name: "legacy_encoder", ecName: ec.NIXL, prompt: f.legacy, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
 		{name: "missing_ids", ecName: ec.NIXL, prompt: f.mediaOnly, ecOut: f.full, wantDecode: f.client, wantEC: f.full},
 		{name: "partial_ec", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.partial, wantDecode: f.client, wantEC: f.partialSent},
+		{name: "partial_unavailable_ec", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.partialUnavailable, wantDecode: f.client, wantEC: f.partialSent},
+		{name: "all_unavailable_ec", ecName: ec.NIXL, prompt: f.prompt, ecOut: f.allUnavailable, wantDecode: f.client},
 		{name: "crossed_keys", ecName: ec.NIXL, prompt: f.crossedKeys, ecOut: f.crossedEC, wantDecode: f.client, wantEC: f.crossedEC},
 		{name: "shared_storage", ecName: ec.SharedStorage, prompt: f.prompt, wantDecode: f.expanded},
 	}

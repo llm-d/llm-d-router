@@ -858,8 +858,10 @@ and logs at `V(DEFAULT)` in these cases.
 
 - A raw media response lacks token IDs or media, or a per-item response
   fails to return exactly one item of the original length.
-- `ec-nixl` lacks a non-empty descriptor for any `features.identifier`.
-  The worker receives the available descriptors and encodes the missing items.
+- `ec-nixl` lacks a usable descriptor (one with a non-empty `peer_host`) for
+  any `features.identifier`; vLLM omits `peer_host` when the encoder cannot
+  serve the encoding. The worker receives the usable descriptors and encodes
+  the remaining items.
 - `ec-mooncake` cannot match each prepared item to a transfer and a
   non-empty descriptor by `features.identifier`. With full media, the worker
   receives transfer parameters only if the encoders reported a non-empty

@@ -850,7 +850,7 @@ embeddings from encode pods to the prefill pod (or decode pod when no prefill st
 
 | Connector | llm-d-router sidecar equivalent | Protocol |
 | :---- | :---- | :---- |
-| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`); the coordinator merges these and forwards them as `ec_transfer_params` on the prefill request, or on the decode request when no prefill step runs. |
+| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`). Only descriptors with a non-empty `peer_host` are usable (vLLM omits `peer_host` when the encoder cannot serve the encoding); the coordinator drops unusable entries, merges the usable descriptors, and forwards them as `ec_transfer_params` on the prefill request, or on the decode request when no prefill step runs. |
 | `ec-shared-storage` | `ec-example` | Encoder writes embeddings to shared storage keyed by `mm_hash`; the prefill pod reads them back; no descriptor on the wire. |
 
 The KV and EC selections are independent. The exact request and response bodies for each
@@ -872,8 +872,9 @@ without `media_io_kwargs`, except as listed below. Otherwise they receive the
 client prompt and full media. Each fallback logs at `V(DEFAULT)`.
 
 - The leg that loads the encoder cache (`prefill`, or `decode` without
-  prefill) falls back with `ec-nixl` when a media item has no descriptor under
-  its `features.identifier`, and still sends the descriptors it has.
+  prefill) falls back with `ec-nixl` when a media item has no usable
+  descriptor under its `features.identifier`, and still sends the usable
+  descriptors.
 - After prefill, `decode` loads KV and never receives `ec_transfer_params`.
   With `kv-shared-storage` and `kv-offloading`, which transfer whole blocks
   only and leave the prompt tail for decode to compute, it receives the client

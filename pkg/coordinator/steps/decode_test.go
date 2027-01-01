@@ -1629,8 +1629,8 @@ func TestDecodeStep_ECTransferParams_ConflictingDescriptorsError(t *testing.T) {
 		OriginalPath: reqcommon.PathChatCompletions,
 		Model:        testModelName,
 		ECTransferParams: []map[string]any{
-			{"hash-conflict": map[string]any{"peer_port": float64(5501)}},
-			{"hash-conflict": map[string]any{"peer_port": float64(5502)}},
+			{"hash-conflict": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)}},
+			{"hash-conflict": map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5502)}},
 		},
 		Body:           map[string]any{"model": testModelName, "stream": false},
 		ResponseWriter: httptest.NewRecorder(),
@@ -1647,9 +1647,10 @@ func TestDecodeStep_ECTransferParams_Omitted(t *testing.T) {
 	}
 	unusableEC := []map[string]any{
 		{
-			"":          map[string]any{"peer_port": float64(5501)},
-			"nil-desc":  nil,
-			"empty-map": map[string]any{},
+			"":            map[string]any{"peer_host": "10.0.0.1", "peer_port": float64(5501)},
+			"nil-desc":    nil,
+			"empty-map":   map[string]any{},
+			"unavailable": map[string]any{"modality": "image", "item_indices": []any{float64(0)}, "metadata": map[string]any{}},
 		},
 	}
 	nixlKV := map[string]any{"block_id": "b1", "remote_block_ids": []any{float64(1)}}

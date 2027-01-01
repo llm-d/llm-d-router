@@ -237,7 +237,7 @@ func TestEncodeAndPrefill_GenerateContentPartsWithMMPayloadNone(t *testing.T) {
 			parts := body["content_parts"].([]any)
 			hash := parts[0].(map[string]any)["uuid"].(string)
 			encodeSpans[hash] = spans
-			_ = json.NewEncoder(w).Encode(map[string]any{"ec_transfer_params": map[string]any{hash: map[string]any{"peer_port": 1}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ec_transfer_params": map[string]any{hash: map[string]any{"peer_host": "10.0.0.1", "peer_port": 1}}})
 			return
 		}
 		prefillBody, prefillSpans = body, spans

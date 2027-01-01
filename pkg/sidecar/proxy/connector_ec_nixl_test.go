@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -262,6 +263,102 @@ func TestFanoutEncoderCollectMissingField(t *testing.T) {
 	assert.Equal(t, 1, total, "one item processed")
 	assert.Equal(t, 0, contributed, "no encoder response carried ec_transfer_params")
 	assert.Empty(t, params, "no entries merged into the flat map")
+}
+
+// TestFanoutEncoderCollectUnavailable verifies that an encoder response whose
+// only descriptor has no peer_host contributes nothing, and that the consumer
+// request then carries no ec_transfer_params.
+func TestFanoutEncoderCollectUnavailable(t *testing.T) {
+	const host = "encoder:8000"
+	srv := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}})
+	srv.encoderProxies.Add(host, statusHandler(http.StatusOK,
+		`{"choices":[],"ec_transfer_params":{"hash-0":{"modality":"image","item_indices":[0],"metadata":{}}}}`))
+
+	req := userMessageRequest(imageURLItem("https://example.com/img.jpg"))
+	params, contributed, total, err := srv.fanoutEncoderCollect(t.Context(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{host}, "test-req-id", reqcommon.APITypeChatCompletions)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, total)
+	assert.Equal(t, 0, contributed)
+	assert.Empty(t, params)
+
+	var consumerBody map[string]any
+	srv.handlePDConnector = func(_ http.ResponseWriter, r *http.Request, _ string, _ p2pRouting, _ reqcommon.APIType) {
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&consumerBody))
+	}
+	reqBody, err := json.Marshal(req)
+	assert.NoError(t, err)
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(reqBody))
+	srv.handleECNIXL(httptest.NewRecorder(), httpReq, "fake-prefiller:8000", []string{host}, p2pRouting{}, reqcommon.APITypeChatCompletions)
+	assert.Contains(t, consumerBody, reqcommon.FieldMessages)
+	assert.NotContains(t, consumerBody, reqcommon.FieldECTransferParams)
+}
+
+// TestHandleECNIXLPartialUnavailable verifies that when one encoder response
+// carries both a usable and an unavailable descriptor and another response
+// carries only an unavailable descriptor, handleECNIXL counts one contributing
+// response and forwards only the usable descriptor.
+func TestHandleECNIXLPartialUnavailable(t *testing.T) {
+	srv := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}})
+	srv.encoderProxies.Add("enc-0:8000", statusHandler(http.StatusOK,
+		`{"choices":[],"ec_transfer_params":{"hash-0":{"peer_host":"10.0.0.1","metadata":{}},"hash-unusable":{"modality":"image","item_indices":[1],"metadata":{}}}}`))
+	srv.encoderProxies.Add("enc-1:8000", statusHandler(http.StatusOK,
+		`{"choices":[],"ec_transfer_params":{"hash-1":{"modality":"image","item_indices":[0],"metadata":{}}}}`))
+
+	req := userMessageRequest(imageURLItem("https://example.com/img1.jpg"), imageURLItem("https://example.com/img2.jpg"))
+	hosts := []string{"enc-0:8000", "enc-1:8000"}
+	wantParams := map[string]any{"hash-0": map[string]any{"peer_host": "10.0.0.1", "metadata": map[string]any{}}}
+
+	params, contributed, total, err := srv.fanoutEncoderCollect(t.Context(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, hosts, "test-req-id", reqcommon.APITypeChatCompletions)
+	assert.NoError(t, err)
+	assert.Equal(t, 2, total)
+	assert.Equal(t, 1, contributed)
+	assert.Equal(t, wantParams, params)
+
+	var consumerBody map[string]any
+	srv.handlePDConnector = func(_ http.ResponseWriter, r *http.Request, _ string, _ p2pRouting, _ reqcommon.APIType) {
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&consumerBody))
+	}
+	reqBody, err := json.Marshal(req)
+	assert.NoError(t, err)
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(reqBody))
+	srv.handleECNIXL(httptest.NewRecorder(), httpReq, "fake-prefiller:8000", hosts, p2pRouting{}, reqcommon.APITypeChatCompletions)
+	assert.Contains(t, consumerBody, reqcommon.FieldMessages)
+	assert.Equal(t, wantParams, consumerBody[reqcommon.FieldECTransferParams])
+}
+
+// TestFanoutEncoderCollectDuplicateHashUnavailable verifies that when two
+// encoders answer for one mm_hash and only one can serve it, the usable
+// descriptor is kept whichever response is merged last.
+func TestFanoutEncoderCollectDuplicateHashUnavailable(t *testing.T) {
+	const (
+		usable      = `{"ec_transfer_params":{"shared":{"peer_host":"10.0.0.1","metadata":{}}}}`
+		unavailable = `{"ec_transfer_params":{"shared":{"modality":"image","item_indices":[0],"metadata":{}}}}`
+	)
+	for _, tc := range []struct {
+		name        string
+		early, late string
+	}{
+		{name: "usable_then_unavailable", early: usable, late: unavailable},
+		{name: "unavailable_then_usable", early: unavailable, late: usable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}})
+				srv.encoderProxies.Add("early:8000", statusHandler(http.StatusOK, tc.early))
+				srv.encoderProxies.Add("late:8000", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					synctest.Wait()
+					statusHandler(http.StatusOK, tc.late).ServeHTTP(w, r)
+				}))
+
+				req := userMessageRequest(imageURLItem("https://example.com/img1.jpg"), imageURLItem("https://example.com/img2.jpg"))
+				params, contributed, total, err := srv.fanoutEncoderCollect(t.Context(), httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil), req, []string{"early:8000", "late:8000"}, "test-req-id", reqcommon.APITypeChatCompletions)
+				assert.NoError(t, err)
+				assert.Equal(t, 2, total)
+				assert.Equal(t, 1, contributed)
+				assert.Equal(t, map[string]any{"shared": map[string]any{"peer_host": "10.0.0.1", "metadata": map[string]any{}}}, params)
+			})
+		})
+	}
 }
 
 // TestFanoutEncoderCollectEncoderError verifies that a non-2xx encoder
