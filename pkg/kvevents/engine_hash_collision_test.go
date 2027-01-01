@@ -87,6 +87,7 @@ func TestRemovalReachesPodEntryAfterEngineHashCollision(t *testing.T) {
 	}
 	atCap := podAStores(tokB, mergedStoreCap)
 	overCap := podAStores(tokB, mergedStoreCap+1)
+	atCapResent := append(slices.Clone(atCap), atCap[len(atCap)-1])
 	wideThreeLater := podAStores(wideTokB, 3)
 	wideAtCap := podAStores(wideTokB, mergedStoreCap)
 	wideOverCap := podAStores(wideTokB, mergedStoreCap+1)
@@ -176,6 +177,13 @@ func TestRemovalReachesPodEntryAfterEngineHashCollision(t *testing.T) {
 			want:    []podScore{{"pod-b", tokB, 0}},
 		},
 		{
+			// A resent latest store must not use up a place under the cap.
+			name:    "pod_b_removal_reaches_entry_after_cap_later_stores_and_a_resend",
+			stores:  atCapResent,
+			removes: []string{"pod-b"},
+			want:    []podScore{{"pod-b", tokB, 0}},
+		},
+		{
 			// The known limit: the store the cap dropped keeps scoring.
 			name:       "cap_drops_oldest_store_first",
 			memoryOnly: true,
@@ -240,8 +248,8 @@ func TestRemovalReachesPodEntryAfterEngineHashCollision(t *testing.T) {
 			if c.memoryOnly && !b.memory || c.redisOnly && b.memory {
 				continue
 			}
-			t.Run(b.name+"/"+c.name, func(t *testing.T) {
-				ctx := context.Background()
+			t.Run(b.name+"_"+c.name, func(t *testing.T) {
+				ctx := t.Context()
 				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 16, HashSeed: "test"})
 				require.NoError(t, err)
 				cfg, err := kvcache.NewDefaultConfig()
@@ -253,7 +261,7 @@ func TestRemovalReachesPodEntryAfterEngineHashCollision(t *testing.T) {
 				poolCfg.Concurrency = 1
 				pool, err := kvevents.NewPool(poolCfg, indexer.KVBlockIndex(), tp, engineadapter.NewVLLMAdapter())
 				require.NoError(t, err)
-				t.Cleanup(func() { pool.Shutdown(ctx) })
+				t.Cleanup(func() { pool.Shutdown(context.WithoutCancel(ctx)) })
 
 				send := func(pod string, ev map[string]any) {
 					payload, err := msgpack.Marshal([]any{1234567890.0, []map[string]any{ev}, nil})
@@ -325,8 +333,8 @@ func TestRemovalAfterDifferentEventShapes(t *testing.T) {
 
 	for _, b := range backends {
 		for _, c := range cases {
-			t.Run(b.name+"/"+c.name, func(t *testing.T) {
-				ctx := context.Background()
+			t.Run(b.name+"_"+c.name, func(t *testing.T) {
+				ctx := t.Context()
 				tp, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 64, HashSeed: "test"})
 				require.NoError(t, err)
 				idx, err := kvblock.NewIndex(ctx, b.cfg(t))
@@ -335,7 +343,7 @@ func TestRemovalAfterDifferentEventShapes(t *testing.T) {
 				poolCfg.Concurrency = 1
 				pool, err := kvevents.NewPool(poolCfg, idx, tp, engineadapter.NewVLLMAdapter())
 				require.NoError(t, err)
-				t.Cleanup(func() { pool.Shutdown(ctx) })
+				t.Cleanup(func() { pool.Shutdown(context.WithoutCancel(ctx)) })
 
 				send := func(pod string, ev map[string]any) {
 					payload, err := msgpack.Marshal([]any{1234567890.0, []map[string]any{ev}, nil})
