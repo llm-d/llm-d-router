@@ -37,8 +37,6 @@ precise-prefix-cache-producer
 predicted-latency-producer
 prefill-filter
 prefix-based-pd-decider
-prefix-cache-affinity-filter
-prefix-cache-scorer
 priority-holdback-policy
 probabilistic-admitter
 program-aware-fairness

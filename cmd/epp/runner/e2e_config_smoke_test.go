@@ -38,6 +38,8 @@ var e2eArtifactSmokeConfigs = []string{
 	// Beta graduation config examples (test/testdata/plugins/beta_maturity.yaml).
 	"../../../test/testdata/plugins/beta/header-profile-handler.yaml",
 	"../../../test/testdata/plugins/beta/endpoint-health-filter.yaml",
+	"../../../test/testdata/plugins/beta/prefix-cache-affinity-filter.yaml",
+	"../../../test/testdata/plugins/beta/prefix-cache-scorer.yaml",
 	"../../../test/testdata/plugins/beta/retry-avoidance-filter.yaml",
 }
 

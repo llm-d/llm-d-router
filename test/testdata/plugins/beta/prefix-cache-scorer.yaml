@@ -1,0 +1,20 @@
+# Runnable example for the prefix-cache-scorer Beta graduation, listed in
+# ../beta_maturity.yaml. Every parameter is written out at its default. The
+# scorer reads the match info of approx-prefix-cache-producer. See the plugin's
+# README.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: single-profile-handler
+- type: max-score-picker
+- type: approx-prefix-cache-producer
+- type: prefix-cache-scorer
+  parameters:
+    matchLengthWeight: 0.0
+    matchLengthScaleTokens: 8192
+    prefixMatchInfoProducerName: approx-prefix-cache-producer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-scorer
+  - pluginRef: max-score-picker
