@@ -446,6 +446,11 @@ func TestScreenUsesPerEndpointModelData(t *testing.T) {
 	servingAdapter := scheduledEndpoint("pod-b", attrmodels.ModelData{ID: "base"}, attrmodels.ModelData{ID: "adapter", Parent: "base"})
 	otherModel := scheduledEndpoint("pod-c", attrmodels.ModelData{ID: "base2"})
 	unlisted := scheduledEndpoint("pod-d")
+	pending := scheduledEndpoint("pod-e")
+	fwkdl.NewSlot[*fwkdl.DynamicAttribute](attrmodels.ModelsAttributeKey).Put(pending, &fwkdl.DynamicAttribute{
+		Get: func() fwkdl.Cloneable { return attrmodels.ModelDataCollection(nil) },
+	})
+	empty := scheduledEndpoint("pod-f", attrmodels.ModelDataCollection{}...)
 
 	tests := []struct {
 		name      string
@@ -459,6 +464,8 @@ func TestScreenUsesPerEndpointModelData(t *testing.T) {
 		{name: "adapter with unscraped endpoint", target: "adapter", endpoints: []fwksched.Endpoint{servingBase, servingAdapter, unlisted}, want: []fwksched.Endpoint{servingAdapter}, outcome: outcomeAdapter},
 		{name: "base model on one endpoint", target: "base", endpoints: []fwksched.Endpoint{servingBase, otherModel}, want: []fwksched.Endpoint{servingBase}, outcome: outcomeBase},
 		{name: "base model with unscraped endpoint", target: "base", endpoints: []fwksched.Endpoint{servingBase, unlisted}, want: []fwksched.Endpoint{servingBase, unlisted}, outcome: outcomeBase},
+		{name: "base_with_nil_and_empty_lists", target: "base", endpoints: []fwksched.Endpoint{servingBase, pending, empty}, want: []fwksched.Endpoint{servingBase, pending}, outcome: outcomeBase},
+		{name: "no_match_with_nil_and_empty_lists", target: "missing", endpoints: []fwksched.Endpoint{servingBase, pending, empty}, want: []fwksched.Endpoint{pending}, outcome: outcomeUnreported},
 		{name: "no model data", target: "anything", endpoints: []fwksched.Endpoint{unlisted}, want: []fwksched.Endpoint{unlisted}, outcome: outcomeUnreported},
 		{name: "different base model on one endpoint", target: "base2", endpoints: []fwksched.Endpoint{servingBase, servingAdapter, otherModel, unlisted}, want: []fwksched.Endpoint{otherModel, unlisted}, outcome: outcomeBase},
 		{name: "no match with unscraped endpoint", target: "base", endpoints: []fwksched.Endpoint{otherModel, unlisted}, want: []fwksched.Endpoint{unlisted}, outcome: outcomeUnreported},

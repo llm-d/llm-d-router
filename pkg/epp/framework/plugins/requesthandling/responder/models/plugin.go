@@ -191,7 +191,8 @@ func peekModels(endpoint fwksched.Endpoint) (attrmodels.ModelDataCollection, boo
 	}
 	raw, found := p.Peek(attrmodels.ModelsAttributeKey)
 	models, ok := raw.(attrmodels.ModelDataCollection)
-	return models, found && ok
+	// Peek preserves a dynamic getter's typed nil slice, which Get clones to a nil interface.
+	return models, found && ok && models != nil
 }
 
 // Respond answers GET /v1/models and declines everything else.
