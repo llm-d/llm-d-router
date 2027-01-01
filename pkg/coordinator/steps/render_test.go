@@ -2028,6 +2028,38 @@ func TestRenderStepRawTokenLimits(t *testing.T) {
 	}
 }
 
+func TestRenderStepDecodedTokenArrayErrors(t *testing.T) {
+	tests := []struct {
+		name, path, field, wantError string
+	}{
+		{"generate_reports_index", reqcommon.PathVLLMGenerate, "token_ids", "token id at index 1"},
+		{"completions_checks_limit_first", reqcommon.PathCompletions, reqcommon.FieldPrompt, "too many total tokens: got 2, max 1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := reqcommon.DecodeRequestBody([]byte(`{"`+tc.field+`":[1,-1]}`), map[string]struct{}{tc.field: {}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step, err := NewRenderStep(nil, map[string]any{"max_total_tokens": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &pipeline.RequestContext{OriginalPath: tc.path, Body: body}
+			err = step.Execute(t.Context(), req)
+			if !errors.Is(err, pipeline.ErrBadRequest) {
+				t.Fatalf("error = %v, want ErrBadRequest", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("error = %v, want %q", err, tc.wantError)
+			}
+			if req.TokenIDs != nil {
+				t.Fatalf("token IDs = %v, want nil", req.TokenIDs)
+			}
+		})
+	}
+}
+
 func TestRenderStepRejectsBeforeAllocatingTokenIDs(t *testing.T) {
 	for _, tc := range []struct{ name, path, field string }{
 		{"generate", reqcommon.PathVLLMGenerate, "token_ids"},

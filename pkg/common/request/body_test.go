@@ -127,6 +127,24 @@ func TestDecodeRequestBody(t *testing.T) {
 			want:      map[string]any{"model": "ok"},
 		},
 		{
+			name:      "duplicate_inspected_valid_then_overflow",
+			raw:       `{"model":"ok","model":1e1000}`,
+			inspected: map[string]struct{}{"model": {}},
+			wantErr:   true,
+		},
+		{
+			name:      "escaped_duplicate_inspected_valid_then_overflow",
+			raw:       `{"model":"ok","\u006dodel":1e1000}`,
+			inspected: map[string]struct{}{"model": {}},
+			wantErr:   true,
+		},
+		{
+			name:      "escaped_string_in_fallback",
+			raw:       `{"model":1e1000,"\u006dodel":"a\u00e9\n"}`,
+			inspected: map[string]struct{}{"model": {}},
+			want:      map[string]any{"model": "aé\n"},
+		},
+		{
 			name:      "inspected_field_overflow_errors",
 			raw:       `{"model":1e1000}`,
 			inspected: map[string]struct{}{"model": {}},

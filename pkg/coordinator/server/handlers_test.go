@@ -2015,6 +2015,10 @@ func TestHTTPTokenArrayDecode(t *testing.T) {
 		{"underflow", `{"token_ids":[1e-999,1.00000000000000001,4294967295]}`},
 		{"string_last", `{"prompt":[1],"prompt":"hello"}`},
 		{"tokens_last", `{"prompt":"hello","prompt":[1.0,2e0]}`},
+		{"matching_offsets_token_ids", `{"token_ids":[1,2],"token_offsets":[[0,1],[1,2]]}`},
+		{"matching_offsets_prompt", `{"prompt":[1,2],"token_offsets":[[0,1],[1,2]]}`},
+		{"mismatched_offsets_token_ids", `{"token_ids":[1,2],"token_offsets":[[0,1]]}`},
+		{"mismatched_offsets_prompt", `{"prompt":[1,2],"token_offsets":[[0,1]]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(tc.body)
