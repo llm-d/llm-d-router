@@ -400,7 +400,8 @@ const (
 // an operator's endpoint and its scheme still decide both.
 func transportConfigured() bool {
 	for _, key := range otlpTransportEnv {
-		if _, ok := os.LookupEnv(key); ok {
+		// An empty value counts as unset, as it does for the SDK.
+		if strings.TrimSpace(os.Getenv(key)) != "" {
 			return true
 		}
 	}
