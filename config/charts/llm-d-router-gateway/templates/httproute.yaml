@@ -82,7 +82,7 @@ spec:
       {{- range $name, $value := $route.headers }}
         - type: Exact
           name: {{ $name | quote }}
-          value: {{ $value | quote }}
+          value: {{ include "llm-d-router.quote" $value }}
       {{- end }}
       {{- end }}
     {{- end }}

@@ -498,6 +498,29 @@ lifecycle:
 {{- end -}}
 
 {{/*
+A value as toString prints it, except a large whole number: a number of a values file is a float64, and
+toString prints one from 1000000 up with an exponent. The exponent stays from 2^53 up, where Helm rounds, and
+on a fraction (20261224.10 loses its last 0): in full, a wrong image tag or label looks valid. A template
+cannot tell 20261224.0 from 20261224; quote such a value.
+*/}}
+{{- define "llm-d-router.toString" -}}
+{{- if and (kindIs "float64" .) (eq . (floor .)) (gt . -9007199254740992.0) (lt . 9007199254740992.0) -}}
+{{- toJson . -}}
+{{- else -}}
+{{- toString . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+A value as quote prints it, with a large whole number as llm-d-router.toString prints it. A null prints nothing.
+*/}}
+{{- define "llm-d-router.quote" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- include "llm-d-router.toString" . | quote -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 A map of labels as a label selector string, k1=v1,k2=v2, sorted by key.
 */}}
 {{- define "llm-d-router.labelSelector" -}}
@@ -534,7 +557,7 @@ falling back to llm-d-router.baseName if not set.
   {{- $appLabel = index .Values.router.modelServers.matchLabels "app" | default "" -}}
 {{- end -}}
 {{- if not (empty $appLabel) -}}
-  {{- $appLabel -}}
+  {{- include "llm-d-router.toString" $appLabel -}}
 {{- else -}}
   {{- include "llm-d-router.baseName" . -}}
 {{- end -}}
@@ -694,7 +717,7 @@ render instead of the image pull.
 {{- end -}}
 {{- printf "%s/%s@%s" $image.registry $image.repository $digest -}}
 {{- else -}}
-{{- printf "%s/%s:%s" $image.registry $image.repository (toString $image.tag) -}}
+{{- printf "%s/%s:%s" $image.registry $image.repository (include "llm-d-router.toString" $image.tag) -}}
 {{- end -}}
 {{- end -}}
 

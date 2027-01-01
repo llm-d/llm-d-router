@@ -133,7 +133,7 @@ spec:
             - --config
             - /etc/coordinator/coordinator.yaml
           {{- range $coord.extraArgs }}
-            - {{ . | quote }}
+            - {{ include "llm-d-router.quote" . }}
           {{- end }}
           {{- with $coord.env }}
           env:
