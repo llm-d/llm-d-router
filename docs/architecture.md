@@ -327,7 +327,8 @@ The fields in a schedulingProfile entry are:
 - **name**: specifies the scheduling profile's name.
 - **plugins**: references plugins that implement `Filter`, `Scorer`, or `Picker` to run when this scheduling profile is chosen for a request.
 - **pluginRef**: reference to the name of the plugin instance to be used
-- **weight**: weight to be used if the referenced plugin is a scorer.
+- **weight**: a scorer weight must be finite and non-negative. A weight of `0` keeps the scorer in the profile
+  without affecting the ranking.
 
 Exactly one profile handler chooses which scheduling profiles run for each request. The EPP fails
 to start when the configuration lists more than one profile handler, or defines more than one

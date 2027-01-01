@@ -164,7 +164,7 @@ type SchedulingPlugin struct {
 	PluginRef string `json:"pluginRef"`
 
 	// +optional
-	// Weight is the weight to be used if this plugin is a Scorer.
+	// Weight must be finite and non-negative when this plugin is a Scorer.
 	Weight *float64 `json:"weight"`
 }
 
