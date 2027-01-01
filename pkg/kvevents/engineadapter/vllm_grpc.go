@@ -136,9 +136,18 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 	if _, err := grpcUnknownFields(store); err != nil {
 		return nil, err
 	}
-	hashes, err := grpcBlockHashes(store.BlockHashes)
-	if err != nil {
-		return nil, err
+	specKind := kvevents.KVCacheSpecKind(store.GetKvCacheSpecKind())
+	// Sparse groups can include tokens for null pages without
+	// hashes. Dense stores must identify every token block. A group store
+	// may omit its kind; the stream checks it against the learned layout.
+	sparse := store.GroupIdx != nil && (specKind == "" || specKind.MayOmitBlockHashes())
+	hashes := []uint64{}
+	var err error
+	// vLLM sends a sparse-kind store even when all of its pages are null.
+	if len(store.BlockHashes) > 0 || len(store.TokenIds) == 0 || !sparse {
+		if hashes, err = grpcBlockHashes(store.BlockHashes); err != nil {
+			return nil, err
+		}
 	}
 	fields := typedEventFields{
 		blockHashes: hashes,
@@ -146,7 +155,7 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		medium:      store.GetMedium(),
 		locality:    store.GetLocality(),
 		ownership:   store.GetOwnership(),
-		specKind:    kvevents.KVCacheSpecKind(store.GetKvCacheSpecKind()),
+		specKind:    specKind,
 	}
 	if store.ParentBlockHash != nil {
 		fields.parentHash, err = grpcBlockHash(store.ParentBlockHash)
@@ -163,12 +172,6 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		if fields.blockSize == 0 {
 			return nil, errors.New("block_size is zero for a store with tokens")
 		}
-		// Window-indexed groups can include tokens for null pages without
-		// hashes. Dense stores must identify every token block. A group store
-		// may omit its kind; the stream checks it against the learned layout.
-		sparse := store.GroupIdx != nil && (fields.specKind == "" ||
-			fields.specKind == kvevents.KVCacheSpecKindSlidingWindow ||
-			fields.specKind == kvevents.KVCacheSpecKindMamba)
 		blocks := n / fields.blockSize
 		if n%fields.blockSize != 0 || blocks < len(hashes) || (!sparse && blocks != len(hashes)) {
 			return nil, errors.New("token_ids do not match block_size and block_hashes")
@@ -190,12 +193,21 @@ func grpcBlockStored(store *vllmpb.BlockStored) (kvevents.GenericEvent, error) {
 		return nil, err
 	}
 
+	for _, block := range store.LookaheadTokenIds {
+		if _, err := grpcUnknownFields(block); err != nil {
+			return nil, err
+		}
+	}
+
 	if n := len(store.ExtraKeys); n > 0 {
 		if n != len(hashes) {
 			return nil, errors.New("extra_keys count does not match block_hashes")
 		}
 		fields.extraKeys = make([][]any, n)
 		for i, block := range store.ExtraKeys {
+			if _, err := grpcUnknownFields(block); err != nil {
+				return nil, fmt.Errorf("extra_keys[%d]: %w", i, err)
+			}
 			fields.extraKeys[i], err = grpcExtraKeys(block.GetKeys(), 0)
 			if err != nil {
 				return nil, fmt.Errorf("extra_keys[%d]: %w", i, err)
@@ -289,6 +301,9 @@ func grpcExtraKeys(keys []*vllmpb.ExtraKeyValue, depth int) ([]any, error) {
 }
 
 func grpcExtraKey(key *vllmpb.ExtraKeyValue, depth int) (any, error) {
+	if _, err := grpcUnknownFields(key); err != nil {
+		return nil, err
+	}
 	switch value := key.GetValue().(type) {
 	case *vllmpb.ExtraKeyValue_Text:
 		if value != nil {
@@ -304,6 +319,9 @@ func grpcExtraKey(key *vllmpb.ExtraKeyValue, depth int) (any, error) {
 		}
 	case *vllmpb.ExtraKeyValue_Tuple:
 		if value != nil && value.Tuple != nil {
+			if _, err := grpcUnknownFields(value.Tuple); err != nil {
+				return nil, err
+			}
 			return grpcExtraKeys(value.Tuple.Items, depth+1)
 		}
 	}

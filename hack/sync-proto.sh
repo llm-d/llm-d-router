@@ -86,11 +86,11 @@ case "${ENGINE}" in
     GRPC_DIR=pkg/common/grpc/vllm
     BUF_SUBDIR=rust/proto
     # rust/proto is also a Rust crate (Cargo.toml, build.rs, src/). Track the
-    # two schema files so that Rust-only commits do not move VLLM_REF.
-    SCHEMA_PATHS=(rust/proto/inference.proto rust/proto/control.proto)
+    # three schema files so that Rust-only commits do not move VLLM_REF.
+    SCHEMA_PATHS=(rust/proto/inference.proto rust/proto/control.proto rust/proto/kv_events.proto)
     BOT_BRANCH=bot/sync-vllm-proto
     DISPLAY_NAME=vLLM
-    BINDINGS='upstream vLLM `vllm.Inference` and `vllm.Control`'
+    BINDINGS='upstream vLLM `vllm.Inference`, `vllm.Control` and `vllm.KvEvents`'
     ;;
   *)
     echo "ERROR: unknown engine '${ENGINE}'." >&2

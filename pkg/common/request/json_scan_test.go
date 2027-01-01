@@ -117,6 +117,20 @@ func TestVisitJSONObjectNumbersFieldScanner(t *testing.T) {
 	}
 }
 
+func TestVisitJSONObjectNumbersFieldScannerOutOfRange(t *testing.T) {
+	data := []byte(`{"heavy":[1]}`)
+	for _, end := range []int{-1, 0, len(data) + 1} {
+		scan := func([]byte, int) (int, bool) { return end, true }
+		ok, _, err := VisitJSONObjectNumbers(data, scan, func(_ []byte, raw json.RawMessage, _ bool) error {
+			t.Errorf("end %d: visited value %q", end, raw)
+			return nil
+		})
+		if ok || err != nil {
+			t.Errorf("end %d: VisitJSONObjectNumbers() = (%v, _, %v), want (false, _, nil)", end, ok, err)
+		}
+	}
+}
+
 func TestVisitJSONObjectBytes(t *testing.T) {
 	data := []byte(`{"choices":[1,2],"ind\u0065x":3,"a\"b":"c"}`)
 	want, valid := splitJSONObject(data)

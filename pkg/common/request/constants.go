@@ -26,10 +26,17 @@ const (
 	// trace a request belongs to, inbound and on the forwarded request, and back
 	// to the client when the EPP is configured to return it.
 	TraceparentHeaderKey = "traceparent"
+	// SessionIDHeaderKey names a client's session, the default sticky key of
+	// session affinity and of the coordinator epp-split step.
+	SessionIDHeaderKey = "x-session-id"
 	// EPPProfileHeaderKey names the scheduling profile the EPP must run for a
 	// request. The coordinator sets it on every phase call, Envoy routes on it,
 	// and the header-profile-handler reads it.
 	EPPProfileHeaderKey = "x-llm-d-epp-profile"
+	// EPPVersionHeaderKey names the EPP version the coordinator epp-split step
+	// picked for a request. The coordinator sets it on every phase call and
+	// Envoy routes on it to that version's EPPs.
+	EPPVersionHeaderKey = "x-llm-d-epp-version"
 	// DisaggregatedRevisionHeaderKey carries the selected rollout revision
 	// between phases of a disaggregated request.
 	DisaggregatedRevisionHeaderKey = "x-llm-d-disagg-revision"
@@ -157,6 +164,7 @@ const (
 	FieldMessages              = "messages"
 	FieldModel                 = "model"
 	FieldRole                  = "role"
+	FieldSystem                = "system"
 	FieldText                  = "text"
 	FieldType                  = "type"
 	FieldURL                   = "url"

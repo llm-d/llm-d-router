@@ -84,19 +84,28 @@ func GetBlockHashesWithPromptTokens(ctx context.Context, request *scheduling.Inf
 		log.FromContext(ctx).V(logutil.DEBUG).Info("TokenizedRequest is empty, skipping hashing")
 		return nil, nil
 	}
+	if blockSizeTokens <= 0 || maxPrefixBlocks <= 0 {
+		log.FromContext(ctx).V(logutil.DEBUG).Info("No kv cache block found")
+		return nil, nil
+	}
+
+	// Length prefixes keep distinct model and salt pairs from encoding to
+	// the same bytes.
+	var d xxhash.Digest
+	d.Reset()
+	var lenBuf [8]byte
+	writeLengthPrefixedString(&d, lenBuf[:], request.TargetModel)
+	writeLengthPrefixedString(&d, lenBuf[:], tp.CacheSalt)
+	seed := BlockHash(d.Sum64())
 
 	result := make([][]BlockHash, 0, len(tp.Prompts))
 	promptTokens := make([]int, 0, len(tp.Prompts))
 	for _, p := range tp.Prompts {
-		hashes := computeBlockHashes(request, p.TokenIDs, blockSizeTokens, maxPrefixBlocks, p.MultiModalFeatures)
+		hashes := computeBlockHashes(seed, p.TokenIDs, blockSizeTokens, maxPrefixBlocks, p.MultiModalFeatures)
 		if len(hashes) > 0 {
 			result = append(result, hashes)
 			promptTokens = append(promptTokens, len(p.TokenIDs))
 		}
-	}
-	if len(result) == 0 {
-		log.FromContext(ctx).V(logutil.DEBUG).Info("No kv cache block found")
-		return nil, nil
 	}
 	return result, promptTokens
 }
@@ -106,9 +115,9 @@ func GetBlockHashesWithPromptTokens(ctx context.Context, request *scheduling.Inf
 // over its content hash, block i-1's hash, and, for blocks spanning multimodal
 // content, that content's feature hashes; block 0 chains from a seed hashed
 // over the target model and cache salt.
-func computeBlockHashes(request *scheduling.InferenceRequest, tokens []uint32, blockSizeTokens, maxPrefixBlocks int,
+func computeBlockHashes(prevBlockHash BlockHash, tokens []uint32, blockSizeTokens, maxPrefixBlocks int,
 	mmFeatures []fwkrequest.MultiModalFeature) []BlockHash {
-	if len(tokens) == 0 || blockSizeTokens <= 0 || maxPrefixBlocks <= 0 {
+	if len(tokens) == 0 {
 		return nil
 	}
 	count := min((len(tokens)-1)/blockSizeTokens+1, maxPrefixBlocks)
@@ -129,17 +138,8 @@ func computeBlockHashes(request *scheduling.InferenceRequest, tokens []uint32, b
 		media.active = sorted[:0]
 	}
 
-	// Different models should have different hashes even with the same body.
-	// Length-prefixing each field keeps distinct model and salt pairs from
-	// encoding to the same bytes, so model "ab" with salt "c" and model "a"
-	// with salt "bc" no longer share a seed.
 	var d xxhash.Digest
-	d.Reset()
 	var lenBuf [8]byte
-	writeLengthPrefixedString(&d, lenBuf[:], request.TargetModel)
-	writeLengthPrefixedString(&d, lenBuf[:], request.Body.TokenizedRequest.CacheSalt)
-	prevBlockHash := BlockHash(d.Sum64())
-
 	var buf [16]byte
 	for i := range count {
 		blockStart := i * blockSizeTokens

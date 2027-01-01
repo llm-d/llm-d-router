@@ -289,7 +289,7 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 		features := b.messages(&p, body.Messages)
 		tokens := p.Finish()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
-			"messageCount", len(body.Messages.Messages),
+			"messageCount", len(body.Messages.Messages()),
 			"tokenCount", len(tokens),
 			"mmFeatureCount", len(features),
 			"mmFeatures", features,
@@ -671,8 +671,10 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 // accepted too and contributes its compacted JSON encoding in input key order.
 // A call whose function member is missing or not an object contributes nothing
 // and marks p non-calibratable. A non-string name is skipped without disabling
-// calibration. Arguments other than a string, object, or null (or an object
-// that fails to marshal) mark p non-calibratable after writing any name.
+// calibration. Arguments other than a string, object, or null mark p
+// non-calibratable after writing any name; an object streams through
+// writeCompactJSON, which like the raw Tools path keeps '<', '>', and '&'
+// literal instead of the HTML escapes json.Marshal applies.
 func appendChatToolCalls(p *tokenPacker, toolCalls []json.RawMessage) {
 	for _, call := range toolCalls {
 		nameRaw, argsRaw, ok := extractRawToolCallFunction(call)
@@ -688,9 +690,11 @@ func appendChatToolCalls(p *tokenPacker, toolCalls []json.RawMessage) {
 		case argsRaw[0] == '"':
 			writeValidJSONString(p, argsRaw)
 		case argsRaw[0] == '{':
-			if raw, err := json.Marshal(argsRaw); err == nil {
-				p.WriteBytes(raw)
-			} else {
+			// Streamed like the raw Tools path (#6153): compaction with no
+			// re-validation and no copy, and literal HTML characters instead of
+			// json.Marshal's \u003c-style escapes, so both tool paths write the
+			// same prefix bytes for the same wire content.
+			if !p.writeCompactJSON(argsRaw) {
 				p.nonCalibratable = true
 			}
 		default:
@@ -742,21 +746,21 @@ func writeValidJSONString(p *tokenPacker, quoted []byte) {
 // allocation.
 func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesRequest) []fwkrequest.MultiModalFeature {
 	var tools []byte
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
+	if len(req.Tools()) > 0 {
+		if raw, err := json.Marshal(req.Tools()); err == nil {
 			tools = raw
 		} else {
 			p.nonCalibratable = true
 		}
 	}
-	sys, sysTextOnly := anthropicSystemTextChecked(req.System)
+	sys, sysTextOnly := anthropicSystemTextChecked(req.System())
 	if !sysTextOnly {
 		p.nonCalibratable = true
 	}
-	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages))
+	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages()))
 	p.WriteBytes(tools)
 	p.WriteString(sys)
-	return b.appendMessages(p, nil, req.Messages)
+	return b.appendMessages(p, nil, req.Messages())
 }
 
 // messagesTextBytes sums the plain-text bytes appendMessages writes. Like

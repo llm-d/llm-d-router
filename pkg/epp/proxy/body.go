@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -302,7 +303,12 @@ func (b *eppResponseBody) Close() error {
 		b.finishAt(b.eofAt)
 	}
 	err := b.upstream.Close()
-	b.c.end()
+	if b.err == nil || b.err == io.EOF {
+		// No read from the pod failed, so a call still open here was given up by its caller.
+		b.c.abandon()
+	} else {
+		b.c.end()
+	}
 	return err
 }
 
@@ -311,6 +317,10 @@ func (b *eppResponseBody) drain() {
 	defer stop.Stop()
 	for total := 0; total < drainLimit; {
 		n, err := b.upstream.Read(b.drainBuf[:])
+		if err != nil && err != io.EOF && context.Cause(b.c.ctx) != errDrainTimeout {
+			// A read that drainTimeout cut short is not a pod failure.
+			b.err = err
+		}
 		data := b.drainBuf[:n]
 		if !isBlank(data) {
 			return

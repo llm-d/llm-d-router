@@ -1044,7 +1044,7 @@ func (kvStreamBatchRecorder) Reset(context.Context, kvevents.EventSource) error 
 }
 
 func TestKVEventsServingStream(t *testing.T) {
-	for _, name := range []string{"shared_endpoint_aliases", "mixed_endpoint_aliases", "mixed_endpoint_aliases_ranked_first", "recovers_after_rediscovery", "reconnect_reuses_sequence", "sparse_store_without_kind"} {
+	for _, name := range []string{"shared_endpoint_aliases", "mixed_endpoint_aliases", "mixed_endpoint_aliases_ranked_first", "recovers_after_rediscovery", "reconnect_reuses_sequence", "sparse_store_without_kind", "empty_sliding_window_store", "empty_mamba_store", "empty_sliding_window_mla_store", "empty_chunked_local_attention_store", "short_sliding_window_store", "short_sliding_window_mla_store", "short_mamba_store", "short_chunked_local_attention_store", "duplicate_keeps_layout"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			handle := plugin.NewEppHandle(ctx, nil)
@@ -1058,7 +1058,11 @@ func TestKVEventsServingStream(t *testing.T) {
 			require.NoError(t, err)
 			index := instance.(*Producer).kvCacheIndexer.KVBlockIndex()
 			received := make(kvStreamBatchRecorder, 8)
-			if name == "sparse_store_without_kind" {
+			emptyKind, emptyStore := strings.CutPrefix(name, "empty_")
+			emptyKind = strings.TrimSuffix(emptyKind, "_store")
+			shortKind, shortStore := strings.CutPrefix(name, "short_")
+			shortKind = strings.TrimSuffix(shortKind, "_store")
+			if name == "sparse_store_without_kind" || name == "duplicate_keeps_layout" || emptyStore || shortStore {
 				require.NoError(t, source.AddConsumer(plugin.TypedName{}, received))
 			}
 
@@ -1122,6 +1126,78 @@ func TestKVEventsServingStream(t *testing.T) {
 			}
 			rankedFirst := name == "mixed_endpoint_aliases_ranked_first"
 			require.NoError(t, extract(fwkdl.EventAddOrUpdate, "primary", rankedFirst))
+			waitSequence := func() uint64 {
+				t.Helper()
+				select {
+				case batch := <-received:
+					return batch.Sequence
+				case <-time.After(3 * time.Second):
+					t.Fatal("stream did not deliver the barrier batch")
+					return 0
+				}
+			}
+			if shortStore {
+				// Two token blocks and one hash: vLLM skipped the other block.
+				short := func(id uint32, kind string) *vllmpb.KvCacheEvent {
+					event := groupedStore(id, 1)
+					store := event.GetBlockStored()
+					store.TokenIds = append(store.TokenIds, id+1)
+					store.GroupIdx = proto.Uint32(1)
+					store.KvCacheSpecKind = nil
+					if kind != "" {
+						store.KvCacheSpecKind = proto.String(kind)
+					}
+					return event
+				}
+				learn := groupedStore(1, 1)
+				learn.GetBlockStored().GroupIdx = proto.Uint32(1)
+				learn.GetBlockStored().KvCacheSpecKind = proto.String(shortKind)
+				f.out[0] <- kvStreamBatch(0, 1, learn)
+				f.out[0] <- kvStreamBatch(0, 2, short(2, ""))
+				f.out[0] <- kvStreamBatch(0, 3, short(4, shortKind))
+				f.out[0] <- kvStreamBatch(0, 4, groupedStore(6, 1))
+				for _, want := range []uint64{1, 2, 3, 4} {
+					require.Equal(t, want, waitSequence(), "a short %s store must keep its batch", shortKind)
+				}
+				return
+			}
+			if name == "duplicate_keeps_layout" {
+				layout := func(kind string) *vllmpb.KvCacheEvent {
+					event := groupedStore(1, 1)
+					event.GetBlockStored().KvCacheSpecKind = proto.String(kind)
+					return event
+				}
+				unhashed := groupedStore(2, 1)
+				unhashed.GetBlockStored().BlockHashes = nil
+				unhashed.GetBlockStored().KvCacheSpecKind = nil
+				f.out[0] <- kvStreamBatch(0, 1, layout("full_attention"))
+				f.out[0] <- kvStreamBatch(0, 1, layout("sliding_window"))
+				f.out[0] <- kvStreamBatch(0, 2, unhashed)
+				f.out[0] <- kvStreamBatch(0, 3, groupedStore(3, 1))
+				require.EqualValues(t, 1, waitSequence())
+				require.EqualValues(t, 3, waitSequence(), "a duplicate must not replace the learned layout")
+				return
+			}
+			if emptyStore {
+				// vLLM sends a store for a group even when it kept none of its blocks.
+				empty := func(group uint32, kind string) *vllmpb.KvCacheEvent {
+					event := groupedStore(9, 1)
+					store := event.GetBlockStored()
+					store.BlockHashes = nil
+					store.GroupIdx = proto.Uint32(group)
+					store.KvCacheSpecKind = proto.String(kind)
+					return event
+				}
+				f.out[0] <- kvStreamBatch(0, 1, groupedStore(1, 1), empty(1, emptyKind))
+				f.out[0] <- kvStreamBatch(0, 2, groupedStore(2, 1), empty(0, "full_attention"))
+				f.out[0] <- kvStreamBatch(0, 3, groupedStore(3, 1))
+				require.EqualValues(t, 1, waitSequence())
+				require.EqualValues(t, 3, waitSequence(), "a dense store without hashes must reject its batch")
+				expectHit(kvStreamTestModel, 1, true)
+				expectHit(kvStreamTestModel, 2, false)
+				expectHit(kvStreamTestModel, 3, true)
+				return
+			}
 			if name == "sparse_store_without_kind" {
 				sparse := func(id uint32, group uint32, kind *string) *vllmpb.KvCacheEvent {
 					event := groupedStore(id, 1)
@@ -1130,16 +1206,6 @@ func TestKVEventsServingStream(t *testing.T) {
 					store.KvCacheSpecKind = kind
 					store.TokenIds = append(store.TokenIds, id+1)
 					return event
-				}
-				waitSequence := func() uint64 {
-					t.Helper()
-					select {
-					case batch := <-received:
-						return batch.Sequence
-					case <-time.After(3 * time.Second):
-						t.Fatal("stream did not deliver the barrier batch")
-						return 0
-					}
 				}
 				f.out[0] <- kvStreamBatch(0, 1, sparse(1, 0, proto.String("sliding_window")), kvStreamStore(2))
 				require.EqualValues(t, 1, waitSequence())

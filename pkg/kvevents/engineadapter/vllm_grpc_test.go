@@ -161,6 +161,34 @@ func TestVLLMGRPCPreservesSparseStore(t *testing.T) {
 	}, batch.Events)
 }
 
+// vLLM sends a sparse-kind store even when it kept none of the blocks. The
+// batch must decode as it does over ZMQ, with the other stores in it.
+func TestVLLMGRPCKeepsBatchWithEmptyWindowStore(t *testing.T) {
+	for _, kind := range []string{"sliding_window", "sliding_window_mla", "mamba", "chunked_local_attention"} {
+		t.Run(kind, func(t *testing.T) {
+			payload, err := msgpack.Marshal([]any{10.25, []any{
+				[]any{"BlockStored", []uint64{9}, nil, []uint32{1, 2}, 2, nil, "GPU", nil, nil, 0, "full_attention"},
+				[]any{"BlockStored", []uint64{}, nil, []uint32{1, 2}, 2, nil, "GPU", nil, nil, 1, kind},
+			}, 0})
+			require.NoError(t, err)
+			_, _, want, err := NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{Payload: payload})
+			require.NoError(t, err)
+
+			store := func(group uint32, kind string, hashes ...*vllmpb.BlockHash) *vllmpb.KvCacheEvent {
+				return grpcStoredEvent(&vllmpb.BlockStored{
+					BlockHashes: hashes, TokenIds: []uint32{1, 2}, BlockSize: 2,
+					Medium: proto.String("GPU"), GroupIdx: proto.Uint32(group), KvCacheSpecKind: proto.String(kind),
+				})
+			}
+			_, got, err := grpcBatchParser(t).ParseGRPCResponse(grpcBatchResponse(
+				store(0, "full_attention", &vllmpb.BlockHash{Value: &vllmpb.BlockHash_UnsignedValue{UnsignedValue: 9}}),
+				store(1, kind)))
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -168,6 +196,16 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 		wantErr string
 	}{
 		{"missing_hash_list", func(s *vllmpb.BlockStored) { s.BlockHashes = nil }, "block_hashes"},
+		{"dense_group_without_hashes", func(s *vllmpb.BlockStored) {
+			s.BlockHashes = nil
+			s.GroupIdx = proto.Uint32(0)
+			s.KvCacheSpecKind = proto.String("full_attention")
+		}, "block_hashes"},
+		{"window_group_without_hashes_or_tokens", func(s *vllmpb.BlockStored) {
+			s.BlockHashes, s.TokenIds = nil, nil
+			s.GroupIdx = proto.Uint32(0)
+			s.KvCacheSpecKind = proto.String("sliding_window")
+		}, "block_hashes"},
 		{"missing_hash_value", func(s *vllmpb.BlockStored) { s.BlockHashes[0] = &vllmpb.BlockHash{} }, "block_hashes[0]"},
 		{"empty_digest", func(s *vllmpb.BlockStored) { s.BlockHashes[0].Value = &vllmpb.BlockHash_Digest{} }, "digest"},
 		{"oversize_digest", func(s *vllmpb.BlockStored) {
@@ -199,6 +237,28 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 		{"missing_extra_key_value", func(s *vllmpb.BlockStored) {
 			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{Keys: []*vllmpb.ExtraKeyValue{{}}}}
 		}, "extra_keys[0]"},
+		{"wrong_wire_type_extra_keys", func(s *vllmpb.BlockStored) {
+			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{}}
+			setVarintField(s.ExtraKeys[0], 1)
+		}, "BlockExtraKeys field 1"},
+		{"wrong_wire_type_lookahead_ids", func(s *vllmpb.BlockStored) {
+			s.LookaheadTokenIds = []*vllmpb.TokenIds{{}}
+			// ids also accepts an unpacked varint, so only another wire type is malformed.
+			wire := protowire.AppendTag(nil, 1, protowire.Fixed32Type)
+			s.LookaheadTokenIds[0].ProtoReflect().SetUnknown(protowire.AppendFixed32(wire, 3))
+		}, "TokenIds field 1"},
+		{"wrong_wire_type_extra_key_value", func(s *vllmpb.BlockStored) {
+			value := grpcExtraText("image")
+			setVarintField(value, 2)
+			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{Keys: []*vllmpb.ExtraKeyValue{value}}}
+		}, "ExtraKeyValue field 2"},
+		{"wrong_wire_type_extra_key_tuple", func(s *vllmpb.BlockStored) {
+			tuple := &vllmpb.ExtraKeyTuple{}
+			setVarintField(tuple, 1)
+			s.ExtraKeys = []*vllmpb.BlockExtraKeys{{Keys: []*vllmpb.ExtraKeyValue{
+				{Value: &vllmpb.ExtraKeyValue_Tuple{Tuple: tuple}},
+			}}}
+		}, "ExtraKeyTuple field 1"},
 		{"deep_extra_key", func(s *vllmpb.BlockStored) {
 			value := grpcExtraText("image")
 			for range maxDecodeDepth {
@@ -215,8 +275,11 @@ func TestVLLMGRPCRejectsMalformedBatch(t *testing.T) {
 				TokenIds:    []uint32{2}, BlockSize: 1,
 			}
 			tc.corrupt(store)
-			response := grpcBatchResponse(grpcClearEvent(), grpcStoredEvent(store))
-			seq, batch, err := grpcBatchParser(t).ParseGRPCResponse(response)
+			wire, err := proto.Marshal(grpcBatchResponse(grpcClearEvent(), grpcStoredEvent(store)))
+			require.NoError(t, err)
+			var response vllmpb.SubscribeKvEventsResponse
+			require.NoError(t, proto.Unmarshal(wire, &response))
+			seq, batch, err := grpcBatchParser(t).ParseGRPCResponse(&response)
 			require.ErrorContains(t, err, tc.wantErr)
 			require.Zero(t, seq)
 			require.Zero(t, batch, "a malformed event must not expose an earlier clear")

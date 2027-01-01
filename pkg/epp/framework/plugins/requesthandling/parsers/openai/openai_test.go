@@ -1739,17 +1739,15 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				t.Errorf("ParseRequest() got.SkipResponseProcessing = %v, want false", got.SkipResponseProcessing)
 			}
 
-			if rawFields := wantEnvelopeRawFields(tt.want); rawFields != nil {
-				tt.want.RawBody = bodyBytes
-				payload, _ := tt.want.Payload.AsMap()
-				for key, value := range payload {
-					raw, err := json.Marshal(value)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if slices.Contains(rawFields, key) || raw[0] == '{' || raw[0] == '[' {
-						payload[key] = json.RawMessage(raw)
-					}
+			tt.want.RawBody = bodyBytes
+			payload, _ := tt.want.Payload.AsMap()
+			for key, value := range payload {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(wantEnvelopeRawFields(tt.want), key) || raw[0] == '{' || raw[0] == '[' {
+					payload[key] = json.RawMessage(raw)
 				}
 			}
 			// Model is extracted from the request body's "model" field.
@@ -1776,8 +1774,8 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 // which tests compare through Messages and Input.
 var ignoreLazyFields = cmpopts.IgnoreUnexported(request.ChatCompletionsRequest{}, request.ResponsesRequest{})
 
-// wantEnvelopeRawFields returns the string fields an envelope-only payload keeps
-// opaque for the API the expected body belongs to, or nil for a fully decoded payload.
+// wantEnvelopeRawFields returns the string fields that the payload keeps opaque
+// for the API the expected body belongs to.
 func wantEnvelopeRawFields(want *request.InferenceRequestBody) []string {
 	switch {
 	case want.Responses != nil:
@@ -1786,6 +1784,8 @@ func wantEnvelopeRawFields(want *request.InferenceRequestBody) []string {
 		return envelopeRawFields[chatCompletionsAPI]
 	case want.TextToSpeech != nil:
 		return envelopeRawFields[audioSpeechAPI]
+	case want.Embeddings != nil:
+		return envelopeRawFields[embeddingsAPI]
 	default:
 		return nil
 	}

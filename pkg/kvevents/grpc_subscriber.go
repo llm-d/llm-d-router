@@ -18,6 +18,7 @@ package kvevents
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -164,8 +165,17 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 		return false, err
 	}
 
-	delivered := false
+	delivered, loggedRejection := false, false
 	s.firstOnStream = true
+	// Only the first rejection of a stream is logged; the metric counts all.
+	reject := func(response *vllmpb.SubscribeKvEventsResponse, err error) {
+		s.metrics.RecordEventDropped("decode_error")
+		if !loggedRejection {
+			loggedRejection = true
+			log.FromContext(ctx).Error(err, "Rejected KV event batch",
+				"endpoint", s.source, "sequence", response.GetBatch().GetSequenceNumber())
+		}
+	}
 	for ctx.Err() == nil {
 		response, err := stream.Recv()
 		if err != nil {
@@ -173,17 +183,24 @@ func (s *grpcSubscriber) receive(ctx context.Context, conn *grpc.ClientConn) (bo
 		}
 		metrics.MessagesReceived.WithLabelValues(s.key).Inc()
 		seq, batch, err := s.decoder.ParseGRPCResponse(response)
-		if err != nil || math.IsNaN(batch.Timestamp) || math.IsInf(batch.Timestamp, 0) {
-			s.metrics.RecordEventDropped("decode_error")
+		if err == nil && (math.IsNaN(batch.Timestamp) || math.IsInf(batch.Timestamp, 0)) {
+			err = errors.New("batch timestamp is not finite")
+		}
+		if err != nil {
+			reject(response, err)
 			continue
 		}
 		if batch.DataParallelRank != nil && int64(*batch.DataParallelRank) != int64(rank) {
 			s.metrics.RecordEventDropped("rank_mismatch")
 			continue
 		}
+		// A duplicate on the same stream must not replace a learned layout.
+		if s.hasLast && !s.firstOnStream && seq == s.last {
+			continue
+		}
 		layouts, ok := s.checkLayouts(batch)
 		if !ok {
-			s.metrics.RecordEventDropped("decode_error")
+			reject(response, errors.New("token_ids do not match block_size and block_hashes"))
 			continue
 		}
 		if !s.deliver(ctx, seq, batch) {
@@ -212,7 +229,7 @@ func (s *grpcSubscriber) checkLayouts(batch EventBatch) (map[int]KVCacheSpecKind
 			continue
 		}
 		kind := layouts[*store.GroupIdx]
-		if kind != "" && kind != KVCacheSpecKindSlidingWindow && kind != KVCacheSpecKindMamba &&
+		if kind != "" && !kind.MayOmitBlockHashes() &&
 			len(store.Tokens) > 0 && len(store.Tokens)/store.BlockSize != len(store.BlockHashes) {
 			return nil, false
 		}
@@ -223,8 +240,6 @@ func (s *grpcSubscriber) checkLayouts(batch EventBatch) (map[int]KVCacheSpecKind
 func (s *grpcSubscriber) deliver(ctx context.Context, seq uint64, batch EventBatch) bool {
 	if s.hasLast {
 		switch {
-		case seq == s.last && !s.firstOnStream:
-			return true
 		case seq <= s.last:
 			log.FromContext(ctx).Info("KV event sequence reset", "endpoint", s.source, "previous", s.last, "current", seq)
 			if !s.queue(ctx, &RawMessage{reset: true}, EventBatch{}) {

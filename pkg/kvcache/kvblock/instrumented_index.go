@@ -61,6 +61,42 @@ func (m *instrumentedIndex) Evict(ctx context.Context, keyType KeyType, keys []B
 	return err
 }
 
+// instrumentedBatch is the instrumentedIndex over a BatchWrites view. It holds
+// back the counts of queued writes until flush has sent them, and drops them
+// when a write failed.
+type instrumentedBatch struct {
+	*instrumentedIndex
+	send       func(context.Context) error
+	admissions int
+	evictions  int
+}
+
+func (m *instrumentedBatch) Add(ctx context.Context, engineKeys, requestKeys []BlockHash, entries []PodEntry, geometry ...EngineGeometry) error {
+	err := m.next.Add(ctx, engineKeys, requestKeys, entries, geometry...)
+	if err == nil {
+		m.admissions += len(requestKeys)
+	}
+	return err
+}
+
+func (m *instrumentedBatch) Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error {
+	err := m.next.Evict(ctx, keyType, keys, entries)
+	if err == nil {
+		m.evictions += len(keys) * len(entries)
+	}
+	return err
+}
+
+func (m *instrumentedBatch) flush(ctx context.Context) error {
+	err := m.send(ctx)
+	if err == nil {
+		metrics.Admissions.Add(float64(m.admissions))
+		metrics.Evictions.Add(float64(m.evictions))
+	}
+	m.admissions, m.evictions = 0, 0
+	return err
+}
+
 func (m *instrumentedIndex) Lookup(
 	ctx context.Context,
 	requestKeys []BlockHash,

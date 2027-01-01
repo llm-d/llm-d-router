@@ -57,9 +57,10 @@ own.
 
 `ProcessEvents` receives the serving endpoint, model, wire sequence, and decoded
 batch. Wire `AllBlocksCleared` events remain in the batch. `Reset` invalidates
-observations after an engine restart, a rebuild from a snapshot, a sequence gap
-with a snapshot configured, subscriber attachment, or endpoint removal. A reconnect keeps consumer state. A ZMQ subscriber with snapshots can recover
-missed events after reconnecting. Without `snapshotSocketPort`, a dropped frame or an
+observations after an engine restart, a rebuild from a snapshot, subscriber
+attachment, or endpoint removal. A reconnect keeps consumer state. On a ZMQ
+socket reconnect, the first frame after it recovers missed
+events from a snapshot. Without `snapshotSocketPort`, a dropped frame or an
 undecodable message keeps consumer state and the missed events stay missed.
 `EventSource.Retired` identifies endpoint removal. Consumers that retain logical
 lineage should mark it incomplete on reset and resolve current residency

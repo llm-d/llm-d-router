@@ -121,10 +121,7 @@ func TestAffinityKeyAnthropicMessages(t *testing.T) {
 	request := func(messages ...fwkrequest.AnthropicMessage) *fwksched.InferenceRequest {
 		return &fwksched.InferenceRequest{
 			Headers: map[string]string{},
-			Body: &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-				System:   fwkrequest.AnthropicContent{Raw: "system"},
-				Messages: messages,
-			}},
+			Body:    &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithSystem(fwkrequest.AnthropicContent{Raw: "system"}).WithMessages(messages)},
 		}
 	}
 	text := func(role, text string) fwkrequest.AnthropicMessage {
@@ -351,27 +348,23 @@ func TestAffinityKeyFallsBackWhenUnkeyed(t *testing.T) {
 		)},
 		{"anthropic text and image", prefixAffinityConfig(), &fwksched.InferenceRequest{
 			Headers: map[string]string{},
-			Body: &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-				Messages: []fwkrequest.AnthropicMessage{{
-					Role: "user",
-					Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-						{Type: "text", Text: "What is in this image?"},
-						{Type: "image", Source: json.RawMessage(`{"type":"url","url":"https://example.com/a.jpg"}`)},
-					}},
+			Body: &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{
+				Role: "user",
+				Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+					{Type: "text", Text: "What is in this image?"},
+					{Type: "image", Source: json.RawMessage(`{"type":"url","url":"https://example.com/a.jpg"}`)},
 				}},
-			}},
+			}})},
 		}},
 		{"anthropic non-text system block", prefixAffinityConfig(), &fwksched.InferenceRequest{
 			Headers: map[string]string{},
-			Body: &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-				System: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+			Body: &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).
+				WithSystem(fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
 					{Type: "image", Source: json.RawMessage(`{"type":"url","url":"https://example.com/a.jpg"}`)},
-				}},
-				Messages: []fwkrequest.AnthropicMessage{{
-					Role:    "user",
-					Content: fwkrequest.AnthropicContent{Raw: "hi"},
-				}},
-			}},
+				}}).WithMessages([]fwkrequest.AnthropicMessage{{
+				Role:    "user",
+				Content: fwkrequest.AnthropicContent{Raw: "hi"},
+			}})},
 		}},
 	}
 	for _, test := range tests {
@@ -426,15 +419,13 @@ func TestScreenerPrefixAffinityMultimodalFallsBackToRandom(t *testing.T) {
 		for i := range requests {
 			req := &fwksched.InferenceRequest{
 				Headers: map[string]string{reqcommon.RequestIDHeaderKey: fmt.Sprintf("messages-mm-%d", i)},
-				Body: &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-					Messages: []fwkrequest.AnthropicMessage{{
-						Role: "user",
-						Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-							{Type: "text", Text: "What is in this image?"},
-							{Type: "image", Source: json.RawMessage(fmt.Sprintf(`{"type":"url","url":"https://example.com/%d.jpg"}`, i))},
-						}},
+				Body: &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{
+					Role: "user",
+					Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+						{Type: "text", Text: "What is in this image?"},
+						{Type: "image", Source: json.RawMessage(fmt.Sprintf(`{"type":"url","url":"https://example.com/%d.jpg"}`, i))},
 					}},
-				}},
+				}})},
 			}
 			if screenedRevision(t, screener, req, pool) == "v2" {
 				onV2++

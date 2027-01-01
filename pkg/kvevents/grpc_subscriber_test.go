@@ -18,19 +18,25 @@ package kvevents //nolint:testpackage // controls the queue handoff at cancellat
 
 import (
 	"context"
+	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 func TestGRPCSubscriberCancellationFencesQueuedBatch(t *testing.T) {
@@ -252,4 +258,66 @@ func TestGRPCSubscriberReconnectsWithinRetryCapAfterOutage(t *testing.T) {
 			t.Fatal(step.failure)
 		}
 	}
+}
+
+type grpcRejectingAdapter struct {
+	sourceEndpointAdapter
+}
+
+func (*grpcRejectingAdapter) ParseGRPCResponse(*vllmpb.SubscribeKvEventsResponse) (uint64, EventBatch, error) {
+	return 0, EventBatch{}, errors.New("bad batch")
+}
+
+// Each stream sends two batches and ends, except the third, which stays open.
+type grpcTwoBatchServer struct {
+	vllmpb.UnimplementedKvEventsServer
+	streams atomic.Int32
+	third   chan struct{}
+}
+
+func (s *grpcTwoBatchServer) SubscribeKvEvents(_ *vllmpb.SubscribeKvEventsRequest, stream vllmpb.KvEvents_SubscribeKvEventsServer) error {
+	if s.streams.Add(1) == 3 {
+		close(s.third)
+		<-stream.Context().Done()
+		return nil
+	}
+	for range 2 {
+		if err := stream.Send(&vllmpb.SubscribeKvEventsResponse{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestGRPCSubscriberLogsFirstRejectedBatchOfEachStream(t *testing.T) {
+	pool, err := NewConsumerPool(DefaultConfig(), &grpcRejectingAdapter{}, &recordingConsumer{})
+	require.NoError(t, err)
+	defer pool.Shutdown(t.Context())
+
+	var logged atomic.Int32
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
+		if strings.Contains(args, `"msg"="Rejected KV event batch" "error"="bad batch"`) {
+			logged.Add(1)
+		}
+	}, funcr.Options{}))
+	manager := NewSubscriberManager(pool)
+	defer manager.Shutdown(t.Context())
+	server := &grpcTwoBatchServer{third: make(chan struct{})}
+	endpoint := grpctest.StartGRPCServer(t, func(s *grpc.Server) {
+		vllmpb.RegisterKvEventsServer(s, server)
+	})
+	discover := func(context.Context, grpc.ClientConnInterface) (uint32, string, error) {
+		return 0, "model", nil
+	}
+	rejected := metrics.EventsDropped.WithLabelValues("pod", "decode_error")
+	before := testutil.ToFloat64(rejected)
+	require.NoError(t, manager.EnsureGRPCSubscriber(ctx, "pod", endpoint, endpoint, discover))
+
+	select {
+	case <-server.third:
+	case <-time.After(10 * time.Second):
+		t.Fatal("subscriber did not reconnect twice")
+	}
+	require.EqualValues(t, 2, logged.Load())
+	require.InDelta(t, 4, testutil.ToFloat64(rejected)-before, 0)
 }

@@ -151,13 +151,13 @@ func TestEstimateOutlen(t *testing.T) {
 		},
 		{
 			name: "tools only on messages shape -> UNKNOWN (not inspected)",
-			body: &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{Tools: []fwkrequest.AnthropicTool{{Name: "f"}}}},
+			body: &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithTools([]fwkrequest.AnthropicTool{{Name: "f"}})},
 			want: Unknown,
 		},
 		{
 			name: "messages tool_choice auto -> UNKNOWN",
 			body: &fwkrequest.InferenceRequestBody{
-				Messages: &fwkrequest.MessagesRequest{Tools: []fwkrequest.AnthropicTool{{Name: "f"}}},
+				Messages: (&fwkrequest.MessagesRequest{}).WithTools([]fwkrequest.AnthropicTool{{Name: "f"}}),
 				Payload:  fwkrequest.PayloadMap{"tool_choice": json.RawMessage(`{"type":"auto"}`)},
 			},
 			want: Unknown,
