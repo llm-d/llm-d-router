@@ -653,7 +653,7 @@ For image 0 (given `token_ids[0]=1` as BOS, `token_ids[1]=32000` as placeholder 
 
 #### Request when render omitted the tensors
 
-When the render step omits the tensors (see [2.A](#response-with-mm_payload-none)), the request carries the entry's media from the client request as one `content_parts` item and no `features`. vLLM accepts `content_parts` or `features` but not both, and expands the placeholder of a `content_parts` prompt itself, so `token_ids` is BOS plus one placeholder token:
+When the render step omits the tensors (see [2.A](#response-with-mm_payload-none)), this coordinator-built encode sub-request carries the entry's media from the client request as one `content_parts` item and no `features`. vLLM expands the placeholder of a `content_parts` prompt itself, so `token_ids` is BOS plus one placeholder token:
 
 ```json
 {
@@ -1535,11 +1535,15 @@ When a `/v1/chat/completions` request contains no media parts (`image_url`, `aud
 
 ## Generate Requests (/inference/v1/generate)
 
-A `/inference/v1/generate` client request is already tokenized (`token_ids` in the body), optionally with multimodal `features`. Every stage uses the generate wire format, and transfer params are injected at the top level of the request body (see [Request Format Configuration](#request-format-configuration)):
+A `/inference/v1/generate` client request is already tokenized (`token_ids` in the body), optionally with multimodal `features` and/or raw `content_parts`.
 
-1. **replace-media-urls**: no-op (no `messages` array; images arrive as `kwargs_data` tensors keyed by `mm_hashes`, not URLs)
+With `worker_protocol: http`, every worker leg uses the generate wire format, and transfer params are injected at the top level of the request body (see [Request Format Configuration](#request-format-configuration)):
+
+1. **replace-media-urls**: no-op (no `messages` array to walk; media arrives as `kwargs_data` tensors in `features`, keyed by `mm_hashes`, or as raw `content_parts`)
 2. **render**: no upstream call -- parses `token_ids` and `features` from the body, validates `sampling_params` and placeholder bounds, and populates `TokenIDs` + `MultimodalEntries` (see [2.C](#2c-inferencev1generate))
-3. **conditional-decode**: forwards the original body (`token_ids` + `features`) to `/inference/v1/generate` with `x-llm-d-epp-profile: decode` and `Prefer: if-available`
+3. **conditional-decode**: forwards the original multimodal prompt (`token_ids` plus `features` and/or `content_parts`) to `/inference/v1/generate` with `x-llm-d-epp-profile: decode` and `Prefer: if-available`
 4. **encode**: skipped entirely. We choose not to use encoder disaggregation (a separate encode stage that produces embeddings and hands them to prefill via EC handoff) for `/inference/v1/generate` due to [vllm-project/vllm#46722](https://github.com/vllm-project/vllm/issues/46722). Instead the prefill worker runs the vision encoder inline from `kwargs_data`, so there is no encode fan-out and no EC handoff, and the preprocessed pixel tensor is shipped once (to prefill) instead of twice (to a separate encoder and then to prefill). That remaining copy still carries the full preprocessed tensor; shrinking it by sending the raw image for prefill to preprocess is proposed in the same issue
-5. **prefill**: sends `token_ids` + `features` (+ `kwargs_data`), with `kv_transfer_params` at the top level. No `ec_transfer_params`, since encode did not run. In a pipeline without a render step, prefill sends the client's `token_ids`, `features`, and `content_parts` unchanged, as decode does
-6. **decode**: sends `token_ids` with `kv_transfer_params` at the top level
+5. **prefill**: HTTP prefill preserves the client's `token_ids` and raw `features`. When `content_parts` is present, it also copies `content_parts`, `mm_processor_kwargs`, and `media_io_kwargs`. It adds `kv_transfer_params` at the top level. No `ec_transfer_params` is sent, since encode did not run. When `features` and `content_parts` coexist, current vLLM requires the raw placeholders to occur after the final feature range. Mixed compatibility applies only to HTTP workers
+6. **decode**: forwards the original multimodal prompt (`token_ids` plus `features` and/or `content_parts`) with `kv_transfer_params` at the top level
+
+With `worker_protocol: grpc`, the coordinator converts the HTTP Generate input to a vLLM protobuf `GenerateRequest`; the adapter rejects a request that contains both `features` and `content_parts`. `RenderStep` skips gRPC requests. A media request can run one gRPC encode leg, whose response can provide a prepared prompt, EC descriptors, or both. The gRPC prefill and decode legs frame the original protobuf request with the prepared prompt and EC or KV transfer options when applicable.

@@ -470,7 +470,7 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 			"model":                         reqCtx.Model,
 			reqcommon.FieldKVTransferParams: kvParams,
 		}
-		if len(reqCtx.TokenIDs) == 0 {
+		if len(reqCtx.TokenIDs) == 0 && reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate {
 			copyGeneratePromptFields(body, reqCtx.Body)
 		}
 		copyPrefillCacheFields(body, reqCtx.Body)
@@ -494,17 +494,26 @@ func (s *PrefillStep) buildPrefillBody(ctx context.Context, reqCtx *pipeline.Req
 
 // applyGenerateMMInputs sets the multimodal input on a generate prefill body:
 // features when the entries carry tensors, or when the tensors were omitted but
-// every entry has mm_metadata and EC coverage; otherwise the client's media as
-// content_parts with the collapsed token_ids, whose spans it returns. The two
-// forms are exclusive on the wire; see docs/communication.md stage 5.
+// every entry has mm_metadata and EC coverage. An original Generate request can
+// also preserve content_parts: current vLLM leaves feature ranges expanded and
+// processes the raw parts after the last range. A generated payload that cannot
+// use features falls back to content_parts with collapsed token_ids and returns
+// their placeholder spans for routing.
 func (s *PrefillStep) applyGenerateMMInputs(ctx context.Context, reqCtx *pipeline.RequestContext, ecParams map[string]any, body map[string]any) ([]reqcommon.MMPlaceholderSpan, error) {
 	entries := reqCtx.MultimodalEntries
+	originalGenerate := reqcommon.DetectAPIType(reqCtx.OriginalPath) == reqcommon.APITypeVLLMGenerate
 	if reqCtx.MMPayload == "" {
 		// The only consumer of the per-entry mm_metadata/kwargs_data choice;
 		// see buildPrefillMMFeatures. A text-only request omits features
 		// entirely.
-		if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
+		features, hasFeatures := reqCtx.Body["features"]
+		if originalGenerate && hasFeatures {
 			body["features"] = features
+		} else if features := buildPrefillMMFeatures(entries, ecParams); features != nil {
+			body["features"] = features
+		}
+		if originalGenerate {
+			copyGenerateContentParts(body, reqCtx.Body)
 		}
 		return nil, nil
 	}
@@ -613,7 +622,23 @@ func copyCompletionsPromptFields(dst, src map[string]any) {
 // generate; without it, prefill sends the prompt fields decode forwards so its
 // KV matches.
 func copyGeneratePromptFields(dst, src map[string]any) {
-	for _, field := range []string{"token_ids", "features", "content_parts"} {
+	for _, field := range []string{"token_ids", "features"} {
+		if v, ok := src[field]; ok {
+			dst[field] = v
+		}
+	}
+	copyGenerateContentParts(dst, src)
+}
+
+// copyGenerateContentParts copies the client's raw content parts and the
+// processor overrides vLLM applies while parsing them.
+func copyGenerateContentParts(dst, src map[string]any) {
+	parts, ok := src["content_parts"]
+	if !ok {
+		return
+	}
+	dst["content_parts"] = parts
+	for _, field := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
 		if v, ok := src[field]; ok {
 			dst[field] = v
 		}

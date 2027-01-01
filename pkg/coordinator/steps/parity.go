@@ -119,6 +119,8 @@ func hasContentParts(body map[string]any) bool {
 		return err == nil && start == json.Delim('[') && dec.More()
 	case []any:
 		return len(parts) > 0
+	case []map[string]any:
+		return len(parts) > 0
 	default:
 		return false
 	}
