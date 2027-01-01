@@ -1,0 +1,22 @@
+{{- if and (eq (include "llm-d-router.coordinator.enabled" .) "true") (eq (include "llm-d-router.coordinator.secureServing" .) "true") }}
+{{- $name := include "llm-d-router.coordinatorName" . }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: {{ $name }}
+      sectionName: https
+  validation:
+    hostname: {{ .Values.router.coordinator.hostname | quote }}
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: {{ .Values.router.coordinator.caConfigMapName | quote }}
+{{- end }}

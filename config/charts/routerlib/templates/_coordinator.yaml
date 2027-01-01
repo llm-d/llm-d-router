@@ -57,6 +57,7 @@ PodDisruptionBudget.
 {{- $port := include "llm-d-router.coordinator.port" . | int -}}
 {{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
 {{- $scheme := ternary "HTTPS" "HTTP" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
+{{- $certDir := include "llm-d-router.coordinator.gatewayCertDir" . -}}
 {{- $frontendEnabled := eq (include "llm-d-router.coordinator.frontend.enabled" .) "true" -}}
 apiVersion: v1
 kind: ConfigMap
@@ -186,6 +187,11 @@ spec:
             - name: config
               mountPath: /etc/coordinator
               readOnly: true
+            {{- if $certDir }}
+            - name: coordinator-tls
+              mountPath: {{ $certDir }}
+              readOnly: true
+            {{- end }}
             {{- with include "llm-d-router.callerAuth.volumeMount" . }}
             {{- . | nindent 12 }}
             {{- end }}
@@ -193,6 +199,11 @@ spec:
         - name: config
           configMap:
             name: {{ $name }}
+        {{- if $certDir }}
+        - name: coordinator-tls
+          secret:
+            secretName: {{ $coord.tlsSecretName | quote }}
+        {{- end }}
         {{- with include "llm-d-router.callerAuth.volume" . }}
         {{- . | nindent 8 }}
         {{- end }}
@@ -239,8 +250,14 @@ spec:
       port: {{ $port }}
       targetPort: {{ $port }}
       {{- if ne (include "llm-d-router.isStandaloneChart" .) "true" }}
-      # gRPC calls need HTTP/2 from the Gateway. The coordinator serves it in plaintext.
+      {{- /* gRPC calls need HTTP/2 on the Gateway's connection to the coordinator. */}}
+      {{- if eq $scheme "HTTP" }}
       appProtocol: kubernetes.io/h2c
+      {{- else if eq (lower .Values.provider.name) "gke" }}
+      appProtocol: HTTP2
+      {{- else if eq (lower .Values.provider.name) "istio" }}
+      appProtocol: http2
+      {{- end }}
       {{- end }}
     {{- if gt $metricsPort 0 }}
     - name: metrics

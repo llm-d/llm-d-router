@@ -1455,7 +1455,10 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.image.registry` / `repository` / `tag` / `digest` / `pullPolicy` | Coordinator image. A digest replaces the tag, as for `router.epp.image`. | `ghcr.io/llm-d` / `llm-d-router-coordinator` / `main` / `""` / `Always` |
 | `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8080` |
 | `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
-| `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The standalone proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart; `false` in the gateway chart, which rejects `true` |
+| `router.coordinator.secureServing` | Serve the inference listener over TLS. Sets `server.secure_serving`. The standalone proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart, `false` in the gateway chart |
+| `router.coordinator.tlsSecretName` | Gateway TLS only. Secret containing the coordinator's `tls.crt` and `tls.key`. | `""` |
+| `router.coordinator.hostname` | Gateway TLS only. DNS name the Gateway verifies against the coordinator certificate. | `""` |
+| `router.coordinator.caConfigMapName` | Gateway TLS only. ConfigMap containing the CA certificate in `ca.crt`. | `""` |
 | `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
 | `router.coordinator.eppTopology` | Which EPP takes a call: `single` or `perRole`; see [Roles and the EPP config](#roles-and-the-epp-config). | `single` |
 | `router.coordinator.roles.<role>.enabled` | Schedule the role (`encode`, `prefill` or `decode`). The built-in EPP config and the `perRole` topology require `decode`. | `false` for `encode`, `true` for `prefill` and `decode` |
@@ -1542,7 +1545,7 @@ In the `llm-d-router-gateway` chart, `router.coordinator.enabled: true` deploys 
 
 - `router.coordinator.config.gateway.address` is required. It is the address of the Gateway, to which the coordinator sends its calls.
 - `router.inferencePool.failureMode` must be `FailClose`: a call that skipped EPP would reach a model server without its scheduling profile. With `router.inferencePool.create: false`, the chart cannot check this: set `FailClose` on the `InferencePool` that you create.
-- `router.coordinator.secureServing` must be `false`, the default of this chart: a Gateway cannot verify the self-signed certificate of the coordinator. The port of the coordinator Service has `appProtocol: kubernetes.io/h2c`, because gRPC calls need HTTP/2.
+- By default the Gateway sends requests to the coordinator over plaintext HTTP/2 (`appProtocol: kubernetes.io/h2c`). To enable TLS, see [TLS from the Gateway to the coordinator](#tls-from-the-gateway-to-the-coordinator).
 - Caller authentication is required, and the chart rejects `trustCaller`: clients and the coordinator share the listener of the Gateway.
 - The `<release>-coordinator` Service has a cluster IP.
 - `router.coordinator.gatewayPort` and `router.coordinator.upstreamIdleTimeout` have no effect.
@@ -1581,3 +1584,41 @@ httpRoute:
 provider:
   name: istio   # Istio names the Service of a Gateway <gateway>-istio
 ```
+###### TLS from the Gateway to the coordinator
+
+Use a Gateway controller that supports `gateway.networking.k8s.io/v1`
+`BackendTLSPolicy` on a named Service port.
+
+In the release namespace, create a TLS Secret with the server certificate
+and private key, and a ConfigMap with the CA certificate that the Gateway
+should trust. The server certificate must cover the DNS name in `hostname`.
+
+Merge these values into the gateway example above.
+
+```yaml
+router:
+  coordinator:
+    secureServing: true
+    tlsSecretName: coordinator-tls
+    hostname: coordinator.example.com
+    caConfigMapName: coordinator-ca
+```
+
+The chart requires all three settings when the coordinator serves TLS.
+It mounts the Secret read-only at `/etc/coordinator-tls` and sets
+`server.cert_path` to that directory.
+
+The chart creates one `BackendTLSPolicy` for the `https` port of the
+coordinator Service, including with `eppTopology: perRole`.
+
+The Gateway verifies the server certificate against the configured
+hostname and the CA in the ConfigMap. Check the policy's status on the
+cluster to confirm that the controller accepted it and resolved the
+references.
+
+For gRPC, the Service requests HTTP/2 using `appProtocol: HTTP2` on GKE
+and `appProtocol: http2` on Istio. With `provider.name: none`, the chart
+leaves protocol selection to the controller.
+
+On GKE, use HTTPS for the coordinator health check on `/readyz` at
+`router.coordinator.port`.
