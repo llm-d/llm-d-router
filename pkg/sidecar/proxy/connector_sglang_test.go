@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -25,12 +26,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/google/go-cmp/cmp"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive
 	. "github.com/onsi/gomega"    //nolint:revive
 	"github.com/stretchr/testify/require"
@@ -39,6 +42,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -720,3 +724,161 @@ var _ = DescribeTable("parseDPRank",
 	Entry("a negative number", "-1", nil),
 	Entry("not a number", "one", nil),
 )
+
+func TestHandleSGLangGRPCSharesPromptAcrossLegs(t *testing.T) {
+	tests := []struct {
+		name                    string
+		prefillRank, decodeRank *int64
+		emptyPayload            bool
+	}{
+		{name: "equal_ranks", prefillRank: proto.Int64(3), decodeRank: proto.Int64(3)},
+		{name: "different_ranks", prefillRank: proto.Int64(3), decodeRank: proto.Int64(1)},
+		{name: "prefill_only_rank", prefillRank: proto.Int64(3)},
+		{name: "decode_only_rank", decodeRank: proto.Int64(1)},
+		{name: "no_ranks"},
+		{name: "empty_payload", prefillRank: proto.Int64(3), decodeRank: proto.Int64(1), emptyPayload: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := &sglangapiv1.GenerateRequest{}
+			if !tt.emptyPayload {
+				input.Text = &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: strings.Repeat("p", 64*1024)}}
+				input.Stream = proto.Bool(true)
+			}
+			frame, err := grpcframe.MarshalProto(input)
+			require.NoError(t, err)
+			s := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}})
+			type leg struct {
+				segments     [][]byte
+				length       int64
+				body, replay []byte
+				err          error
+			}
+			prefill, decode := make(chan leg, 1), make(chan leg, 1)
+			const legTimeout = 5 * time.Second
+			var ready sync.WaitGroup
+			ready.Add(2)
+			bothReady := make(chan struct{})
+			go func() { ready.Wait(); close(bothReady) }()
+			handler := func(result chan<- leg) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					segs, _ := reqcommon.SegmentedBody(r)
+					got := leg{segments: segs, length: r.ContentLength}
+					defer func() { result <- got }()
+					ready.Done()
+					select {
+					case <-bothReady:
+					case <-time.After(legTimeout):
+						got.err = errors.New("timed out waiting for the other P/D leg")
+						return
+					}
+					got.body, got.err = io.ReadAll(r.Body)
+					if got.err != nil {
+						return
+					}
+					if r.GetBody == nil {
+						got.err = errors.New("missing GetBody")
+						return
+					}
+					replay, err := r.GetBody()
+					if err != nil {
+						got.err = err
+						return
+					}
+					defer replay.Close()
+					got.replay, got.err = io.ReadAll(replay)
+					w.Header().Set(grpcframe.HeaderStatus, grpcframe.StatusOK)
+					w.WriteHeader(http.StatusOK)
+				}
+			}
+			s.prefillerProxies.Add("prefill:8000", handler(prefill))
+			s.decoderProxy = handler(decode)
+			ctx := t.Context()
+			if tt.prefillRank != nil {
+				ctx = context.WithValue(ctx, prefillDPRankKey, strconv.FormatInt(*tt.prefillRank, 10))
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, sglangapiv1.SglangService_Generate_FullMethodName, bytes.NewReader(frame))
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			if tt.decodeRank != nil {
+				req.Header.Set(routing.DataParallelRankHeader, strconv.FormatInt(*tt.decodeRank, 10))
+			}
+			s.handleSGLangGRPC(httptest.NewRecorder(), req, "prefill:8000")
+			receive := func(name string, ch <-chan leg) leg {
+				select {
+				case got := <-ch:
+					return got
+				case <-time.After(legTimeout):
+					t.Fatalf("%s leg was never dispatched", name)
+					return leg{}
+				}
+			}
+			legs := []leg{receive("prefill", prefill), receive("decode", decode)}
+			var room int64
+			for i, got := range legs {
+				require.NoError(t, got.err)
+				require.Len(t, got.segments, 3)
+				require.Equal(t, reqcommon.SegmentsLen(got.segments), got.length)
+				require.Equal(t, int64(len(got.body)), got.length)
+				require.Equal(t, got.body, got.replay)
+				require.Equal(t, frame[grpcframe.HeaderLen:], got.segments[1])
+				framedReq := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(got.body))
+				outFrame, _, err := grpcframe.ReadUnaryRequest(framedReq, grpcframe.MaxPayloadLen)
+				require.NoError(t, err)
+				out := &sglangapiv1.GenerateRequest{}
+				require.NoError(t, proto.Unmarshal(outFrame[grpcframe.HeaderLen:], out))
+				if i == 0 {
+					room = out.GetBootstrapRoom().GetOne().GetValue()
+					require.Positive(t, room)
+				}
+				want := proto.Clone(input).(*sglangapiv1.GenerateRequest)
+				want.BootstrapHost = &sglangapiv1.OptionalStringOrList{Value: &sglangapiv1.OptionalStringOrList_One{One: &sglangapiv1.OptionalString{Value: proto.String("prefill")}}}
+				want.BootstrapPort = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{One: &sglangapiv1.OptionalInt64{Value: proto.Int64(int64(sglangBootstrapPort))}}}
+				want.BootstrapRoom = &sglangapiv1.OptionalInt64OrList{Value: &sglangapiv1.OptionalInt64OrList_One{One: &sglangapiv1.OptionalInt64{Value: proto.Int64(room)}}}
+				if i == 0 {
+					want.RoutedDpRank = tt.prefillRank
+				} else {
+					want.RoutedDpRank = tt.decodeRank
+				}
+				want.DisaggPrefillDpRank = tt.prefillRank
+				require.Empty(t, cmp.Diff(want, out, protocmp.Transform()))
+			}
+			if !tt.emptyPayload {
+				require.True(t, &legs[0].segments[1][0] == &legs[1].segments[1][0], "P/D payloads must share their backing array")
+			}
+		})
+	}
+}
+
+func BenchmarkHandleSGLangGRPC(b *testing.B) {
+	frame, err := grpcframe.MarshalProto(&sglangapiv1.GenerateRequest{
+		Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: strings.Repeat("p", 8*1024*1024)}},
+		Stream: proto.Bool(true),
+	})
+	require.NoError(b, err)
+	for _, tt := range []struct{ name, decodeRank string }{
+		{name: "equal_ranks", decodeRank: "3"},
+		{name: "different_ranks", decodeRank: "1"},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			s := NewProxy(Config{Port: "0", DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}})
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					b.Error(err)
+				}
+				w.Header().Set(grpcframe.HeaderStatus, grpcframe.StatusOK)
+				w.WriteHeader(http.StatusOK)
+			})
+			s.prefillerProxies.Add("prefill:8000", handler)
+			s.decoderProxy = handler
+			ctx := context.WithValue(b.Context(), prefillDPRankKey, "3")
+			b.ReportAllocs()
+			b.SetBytes(int64(len(frame)))
+			for b.Loop() {
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, sglangapiv1.SglangService_Generate_FullMethodName, bytes.NewReader(frame))
+				req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				req.Header.Set(routing.DataParallelRankHeader, tt.decodeRank)
+				s.handleSGLangGRPC(httptest.NewRecorder(), req, "prefill:8000")
+			}
+		})
+	}
+}
