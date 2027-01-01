@@ -111,6 +111,9 @@ type Config struct {
 	// dispatch, and compares predicted vs engine-reported cached prefix tokens.
 	// Unset (the default) records nothing and changes nothing.
 	TTFTPredictionMetrics *TTFTPredictionMetricsConfig `json:"ttftPredictionMetrics,omitempty"`
+	// TTFTEstimator, when set, maintains a progress-aware per-endpoint prefill
+	// TTFT ledger backed by a piecewise-linear prefill cost curve tau(u, c).
+	TTFTEstimator *TTFTEstimatorConfig `json:"ttftEstimator,omitempty"`
 }
 
 func defaultConfig() Config {
@@ -166,8 +169,32 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 	if cfg.KVGrowthMaxOutputTokens > 0 {
 		kvGrowth = newKVGrowthTracker(cfg.KVGrowthMaxOutputTokens)
 	}
-	if err := cfg.TTFTPredictionMetrics.validate(); err != nil {
+	if err := cfg.TTFTEstimator.validate(); err != nil {
 		return nil, err
+	}
+	if err := cfg.TTFTPredictionMetrics.validate(cfg.TTFTEstimator != nil); err != nil {
+		return nil, err
+	}
+
+	var (
+		engineQueue  bool
+		maxScrapeAge = defaultMaxScrapeAge
+		transitDelay time.Duration
+		step         time.Duration
+		sb           *scoreboard
+	)
+	if cfg.TTFTEstimator != nil {
+		stepTokens := cfg.TTFTEstimator.EngineStepTokens
+		if stepTokens == 0 {
+			stepTokens = defaultEngineStepTokens
+		}
+		if cfg.TTFTEstimator.MaxScrapeAgeMs > 0 {
+			maxScrapeAge = time.Duration(cfg.TTFTEstimator.MaxScrapeAgeMs) * time.Millisecond
+		}
+		transitDelay = time.Duration(cfg.TTFTEstimator.TransitDelayMs) * time.Millisecond
+		engineQueue = cfg.TTFTEstimator.StartTime == StartTimeEngineQueue
+		step = time.Duration(cfg.TTFTEstimator.PrefillCostCurve.Seconds(stepTokens, 0) * float64(time.Second))
+		sb = newScoreboard(cfg.TTFTEstimator.Scoreboard)
 	}
 
 	if cfg.EngineLoadAttributeKey != "" {
@@ -229,6 +256,12 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		uncachedRequestTokensSlot: datalayer.NewSlot[*attrconcurrency.UncachedRequestTokens](attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(name)),
 		syncCrossReplicaState:     syncCrossReplicaState,
 		ttftPrediction:            cfg.TTFTPredictionMetrics,
+		ttftEstimator:             cfg.TTFTEstimator,
+		engineQueue:               engineQueue,
+		maxScrapeAge:              maxScrapeAge,
+		transitDelay:              transitDelay,
+		ledgers:                   &ttftLedgers{step: step, sb: sb},
+		scoreboard:                sb,
 		now:                       time.Now,
 		PluginState:               fwkplugin.NewPluginState(ctx),
 		prefillFromKVEvents:       source != nil,
@@ -285,6 +318,16 @@ type InFlightLoadProducer struct {
 	syncCrossReplicaState     bool
 	// ttftPrediction is nil unless TTFT prediction metrics are configured.
 	ttftPrediction *TTFTPredictionMetricsConfig
+	// ttftEstimator is nil unless the progress-aware TTFT estimator is configured.
+	ttftEstimator *TTFTEstimatorConfig
+	// engineQueue reconciles per-endpoint ledgers against scraped engine queue counts.
+	engineQueue  bool
+	maxScrapeAge time.Duration
+	transitDelay time.Duration
+	// ledgers holds per-endpoint ttftLedger state when ttftEstimator is configured.
+	ledgers *ttftLedgers
+	// scoreboard, when set, models sequence slots across endpoints.
+	scoreboard *scoreboard
 	// now is the clock for TTFT measurements; tests replace it.
 	now                 func() time.Time
 	registeredEndpoints sync.Map // key: string (NamespacedName), value: datalayer.Endpoint
@@ -571,6 +614,7 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 		}
 		inflightTokens.DeletePartialMatch(labels)
 		inflightRequests.DeletePartialMatch(labels)
+		engineQueueExternalWaiting.DeletePartialMatch(labels)
 		p.DeleteEndpoint(id)
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Cleaned up in-flight load for deleted endpoint", "endpoint", id)
 	case datalayer.EventAddOrUpdate:
@@ -642,7 +686,7 @@ func peekAttribute(attrs datalayer.AttributeMap, key fwkplugin.DataKey) (datalay
 	return attrs.Get(key)
 }
 
-func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+func (p *InFlightLoadProducer) Produce(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	var inputTokens int64
 	var skipsCache bool
 	if request != nil {
@@ -651,6 +695,9 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 	}
 
 	for _, e := range endpoints {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if e == nil || e.GetMetadata() == nil {
 			continue
 		}
@@ -659,6 +706,9 @@ func (p *InFlightLoadProducer) Produce(_ context.Context, request *fwksched.Infe
 			p.uncachedRequestTokensSlot.Put(e, &attrconcurrency.UncachedRequestTokens{
 				Tokens: tokens,
 			})
+			if p.engineQueue {
+				p.reconcileEngineQueue(e)
+			}
 		}
 	}
 	return nil
@@ -763,7 +813,7 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 		requestGauge.Inc()
 		tokenGauge.Add(float64(tokens))
 
-		trackTTFT := p.ttftPredictionEnabled() && profileName == ttftProfileName
+		trackTTFT := p.ttftTrackingEnabled() && profileName == ttftProfileName
 		var postScrape *dispatchNode
 		var enginePreAdd int64
 		var engineAnchored bool
@@ -1014,8 +1064,8 @@ func (p *InFlightLoadProducer) ResponseBody(
 	}
 
 	observed := resp.TerminationCause != fwkrh.TerminationCauseNotObserved
-	if observed && p.ttftPredictionEnabled() && resp.StartOfStream {
-		p.observeTTFT(ctx, request.RequestID, resp.EndOfStream)
+	if observed && p.ttftTrackingEnabled() && resp.StartOfStream {
+		p.observeTTFT(ctx, request.RequestID, resp.EndOfStream, resp.Streaming)
 	}
 
 	result := request.SchedulingResult
@@ -1050,9 +1100,12 @@ func (p *InFlightLoadProducer) ResponseBody(
 	if resp.EndOfStream {
 		if observed {
 			p.recordEndOfStreamCompletions(result)
-			if p.ttftPredictionEnabled() {
+			if p.ttftPrediction != nil {
 				p.observeCachedTokens(ctx, request.RequestID, resp.Usage)
 			}
+		}
+		if p.scoreboard != nil {
+			p.observeDecodeEnd(request.RequestID, resp.Usage.CompletionTokens)
 		}
 		// TTS, transcription, and image completion counts are not text
 		// output-length samples; they must not train the text UNKNOWN average.
@@ -1075,6 +1128,9 @@ func (p *InFlightLoadProducer) ResponseBody(
 		}
 		p.PluginState.Delete(request.RequestID)
 	} else {
+		if !resp.StartOfStream && p.scoreboard != nil && resp.StreamedEvents >= initialStreamingTPOTSampleEvents {
+			p.observeDecodeProgress(request.RequestID, resp.StreamedEvents)
+		}
 		// Refresh access time before unbinding so a concurrent janitor sweep cannot
 		// reap a request whose prefill exceeded stalenessThreshold.
 		p.PluginState.Touch(request.RequestID)
@@ -1343,6 +1399,9 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	}
 	if p.kvGrowth != nil {
 		p.kvGrowth.delete(endpointID)
+	}
+	if p.ledgers != nil {
+		p.ledgers.delete(endpointID)
 	}
 }
 
