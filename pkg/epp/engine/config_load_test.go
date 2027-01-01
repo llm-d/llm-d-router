@@ -338,3 +338,29 @@ func TestInstantiateConfig(t *testing.T) {
 	require.ErrorContains(t, err, fmt.Sprintf("duplicate plugin name %q", pollStatusName))
 	require.ErrorContains(t, err, "conflicts with built-in plugin "+datalayer.NewPollStatusProducer(nil).TypedName().String())
 }
+
+// TestInstantiateDefaultConfigLoadScorersHaveProducers verifies that startup
+// with the default config does not warn that data read by the queue and KV-cache
+// scorers has no producer.
+func TestInstantiateDefaultConfigLoadScorersHaveProducers(t *testing.T) {
+	var warnings []string
+	logger := funcr.New(func(_, args string) {
+		if strings.Contains(args, "optional data key has no producer") {
+			warnings = append(warnings, args)
+		}
+	}, funcr.Options{})
+	ctx := log.IntoContext(t.Context(), logger)
+
+	loaded, err := LoadRawConfig(ctx, &Config{})
+	require.NoError(t, err)
+	dlRuntime := datalayer.NewRuntime(50 * time.Millisecond)
+	_, handle, _, err := InstantiateConfig(ctx, loaded.RawConfig, datastore.NewDatastore(ctx, dlRuntime), dlRuntime, 50*time.Millisecond, nil, nil)
+	require.NoError(t, err)
+
+	for _, scorer := range []string{"queue-scorer", "kv-cache-utilization-scorer"} {
+		require.NotNil(t, handle.Plugin(scorer))
+		for _, warning := range warnings {
+			assert.NotContains(t, warning, fmt.Sprintf(`"plugin"=%q`, scorer))
+		}
+	}
+}
