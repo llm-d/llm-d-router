@@ -27,6 +27,7 @@ The current total number of requests in the queue.
 | vLLM | `vllm:num_requests_waiting` |
 | SGLang | `sglang:num_queue_reqs{priority=""}` |
 | ATOM | `atom:requests_waiting` |
+| Glyd | `glyd_queue_depth` |
 | Triton TensorRT-LLM | `nv_trt_llm_request_metrics{request_type=waiting}` |
 | trtllm-serve | `trtllm_num_requests_waiting` |
 
@@ -43,6 +44,7 @@ The current total number of requests actively being served on the model server.
 | vLLM | `vllm:num_requests_running` |
 | SGLang | `sglang:num_running_reqs{priority=""}` |
 | ATOM | `atom:requests_running` |
+| Glyd | `glyd_sequences_running` |
 | Triton TensorRT-LLM | `nv_trt_llm_request_metrics{request_type=scheduled}` |
 | trtllm-serve | `trtllm_num_requests_running` |
 
@@ -59,6 +61,7 @@ The current KV cache utilization in percentage.
 | vLLM | `vllm:kv_cache_usage_perc` |
 | SGLang | `sglang:token_usage` |
 | ATOM | `atom:kv_cache_usage_ratio` |
+| Glyd | `glyd_kv_cache_usage_ratio` |
 | Triton TensorRT-LLM | `nv_trt_llm_kv_cache_block_metrics{kv_cache_block_type=fraction}` |
 | trtllm-serve | `trtllm_kv_cache_utilization` |
 
@@ -74,6 +77,7 @@ If absent, the value is taken from the `approximate-prefix` plugin's `BlockSizeT
 | --- | --- | --- |
 | vLLM | `vllm:cache_config_info` | `block_size` |
 | SGLang | `sglang:page_size` | — |
+| Glyd | `glyd_cache_config_info` | `block_size` |
 | Triton TensorRT-LLM | `nv_trt_llm_kv_cache_block_metrics{kv_cache_block_type=tokens_per}` | — |
 | trtllm-serve | `trtllm_kv_cache_tokens_per_block` | — |
 
@@ -89,6 +93,7 @@ If absent, the value is taken from the `approximate-prefix` plugin's `LRUCapacit
 | --- | --- | --- |
 | vLLM | `vllm:cache_config_info` | `num_gpu_blocks` |
 | SGLang | `sglang:num_pages` | — |
+| Glyd | `glyd_cache_config_info` | `num_gpu_blocks` |
 | Triton TensorRT-LLM | `nv_trt_llm_kv_cache_block_metrics{kv_cache_block_type=max}` | — |
 | trtllm-serve | `trtllm_kv_cache_max_blocks` | — |
 
@@ -119,6 +124,7 @@ offload tier.
 | --- | --- | --- | --- |
 | vLLM | `vllm:kv_offload_config_info` | `cpu_kv_cache_size_tokens` | Releases after v0.32.0, with `CPUOffloadingSpec` or `TieringOffloadingSpec`. The series appears after the engine's first scheduler step. |
 | SGLang | `sglang:hicache_host_total_tokens` | — | v0.5.10 and later, with `--enable-hierarchical-cache`. |
+| Glyd | `glyd_kv_offload_config_info` | `cpu_kv_cache_size_tokens` | Present once the host tier holds a block (`--kv-host-memory`). |
 | trtllm-serve | — | — | Not needed under the default KV cache manager, see NumGPUBlocks. |
 
 ### KVCacheOffloadDetection (optional)

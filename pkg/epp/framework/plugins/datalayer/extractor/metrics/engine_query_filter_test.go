@@ -217,8 +217,8 @@ func TestMetricsDataSourceScopesNameQueryToEndpointEngine(t *testing.T) {
 		"sglang:num_queue_reqs", "sglang:num_queue_reqs_total", "sglang:num_running_reqs",
 		"sglang:token_usage", "sglang:page_size", "sglang:num_pages",
 	}
-	notVLLM := []string{"sglang:", "trtllm", "nv_", "tokenspeed:", "atom:", "vllm_omni:"}
-	notSGLang := []string{"vllm:", "trtllm", "nv_", "tokenspeed:", "atom:", "vllm_omni:"}
+	notVLLM := []string{"sglang:", "trtllm", "nv_", "tokenspeed:", "atom:", "glyd_", "vllm_omni:"}
+	notSGLang := []string{"vllm:", "trtllm", "nv_", "tokenspeed:", "atom:", "glyd_", "vllm_omni:"}
 
 	tests := []struct {
 		name            string
