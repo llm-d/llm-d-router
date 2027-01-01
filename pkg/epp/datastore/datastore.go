@@ -671,8 +671,7 @@ func extractActivePorts(pod *corev1.Pod, targetPorts []int) sets.Set[int] {
 	activePorts := sets.New[int]()
 	portStrs := strings.SplitSeq(portsAnnotation, ",")
 	for portStr := range portStrs {
-		var portNum int
-		_, err := fmt.Sscanf(strings.TrimSpace(portStr), "%d", &portNum)
+		portNum, err := strconv.Atoi(strings.TrimSpace(portStr))
 		if err == nil && portNum > 0 && allPorts.Has(portNum) {
 			activePorts.Insert(portNum)
 		}
