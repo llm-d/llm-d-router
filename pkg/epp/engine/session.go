@@ -293,12 +293,12 @@ type Session struct {
 	salvagedCompletionTokens int
 	sseObserver              *usage.SSEResponseObserver
 
-	usageFrames            usageFrameFilter
-	modelRewriter          *modelNameRewriter
-	grpcFrameCarry         []byte
-	grpcFrameSkipRemaining uint64
-	modelNameRewriteCarry  []byte
-	respBody               []byte
+	usageFrames           usageFrameFilter
+	modelRewriter         *modelNameRewriter
+	grpcFrameCarry        []byte
+	grpcSkip              *grpcFrameSkip
+	modelNameRewriteCarry []byte
+	respBody              []byte
 
 	toolCallingSurface           reqcommon.APIType
 	toolCallingUpstreamDetector  *toolcalling.ResponseDetector

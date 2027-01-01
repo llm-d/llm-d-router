@@ -231,96 +231,84 @@ func completeGRPCFrames(ctx context.Context, s *Session, chunk []byte, endOfStre
 	if s.grpcStreamCorrupted {
 		return nil
 	}
-	if s.grpcFrameSkipRemaining > 0 {
-		if uint64(len(chunk)) < s.grpcFrameSkipRemaining {
-			s.grpcFrameSkipRemaining -= uint64(len(chunk))
-			if endOfStream {
-				s.grpcFrameSkipRemaining = 0
-			}
-			return nil
-		}
-		chunk = chunk[s.grpcFrameSkipRemaining:]
-		s.grpcFrameSkipRemaining = 0
-	}
-
-	hadCarry := len(s.grpcFrameCarry) > 0
-	data := chunk
-	if hadCarry {
-		s.grpcFrameCarry = append(s.grpcFrameCarry, chunk...)
-		data = s.grpcFrameCarry
-		s.grpcFrameCarry = nil
-	}
-
 	var kept []byte
-	copied := false
+	if s.grpcSkip != nil {
+		chunk, kept = s.grpcSkip.consume(chunk, kept)
+		if s.grpcSkip.remaining == 0 || endOfStream {
+			s.grpcSkip = nil
+		}
+	}
+	if len(s.grpcFrameCarry) > 0 {
+		carry := s.grpcFrameCarry
+		s.grpcFrameCarry = nil
+		if len(carry) < grpcframe.HeaderLen {
+			n := min(grpcframe.HeaderLen-len(carry), len(chunk))
+			carry = append(carry, chunk[:n]...)
+			chunk = chunk[n:]
+			if len(carry) < grpcframe.HeaderLen {
+				if endOfStream {
+					return carry
+				}
+				s.grpcFrameCarry = carry
+				return nil
+			}
+		}
+		if carry[0] != 0 {
+			s.grpcStreamCorrupted = true
+			return append(carry, chunk...)
+		}
+		size := binary.BigEndian.Uint32(carry[1:grpcframe.HeaderLen])
+		if size > maxGRPCFrameBytes {
+			chunk, kept = s.skipGRPCFrame(ctx, size, chunk, kept, endOfStream)
+		} else {
+			frameLen := grpcframe.HeaderLen + int(size)
+			n := min(frameLen-len(carry), len(chunk))
+			carry = append(carry, chunk[:n]...)
+			if len(carry) < frameLen && !endOfStream {
+				s.grpcFrameCarry = carry
+				return nil
+			}
+			kept = carry
+			chunk = chunk[n:]
+		}
+	}
+
 	offset := 0
-	for offset < len(data) {
-		rem := data[offset:]
+	for offset < len(chunk) {
+		rem := chunk[offset:]
 		if len(rem) < grpcframe.HeaderLen {
-			kept, offset = finishPartialGRPCFrame(s, rem, kept, offset, len(data), offset == 0 && hadCarry, copied, endOfStream)
 			break
 		}
 		if rem[0] != 0 {
 			s.grpcStreamCorrupted = true
-			if copied {
-				kept = append(kept, rem...)
-			} else {
-				offset = len(data)
-			}
+			offset = len(chunk)
 			break
 		}
-		msgLen := binary.BigEndian.Uint32(rem[1:grpcframe.HeaderLen])
-		frameLen := uint64(grpcframe.HeaderLen) + uint64(msgLen)
-		if msgLen > maxGRPCFrameBytes {
-			log.FromContext(ctx).V(logutil.DEFAULT).Info("dropping oversized gRPC frame from response parsing", "limit", maxGRPCFrameBytes)
-			if !copied {
-				kept = append(kept, data[:offset]...)
-				copied = true
-			}
-			if uint64(len(rem)) < frameLen {
-				if !endOfStream {
-					s.grpcFrameSkipRemaining = frameLen - uint64(len(rem))
-				}
-				break
-			}
-			payload := rem[grpcframe.HeaderLen : grpcframe.HeaderLen+msgLen]
-			offset += grpcframe.HeaderLen + len(payload)
+		size := binary.BigEndian.Uint32(rem[1:grpcframe.HeaderLen])
+		if size > maxGRPCFrameBytes {
+			kept = append(kept, chunk[:offset]...)
+			chunk, kept = s.skipGRPCFrame(ctx, size, rem[grpcframe.HeaderLen:], kept, endOfStream)
+			offset = 0
 			continue
 		}
-		if uint64(len(rem)) < frameLen {
-			kept, offset = finishPartialGRPCFrame(s, rem, kept, offset, len(data), offset == 0 && hadCarry, copied, endOfStream)
+		frameLen := grpcframe.HeaderLen + int(size)
+		if len(rem) < frameLen {
 			break
 		}
-		payload := rem[grpcframe.HeaderLen : grpcframe.HeaderLen+msgLen]
-		step := grpcframe.HeaderLen + len(payload)
-		if copied {
-			kept = append(kept, rem[:step]...)
-		}
-		offset += step
+		offset += frameLen
 	}
-	if copied {
+	if endOfStream {
+		offset = len(chunk)
+	} else if offset < len(chunk) {
+		s.grpcFrameCarry = bytes.Clone(chunk[offset:])
+	}
+	if offset == 0 {
 		return kept
 	}
-	return data[:offset]
-}
-
-func finishPartialGRPCFrame(
-	s *Session,
-	rem, kept []byte,
-	offset, dataLen int,
-	reuseCarry, copied, endOfStream bool,
-) ([]byte, int) {
-	switch {
-	case endOfStream && copied:
-		return append(kept, rem...), offset
-	case endOfStream:
-		return kept, dataLen
-	case reuseCarry:
-		s.grpcFrameCarry = rem
-	default:
-		s.grpcFrameCarry = bytes.Clone(rem)
+	if kept == nil {
+		return chunk[:offset]
 	}
-	return kept, offset
+	return append(kept, chunk[:offset]...)
 }
 
 // mergeUsage folds a parsed usage block into the usage accumulated for the request.
