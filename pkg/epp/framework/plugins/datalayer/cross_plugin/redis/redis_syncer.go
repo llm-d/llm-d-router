@@ -63,13 +63,15 @@ var _ fwkdl.ReplicaCounter = (*RedisSyncer)(nil)
 var _ fwkplugin.Drainer = (*RedisSyncer)(nil)
 
 type redisConfig struct {
-	Address         string `json:"address"`
-	Password        string `json:"password"`
-	PasswordEnv     string `json:"passwordEnv"`
-	PasswordFile    string `json:"passwordFile"`
-	DB              int    `json:"db"`
-	StateTTL        string `json:"stateTTL"`
-	CoordinationTTL string `json:"coordinationTTL"`
+	Address         string          `json:"address"`
+	Username        string          `json:"username"`
+	Password        string          `json:"password"`
+	PasswordEnv     string          `json:"passwordEnv"`
+	PasswordFile    string          `json:"passwordFile"`
+	DB              int             `json:"db"`
+	StateTTL        string          `json:"stateTTL"`
+	CoordinationTTL string          `json:"coordinationTTL"`
+	TLS             *redisTLSConfig `json:"tls"`
 }
 
 // RedisSyncer is a CrossReplicaSyncer backed by Redis for cross-replica
@@ -160,6 +162,10 @@ func RedisSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Hand
 	if err != nil {
 		return nil, err
 	}
+	tlsCfg, err := buildTLSConfig(cfg.TLS)
+	if err != nil {
+		return nil, err
+	}
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "unknown"
@@ -168,8 +174,10 @@ func RedisSyncerFactory(name string, params *json.Decoder, handle fwkplugin.Hand
 
 	client := goredis.NewClient(&goredis.Options{
 		Addr:                  cfg.Address,
+		Username:              cfg.Username,
 		Password:              password,
 		DB:                    cfg.DB,
+		TLSConfig:             tlsCfg,
 		ContextTimeoutEnabled: true,
 	})
 	if handle != nil && handle.Context() != nil {

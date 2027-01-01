@@ -133,15 +133,31 @@ func TestFactoryRejectsUnsafeOrAmbiguousPasswordConfiguration(t *testing.T) {
 	}
 }
 
-func TestFactoryRejectsUnsupportedTLSAndACL(t *testing.T) {
-	for _, params := range []string{`{"tls": {}}`, `{"username": "router"}`} {
-		t.Run(params, func(t *testing.T) {
-			plugin, err := RedisSyncerFactory("redis", json.NewDecoder(strings.NewReader(params)), nil)
-			if plugin != nil {
-				t.Cleanup(func() { require.NoError(t, plugin.(*RedisSyncer).client.Close()) })
-			}
-			require.ErrorContains(t, err, "unknown field")
-			require.Nil(t, plugin)
-		})
-	}
+func TestFactorySetsUsername(t *testing.T) {
+	server := miniredis.RunT(t)
+	plugin, err := RedisSyncerFactory("redis", json.NewDecoder(strings.NewReader(fmt.Sprintf(
+		`{"address": %q, "username": "router"}`,
+		server.Addr(),
+	))), nil)
+	require.NoError(t, err)
+	syncer := plugin.(*RedisSyncer)
+	t.Cleanup(func() { require.NoError(t, syncer.client.Close()) })
+
+	require.Equal(t, "router", syncer.client.Options().Username)
+	require.Nil(t, syncer.client.Options().TLSConfig)
+}
+
+func TestFactoryPlaintextLeavesTLSUnset(t *testing.T) {
+	server := miniredis.RunT(t)
+	plugin, err := RedisSyncerFactory("redis", json.NewDecoder(strings.NewReader(fmt.Sprintf(
+		`{"address": %q}`,
+		server.Addr(),
+	))), nil)
+	require.NoError(t, err)
+	syncer := plugin.(*RedisSyncer)
+	t.Cleanup(func() { require.NoError(t, syncer.client.Close()) })
+
+	require.Empty(t, syncer.client.Options().Username)
+	require.Nil(t, syncer.client.Options().TLSConfig)
+	require.NoError(t, syncer.client.Ping(t.Context()).Err())
 }
