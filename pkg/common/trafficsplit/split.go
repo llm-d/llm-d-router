@@ -86,7 +86,7 @@ func ValidatePercent(field string, percent map[string]float64) error {
 		if target == "" {
 			return fmt.Errorf("%s must not have an empty target", field)
 		}
-		if value < 0 || value > 100 {
+		if math.IsNaN(value) || value < 0 || value > 100 {
 			return fmt.Errorf("%s[%q]=%v must be within [0, 100]", field, target, value)
 		}
 		sum += value
@@ -101,12 +101,12 @@ func ValidatePercent(field string, percent map[string]float64) error {
 // hashing (-ln(u) / share, lowest wins). Changing one target's share or
 // removing it only moves keys to or from that target; keys on the remaining
 // targets stay put regardless of target names or count. Targets with a
-// non-positive share are skipped; it returns "" when none is left.
+// non-positive or non-finite share are skipped; it returns "" when none is left.
 func Pick(shares map[string]float64, key uint64) string {
 	best := ""
 	bestScore := math.Inf(1)
 	for target, share := range shares {
-		if share <= 0 {
+		if math.IsNaN(share) || math.IsInf(share, 0) || share <= 0 {
 			continue
 		}
 		score := Score(key, target, share)

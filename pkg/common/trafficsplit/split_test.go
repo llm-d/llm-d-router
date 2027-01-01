@@ -17,6 +17,7 @@ limitations under the License.
 package trafficsplit
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -60,11 +61,14 @@ func TestValidatePercent(t *testing.T) {
 		percent map[string]float64
 		wantErr string
 	}{
-		"empty_target": {map[string]float64{"": 5}, "must not have an empty target"},
-		"negative":     {map[string]float64{"a": -1}, "must be within [0, 100]"},
-		"over_100":     {map[string]float64{"a": 60, "b": 50}, "more than 100"},
-		"exactly_100":  {map[string]float64{"a": 60, "b": 40}, ""},
-		"roundoff":     {map[string]float64{"a": 78.9, "b": 12.2, "c": 8.9}, ""},
+		"empty_target":      {map[string]float64{"": 5}, "must not have an empty target"},
+		"negative":          {map[string]float64{"a": -1}, "must be within [0, 100]"},
+		"nan":               {map[string]float64{"a": math.NaN()}, "must be within [0, 100]"},
+		"nan_with_over_100": {map[string]float64{"a": 80, "b": 80, "c": math.NaN()}, "must be within [0, 100]"},
+		"pos_inf":           {map[string]float64{"a": math.Inf(1)}, "must be within [0, 100]"},
+		"over_100":          {map[string]float64{"a": 60, "b": 50}, "more than 100"},
+		"exactly_100":       {map[string]float64{"a": 60, "b": 40}, ""},
+		"roundoff":          {map[string]float64{"a": 78.9, "b": 12.2, "c": 8.9}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := ValidatePercent("percent", tc.percent)
@@ -116,5 +120,17 @@ func TestPickSkipsNonPositiveShares(t *testing.T) {
 	}
 	if got := Pick(map[string]float64{"a": 0, "b": 5}, 7); got != "b" {
 		t.Fatalf("Pick = %q, want b", got)
+	}
+}
+
+func TestPickSkipsNonFiniteShares(t *testing.T) {
+	if got := Pick(map[string]float64{"a": math.NaN(), "b": math.Inf(1), "c": math.Inf(-1)}, 7); got != "" {
+		t.Fatalf("Pick = %q, want none", got)
+	}
+	shares := map[string]float64{"nan": math.NaN(), "posinf": math.Inf(1), "neginf": math.Inf(-1), "valid": 5}
+	for key := range uint64(100) {
+		if got := Pick(shares, key); got != "valid" {
+			t.Fatalf("Pick(key=%d) = %q, want valid", key, got)
+		}
 	}
 }
