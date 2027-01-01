@@ -375,12 +375,14 @@ draining.
    client status (`classifyPipelineError`):
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
-     the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
+     the Gateway) is forwarded with that same `4xx` and its `Retry-After` header, since the
+     request was the root cause;
    - an `UpstreamError` carrying `503` (a service or worker did not take the request, a
      gRPC worker answered `UNAVAILABLE`, or an HTTP `prefill` leg with `kv-nixl` finished as
      `abort` without a KV handoff; see [Step re-runs](#step-re-runs)), and a step error
      wrapping `ErrServiceUnavailable` (the `render` step could not connect to the render
-     service), return `503 Service Unavailable` with a message that names the step's service;
+     service), return `503 Service Unavailable` with a message that names the step's service,
+     and with the `Retry-After` header of the upstream `503`;
    - any other error, including any other upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
