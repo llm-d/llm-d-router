@@ -42,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -135,6 +136,10 @@ type podCapacity struct {
 	// and on the engines of the pod behind a single port. Nil when the command
 	// line does not tell.
 	engineQueue, portQueue *int64
+	// rankPerPort reports that each of several endpoints on the pod carries one
+	// rank's running capacity even when RankByHeader is false (for example,
+	// SGLang serving one rank per port).
+	rankPerPort bool
 }
 
 // forEndpoint returns the EngineCapacity of an endpoint of a pod that has
@@ -145,6 +150,9 @@ func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, podEndpoints int) *attrengin
 	seqs, queue := c.port, c.portQueue
 	if podEndpoints > 1 {
 		queue = c.engineQueue
+		if c.rankPerPort {
+			seqs = c.engine
+		}
 	}
 	if meta := ep.GetMetadata(); meta != nil && meta.RankByHeader {
 		seqs, queue = c.engine, c.engineQueue
@@ -326,7 +334,7 @@ func (h *podNotificationHandler) GVK() schema.GroupVersionKind {
 	return podGVK
 }
 
-func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.NotificationEvent) error {
+func (h *podNotificationHandler) Extract(ctx context.Context, event fwkdl.NotificationEvent) error {
 	obj := event.Object
 	key := types.NamespacedName{Name: obj.GetName(), Namespace: obj.GetNamespace()}
 
@@ -337,8 +345,16 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 		return nil
 	}
 
-	capacity, ok := parsePodEngineCapacityWithLabel(obj, h.ext.engineLabelKey)
+	capacity, ok := parsePodEngineCapacityWithLabel(ctx, obj, h.ext.engineLabelKey)
 	if !ok {
+		h.ext.mu.Lock()
+		if _, had := h.ext.capacities[key]; had {
+			delete(h.ext.capacities, key)
+			for _, ep := range h.ext.endpoints[key] {
+				h.ext.slot.Put(ep.GetAttributes(), &attrenginecapacity.EngineCapacity{})
+			}
+		}
+		h.ext.mu.Unlock()
 		return nil
 	}
 
@@ -355,7 +371,7 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 // parsePodEngineCapacity extracts the engine's request limits using the
 // default engine-type label key.
 func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) {
-	return parsePodEngineCapacityWithLabel(obj, fwkplugins.EngineTypeLabelKey)
+	return parsePodEngineCapacityWithLabel(context.Background(), obj, fwkplugins.EngineTypeLabelKey)
 }
 
 // parsePodEngineCapacityWithLabel extracts the engine's request limits and
@@ -363,7 +379,7 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 // annotation overrides. The first container whose command line sets a limit
 // supplies the CLI-derived values. Reports false when neither container flags
 // nor Pod annotations set a limit.
-func parsePodEngineCapacityWithLabel(obj *unstructured.Unstructured, engineLabelKey string) (podCapacity, bool) {
+func parsePodEngineCapacityWithLabel(ctx context.Context, obj *unstructured.Unstructured, engineLabelKey string) (podCapacity, bool) {
 	engineType := strings.ToLower(strings.TrimSpace(obj.GetLabels()[engineLabelKey]))
 	var capacity podCapacity
 	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
@@ -386,7 +402,8 @@ func parsePodEngineCapacityWithLabel(obj *unstructured.Unstructured, engineLabel
 			break
 		}
 	}
-	capacity = applyPodAnnotations(capacity, obj.GetAnnotations())
+	pod := types.NamespacedName{Name: obj.GetName(), Namespace: obj.GetNamespace()}
+	capacity = applyPodAnnotations(ctx, pod, capacity, obj.GetAnnotations())
 	if capacity == (podCapacity{}) {
 		return podCapacity{}, false
 	}
@@ -395,26 +412,28 @@ func parsePodEngineCapacityWithLabel(obj *unstructured.Unstructured, engineLabel
 
 // applyPodAnnotations overlays explicit Pod annotation overrides onto the
 // CLI-derived capacity. Each annotation is applied independently.
-func applyPodAnnotations(capacity podCapacity, annotations map[string]string) podCapacity {
-	if seqs := parseNonNegativeAnnotation(annotations, attrenginecapacity.MaxNumSeqsAnnotation); seqs != nil {
+func applyPodAnnotations(ctx context.Context, pod types.NamespacedName, capacity podCapacity, annotations map[string]string) podCapacity {
+	if seqs := parseNonNegativeAnnotation(ctx, pod, annotations, attrenginecapacity.MaxNumSeqsAnnotation); seqs != nil {
 		capacity.hasSeqs = true
 		capacity.engine = *seqs
 		capacity.port = *seqs
 	}
-	if queue := parseNonNegativeAnnotation(annotations, attrenginecapacity.MaxQueuedRequestsAnnotation); queue != nil {
+	if queue := parseNonNegativeAnnotation(ctx, pod, annotations, attrenginecapacity.MaxQueuedRequestsAnnotation); queue != nil {
 		capacity.engineQueue = queue
 		capacity.portQueue = queue
 	}
 	return capacity
 }
 
-func parseNonNegativeAnnotation(annotations map[string]string, key string) *int64 {
+func parseNonNegativeAnnotation(ctx context.Context, pod types.NamespacedName, annotations map[string]string, key string) *int64 {
 	raw, ok := annotations[key]
 	if !ok {
 		return nil
 	}
 	parsed, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err != nil || parsed < 0 {
+		log.FromContext(ctx).Info("Ignoring invalid engine capacity annotation",
+			"pod", pod, "annotation", key, "value", raw)
 		return nil
 	}
 	return &parsed
@@ -424,15 +443,17 @@ func parseNonNegativeAnnotation(annotations map[string]string, key string) *int6
 // normalized command-line tokens, dispatched by engineType.
 func parseContainerCapacity(tokens []string, engineType string) podCapacity {
 	switch engineType {
-	case engineVLLM, engineVLLMOmni:
+	case engineVLLM, engineVLLMOmni, engineAtom:
 		return parseVLLMCapacity(tokens)
 	case engineSGLang:
 		return parseSGLangCapacity(tokens)
 	case engineTRTLLMServe:
 		return parseTRTLLMServeCapacity(tokens)
-	case engineTritonTRTLLM, engineTriton, engineAtom, engineTokenSpeed:
-		// These engines configure capacity via config files or non-CLI sources;
-		// operators supply limits via Pod annotations.
+	case engineTokenSpeed:
+		return parseTokenSpeedCapacity(tokens)
+	case engineTritonTRTLLM, engineTriton:
+		// Triton configures capacity via model repository config.pbtxt rather
+		// than container CLI flags; operators supply limits via Pod annotations.
 		return podCapacity{}
 	default:
 		if engineType != "" {
@@ -460,6 +481,12 @@ func parseVLLMCapacity(tokens []string) podCapacity {
 		capacity.engineQueue = &waiting
 		capacity.portQueue = &waiting
 	}
+	if capacity.engineQueue == nil {
+		if queued := lastNonNegativeInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
+			capacity.engineQueue = queued
+			capacity.portQueue = queued
+		}
+	}
 	return capacity
 }
 
@@ -468,7 +495,8 @@ func parseSGLangCapacity(tokens []string) podCapacity {
 	ranks := sglangRanks(tokens)
 	if maxRunning := lastPositiveInt(tokens, maxRunningRequestsFlag); maxRunning != nil {
 		capacity.hasSeqs = true
-		perRank := *maxRunning / sglangAttentionDPDivisor(tokens)
+		capacity.rankPerPort = true
+		perRank := max(1, *maxRunning/sglangAttentionDPDivisor(tokens))
 		capacity.engine = perRank
 		capacity.port = saturatingMul(perRank, ranks)
 	}
@@ -478,6 +506,20 @@ func parseSGLangCapacity(tokens []string) podCapacity {
 		total := saturatingMul(*queued, ranks)
 		capacity.engineQueue = queued
 		capacity.portQueue = &total
+	}
+	return capacity
+}
+
+func parseTokenSpeedCapacity(tokens []string) podCapacity {
+	var capacity podCapacity
+	if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
+		capacity.hasSeqs = true
+		capacity.port = *maxNumSeqs
+		dpSize := int64(1)
+		if dp := lastPositiveInt(tokens, dataParallelSizeFlags...); dp != nil {
+			dpSize = *dp
+		}
+		capacity.engine = max(1, *maxNumSeqs/dpSize)
 	}
 	return capacity
 }
@@ -493,22 +535,16 @@ func parseTRTLLMServeCapacity(tokens []string) podCapacity {
 }
 
 func parseFallbackCapacity(tokens []string) podCapacity {
-	capacity := parseVLLMCapacity(tokens)
-	if !capacity.hasSeqs && capacity.engineQueue == nil {
-		if sglang := parseSGLangCapacity(tokens); sglang != (podCapacity{}) {
-			return sglang
-		}
-		if trtllm := parseTRTLLMServeCapacity(tokens); trtllm != (podCapacity{}) {
-			return trtllm
-		}
+	if capacity := parseVLLMCapacity(tokens); capacity != (podCapacity{}) {
+		return capacity
 	}
-	if capacity.engineQueue == nil {
-		if queued := lastNonNegativeInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
-			capacity.engineQueue = queued
-			capacity.portQueue = queued
-		}
+	if capacity := parseSGLangCapacity(tokens); capacity != (podCapacity{}) {
+		return capacity
 	}
-	return capacity
+	if capacity := parseTRTLLMServeCapacity(tokens); capacity != (podCapacity{}) {
+		return capacity
+	}
+	return podCapacity{}
 }
 
 // sglangAttentionDPDivisor returns the number of attention data-parallel ranks

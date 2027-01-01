@@ -27,25 +27,26 @@ consumer reads one producer by name, so limits from a second producer would not
 merge with these.
 
 - **`engine-capacity-extractor`** (Data Layer): Resolves each field per Pod in
-  this precedence order:
+  this order:
   1. Explicit Pod annotation (`llm-d.ai/max-num-seqs`,
      `llm-d.ai/max-queued-requests`).
-  2. Engine-reported runtime limit (e.g., `/server_info`; not yet implemented).
-  3. Serving container command line, dispatched by the `llm-d.ai/engine-type`
-     label (configurable via `engineLabelKey`).
+  2. The limit that the engine reports (no engine-reported input exists yet).
+  3. Serving container command line (best effort), dispatched by the
+     `llm-d.ai/engine-type` label (configurable via `engineLabelKey`).
 
   **Pod annotations** (highest precedence, merged per field; non-negative
-  integers):
+  integers; applied to every endpoint of the pod):
   - `llm-d.ai/max-num-seqs`: Overrides `MaxNumSeqs` directly on each endpoint
     of the pod (for `--config` files, env vars, wrapper scripts, or engines
-    without CLI capacity flags).
+    without CLI capacity flags). Overriding `llm-d.ai/max-num-seqs` on a vLLM
+    pod with `--max-num-queued-reqs` does not recompute `MaxQueuedRequests`.
   - `llm-d.ai/max-queued-requests`: Overrides `MaxQueuedRequests` directly on
     each endpoint of the pod.
 
   **Engine command-line rules** (when `llm-d.ai/engine-type` is set):
-  - **`vllm` / `vllm-omni`**: Parses `--max-num-seqs`, data-parallel flags, and
-    `--max-num-queued-reqs`. A rank endpoint (one per rank of a pod with
-    `llm-d.ai/data-parallel-size-local`) gets `--max-num-seqs`. Any other
+  - **`vllm` / `vllm-omni` / `atom`**: Parses `--max-num-seqs`, data-parallel
+    flags, and `--max-num-queued-reqs`. A rank endpoint (one per rank of a pod
+    with `llm-d.ai/data-parallel-size-local`) gets `--max-num-seqs`. Any other
     endpoint gets `--max-num-seqs` times the engines its port runs requests on:
     `--data-parallel-size` with internal load balancing,
     `--data-parallel-size-local` with hybrid load balancing, and one with
@@ -54,22 +55,30 @@ merge with these.
     `--data-parallel-multi-port-external-lb`). Hybrid load balancing without
     `--data-parallel-size-local` counts one engine. `--max-num-queued-reqs`
     counts waiting and running requests of every engine behind the port; the
-    waiting queue cap is what remains after `--max-num-seqs` (or 0 when the
-    flag is 0).
+    waiting queue cap is what remains after `--max-num-seqs`. Without
+    `--max-num-seqs`, `MaxQueuedRequests` is unknown unless
+    `--max-num-queued-reqs` is `0`. When `--max-num-queued-reqs` does not yield
+    a queue cap, `--max-waiting-queue-length` (`llm-d-inference-sim` pods
+    labeled `vllm`) is used as is.
   - **`sglang`**: Parses `--max-running-requests` and `--max-queued-requests`.
     With attention data parallelism (`--attn-dp-size > 1`, or
     `--enable-dp-attention` with `--dp-size`), `--max-running-requests` is
-    divided across the attention-DP ranks for each rank's limit; a single
-    pod-level endpoint scales by total ranks (`--dp-size` × `--attn-dp-size`).
-    `--max-queued-requests` caps the queue of each rank (scaled by total ranks
-    for a single pod-level endpoint) and is ignored with
-    `--disaggregation-mode prefill` or `decode`.
-  - **`trtllm-serve`**: Parses `--max-batch-size` as `MaxNumSeqs`. Queue cap is
-    omitted unless set via `llm-d.ai/max-queued-requests`.
-  - **`triton-tensorrt-llm`, `triton`, `atom`, `tokenspeed`**: These engines do
-    not expose request or queue limits as CLI flags (for example, Triton reads
-    `config.pbtxt`). No CLI limits are parsed; operators can set
-    `llm-d.ai/max-num-seqs` and `llm-d.ai/max-queued-requests` Pod annotations.
+    divided across the attention-DP ranks (clamped to at least 1) for each
+    rank's limit; a single pod-level endpoint scales by total ranks
+    (`--dp-size` times `--attn-dp-size`), while each of several endpoints on the
+    pod gets one rank's limit. `--max-queued-requests` caps the queue of each
+    rank (scaled by total ranks for a single pod-level endpoint) and is ignored
+    with `--disaggregation-mode prefill` or `decode`.
+  - **`tokenspeed`**: Parses `--max-num-seqs` as the pod-level `MaxNumSeqs` and
+    divides it by `--data-parallel-size` (clamped to at least 1) for a rank
+    endpoint.
+  - **`trtllm-serve`**: Parses `--max-batch-size` as `MaxNumSeqs`. It is not
+    scaled for data parallelism or `enable_attention_dp`. Queue cap is omitted
+    unless set via `llm-d.ai/max-queued-requests`.
+  - **`triton-tensorrt-llm`, `triton`**: Triton configures limits in
+    `config.pbtxt` rather than container CLI flags. No CLI limits are parsed;
+    operators can set `llm-d.ai/max-num-seqs` and `llm-d.ai/max-queued-requests`
+    Pod annotations.
   - **Unlabeled pods**: Falls back across vLLM, SGLang, `trtllm-serve`, and
     `llm-d-inference-sim` (`--max-waiting-queue-length`) flags.
 
