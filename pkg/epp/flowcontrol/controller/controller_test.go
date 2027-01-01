@@ -27,6 +27,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1550,6 +1552,158 @@ func TestFlowController_EnqueueAndWait_FallbackConnectionFailureUsesFallbackPrio
 		"RequestsTotal must be recorded only under fallback priority 0")
 }
 
+var rejectNonPositiveRunSeq atomic.Uint64
+
+// TestFlowController_EnqueueAndWait_RejectsUnprovisionedNonPositivePriority verifies that
+// unprovisioned negative and zero priorities fail closed instead of falling back to band 0 or
+// another provisioned band, leaving no queue or resumed gauge series behind.
+//
+// Sequential because this test reads the process-global Prometheus registry.
+func TestFlowController_EnqueueAndWait_RejectsUnprovisionedNonPositivePriority(t *testing.T) {
+	metrics.Register()
+	runID := rejectNonPositiveRunSeq.Add(1)
+
+	testCases := []struct {
+		name        string
+		provisioned []int
+		priority    int
+		resumed     bool
+	}{
+		{
+			name:        "negative_priority_only_band_zero",
+			provisioned: []int{0},
+			priority:    -1,
+		},
+		{
+			name:        "negative_priority_other_negative_band_exists",
+			provisioned: []int{100, 0, -1},
+			priority:    -10,
+		},
+		{
+			name:        "resumed_negative_priority_unprovisioned",
+			provisioned: []int{0},
+			priority:    -5,
+			resumed:     true,
+		},
+		{
+			name:        "zero_priority_band_missing",
+			provisioned: []int{100},
+			priority:    0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			poolName := fmt.Sprintf("reject-nonpositive-pool-%d-%s", runID, tc.name)
+			flowID := "flow-" + tc.name
+			priorityStr := strconv.Itoa(tc.priority)
+
+			var (
+				attemptedPriorities []int
+				submitCalls         atomic.Int32
+			)
+			processor := &mockProcessor{
+				SubmitFunc: func(item *internal.FlowItem) error {
+					submitCalls.Add(1)
+					go item.FinalizeWithError(nil)
+					return nil
+				},
+			}
+
+			reg := &mockRegistryClient{
+				FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+					AllOrderedPriorityLevelsFunc: func() []int { return tc.provisioned },
+				},
+			}
+			reg.WithConnectionFunc = func(key flowcontrol.FlowKey, fn func(conn contracts.ActiveFlowConnection) error) error {
+				attemptedPriorities = append(attemptedPriorities, key.Priority)
+				if !slices.Contains(tc.provisioned, key.Priority) {
+					return fmt.Errorf("band %d: %w", key.Priority, contracts.ErrPriorityBandNotFound)
+				}
+				return fn(&mockActiveFlowConnection{RegistryV: reg, FlowKeyV: key})
+			}
+
+			h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, reg, processor)
+
+			req := newTestRequest(flowcontrol.FlowKey{ID: flowID, Priority: tc.priority})
+			req.InferencePoolNameV = poolName
+			req.ResumedV = tc.resumed
+
+			outcome, err := h.fc.EnqueueAndWait(t.Context(), req)
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, types.ErrRejected)
+			assert.ErrorIs(t, err, contracts.ErrPriorityBandNotFound)
+			assert.Equal(t, types.QueueOutcomeRejectedOther, outcome)
+			assert.Equal(t, []int{tc.priority}, attemptedPriorities,
+				"unprovisioned non-positive priority must not retry on band 0 or another band")
+			assert.Zero(t, submitCalls.Load(), "rejected request must not be submitted to processor")
+
+			families, gatherErr := ctrlmetrics.Registry.Gather()
+			require.NoError(t, gatherErr)
+
+			queueSizeSeries := 0
+			queueBytesSeries := 0
+			resumedQueueSizeSeries := 0
+			resumedDurationSeries := 0
+			requestsTotal := map[string]float64{}
+			resumedRequestsTotal := map[string]float64{}
+
+			for _, mf := range families {
+				for _, m := range mf.GetMetric() {
+					if !hasLabels(m, map[string]string{"inference_pool": poolName}) {
+						continue
+					}
+					switch mf.GetName() {
+					case "llm_d_epp_flow_control_queue_size":
+						queueSizeSeries++
+					case "llm_d_epp_flow_control_queue_bytes":
+						queueBytesSeries++
+					case "llm_d_epp_flow_control_resumed_queue_size":
+						resumedQueueSizeSeries++
+					case "llm_d_epp_flow_control_resumed_request_queue_duration_seconds":
+						resumedDurationSeries++
+					case "llm_d_epp_flow_control_requests_total":
+						if hasLabels(m, map[string]string{"outcome": types.QueueOutcomeRejectedOther.String()}) {
+							for _, lp := range m.GetLabel() {
+								if lp.GetName() == "priority" {
+									requestsTotal[lp.GetValue()] += m.GetCounter().GetValue()
+								}
+							}
+						} else {
+							requestsTotal["unexpected_outcome"] += m.GetCounter().GetValue()
+						}
+					case "llm_d_epp_flow_control_resumed_requests_total":
+						if hasLabels(m, map[string]string{"outcome": types.QueueOutcomeRejectedOther.String()}) {
+							for _, lp := range m.GetLabel() {
+								if lp.GetName() == "priority" {
+									resumedRequestsTotal[lp.GetValue()] += m.GetCounter().GetValue()
+								}
+							}
+						} else {
+							resumedRequestsTotal["unexpected_outcome"] += m.GetCounter().GetValue()
+						}
+					}
+				}
+			}
+
+			assert.Zero(t, queueSizeSeries, "rejected request must not emit queue_size series")
+			assert.Zero(t, queueBytesSeries, "rejected request must not emit queue_bytes series")
+			assert.Zero(t, resumedQueueSizeSeries, "rejected request must not emit resumed_queue_size series")
+			assert.Zero(t, resumedDurationSeries, "rejected request must not emit resumed duration series")
+			assert.Equal(t, map[string]float64{priorityStr: 1}, requestsTotal,
+				"requests_total must record only the original priority under RejectedOther")
+			if tc.resumed {
+				assert.Equal(t, map[string]float64{priorityStr: 1}, resumedRequestsTotal,
+					"resumed_requests_total must record only the original priority under RejectedOther")
+			} else {
+				assert.Empty(t, resumedRequestsTotal,
+					"non-resumed request must not emit resumed_requests_total series")
+			}
+		})
+	}
+}
+
 func TestFlowController_EnqueueAndWait_CountsDispatchingUntilReleased(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1742,6 +1896,85 @@ func TestNewFlowController_PublishesBandDemandWithCrossReplicaSyncer(t *testing.
 	case <-time.After(time.Second):
 		t.Fatal("band demand was not published")
 	}
+}
+
+func TestNewFlowController_DeferCrossReplicaStart(t *testing.T) {
+	t.Parallel()
+
+	newDeps := func(clk clock.WithTicker, syncer datalayer.CrossReplicaSyncer) Deps {
+		registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{
+			AllOrderedPriorityLevelsFunc: func() []int { return []int{5} },
+		}}
+		deps := Deps{
+			Registry:               registry,
+			SaturationDetector:     &mockSaturationDetector{},
+			EndpointCandidates:     &mocks.MockEndpointCandidates{},
+			UsageLimitPolicy:       usagelimits.DefaultPolicy(),
+			BandSelectionPolicy:    bandselection.DefaultPolicy(),
+			Clock:                  clk,
+			ProcessorFactory:       (&mockProcessorFactory{processor: &mockProcessor{}}).new,
+			DeferCrossReplicaStart: true,
+		}
+		if syncer != nil {
+			deps.CrossReplica = CrossReplicaConfig{
+				Syncer:       syncer,
+				SyncInterval: 10 * time.Millisecond,
+				Scope:        "test-ns/test-pool",
+			}
+		}
+		return deps
+	}
+
+	t.Run("starts_only_after_call", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		clk := testclock.NewFakeClock(time.Now())
+		syncer := &setRecordingSyncer{sets: make(chan string, 2)}
+		fc := NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, newDeps(clk, syncer))
+
+		require.Never(t, clk.HasWaiters, 50*time.Millisecond, time.Millisecond,
+			"publisher must not register a ticker before StartCrossReplicaPublisher")
+		clk.Step(20 * time.Millisecond)
+		select {
+		case key := <-syncer.sets:
+			t.Fatalf("unexpected publish before StartCrossReplicaPublisher: %s", key)
+		default:
+		}
+
+		fc.StartCrossReplicaPublisher()
+		require.Eventually(t, clk.HasWaiters, time.Second, time.Millisecond)
+		fc.StartCrossReplicaPublisher()
+
+		clk.Step(10 * time.Millisecond)
+		select {
+		case key := <-syncer.sets:
+			assert.Equal(t, "flowcontrol-priorityband-demand:test-ns/test-pool:5", key)
+		case <-time.After(time.Second):
+			t.Fatal("band demand was not published after StartCrossReplicaPublisher")
+		}
+	})
+
+	t.Run("canceled_context_skips_start", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		clk := testclock.NewFakeClock(time.Now())
+		syncer := &setRecordingSyncer{sets: make(chan string, 1)}
+		fc := NewFlowController(ctx, "test-pool", &Config{DefaultRequestTTL: time.Minute}, newDeps(clk, syncer))
+		fc.StartCrossReplicaPublisher()
+		require.Never(t, clk.HasWaiters, 20*time.Millisecond, time.Millisecond)
+	})
+
+	t.Run("disabled_is_noop", func(t *testing.T) {
+		t.Parallel()
+		clk := testclock.NewFakeClock(time.Now())
+		fc := NewFlowController(t.Context(), "test-pool", &Config{DefaultRequestTTL: time.Minute}, newDeps(clk, nil))
+		fc.StartCrossReplicaPublisher()
+		require.Never(t, clk.HasWaiters, 20*time.Millisecond, time.Millisecond)
+	})
 }
 
 // peerDemandRecordingPolicy is a usage limit policy that reads peer demand.

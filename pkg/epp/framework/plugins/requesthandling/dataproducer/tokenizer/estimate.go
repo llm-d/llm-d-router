@@ -21,10 +21,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cespare/xxhash/v2"
 	tokenizerTypes "github.com/llm-d/llm-d-router/pkg/kvcache/tokenization/types"
@@ -49,16 +51,26 @@ const (
 )
 
 func anthropicSystemText(ac fwkrequest.AnthropicContent) string {
+	text, _ := anthropicSystemTextChecked(ac)
+	return text
+}
+
+func anthropicSystemTextChecked(ac fwkrequest.AnthropicContent) (string, bool) {
 	if ac.Raw != "" {
-		return ac.Raw
+		return ac.Raw, true
 	}
 	var sb strings.Builder
+	textOnly := true
 	for _, block := range ac.Structured {
-		if block.Type == reqcommon.PartTypeText && block.Text != "" && !strings.HasPrefix(block.Text, anthropicBillingHeaderPrefix) {
+		if block.Type != reqcommon.PartTypeText {
+			textOnly = false
+			continue
+		}
+		if block.Text != "" && !strings.HasPrefix(block.Text, anthropicBillingHeaderPrefix) {
 			sb.WriteString(block.Text)
 		}
 	}
-	return sb.String()
+	return sb.String(), textOnly
 }
 
 func appendImageBlock(blocks []tokenizerTypes.ContentBlock, src *fwkrequest.AnthropicImageSource) []tokenizerTypes.ContentBlock {
@@ -72,21 +84,37 @@ func appendImageBlock(blocks []tokenizerTypes.ContentBlock, src *fwkrequest.Anth
 }
 
 func anthropicToolResultContent(b fwkrequest.AnthropicContentBlock) (string, []tokenizerTypes.ContentBlock) {
-	content := b.ToolResultContent()
+	text, imageBlocks, _ := anthropicToolResultContentChecked(b)
+	return text, imageBlocks
+}
+
+func anthropicToolResultContentChecked(b fwkrequest.AnthropicContentBlock) (string, []tokenizerTypes.ContentBlock, bool) {
+	trimmed := bytes.TrimSpace(b.Content)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil, true
+	}
+	var content fwkrequest.AnthropicContent
+	if err := json.Unmarshal(trimmed, &content); err != nil {
+		return "", nil, false
+	}
 	if content.Raw != "" {
-		return content.Raw, nil
+		return content.Raw, nil, true
 	}
 	var parts []string
 	var imageBlocks []tokenizerTypes.ContentBlock
+	textOnly := true
 	for _, item := range content.Structured {
 		switch item.Type {
 		case reqcommon.PartTypeText:
 			parts = append(parts, item.Text)
 		case reqcommon.BlockTypeImage:
+			textOnly = false
 			imageBlocks = appendImageBlock(imageBlocks, item.ImageSource())
+		default:
+			textOnly = false
 		}
 	}
-	return strings.Join(parts, "\n"), imageBlocks
+	return strings.Join(parts, "\n"), imageBlocks, textOnly
 }
 
 func anthropicImageToURL(src *fwkrequest.AnthropicImageSource) string {
@@ -106,6 +134,10 @@ type estimateBackend struct {
 	// maxMMTokens bounds the multimodal placeholders of one request. Zero means
 	// defaultMaxMultimodalTokens.
 	maxMMTokens int
+	// calibrator is non-nil when estimate.calibratePromptTokens is enabled.
+	calibrator *promptScaleCalibrator
+	// mmSalt is per request: produce sets it on its own copy of the backend.
+	mmSalt string
 }
 
 // effectiveMaxMMTokens returns the configured multimodal placeholder budget, or
@@ -119,7 +151,7 @@ func (b estimateBackend) effectiveMaxMMTokens() int {
 
 // newPacker returns a packer carrying the request's multimodal placeholder budget.
 func (b estimateBackend) newPacker() tokenPacker {
-	return tokenPacker{mmBudget: b.effectiveMaxMMTokens()}
+	return tokenPacker{mmBudget: b.effectiveMaxMMTokens(), mmSalt: b.mmSalt}
 }
 
 // parseMMMetadataHeaders reads the x-llm-d-* request headers into an mmMetadata.
@@ -201,6 +233,29 @@ func parseAudioMetadataHeaders(headers map[string]string) audioMetadata {
 }
 
 func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
+	// vLLM's /v1/messages does not accept the preprocessing kwargs.
+	if body.Messages == nil {
+		b.mmSalt = mmKwargsSalt(body.Payload)
+	}
+
+	tp, err := b.estimate(ctx, body)
+	if err != nil || !hasTruncatePromptTokens(body) {
+		return tp, err
+	}
+	// vLLM truncates the prompt when truncate_prompt_tokens is set, and only a
+	// render yields the tokens it keeps, so drop the estimated tokens. The
+	// multimodal features and prompt boundaries are kept so consumers still see
+	// the media items of each prompt.
+	if !hasMultiModalFeatures(tp) {
+		return nil, errUnsupportedBody
+	}
+	for i := range tp.Prompts {
+		tp.Prompts[i].TokenIDs = nil
+	}
+	return tp, nil
+}
+
+func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.InferenceRequestBody) (*fwkrequest.TokenizedRequest, error) {
 	// Pre-tokenized inputs are already real tokens; pass them through unchanged
 	// rather than byte-estimating. Token-ID inputs are valid for generate,
 	// /v1/completions, and /v1/embeddings.
@@ -221,24 +276,39 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	if body.ChatCompletions != nil {
 		p := b.newPacker()
 		features := b.chatCompletions(&p, body.ChatCompletions, mmMetadataFromContext(ctx))
-		return promptTokens(p.Finish(), features), nil
+		tp := promptTokens(p.Finish(), features)
+		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
+	}
+	if body.Embeddings != nil && len(body.Embeddings.Messages) > 0 {
+		return b.embeddingsMessagesPrompts(body.Embeddings.Messages, mmMetadataFromContext(ctx)), nil
 	}
 	if body.Messages != nil {
 		p := b.newPacker()
 		features := b.messages(&p, body.Messages)
 		tokens := p.Finish()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
-			"messageCount", len(body.Messages.Messages),
+			"messageCount", len(body.Messages.Messages()),
 			"tokenCount", len(tokens),
 			"mmFeatureCount", len(features),
 			"mmFeatures", features,
 		)
-		return promptTokens(tokens, features), nil
+		tp := promptTokens(tokens, features)
+		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
 	}
 	if body.Responses != nil {
 		p := b.newPacker()
 		features := b.responses(&p, body.Responses)
-		return promptTokens(p.Finish(), features), nil
+		tp := promptTokens(p.Finish(), features)
+		if b.calibrator != nil && !p.nonCalibratable && !body.HasMedia && !hasTruncatePromptTokens(body) && !hasResponsesTruncation(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
 	}
 	if body.Images != nil {
 		p := b.newPacker()
@@ -256,19 +326,109 @@ func (b estimateBackend) produce(ctx context.Context, body *fwkrequest.Inference
 	}
 
 	// Conversations is a JSON structure rather than one prompt string, so it is
-	// serialized and packed as bytes. It is the only such body.
+	// packed as JSON. It is the only such body.
 	if body.Conversations != nil {
-		raw, err := json.Marshal(body.Conversations.Items)
-		if err != nil {
-			return nil, err
+		p := b.newPacker()
+		payload, _ := body.Payload.(fwkrequest.PayloadMap)
+		raw, _ := payload["items"].(json.RawMessage)
+		p.Grow(len(raw))
+		if !p.writeCompactJSONObjects(raw, "type", "role", "content") {
+			items, err := json.Marshal(body.Conversations.Items)
+			if err != nil {
+				return nil, err
+			}
+			p.WriteBytes(items)
 		}
-		return promptTokens(PackBytes(raw), nil), nil
+		return promptTokens(p.Finish(), nil), nil
 	}
 
 	if text, ok := estimateText(body); ok {
-		return promptTokens(PackString(text), nil), nil
+		tp := promptTokens(PackString(text), nil)
+		if b.calibrator != nil && isCalibratableTextBody(body) {
+			b.stampPromptScale(tp)
+		}
+		return tp, nil
 	}
 	return nil, errUnsupportedBody
+}
+
+func (b estimateBackend) stampPromptScale(tp *fwkrequest.TokenizedRequest) {
+	if len(tp.Prompts) == 1 && len(tp.Prompts[0].TokenIDs) > 0 && len(tp.Prompts[0].MultiModalFeatures) == 0 {
+		tp.PromptTokenScale = b.calibrator.scale()
+	}
+}
+
+// isCalibratableTextBody reports whether a single-string body estimated via
+// estimateText is a plain text LLM prompt whose response prompt token usage is
+// directly comparable to the byte-packed pseudo-token count.
+func isCalibratableTextBody(body *fwkrequest.InferenceRequestBody) bool {
+	if body.HasMedia || hasTruncatePromptTokens(body) {
+		return false
+	}
+	switch {
+	case body.Completions != nil:
+		// Defense-in-depth for callers that bypass Plugin.Produce's early HasPromptEmbeds skip.
+		if body.Completions.HasPromptEmbeds {
+			return false
+		}
+		if payload, ok := body.Payload.(fwkrequest.PayloadMap); ok && hasNonNullPayloadField(payload, reqcommon.FieldPromptEmbeds) {
+			return false
+		}
+		return true
+	case body.Generate != nil && body.Generate.Text != "":
+		if body.Generate.Features != nil &&
+			(len(body.Generate.Features.MMHashes) > 0 || len(body.Generate.Features.MMPlaceholders) > 0) {
+			return false
+		}
+		if payload, ok := body.Payload.(fwkrequest.PayloadMap); ok {
+			if hasNonNullPayloadField(payload, "input_embeds") ||
+				hasNonNullPayloadField(payload, "image_data") ||
+				hasNonNullPayloadField(payload, "video_data") ||
+				hasNonNullPayloadField(payload, "audio_data") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// hasNonNullPayloadField reports whether payload[key] is present and non-nil,
+// treating json.RawMessage values of null, empty string, or empty array ([] / [ ])
+// as absent.
+func hasNonNullPayloadField(payload fwkrequest.PayloadMap, key string) bool {
+	v, ok := payload[key]
+	if !ok || v == nil {
+		return false
+	}
+	if raw, ok := v.(json.RawMessage); ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) >= 2 && trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']' {
+			return len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) > 0
+		}
+		return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`))
+	}
+	return true
+}
+
+// hasResponsesTruncation reports whether a Responses PayloadMap sets
+// "truncation" to any value other than "disabled" (including explicit null,
+// matching vLLM's Responses truncation rule).
+func hasResponsesTruncation(body *fwkrequest.InferenceRequestBody) bool {
+	payload, ok := body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return false
+	}
+	val, present := payload["truncation"]
+	if !present {
+		return false
+	}
+	if raw, isRaw := val.(json.RawMessage); isRaw {
+		return !bytes.Equal(bytes.TrimSpace(raw), []byte(`"disabled"`))
+	}
+	s, ok := val.(string)
+	return !ok || s != "disabled"
 }
 
 // promptTokens wraps one prompt's tokens and multimodal features, the shape
@@ -286,6 +446,36 @@ func estimateMultiStringCompletions(req *fwkrequest.CompletionsRequest) (*fwkreq
 		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: PackString(s)})
 	}
 	return &fwkrequest.TokenizedRequest{Prompts: prompts}, nil
+}
+
+// mmKwargsSalt identifies the request fields that change how the engine
+// preprocesses media. It is empty when the request sets neither.
+func mmKwargsSalt(payload fwkrequest.RequestPayload) string {
+	fields, ok := payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return ""
+	}
+	var salt strings.Builder
+	for _, name := range []string{reqcommon.FieldMMProcessorKwargs, reqcommon.FieldMediaIOKwargs} {
+		value, ok := fields[name]
+		if !ok {
+			continue
+		}
+		// Decoding and re-encoding sorts keys and drops spacing.
+		raw, err := json.Marshal(value)
+		if err != nil {
+			continue
+		}
+		var kwargs map[string]any
+		if json.Unmarshal(raw, &kwargs) != nil || len(kwargs) == 0 {
+			continue
+		}
+		if canonical, err := json.Marshal(kwargs); err == nil {
+			salt.WriteString(name)
+			salt.Write(canonical)
+		}
+	}
+	return salt.String()
 }
 
 // estimateText returns the prompt text of a body whose whole input is one
@@ -383,27 +573,24 @@ func (b estimateBackend) transcriptions(p *tokenPacker, tr *fwkrequest.Transcrip
 // stream, and is reported as a MultiModalFeature with its token offset and span.
 // The text bytes are summed first so a text-only stream is one allocation:
 // grown per write instead, a 40-message conversation reallocates 14 times and
-// each step copies the tokens already written. Multimodal placeholders and
-// object tool arguments grow the packer when they are written.
+// each step copies the tokens already written. Multimodal placeholders (and
+// tool calls that expand when escaped) grow the packer when they are written.
 func (b estimateBackend) chatCompletions(p *tokenPacker, chat *fwkrequest.ChatCompletionsRequest, meta mmMetadata) []fwkrequest.MultiModalFeature {
-	var tools []byte
-	if len(chat.Tools) > 0 {
-		// Marshaling the raw elements only compacts them; the tool schemas
-		// are never decoded.
-		if raw, err := json.Marshal(chat.Tools); err == nil {
-			tools = raw
-		}
+	if len(chat.Documents) > 0 {
+		p.nonCalibratable = true
 	}
-	p.Grow(len(tools) + chatTextBytes(chat.Messages))
-	p.WriteBytes(tools)
-	return b.appendChatMessages(p, nil, chat.Messages, meta)
+	p.Grow(rawToolsUpperBound(chat.Tools) + chatTextBytes(chat.Messages()))
+	if len(chat.Tools) > 0 && !p.writeCompactJSONArray(chat.Tools) {
+		p.nonCalibratable = true
+	}
+	return b.appendChatMessages(p, nil, chat.Messages(), meta)
 }
 
-// chatTextBytes sums the plain-text bytes appendChatMessages writes. It reads
-// only string fields, so it never repeats the write walk's expensive work:
-// marshaling object tool-call arguments, decoding media blocks, or hashing
-// placeholders. Object arguments and multimodal assets grow the packer on
-// their own when written; text-only requests get an exact reservation.
+// chatTextBytes sums the plain-text bytes appendChatMessages writes, plus each
+// raw tool call length as an approximate size so it skips a second JSON scan.
+// It never decodes media blocks or hashes placeholders. Multimodal assets and
+// tool calls that expand under escaping grow the packer when written;
+// plain-text requests without tool calls get an exact reservation.
 func chatTextBytes(msgs []fwkrequest.Message) int {
 	n := 0
 	for _, msg := range msgs {
@@ -418,20 +605,7 @@ func chatTextBytes(msgs []fwkrequest.Message) int {
 			}
 		}
 		for _, call := range msg.ToolCalls {
-			c, ok := call.(map[string]any)
-			if !ok {
-				continue
-			}
-			fn, ok := c["function"].(map[string]any)
-			if !ok {
-				continue
-			}
-			if name, ok := fn["name"].(string); ok {
-				n += len(name)
-			}
-			if args, ok := fn["arguments"].(string); ok {
-				n += len(args)
-			}
+			n += len(call)
 		}
 	}
 	return n
@@ -445,11 +619,31 @@ func (b estimateBackend) appendChatMessages(p *tokenPacker, features []fwkreques
 	return features
 }
 
+// embeddingsMessagesPrompts estimates one prompt per embeddings conversation,
+// since the engine embeds each conversation separately, while sharing the
+// request-wide multimodal placeholder budget across the batch.
+func (b estimateBackend) embeddingsMessagesPrompts(conversations fwkrequest.EmbeddingsMessages, meta mmMetadata) *fwkrequest.TokenizedRequest {
+	prompts := make([]fwkrequest.PromptTokens, 0, len(conversations))
+	mmUsed := 0
+	for _, conversation := range conversations {
+		p := b.newPacker()
+		p.mmUsed = mmUsed
+		p.Grow(chatTextBytes(conversation))
+		features := b.appendChatMessages(&p, nil, conversation, meta)
+		mmUsed = p.mmUsed
+		prompts = append(prompts, fwkrequest.PromptTokens{TokenIDs: p.Finish(), MultiModalFeatures: features})
+	}
+	return &fwkrequest.TokenizedRequest{Prompts: prompts}
+}
+
 // appendChatMessage flattens a single chat-completions message into the token
 // stream, recording multimodal placeholders on aligned boundaries. Assistant
 // tool_calls follow the content, matching tool_use blocks in messages and
 // function_call items in appendResponsesItem.
 func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest.MultiModalFeature, msg fwkrequest.Message, meta mmMetadata) []fwkrequest.MultiModalFeature {
+	if msg.ReasoningContent || msg.Reasoning {
+		p.nonCalibratable = true
+	}
 	if msg.Role != "" {
 		p.WriteString(msg.Role)
 	}
@@ -472,6 +666,8 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 		case "input_audio":
 			data := block.InputAudio.Data + block.InputAudio.Format
 			features = appendMMAsset(p, features, reqcommon.ModalityAudio, data, b.aud.placeholderCount(block.InputAudio.Data, meta.audio))
+		default:
+			p.nonCalibratable = true
 		}
 	}
 	appendChatToolCalls(p, msg.ToolCalls)
@@ -480,47 +676,109 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 
 // appendChatToolCalls writes an assistant message's tool_calls: the function
 // name and its arguments. Arguments are a JSON string on the wire; an object is
-// accepted too and contributes its JSON encoding. A call of any other shape
-// contributes nothing.
-func appendChatToolCalls(p *tokenPacker, toolCalls []any) {
+// accepted too and contributes its compacted JSON encoding in input key order.
+// A call whose function member is missing or not an object contributes nothing
+// and marks p non-calibratable. A non-string name is skipped without disabling
+// calibration. Arguments other than a string, object, or null mark p
+// non-calibratable after writing any name; an object streams through
+// writeCompactJSON, which like the raw Tools path keeps '<', '>', and '&'
+// literal instead of the HTML escapes json.Marshal applies.
+func appendChatToolCalls(p *tokenPacker, toolCalls []json.RawMessage) {
 	for _, call := range toolCalls {
-		c, ok := call.(map[string]any)
+		nameRaw, argsRaw, ok := extractRawToolCallFunction(call)
 		if !ok {
+			p.nonCalibratable = true
 			continue
 		}
-		fn, ok := c["function"].(map[string]any)
-		if !ok {
-			continue
+		if len(nameRaw) > 0 && nameRaw[0] == '"' {
+			writeValidJSONString(p, nameRaw)
 		}
-		if name, ok := fn["name"].(string); ok {
-			p.WriteString(name)
-		}
-		switch args := fn["arguments"].(type) {
-		case string:
-			p.WriteString(args)
-		case map[string]any:
-			if raw, err := json.Marshal(args); err == nil {
-				p.WriteBytes(raw)
+		switch {
+		case len(argsRaw) == 0 || bytes.Equal(argsRaw, []byte("null")):
+		case argsRaw[0] == '"':
+			writeValidJSONString(p, argsRaw)
+		case argsRaw[0] == '{':
+			// Streamed like the raw Tools path (#6153): compaction with no
+			// re-validation and no copy, and literal HTML characters instead of
+			// json.Marshal's \u003c-style escapes, so both tool paths write the
+			// same prefix bytes for the same wire content.
+			if !p.writeCompactJSON(argsRaw) {
+				p.nonCalibratable = true
 			}
+		default:
+			p.nonCalibratable = true
 		}
 	}
+}
+
+// extractRawToolCallFunction returns the raw name and arguments fields from a
+// JSON tool-call object's function member, matching encoding/json last-key-wins
+// behavior on duplicate keys.
+func extractRawToolCallFunction(call json.RawMessage) (nameRaw, argsRaw json.RawMessage, ok bool) {
+	var fnRaw json.RawMessage
+	if valid, _ := reqcommon.VisitJSONObjectBytes(call, func(key []byte, raw json.RawMessage) error {
+		if string(key) == "function" {
+			fnRaw = raw
+		}
+		return nil
+	}); !valid || len(fnRaw) == 0 {
+		return nil, nil, false
+	}
+	if valid, _ := reqcommon.VisitJSONObjectBytes(fnRaw, func(key []byte, raw json.RawMessage) error {
+		switch string(key) {
+		case "name":
+			nameRaw = raw
+		case "arguments":
+			argsRaw = raw
+		}
+		return nil
+	}); !valid {
+		return nil, nil, false
+	}
+	return nameRaw, argsRaw, true
+}
+
+// writeValidJSONString writes a validated quoted JSON string without allocating
+// when it has no backslash escapes and holds valid UTF-8.
+func writeValidJSONString(p *tokenPacker, quoted []byte) {
+	inner := quoted[1 : len(quoted)-1]
+	if bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner) {
+		p.WriteBytes(inner)
+		return
+	}
+	p.WriteString(reqcommon.DecodeValidJSONString(quoted, false))
 }
 
 // messages flattens an Anthropic /v1/messages request into pseudo-tokens. Like
 // chatCompletions, it sums the text bytes first so a text-only stream is one
 // allocation.
 func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesRequest) []fwkrequest.MultiModalFeature {
-	var tools []byte
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
-			tools = raw
-		}
+	sys, sysTextOnly := anthropicSystemTextChecked(req.System())
+	if !sysTextOnly {
+		p.nonCalibratable = true
 	}
-	sys := anthropicSystemText(req.System)
-	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages))
-	p.WriteBytes(tools)
+	p.Grow(len(req.RawTools()) + len(sys) + messagesTextBytes(req.Messages()))
+	if !p.writeMessagesTools(req) {
+		p.nonCalibratable = true
+	}
 	p.WriteString(sys)
-	return b.appendMessages(p, nil, req.Messages)
+	return b.appendMessages(p, nil, req.Messages())
+}
+
+// writeMessagesTools writes the tool definitions with the fields of
+// AnthropicTool. The rest of a definition is no part of the prompt, such as a
+// cache_control breakpoint.
+func (p *tokenPacker) writeMessagesTools(req *fwkrequest.MessagesRequest) bool {
+	if raw := req.RawTools(); raw != nil &&
+		p.writeCompactJSONObjects(raw, "name", "description", "input_schema", "strict", "defer_loading") {
+		return true
+	}
+	if len(req.Tools()) == 0 {
+		return true
+	}
+	raw, err := json.Marshal(req.Tools())
+	p.WriteBytes(raw)
+	return err == nil
 }
 
 // messagesTextBytes sums the plain-text bytes appendMessages writes. Like
@@ -565,6 +823,7 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 			case reqcommon.PartTypeText:
 				p.WriteString(block.Text)
 			case reqcommon.BlockTypeImage:
+				p.nonCalibratable = true
 				if content, count := b.img.placeholderForAnthropicImage(block.ImageSource()); content != "" {
 					features = appendMMAsset(p, features, reqcommon.ModalityImage, content, count)
 				}
@@ -575,12 +834,17 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 				p.WriteString(block.Name)
 				p.WriteBytes(block.Input)
 			case reqcommon.BlockTypeToolResult:
-				text, imageBlocks := anthropicToolResultContent(block)
+				text, imageBlocks, textOnly := anthropicToolResultContentChecked(block)
+				if !textOnly {
+					p.nonCalibratable = true
+				}
 				p.WriteString(text)
 				for _, img := range imageBlocks {
 					url := img.ImageURL.URL
 					features = appendMMAsset(p, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
 				}
+			default:
+				p.nonCalibratable = true
 			}
 		}
 	}
@@ -593,15 +857,34 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 // is a string or an array of items (see appendResponsesItem for per-item
 // coverage).
 func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesRequest) []fwkrequest.MultiModalFeature {
-	if trimmed := bytes.TrimSpace(r.Tools); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-		if raw, err := json.Marshal(r.Tools); err == nil {
-			p.WriteBytes(raw)
-		}
+	if r.PreviousResponseID != "" || r.Conversation != nil {
+		p.nonCalibratable = true
 	}
-	if sys, ok := r.Instructions.(string); ok && sys != "" {
+	trimmed := bytes.TrimSpace(r.Tools)
+	hasTools := len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+	instructions := r.Instructions()
+	sys, hasSys := instructions.(string)
+	if instructions != nil && !hasSys {
+		p.nonCalibratable = true
+	}
+	input := r.Input()
+	grow := len(sys)
+	if hasTools {
+		grow += len(trimmed)
+	}
+	if inStr, ok := input.(string); ok {
+		grow += len(inStr)
+	}
+	if grow > 0 {
+		p.Grow(grow)
+	}
+	if hasTools && !p.writeCompactJSON(trimmed) {
+		p.nonCalibratable = true
+	}
+	if sys != "" {
 		p.WriteString(sys)
 	}
-	return b.appendResponsesInput(p, nil, r.Input)
+	return b.appendResponsesInput(p, nil, input)
 }
 
 // appendResponsesInput flattens the Responses Input field: a plain string, or
@@ -614,6 +897,8 @@ func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequ
 		for _, item := range v {
 			features = b.appendResponsesItem(p, features, item)
 		}
+	default:
+		p.nonCalibratable = true
 	}
 	return features
 }
@@ -621,8 +906,8 @@ func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequ
 // appendResponsesItem flattens one Input item. An item shaped like a plain chat
 // message ({"role": ..., "content": ...}, with an optional "type": "message")
 // flattens through content. function_call, function_call_output, and reasoning
-// items flatten their own text-bearing fields rather than contributing
-// nothing: an agentic Responses turn is mostly these item types, and
+// items contribute their text fields. Tool outputs also contribute images.
+// An agentic Responses turn is mostly these item types, and
 // undercounting their length feeds a too-short estimate into the P/D
 // disaggregation decider, context-length admission, and prefix-hash scoring,
 // all of which read this backend's token count. An item of any other type
@@ -630,9 +915,14 @@ func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequ
 func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkrequest.MultiModalFeature, item any) []fwkrequest.MultiModalFeature {
 	m, ok := item.(map[string]any)
 	if !ok {
+		p.nonCalibratable = true
 		return features
 	}
-	switch t, _ := m["type"].(string); t {
+	t, typeOK := m["type"].(string)
+	if m["type"] != nil && !typeOK {
+		p.nonCalibratable = true
+	}
+	switch t {
 	case "", reqcommon.ResponsesItemTypeMessage:
 		if role, ok := m["role"].(string); ok {
 			p.WriteString(role)
@@ -642,47 +932,101 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 		if name, ok := m["name"].(string); ok {
 			p.WriteString(name)
 		}
-		if args, ok := m["arguments"].(string); ok {
-			p.WriteString(args)
+		if rawArgs, exists := m["arguments"]; exists && rawArgs != nil {
+			if args, ok := rawArgs.(string); ok {
+				p.WriteString(args)
+			} else {
+				p.nonCalibratable = true
+			}
 		}
 	case responsesItemTypeFunctionCallOutput:
-		appendResponsesOutputText(p, m["output"])
+		return b.appendResponsesOutput(p, features, m["output"])
 	case responsesItemTypeReasoning:
+		if hasNonEmptyResponsesField(m["encrypted_content"]) || hasNonEmptyResponsesField(m["content"]) {
+			p.nonCalibratable = true
+		}
 		appendResponsesSummaryText(p, m["summary"])
+	default:
+		p.nonCalibratable = true
 	}
 	return features
 }
 
-// appendResponsesOutputText flattens a function_call_output item's "output"
-// field: a plain string, or an array of content parts shaped like
-// {"type": "output_text", "text": ...}.
-func appendResponsesOutputText(p *tokenPacker, output any) {
+// hasNonEmptyResponsesField reports whether an unpacked Responses reasoning
+// field (encrypted_content or content) carries data rather than being absent,
+// null, empty string, or empty array.
+func hasNonEmptyResponsesField(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return x != ""
+	case []any:
+		return len(x) > 0
+	default:
+		return true
+	}
+}
+
+// appendResponsesOutput handles a tool result as a string or an array of parts.
+// Tool results can carry untyped text parts that the message content handler skips.
+func (b estimateBackend) appendResponsesOutput(p *tokenPacker, features []fwkrequest.MultiModalFeature, output any) []fwkrequest.MultiModalFeature {
 	switch v := output.(type) {
+	case nil:
 	case string:
 		p.WriteString(v)
 	case []any:
 		for _, part := range v {
-			if m, ok := part.(map[string]any); ok {
-				if text, ok := m["text"].(string); ok {
-					p.WriteString(text)
-				}
+			m, ok := part.(map[string]any)
+			if !ok {
+				p.nonCalibratable = true
+				continue
+			}
+			partType, typeOK := m["type"].(string)
+			if partType == reqcommon.PartTypeInputImage {
+				features = b.appendResponsesContentPart(p, features, m)
+				continue
+			}
+			text, textOK := m["text"].(string)
+			if textOK {
+				p.WriteString(text)
+			}
+			if !textOK || (m["type"] != nil && !typeOK) || (partType != "" && partType != reqcommon.PartTypeInputText && partType != reqcommon.PartTypeOutputText) {
+				p.nonCalibratable = true
 			}
 		}
+	default:
+		p.nonCalibratable = true
 	}
+	return features
 }
 
 // appendResponsesSummaryText flattens a reasoning item's "summary" field: an
 // array of {"type": "summary_text", "text": ...} parts.
 func appendResponsesSummaryText(p *tokenPacker, summary any) {
+	if summary == nil {
+		return
+	}
 	parts, ok := summary.([]any)
 	if !ok {
+		p.nonCalibratable = true
 		return
 	}
 	for _, part := range parts {
-		if m, ok := part.(map[string]any); ok {
-			if text, ok := m["text"].(string); ok {
-				p.WriteString(text)
-			}
+		m, ok := part.(map[string]any)
+		if !ok {
+			p.nonCalibratable = true
+			continue
+		}
+		text, textOK := m["text"].(string)
+		if textOK {
+			p.WriteString(text)
+		} else {
+			p.nonCalibratable = true
+		}
+		partType, typeOK := m["type"].(string)
+		if (m["type"] != nil && !typeOK) || (partType != "" && partType != "summary_text") {
+			p.nonCalibratable = true
 		}
 	}
 }
@@ -691,12 +1035,15 @@ func appendResponsesSummaryText(p *tokenPacker, summary any) {
 // string, or an array of content parts.
 func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkrequest.MultiModalFeature, content any) []fwkrequest.MultiModalFeature {
 	switch v := content.(type) {
+	case nil:
 	case string:
 		p.WriteString(v)
 	case []any:
 		for _, part := range v {
 			features = b.appendResponsesContentPart(p, features, part)
 		}
+	default:
+		p.nonCalibratable = true
 	}
 	return features
 }
@@ -709,17 +1056,23 @@ func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkre
 func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []fwkrequest.MultiModalFeature, part any) []fwkrequest.MultiModalFeature {
 	m, ok := part.(map[string]any)
 	if !ok {
+		p.nonCalibratable = true
 		return features
 	}
 	switch m["type"] {
 	case reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText:
 		if text, ok := m["text"].(string); ok {
 			p.WriteString(text)
+		} else {
+			p.nonCalibratable = true
 		}
-	case "input_image":
+	case reqcommon.PartTypeInputImage:
+		p.nonCalibratable = true
 		if url, ok := m["image_url"].(string); ok && url != "" {
 			features = appendMMAsset(p, features, reqcommon.ModalityImage, url, b.img.placeholderCount(url))
 		}
+	default:
+		p.nonCalibratable = true
 	}
 	return features
 }
@@ -757,6 +1110,10 @@ func appendMMAsset(p *tokenPacker, features []fwkrequest.MultiModalFeature, moda
 // the placeholders of a normal image. Truncating the last asset only changes
 // the tail of its own hash run, leaving earlier assets and their blocks stable.
 func appendMMAssetHash(p *tokenPacker, features []fwkrequest.MultiModalFeature, modality reqcommon.Modality, sum uint64, count int) []fwkrequest.MultiModalFeature {
+	p.nonCalibratable = true
+	if p.mmSalt != "" {
+		sum = xxhash.Sum64String(strconv.FormatUint(sum, 16) + p.mmSalt)
+	}
 	offset := p.Align()
 	limit := maxEstimatedPromptTokens - offset
 	if p.mmBudget > 0 {
@@ -790,6 +1147,12 @@ type tokenPacker struct {
 	mmBudget int
 	// mmUsed is the number of multimodal placeholders written so far.
 	mmUsed int
+	// mmSalt, when set, is mixed into every media hash.
+	mmSalt string
+	// nonCalibratable marks that the prompt contains media, server-side history,
+	// or content types not packed by the estimate backend, so usage.PromptTokens
+	// is not directly comparable to the byte-packed count.
+	nonCalibratable bool
 }
 
 // WriteString writes s into the stream.
@@ -862,6 +1225,183 @@ func (p *tokenPacker) WriteBytes(b []byte) {
 	}
 	p.out = out
 	p.n = copy(p.tail[:], b[full*bpt:])
+}
+
+// rawToolsUpperBound returns an upper bound on the compacted JSON array length
+// of items, reserving four bytes for each nil element encoded as null.
+func rawToolsUpperBound(items []json.RawMessage) int {
+	if len(items) == 0 {
+		return 0
+	}
+	n := len(items) + 1 // opening bracket, closing bracket, and commas
+	for _, item := range items {
+		if item == nil {
+			n += len("null")
+			continue
+		}
+		n += len(item)
+	}
+	return n
+}
+
+// writeCompactJSON writes raw via appendCompactJSON and restores the packer
+// when it returns false. As in reqcommon.MarshalRequestBody, raw must be valid
+// JSON, is not validated, and keeps '<', '>', '&', U+2028, and U+2029 literal.
+func (p *tokenPacker) writeCompactJSON(raw []byte) bool {
+	outLen, n, tail := len(p.out), p.n, p.tail
+	if !p.appendCompactJSON(raw) {
+		p.restore(outLen, n, tail)
+		return false
+	}
+	return true
+}
+
+// writeCompactJSONArray streams items as a compacted JSON array and encodes nil
+// elements as null. When any element fails appendCompactJSON, it restores the
+// packer state and returns false.
+func (p *tokenPacker) writeCompactJSONArray(items []json.RawMessage) bool {
+	outLen, n, tail := len(p.out), p.n, p.tail
+	p.WriteString("[")
+	for i, item := range items {
+		if i > 0 {
+			p.WriteString(",")
+		}
+		if item == nil {
+			p.WriteString("null")
+			continue
+		}
+		if !p.appendCompactJSON(item) {
+			p.restore(outLen, n, tail)
+			return false
+		}
+	}
+	p.WriteString("]")
+	return true
+}
+
+var errNonObject = errors.New("non-object JSON element")
+
+// writeCompactJSONObjects writes the objects of a JSON array like
+// writeCompactJSON, each with the given fields only and in that order. It leaves
+// out a field that is null or an empty string, and writes nothing for an empty
+// array. When raw is anything but an array of objects, it restores the packer
+// state and returns false.
+func (p *tokenPacker) writeCompactJSONObjects(raw []byte, fields ...string) bool {
+	outLen, n, tail := len(p.out), p.n, p.tail
+	values := make([]json.RawMessage, len(fields))
+	count := 0
+	isArray, err := reqcommon.VisitJSONArrayElements(raw, func(object json.RawMessage) error {
+		clear(values)
+		isObject, _ := reqcommon.VisitJSONObjectBytes(object, func(key []byte, value json.RawMessage) error {
+			if i := slices.Index(fields, string(key)); i >= 0 {
+				values[i] = value
+			}
+			return nil
+		})
+		if !isObject {
+			return errNonObject
+		}
+
+		if count == 0 {
+			p.WriteString("[{")
+		} else {
+			p.WriteString(",{")
+		}
+		count++
+		separator := `"`
+		for i, value := range values {
+			if value == nil || string(value) == "null" || string(value) == `""` {
+				continue
+			}
+			p.WriteString(separator)
+			p.WriteString(fields[i])
+			p.WriteString(`":`)
+			p.appendCompactJSON(value)
+			separator = `,"`
+		}
+		p.WriteString("}")
+		return nil
+	})
+	if !isArray || err != nil {
+		p.restore(outLen, n, tail)
+		return false
+	}
+	if count > 0 {
+		p.WriteString("]")
+	}
+	return true
+}
+
+// appendCompactJSON writes raw without RFC 8259 whitespace outside strings. It
+// returns false for empty or whitespace-only input or an unterminated string,
+// possibly after writing part of raw.
+func (p *tokenPacker) appendCompactJSON(raw []byte) bool {
+	i := reqcommon.SkipJSONSpace(raw, 0)
+	if i >= len(raw) {
+		return false
+	}
+	start := i
+	for i < len(raw) {
+		c := raw[i]
+		// Bytes above '"' are neither a quote nor RFC 8259 whitespace.
+		if c > '"' {
+			i++
+			continue
+		}
+		if c == '"' {
+			end, ok := skipJSONStringEnd(raw, i)
+			if !ok {
+				return false
+			}
+			i = end
+			continue
+		}
+		if next := reqcommon.SkipJSONSpace(raw, i); next > i {
+			p.WriteBytes(raw[start:i])
+			i = next
+			start = i
+			continue
+		}
+		i++
+	}
+	if start < len(raw) {
+		p.WriteBytes(raw[start:])
+	}
+	return true
+}
+
+// skipJSONStringEnd returns the index after the closing quote of the JSON
+// string starting at start, scanning quoted text with bytes.IndexByte without
+// re-validating escapes.
+func skipJSONStringEnd(raw []byte, start int) (int, bool) {
+	i := start + 1
+	for {
+		q := bytes.IndexByte(raw[i:], '"')
+		if q < 0 {
+			return 0, false
+		}
+		end := i + q
+		bs := end - 1
+		for bs >= i && raw[bs] == '\\' {
+			bs--
+		}
+		i = end + 1
+		if (end-1-bs)&1 == 0 {
+			return i, true
+		}
+	}
+}
+
+func (p *tokenPacker) restore(outLen, n int, tail [fwkrequest.BytesPerToken]byte) {
+	if outLen == 0 {
+		// Drop any Grow capacity so an empty stream finishes as nil, matching a
+		// request without tools.
+		p.out = nil
+	} else {
+		p.out = p.out[:outLen]
+	}
+	p.n = n
+	p.tail = tail
 }
 
 // Grow reserves room for the tokens bytes more bytes of stream will occupy,

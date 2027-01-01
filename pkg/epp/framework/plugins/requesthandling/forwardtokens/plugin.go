@@ -35,12 +35,8 @@ import (
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
 
-const (
-	// PluginType is the registered type name of the token forwarding plugin.
-	PluginType = "forward-prompt-token-ids"
-
-	fieldSuffix = "suffix"
-)
+// PluginType is the registered type name of the token forwarding plugin.
+const PluginType = "forward-prompt-token-ids"
 
 var (
 	_ fwkrh.PreRequest      = &Plugin{}
@@ -222,7 +218,7 @@ func (p *Plugin) forwardChat(ctx context.Context, request *scheduling.InferenceR
 // and echo and suffix requests, whose responses or rendering depend on the prompt text.
 func (p *Plugin) forwardCompletions(body *fwkrequest.InferenceRequestBody,
 	payload fwkrequest.PayloadMap, ids []uint32) {
-	if len(body.Completions.Prompt.TokenIDs) > 0 || hasField(payload, commonrequest.FieldEcho) || hasField(payload, fieldSuffix) {
+	if len(body.Completions.Prompt.TokenIDs) > 0 || hasField(payload, commonrequest.FieldEcho) || hasField(payload, commonrequest.FieldSuffix) {
 		return
 	}
 	body.MutatePayloadMap(func(m fwkrequest.PayloadMap) {
@@ -257,9 +253,9 @@ func hasField(payload fwkrequest.PayloadMap, field string) bool {
 // background mode the forwarded IDs cannot carry. previous_response_id and
 // conversation come from the parser-decoded typed body; background is a
 // top-level parameter checked from the payload (hasField treats null and
-// false as absent); file references use the shared ReferencesFile walk on
-// the parser-decoded input, which type-gates on hydration objects and
-// treats a null file_id as absent.
+// false as absent); file references use the shared InputReferencesFile on the
+// payload's input, which type-gates on hydration objects, treats a null file_id
+// as absent, and decodes only an input that may hold a file_id.
 func rejectStatefulResponses(responses *fwkrequest.ResponsesRequest, payload fwkrequest.PayloadMap) bool {
 	if responses.PreviousResponseID != "" || responses.Conversation != nil {
 		return true
@@ -267,7 +263,12 @@ func rejectStatefulResponses(responses *fwkrequest.ResponsesRequest, payload fwk
 	if hasField(payload, commonrequest.FieldBackground) {
 		return true
 	}
-	return commonrequest.ReferencesFile(responses.Input)
+	input, ok := payload[commonrequest.FieldInput]
+	if !ok {
+		input = responses.Input()
+	}
+	hasFile, readable := commonrequest.InputReferencesFile(input)
+	return hasFile || !readable
 }
 
 // isChatShaped reports whether vLLM renders the request through its chat path, the only path

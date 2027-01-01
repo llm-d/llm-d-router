@@ -24,6 +24,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/utils/ptr"
+
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 )
 
 // apiConfig represents the external configuration schema for the concurrency detector.
@@ -40,6 +42,10 @@ type apiConfig struct {
 	// EndpointOverrides entry) to compute PoolSaturation. When the pool approaches or exceeds this
 	// aggregate capacity, the Flow Controller triggers backpressure to buffer new traffic until
 	// capacity becomes available.
+	//
+	// When set, this value is authoritative for every endpoint whose matched override entry
+	// does not set the limit. When unset, the limit resolves from the engine's own
+	// configuration (see EngineCapacityExtractorName) and then from the built-in default.
 	//
 	// Defaults to 100 if unset.
 	MaxConcurrency *int64 `json:"maxConcurrency,omitempty"`
@@ -80,6 +86,10 @@ type apiConfig struct {
 	// combined with Headroom, the per-endpoint filtering limits (for routing). This value applies
 	// to endpoints matching no EndpointOverrides entry.
 	//
+	// When set, this value is authoritative for every endpoint whose matched override entry
+	// does not set the limit. The token limit never resolves from the engine: the engine's
+	// --max-num-batched-tokens bounds one engine step, not in-flight tokens.
+	//
 	// Defaults to 1000000 if unset.
 	MaxTokenConcurrency      *int64 `json:"maxTokenConcurrency,omitempty"`
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
@@ -92,12 +102,45 @@ type apiConfig struct {
 	//
 	// Defaults to true if unset.
 	FailOpen *bool `json:"failOpen,omitempty"`
+
+	// DynamicBudget divides each endpoint's request capacity (MaxConcurrency or its
+	// EndpointOverrides value) across the live EPP replicas, and compares the share against
+	// this replica's own in-flight requests instead of the cross-replica aggregate. Token
+	// capacity is not divided.
+	//
+	// Defaults to false if unset.
+	DynamicBudget *bool `json:"dynamicBudget,omitempty"`
+
+	// BudgetOversubscription scales each replica's share when DynamicBudget is set, to
+	// tolerate load spread unevenly across replicas. Must be > 0.
+	//
+	// Defaults to 1.0 if unset.
+	BudgetOversubscription *float64 `json:"budgetOversubscription,omitempty"`
+
+	// ExpectedReplicas is the replica count DynamicBudget divides by before the cross-replica
+	// syncer reports one. Zero keeps the full request limit and the aggregate in-flight load
+	// until a count is known.
+	//
+	// Defaults to 0 if unset.
+	ExpectedReplicas *int `json:"expectedReplicas,omitempty"`
+
 	// EndpointOverrides sets MaxConcurrency and MaxTokenConcurrency for endpoints whose pod
 	// labels match a selector, so a pool that mixes hardware classes can give each class its
 	// own capacity. Entries are evaluated in order and the first match applies; endpoints
-	// matching no entry use the pool-level values. A limit left unset in an entry keeps the
-	// pool-level value.
+	// matching no entry use the pool-level values. A limit left unset in an entry falls
+	// through the capacity resolution chain: the configured pool-level value when set, else
+	// the engine-derived value, else the built-in default.
 	EndpointOverrides []apiEndpointOverride `json:"endpointOverrides,omitempty"`
+
+	// EngineCapacityExtractorName selects the engine-capacity-extractor instance whose
+	// EngineCapacity attribute supplies the engine-derived request capacity of an endpoint
+	// (--max-num-seqs parsed from the pod's serving container). Defaults to the extractor's
+	// default instance. The engine-derived tier applies to the request limit only and sits
+	// beneath endpointOverrides and an explicitly configured maxConcurrency: a matched
+	// override entry that sets the limit, or a configured maxConcurrency, wins; a request
+	// limit left unset everywhere resolves from the engine when discoverable, else from
+	// the built-in default.
+	EngineCapacityExtractorName string `json:"engineCapacityExtractorName,omitempty"`
 }
 
 // apiEndpointOverride is one entry of EndpointOverrides. The embedded label selector supplies
@@ -133,6 +176,8 @@ const (
 	defaultMaxTokenConcurrency int64 = 1000000
 	// defaultFailOpen is used when FailOpen is unset.
 	defaultFailOpen = true
+	// defaultBudgetOversubscription is used when BudgetOversubscription is unset.
+	defaultBudgetOversubscription = 1.0
 )
 
 // config is the internal, fully-validated configuration used by the detector.
@@ -142,18 +187,31 @@ type config struct {
 	mode                     concurrencyMode
 	maxTokenConcurrency      int64
 	inFlightLoadProducerName string
+	// engineCapacityExtractorName names the engine-capacity-extractor instance whose
+	// attribute supplies the engine-derived capacity of an endpoint.
+	engineCapacityExtractorName string
 	// failClosed makes the filter return no endpoints when every candidate is over its limit.
 	failClosed bool
 	// endpointOverrides are evaluated in order against an endpoint's labels; the first match
-	// supplies its capacities.
+	// supplies the limits it sets.
 	endpointOverrides []endpointOverride
+	// explicitlySet records the limits the operator configured, as opposed to the defaults
+	// applyDefaults filled in. A set limit is authoritative; an unset limit falls through to
+	// the engine-derived value and then the built-in default.
+	explicitMaxConcurrency      *int64
+	explicitMaxTokenConcurrency *int64
+	// dynamicBudget divides request capacity across the live replicas.
+	dynamicBudget          bool
+	budgetOversubscription float64
+	expectedReplicas       int
 }
 
-// endpointOverride is a resolved EndpointOverrides entry with both limits populated.
+// endpointOverride is a resolved EndpointOverrides entry. A nil limit is not set by the
+// entry, so that limit falls through to the pool-level resolution chain.
 type endpointOverride struct {
 	selector            labels.Selector
-	maxConcurrency      int64
-	maxTokenConcurrency int64
+	maxConcurrency      *int64
+	maxTokenConcurrency *int64
 }
 
 // buildConfig applies the configuration lifecycle (defaulting and validation) and translates the
@@ -164,6 +222,11 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 	if apiCfg != nil {
 		safeCfg = *apiCfg
 	}
+
+	// Capture the limits before defaulting, so resolution can tell an operator-configured
+	// value from the built-in default.
+	explicitMaxConcurrency := safeCfg.MaxConcurrency
+	explicitMaxTokenConcurrency := safeCfg.MaxTokenConcurrency
 
 	applyDefaults(&safeCfg)
 
@@ -177,19 +240,30 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 		selector, _ := metav1.LabelSelectorAsSelector(&o.LabelSelector)
 		overrides = append(overrides, endpointOverride{
 			selector:            selector,
-			maxConcurrency:      ptr.Deref(o.MaxConcurrency, *safeCfg.MaxConcurrency),
-			maxTokenConcurrency: ptr.Deref(o.MaxTokenConcurrency, *safeCfg.MaxTokenConcurrency),
+			maxConcurrency:      o.MaxConcurrency,
+			maxTokenConcurrency: o.MaxTokenConcurrency,
 		})
 	}
 
+	engineCapacityExtractorName := safeCfg.EngineCapacityExtractorName
+	if engineCapacityExtractorName == "" {
+		engineCapacityExtractorName = attrenginecapacity.EngineCapacityExtractorType
+	}
+
 	return &config{
-		maxConcurrency:           *safeCfg.MaxConcurrency,
-		headroom:                 *safeCfg.Headroom,
-		mode:                     *safeCfg.ConcurrencyMode,
-		maxTokenConcurrency:      *safeCfg.MaxTokenConcurrency,
-		inFlightLoadProducerName: safeCfg.InFlightLoadProducerName,
-		failClosed:               !*safeCfg.FailOpen,
-		endpointOverrides:        overrides,
+		maxConcurrency:              *safeCfg.MaxConcurrency,
+		headroom:                    *safeCfg.Headroom,
+		mode:                        *safeCfg.ConcurrencyMode,
+		maxTokenConcurrency:         *safeCfg.MaxTokenConcurrency,
+		inFlightLoadProducerName:    safeCfg.InFlightLoadProducerName,
+		engineCapacityExtractorName: engineCapacityExtractorName,
+		failClosed:                  !*safeCfg.FailOpen,
+		endpointOverrides:           overrides,
+		explicitMaxConcurrency:      explicitMaxConcurrency,
+		explicitMaxTokenConcurrency: explicitMaxTokenConcurrency,
+		dynamicBudget:               ptr.Deref(safeCfg.DynamicBudget, false),
+		budgetOversubscription:      *safeCfg.BudgetOversubscription,
+		expectedReplicas:            ptr.Deref(safeCfg.ExpectedReplicas, 0),
 	}, nil
 }
 
@@ -210,6 +284,9 @@ func applyDefaults(cfg *apiConfig) {
 	if cfg.FailOpen == nil {
 		cfg.FailOpen = ptr.To(defaultFailOpen)
 	}
+	if cfg.BudgetOversubscription == nil {
+		cfg.BudgetOversubscription = ptr.To(defaultBudgetOversubscription)
+	}
 }
 
 // validateConfig checks the constraints of the fully defaulted configuration.
@@ -225,6 +302,17 @@ func validateConfig(cfg *apiConfig) error {
 	}
 	if cfg.MaxTokenConcurrency != nil && *cfg.MaxTokenConcurrency <= 0 {
 		errs = append(errs, fmt.Errorf("maxTokenConcurrency must be strictly positive, got %d", *cfg.MaxTokenConcurrency))
+	}
+	if cfg.BudgetOversubscription != nil && !(*cfg.BudgetOversubscription > 0) {
+		errs = append(errs, fmt.Errorf("budgetOversubscription must be strictly positive, got %f", *cfg.BudgetOversubscription))
+	}
+	if cfg.ExpectedReplicas != nil && *cfg.ExpectedReplicas < 0 {
+		errs = append(errs, fmt.Errorf("expectedReplicas must be non-negative, got %d", *cfg.ExpectedReplicas))
+	}
+
+	mode := ptr.Deref(cfg.ConcurrencyMode, defaultConcurrencyMode)
+	if ptr.Deref(cfg.DynamicBudget, false) && mode == modeTokens {
+		errs = append(errs, fmt.Errorf("dynamicBudget has no effect in %q mode because token capacity is not divided", mode))
 	}
 
 	if cfg.ConcurrencyMode != nil {

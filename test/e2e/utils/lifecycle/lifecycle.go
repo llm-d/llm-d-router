@@ -68,7 +68,8 @@ func (r *CaseResources) Delete(ctx context.Context) error {
 }
 
 // Deleted reports whether every recorded object is gone and no Pod from a
-// recorded Deployment still exists.
+// recorded Deployment or StatefulSet still exists. The controller object can
+// disappear while its Pods terminate, so the Pod check runs after it is gone.
 func (r *CaseResources) Deleted(ctx context.Context) (bool, error) {
 	for _, obj := range r.created {
 		current := &unstructured.Unstructured{}
@@ -80,7 +81,7 @@ func (r *CaseResources) Deleted(ctx context.Context) (bool, error) {
 		if err != nil && !apierrors.IsNotFound(err) {
 			return false, err
 		}
-		if obj.GetKind() == "Deployment" {
+		if obj.GetKind() == testutils.KindDeployment || obj.GetKind() == testutils.KindStatefulSet {
 			selector, _, err := unstructured.NestedStringMap(obj.Object, "spec", "selector", "matchLabels")
 			if err != nil {
 				return false, err

@@ -19,6 +19,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -38,12 +39,15 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
+	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 )
 
 const outcomeTestBody = `{"model":"m","prompt":"hi"}`
@@ -193,7 +197,10 @@ func TestProcessRecordsRequestOutcome(t *testing.T) {
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
 			director := &rejectingDirector{err: tt.directorErr}
-			server := NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       director,
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			})
 
 			require.NoError(t, server.Process(srv))
 
@@ -206,19 +213,19 @@ func TestProcessRecordsRequestOutcome(t *testing.T) {
 // set, reason. It records the cause of the end-of-stream cleanup.
 type answeringDirector struct {
 	mockDirector
-	answer envoyTypePb.StatusCode
+	answer int
 	reason string
 	causes []fwkrh.TerminationCause
 }
 
-func (d *answeringDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *answeringDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.TargetPod = &fwkdl.EndpointMetadata{Address: "10.0.3.7", Port: "8000"}
 	reqCtx.AnswerStatus = d.answer
 	reqCtx.AnswerReason = d.reason
 	return reqCtx, nil
 }
 
-func (d *answeringDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+func (d *answeringDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
 	if endOfStream {
 		d.causes = append(d.causes, reqCtx.TerminationCause)
 	}
@@ -245,7 +252,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 	}{
 		{
 			name:           "answer with a reason",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent, reason: AnswerReasonCacheMiss},
+			director:       &answeringDirector{answer: http.StatusNoContent, reason: requestcontrol.AnswerReasonCacheMiss},
 			wantOutcome:    [2]string{"deferred", "cache_miss"},
 			wantSpanStatus: otelcodes.Unset,
 			wantInfoLogs:   1,
@@ -253,7 +260,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "answer without a reason",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent},
+			director:       &answeringDirector{answer: http.StatusNoContent},
 			wantOutcome:    [2]string{"deferred", ""},
 			wantSpanStatus: otelcodes.Unset,
 			wantInfoLogs:   1,
@@ -261,7 +268,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "the reason of an answer lost to a cancelled stream is not recorded",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent, reason: AnswerReasonCacheMiss},
+			director:       &answeringDirector{answer: http.StatusNoContent, reason: requestcontrol.AnswerReasonCacheMiss},
 			sendErr:        errors.New("stream closed"),
 			cancelOnSend:   true,
 			wantOutcome:    [2]string{"cancelled", ""},
@@ -270,7 +277,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "answer lost to a cancelled stream",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent},
+			director:       &answeringDirector{answer: http.StatusNoContent},
 			sendErr:        errors.New("stream closed"),
 			cancelOnSend:   true,
 			wantOutcome:    [2]string{"cancelled", ""},
@@ -279,7 +286,7 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 		},
 		{
 			name:           "answer that cannot be sent",
-			director:       &answeringDirector{answer: envoyTypePb.StatusCode_NoContent},
+			director:       &answeringDirector{answer: http.StatusNoContent},
 			sendErr:        errors.New("stream closed"),
 			wantOutcome:    [2]string{"failed", errcommon.Unknown},
 			wantErrors:     1,
@@ -318,7 +325,10 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 			if tt.cancelOnSend {
 				srv.cancelOnSend = cancel
 			}
-			server := NewStreamingServer(nil, tt.director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       tt.director,
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			})
 
 			err := server.Process(srv)
 			require.Equal(t, tt.sendErr != nil, err != nil, "Process error: %v", err)
@@ -349,21 +359,6 @@ func TestProcessAnswersWithoutForwarding(t *testing.T) {
 	}
 }
 
-// Process sets the evicted state and reason when flow control evicts a dispatched request.
-func TestRequestOutcomeOfEvictedRequest(t *testing.T) {
-	reqCtx := &RequestContext{
-		bodyReceived:         true,
-		requestState:         requestEvicted,
-		requestDroppedReason: errcommon.RequestDroppedReasonEvictedPriority,
-	}
-
-	outcome, reason, ok := requestOutcome(reqCtx, nil, nil)
-
-	require.True(t, ok)
-	require.Equal(t, "evicted", outcome)
-	require.Equal(t, string(errcommon.RequestDroppedReasonEvictedPriority), reason)
-}
-
 // The client disconnects after the request was dispatched and before any response.
 func TestProcessRecordsCancelledOutcome(t *testing.T) {
 	eppmetrics.Register()
@@ -373,7 +368,10 @@ func TestProcessRecordsCancelledOutcome(t *testing.T) {
 	ctx, cancel := context.WithCancel(logutil.NewTestLoggerIntoContext(context.Background()))
 	t.Cleanup(cancel)
 	srv := &replayProcessServer{ctx: ctx, reqs: outcomeRequest("/v1/completions", outcomeTestBody)}
-	server := NewStreamingServer(nil, &cancellingDirector{cancel: cancel}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       &cancellingDirector{cancel: cancel},
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
 
 	// Process returns whichever of the stream error or the context error it sees first.
 	_ = server.Process(srv)
@@ -390,7 +388,10 @@ func TestProcessLabelsOutcomeWithFairnessAndPriority(t *testing.T) {
 
 	srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: outcomeRequest("/v1/completions", outcomeTestBody)}
 	director := &attributingDirector{fairnessID: "team-a", priority: -1, err: droppedError(errcommon.ResourceExhausted, errcommon.RequestDroppedReasonSaturated)}
-	server := NewStreamingServer(nil, director, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director:       director,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
 
 	require.NoError(t, server.Process(srv))
 
@@ -429,7 +430,10 @@ func TestProcessSkipsOutcomeWhenEndingIsNotObserved(t *testing.T) {
 			t.Cleanup(eppmetrics.Reset)
 
 			srv := &replayProcessServer{ctx: logutil.NewTestLoggerIntoContext(context.Background()), reqs: tt.reqs}
-			server := NewStreamingServer(nil, &mockDirector{}, NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()), 0)
+			server := newTestStreamingServer(engine.Dependencies{
+				Director:       &mockDirector{},
+				ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+			})
 
 			require.NoError(t, server.Process(srv))
 
@@ -444,7 +448,7 @@ type cancellingDirector struct {
 	cancel context.CancelFunc
 }
 
-func (d *cancellingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *cancellingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	d.cancel()
 	return reqCtx, nil
 }
@@ -457,10 +461,93 @@ type attributingDirector struct {
 	err        error
 }
 
-func (d *attributingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, _ *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+func (d *attributingDirector) HandleRequest(_ context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{FairnessID: d.fairnessID}
 	reqCtx.Priority = d.priority
 	return reqCtx, d.err
+}
+
+type panickingDirector struct {
+	mockDirector
+	panicOnRequest     bool
+	panicOnResponseEnd bool
+	budget             *engine.RequestBodyBudget
+	usedAtRequestPanic int64
+}
+
+func (d *panickingDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	if d.panicOnRequest {
+		if d.budget != nil {
+			d.usedAtRequestPanic = d.budget.UsedBytes()
+		}
+		panic("director request boom")
+	}
+	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
+}
+
+func (d *panickingDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	if d.panicOnResponseEnd && endOfStream {
+		panic("director response boom")
+	}
+	return reqCtx
+}
+
+func TestProcessRecordsFailedOutcomeOnPanic(t *testing.T) {
+	tests := []struct {
+		name     string
+		reqs     []*extProcPb.ProcessingRequest
+		director *panickingDirector
+	}{
+		{
+			name:     "during_request",
+			reqs:     outcomeRequest("/v1/completions", outcomeTestBody),
+			director: &panickingDirector{panicOnRequest: true},
+		},
+		{
+			name:     "after_response_complete",
+			reqs:     append(outcomeRequest("/v1/completions", outcomeTestBody), outcomeResponse("200")...),
+			director: &panickingDirector{panicOnResponseEnd: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eppmetrics.Register()
+			eppmetrics.Reset()
+			t.Cleanup(eppmetrics.Reset)
+
+			exporter := tracetest.NewInMemoryExporter()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+			useTracerProvider(t, provider)
+			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+			srv := &replayProcessServer{
+				ctx:  logutil.NewTestLoggerIntoContext(context.Background()),
+				reqs: tt.reqs,
+			}
+			server := newBudgetTestServer(tt.director, int64(len(outcomeTestBody)))
+			tt.director.budget = server.requestBodyBudget
+
+			// Process does not recover panics itself; it records Internal before Session.Close unwinds.
+			require.Panics(t, func() { _ = server.Process(srv) })
+			if tt.director.panicOnRequest {
+				require.EqualValues(t, len(outcomeTestBody), tt.director.usedAtRequestPanic)
+			}
+			require.Zero(t, server.requestBodyBudget.UsedBytes())
+
+			require.Equal(t, map[[2]string]float64{{"failed", errcommon.Internal}: 1}, requestOutcomes(t))
+			require.InDelta(t, 1.0, requestErrorCount(t, errcommon.Internal), 1e-9)
+
+			var requestSpans tracetest.SpanStubs
+			for _, span := range exporter.GetSpans() {
+				if span.Name == "request" {
+					requestSpans = append(requestSpans, span)
+				}
+			}
+			require.Len(t, requestSpans, 1)
+			require.Equal(t, otelcodes.Error, requestSpans[0].Status.Code)
+		})
+	}
 }
 
 // requestOutcomes returns llm_d_epp_request_outcome_total keyed by {outcome, reason}.

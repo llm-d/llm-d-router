@@ -6,14 +6,14 @@ This plugin scores candidate endpoints based on the estimated number of in-fligh
 
 ## What it does
 
-For each scheduling cycle, the plugin reads the `InFlightLoad` attribute from each endpoint and computes a normalized score based on the total estimated tokens in flight:
+For each scheduling cycle, the plugin reads the `InFlightLoad` and `UncachedRequestTokens` attributes from each endpoint and computes a normalized score based on the endpoint's estimated tokens in flight plus the uncached tokens of the incoming request on that endpoint:
 
 $$
 \text{score(endpoint)} = 1.0 - \min\left(1.0, \frac{\text{tokens(endpoint)}}{\text{queueThresholdTokens}}\right)
 $$
 
 So:
-- 0 tokens in flight → score `1.0`
+- 0 tokens → score `1.0`
 - `queueThresholdTokens` or more tokens → score `0.0`
 - others are linearly scaled between them
 
@@ -27,12 +27,14 @@ The scorer returns category `Distribution`, helping spread requests away from en
 
 The plugin consumes:
 - `attrconcurrency.InFlightLoadDataKey` (`*attrconcurrency.InFlightLoad`)
+- `attrconcurrency.UncachedRequestTokensDataKey` (`*attrconcurrency.UncachedRequestTokens`)
 
 ## Configuration
 
 The scorer supports the following runtime parameters:
 
 - `queueThresholdTokens` (integer, default: 4194304): The maximum number of in-flight tokens used for score normalization. Endpoints exceeding this threshold will receive a score of `0.0`. The default (4Mi tokens) is equivalent to 128 requests with an average size of 32K tokens.
+- `inFlightLoadProducerName` (string, default: empty): Name of the `inflight-load-producer` instance to read `InFlightLoad` and `UncachedRequestTokens` from. Empty reads the default producer.
 
 **Configuration Example:**
 ```yaml

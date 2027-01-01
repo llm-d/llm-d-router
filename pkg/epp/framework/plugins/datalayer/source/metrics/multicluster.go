@@ -38,7 +38,7 @@ const (
 
 	// MetricsPathsLabel lists a cluster's metrics paths, one per EPP pool (e.g. "/metrics/prefill,/metrics/decode").
 	MetricsPathsLabel = "metricsPaths"
-	// MetricsPathSeriesLabel tags each series of a metricsPaths scrape with its path, one per pool.
+	// MetricsPathSeriesLabel tags each series of a metricsPaths scrape with its path and query, one per pool.
 	MetricsPathSeriesLabel = "llm_d_metrics_path"
 )
 

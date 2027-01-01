@@ -35,6 +35,7 @@ func TestCapSingleToken_LeavesTheCallersNestedMapIntact(t *testing.T) {
 			FieldN:                     3,
 			FieldPromptLogprobs:        1,
 			FieldLogprobs:              2,
+			FieldLogprobTokenIDs:       []int{32, 33},
 			FieldTopLogprobs:           3,
 			FieldPromptLogprobTokenIDs: []int{1, 2},
 		},
@@ -67,7 +68,10 @@ func TestCapSingleToken_LeavesTheCallersNestedMapIntact(t *testing.T) {
 	if _, ok := prefill[FieldReturnTokenIDs]; ok || client[FieldReturnTokenIDs] != true {
 		t.Error("only decode should keep return_token_ids")
 	}
-	for _, field := range []string{FieldPromptLogprobs, FieldPromptLogprobTokenIDs, FieldLogprobs, FieldTopLogprobs} {
+	for _, field := range []string{
+		FieldPromptLogprobs, FieldPromptLogprobTokenIDs,
+		FieldLogprobs, FieldLogprobTokenIDs, FieldTopLogprobs,
+	} {
 		if _, ok := decodeLimits[field]; !ok {
 			t.Errorf("decode request lost %s", field)
 		}
@@ -150,6 +154,7 @@ func TestCapSingleToken(t *testing.T) {
 				"model": "m", "n": 4, FieldPromptLogprobs: 1,
 				FieldEcho: true, FieldReturnTokenIDs: true, FieldReturnPromptText: true,
 				FieldLogprobs: true, FieldTopLogprobs: 3,
+				FieldLogprobTokenIDs: []int{32, 33},
 			},
 			want: map[string]any{
 				"model":                 "m",
@@ -275,6 +280,24 @@ func TestCapSingleToken(t *testing.T) {
 			body: map[string]any{
 				"model":           "m",
 				"sampling_params": map[string]any{"max_tokens": 100, "n": 4},
+			},
+			want: map[string]any{
+				"model":           "m",
+				"sampling_params": map[string]any{"max_tokens": 1},
+				"stream":          false,
+			},
+		},
+		{
+			name:    "generate_strips_prompt_scoring_fields_inside_sampling_params",
+			apiType: APITypeVLLMGenerate,
+			body: map[string]any{
+				"model": "m",
+				"sampling_params": map[string]any{
+					"max_tokens":               100,
+					FieldPromptLogprobs:        1,
+					FieldPromptLogprobTokenIDs: []any{[]any{1}},
+					FieldPromptLogprobStart:    4096,
+				},
 			},
 			want: map[string]any{
 				"model":           "m",
@@ -628,6 +651,99 @@ func TestOutputChoiceCount(t *testing.T) {
 	}
 }
 
+func TestPromptCount(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"no_prompt", `{"model":"m"}`, 0},
+		{"null", `{"prompt":null}`, 0},
+		{"string", `{"prompt":"a"}`, 1},
+		{"empty_list", `{"prompt":[]}`, 0},
+		{"one_string", `{"prompt":["a"]}`, 1},
+		{"strings", `{"prompt": [ "a", "b", "c" ]}`, 3},
+		{"token_ids", `{"prompt":[1,2,3]}`, 1},
+		{"one_token_id_list", `{"prompt":[[1,2,3]]}`, 1},
+		{"token_id_lists", `{"prompt":[[1,2],[3]]}`, 2},
+		{"embedding", `{"prompt_embeds":"b64"}`, 1},
+		{"embeddings", `{"prompt_embeds":["b64","b64"]}`, 2},
+		{"prompt_and_embedding", `{"prompt":"a","prompt_embeds":"b64"}`, 2},
+		{"prompt_and_empty_embeddings", `{"prompt":"a","prompt_embeds":[]}`, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := DecodeRequestBody([]byte(tt.body), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(tt.body), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			for form, body := range map[string]map[string]any{"raw": raw, "decoded": decoded} {
+				if got := PromptCount(body); got != tt.want {
+					t.Errorf("%s: PromptCount(%s) = %d, want %d", form, tt.body, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestSkipsExternalKV(t *testing.T) {
+	tests := []struct {
+		name    string
+		apiType APIType
+		body    string
+		want    bool
+	}{
+		{"completions_plain", APITypeCompletions, `{"prompt":"x","logprobs":1}`, false},
+		{"completions_prompt_logprobs_zero", APITypeCompletions, `{"prompt_logprobs":0}`, true},
+		{"completions_prompt_logprobs_null", APITypeCompletions, `{"prompt_logprobs":null}`, false},
+		{"completions_echo_only", APITypeCompletions, `{"echo":true}`, false},
+		{"completions_echo_logprobs", APITypeCompletions, `{"echo":true,"logprobs":1,"max_tokens":0}`, true},
+		{"completions_echo_logprobs_zero_stream", APITypeCompletions, `{"echo":true,"logprobs":0,"stream":true}`, true},
+		{"completions_echo_logprobs_null", APITypeCompletions, `{"echo":true,"logprobs":null}`, false},
+		{"completions_echo_false_logprobs", APITypeCompletions, `{"echo":false,"logprobs":1}`, false},
+		{"chat_output_logprobs", APITypeChatCompletions, `{"logprobs":true,"top_logprobs":5}`, false},
+		{"chat_prompt_logprobs", APITypeChatCompletions, `{"prompt_logprobs":1}`, true},
+		{"chat_echo", APITypeChatCompletions, `{"echo":true}`, true},
+		{"chat_echo_stream", APITypeChatCompletions, `{"echo":true,"stream":true}`, false},
+		{"chat_prompt_logprobs_stream", APITypeChatCompletions, `{"prompt_logprobs":0,"stream":true}`, true},
+		{"chat_echo_false", APITypeChatCompletions, `{"echo":false,"top_logprobs":2}`, false},
+		{"generate_no_sampling_params", APITypeVLLMGenerate, `{"token_ids":[1]}`, false},
+		{"generate_top_level_prompt_logprobs", APITypeVLLMGenerate, `{"prompt_logprobs":1,"sampling_params":{}}`, false},
+		{"generate_prompt_logprobs_zero", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":0}}`, true},
+		{"generate_prompt_logprob_token_ids", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprob_token_ids":[[1,2]]}}`, true},
+		{"generate_prompt_logprobs_skip_cache_false", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":false}}`, true},
+		{"generate_skip_cache_true", APITypeVLLMGenerate, `{"sampling_params":{"skip_reading_prefix_cache":true}}`, true},
+		{"generate_skip_cache_false", APITypeVLLMGenerate, `{"sampling_params":{"skip_reading_prefix_cache":false,"logprobs":1}}`, false},
+		{"sglang_generate", APITypeSGLangGenerate, `{"sampling_params":{"prompt_logprobs":1}}`, false},
+		{"messages_echo", APITypeMessages, `{"echo":true,"prompt_logprobs":1}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]any
+			if err := json.Unmarshal([]byte(tt.body), &body); err != nil {
+				t.Fatal(err)
+			}
+			if got := SkipsExternalKV(body, tt.apiType); got != tt.want {
+				t.Fatalf("SkipsExternalKV(%s) = %v, want %v", tt.body, got, tt.want)
+			}
+		})
+	}
+}
+
+// An EPP parser keeps a JSON object as json.RawMessage.
+func TestSkipsExternalKV_RawSamplingParams(t *testing.T) {
+	body := map[string]any{
+		FieldSamplingParams: json.RawMessage(`{"prompt_logprobs":1}`),
+	}
+	if !SkipsExternalKV(body, APITypeVLLMGenerate) {
+		t.Fatal("got false, want true")
+	}
+}
+
 func TestNonNegativeInt(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -661,6 +777,48 @@ func TestNonNegativeInt(t *testing.T) {
 			got, err := NonNegativeInt(tc.v)
 			if got != tc.want || (err == nil) != tc.wantOK {
 				t.Errorf("NonNegativeInt(%#v) = (%d, %v), want (%d, ok=%v)", tc.v, got, err, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPlaceholderIsEmbed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		raw    any
+		length int
+		want   []bool
+	}{
+		{name: "absent_or_null", raw: nil, length: 2},
+		{name: "mask", raw: []any{false, true}, length: 2, want: []bool{false, true}},
+		{name: "empty_mask_on_empty_span_is_no_mask", raw: []any{}, length: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PlaceholderIsEmbed(tc.raw, tc.length)
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("PlaceholderIsEmbed(%v, %d) = (%#v, %v), want (%#v, nil)", tc.raw, tc.length, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlaceholderIsEmbedInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     any
+		length  int
+		wantErr string
+	}{
+		{name: "short", raw: []any{true}, length: 2, wantErr: "has 1 entries, want length 2"},
+		{name: "long", raw: []any{true, true, true}, length: 2, wantErr: "has 3 entries, want length 2"},
+		{name: "null_entry", raw: []any{true, nil}, length: 2, wantErr: "entry 1 must be a boolean"},
+		{name: "number_entry", raw: []any{float64(1), float64(0)}, length: 2, wantErr: "entry 0 must be a boolean"},
+		{name: "not_an_array", raw: map[string]any{"0": true}, length: 1, wantErr: "must be an array of booleans or null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PlaceholderIsEmbed(tc.raw, tc.length)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
 	}
@@ -981,6 +1139,113 @@ func TestRejectStatefulResponsesFields(t *testing.T) {
 			name: "an absent input is accepted",
 			body: map[string]any{FieldModel: "m"},
 		},
+		{
+			name: "raw_null_input",
+			body: map[string]any{FieldInput: json.RawMessage(" null ")},
+		},
+		{
+			name:      "raw_empty_input",
+			body:      map[string]any{FieldInput: json.RawMessage("")},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_whitespace_input",
+			body:      map[string]any{FieldInput: json.RawMessage("   \t\n ")},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_string_with_escapes_and_file_id_text",
+			body: map[string]any{FieldInput: json.RawMessage(`"say \"file_id\": \"file-123\" and \u0066ile_id"`)},
+		},
+		{
+			name:      "raw_string_unterminated",
+			body:      map[string]any{FieldInput: json.RawMessage(`"hello`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_string_invalid_escape",
+			body:      map[string]any{FieldInput: json.RawMessage(`"hello\x"`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_string_trailing_data",
+			body:      map[string]any{FieldInput: json.RawMessage(`"hello" "world"`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_null_trailing_data",
+			body:      map[string]any{FieldInput: json.RawMessage(`null 1`)},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_array_empty",
+			body: map[string]any{FieldInput: json.RawMessage(`[]`)},
+		},
+		{
+			name:      "raw_array_trailing_data",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"role":"user"}] {}`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_array_trailing_data_with_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":"file-123"}] trailing`)},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_array_null_file_id_served",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png","file_id": null}]}]`)},
+		},
+		{
+			name:      "raw_array_null_file_id_then_non_null_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":null},{"type":"input_file","file_id":"file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name:      "raw_array_file_id_literal_null_string",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":"null"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name:      "raw_array_file_id_whitespace_colon",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id" : "file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name:      "raw_array_file_id_unicode_escaped_key",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","\u0066ile_id":"file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name: "raw_array_file_id_as_string_value_not_key",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"type":"input_text","text":"file_id"}]`)},
+		},
+		{
+			name:      "raw_array_file_id_value_then_key",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_text","text":"file_id"},{"type":"input_image","file_id":"file-123"}]`)},
+			wantField: FieldFileID,
+		},
+		{
+			name: "raw_array_file_id_escaped_in_text",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"type":"input_text","text":"pass \"file_id\": \"file-123\""}]`)},
+		},
+		{
+			name:      "raw_array_malformed_null_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":nullx}]`)},
+			wantField: FieldInput,
+		},
+		{
+			name:      "raw_array_malformed_after_null_file_id",
+			body:      map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":null},{"broken":`)},
+			wantField: FieldInput,
+		},
+		{
+			name: "raw_array_replayed_file_citation_served",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"role":"assistant","content":[{"type":"output_text","text":"see chart","annotations":[{"type":"file_citation","file_id":"file-123"}]}]}]`)},
+		},
+		{
+			name: "raw_array_duplicate_file_id_last_null_served",
+			body: map[string]any{FieldInput: json.RawMessage(`[{"type":"input_image","file_id":"file-123","file_id":null}]`)},
+		},
 	}
 
 	for _, tt := range tests {
@@ -994,6 +1259,188 @@ func TestRejectStatefulResponsesFields(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantField) {
 				t.Fatalf("got error %v, want it to name field %q", err, tt.wantField)
+			}
+		})
+	}
+}
+
+func TestRejectStatefulResponsesFields_RawInputZeroAllocs(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{"raw_string", `"Summarize the distributed systems latency budget."`},
+		{"raw_null", `null`},
+		{"raw_array_text", `[{"role":"user","content":[{"type":"input_text","text":"hello\nworld"}]}]`},
+		{"raw_array_null_file_id", `[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png","file_id":null}]}]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := map[string]any{FieldModel: "m", FieldInput: json.RawMessage(tt.raw)}
+			allocs := testing.AllocsPerRun(100, func() {
+				if err := RejectStatefulResponsesFields(body); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("allocs = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestBoolFieldEnabled(t *testing.T) {
+	tests := []struct {
+		name string
+		body map[string]any
+		want bool
+	}{
+		{name: "absent", body: map[string]any{}, want: false},
+		{name: "decoded null", body: map[string]any{FieldEcho: nil}, want: false},
+		{name: "raw null", body: map[string]any{FieldEcho: json.RawMessage(`null`)}, want: false},
+		{name: "decoded false", body: map[string]any{FieldEcho: false}, want: false},
+		{name: "raw false", body: map[string]any{FieldEcho: json.RawMessage(`false`)}, want: false},
+		{name: "decoded true", body: map[string]any{FieldEcho: true}, want: true},
+		{name: "raw true", body: map[string]any{FieldEcho: json.RawMessage(`true`)}, want: true},
+		{name: "string true", body: map[string]any{FieldEcho: "true"}, want: true},
+		{name: "decoded number", body: map[string]any{FieldEcho: float64(1)}, want: true},
+		{name: "raw number", body: map[string]any{FieldEcho: json.RawMessage(`1`)}, want: true},
+		{name: "undecodable raw json", body: map[string]any{FieldEcho: json.RawMessage(`{`)}, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := BoolFieldEnabled(tt.body, FieldEcho); got != tt.want {
+				t.Fatalf("BoolFieldEnabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSkipsPrefixCache(t *testing.T) {
+	tests := []struct {
+		name string
+		api  APIType
+		body string
+		want bool
+	}{
+		{"completions_plain", APITypeCompletions, `{"prompt":"x"}`, false},
+		{"completions_prompt_logprobs_zero", APITypeCompletions, `{"prompt_logprobs":0}`, true},
+		{"completions_prompt_logprobs_null", APITypeCompletions, `{"prompt_logprobs":null}`, false},
+		{"completions_echo_only", APITypeCompletions, `{"echo":true}`, false},
+		{"completions_logprobs_only", APITypeCompletions, `{"logprobs":5}`, false},
+		{"completions_echo_logprobs_zero", APITypeCompletions, `{"echo":true,"logprobs":0}`, true},
+		{"completions_echo_logprobs_null", APITypeCompletions, `{"echo":true,"logprobs":null}`, false},
+		{"completions_echo_false_logprobs", APITypeCompletions, `{"echo":false,"logprobs":1}`, false},
+		{"completions_echo_logprobs_stream", APITypeCompletions, `{"echo":true,"logprobs":1,"stream":true}`, true},
+		{"completions_prompt_logprobs_beam_search", APITypeCompletions, `{"prompt_logprobs":1,"use_beam_search":true}`, false},
+		{"chat_plain", APITypeChatCompletions, `{"messages":[]}`, false},
+		{"chat_prompt_logprobs_zero_stream", APITypeChatCompletions, `{"prompt_logprobs":0,"stream":true}`, true},
+		{"chat_echo", APITypeChatCompletions, `{"echo":true}`, true},
+		{"chat_echo_top_logprobs_null", APITypeChatCompletions, `{"echo":true,"top_logprobs":null}`, true},
+		{"chat_echo_stream", APITypeChatCompletions, `{"echo":true,"stream":true}`, false},
+		{"chat_echo_false", APITypeChatCompletions, `{"echo":false}`, false},
+		{"chat_echo_beam_search_false", APITypeChatCompletions, `{"echo":true,"use_beam_search":false}`, true},
+		{"chat_prompt_logprobs_beam_search", APITypeChatCompletions, `{"prompt_logprobs":0,"use_beam_search":true}`, false},
+		{"chat_prompt_logprobs_beam_search_string", APITypeChatCompletions, `{"prompt_logprobs":0,"use_beam_search":"true"}`, false},
+		{"chat_echo_beam_search_number", APITypeChatCompletions, `{"echo":true,"use_beam_search":1}`, false},
+		{"chat_echo_beam_search_null", APITypeChatCompletions, `{"echo":true,"use_beam_search":null}`, true},
+		{"chat_output_logprobs_only", APITypeChatCompletions, `{"logprobs":true,"top_logprobs":5}`, false},
+		{"generate_no_sampling_params", APITypeVLLMGenerate, `{"token_ids":[1]}`, false},
+		{"generate_top_level_field_ignored", APITypeVLLMGenerate, `{"prompt_logprobs":1,"sampling_params":{}}`, false},
+		{"generate_prompt_logprobs_zero", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":0}}`, true},
+		{"generate_prompt_logprob_token_ids", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprob_token_ids":[[1,2]]}}`, true},
+		{"generate_skip_null", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":null}}`, true},
+		{"generate_skip_true", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":true}}`, true},
+		{"generate_skip_true_without_logprobs", APITypeVLLMGenerate, `{"sampling_params":{"skip_reading_prefix_cache":true}}`, true},
+		{"generate_skip_false", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1,"skip_reading_prefix_cache":false}}`, false},
+		{"sglang_generate_ignored", APITypeSGLangGenerate, `{"sampling_params":{"prompt_logprobs":1}}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]any
+			decoder := json.NewDecoder(strings.NewReader(tt.body))
+			decoder.UseNumber()
+			if err := decoder.Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if got := SkipsPrefixCache(body, tt.api); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// CapSingleToken removes the scoring fields that disable prefix cache reads.
+func TestSkipsPrefixCache_CapSingleToken(t *testing.T) {
+	tests := []struct {
+		name string
+		api  APIType
+		body string
+	}{
+		{"completions_prompt_logprobs", APITypeCompletions, `{"prompt_logprobs":1}`},
+		{"completions_echo_logprobs", APITypeCompletions, `{"echo":true,"logprobs":1}`},
+		{"chat_echo", APITypeChatCompletions, `{"echo":true}`},
+		{"generate_prompt_logprobs", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprobs":1}}`},
+		{"generate_prompt_logprob_token_ids", APITypeVLLMGenerate, `{"sampling_params":{"prompt_logprob_token_ids":[[1]]}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body map[string]any
+			if err := json.Unmarshal([]byte(tt.body), &body); err != nil {
+				t.Fatal(err)
+			}
+			if !SkipsPrefixCache(body, tt.api) {
+				t.Fatal("client body: got false, want true")
+			}
+			CapSingleToken(body, tt.api)
+			if SkipsPrefixCache(body, tt.api) {
+				t.Fatal("capped body: got true, want false")
+			}
+		})
+	}
+}
+
+func BenchmarkRejectStatefulResponsesFields(b *testing.B) {
+	textChunk := strings.Repeat("Summarize the distributed systems latency budget and tail behavior across replication groups. ", 350)
+	imageData := strings.Repeat("A", 1<<20)
+
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr bool
+	}{
+		{
+			name: "string_32kib",
+			raw:  `"` + textChunk + `"`,
+		},
+		{
+			name: "array_text_32kib",
+			raw:  `[{"role":"system","content":[{"type":"input_text","text":"You are a helpful assistant."}]},{"role":"user","content":[{"type":"input_text","text":"` + textChunk + `"}]}]`,
+		},
+		{
+			name: "array_multimodal_1mib_null_file_id",
+			raw:  `[{"role":"user","content":[{"type":"input_text","text":"Describe this image."},{"type":"input_image","image_url":"data:image/png;base64,` + imageData + `","file_id":null}]}]`,
+		},
+		{
+			name:    "array_with_file_id",
+			raw:     `[{"role":"user","content":[{"type":"input_text","text":"Read this file."},{"type":"input_file","file_id":"file-123"}]}]`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		raw := json.RawMessage(tt.raw)
+		body := map[string]any{FieldModel: "m", FieldInput: raw}
+		b.Run(tt.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for b.Loop() {
+				err := RejectStatefulResponsesFields(body)
+				if (err != nil) != tt.wantErr {
+					b.Fatalf("RejectStatefulResponsesFields() err = %v, wantErr = %v", err, tt.wantErr)
+				}
 			}
 		})
 	}

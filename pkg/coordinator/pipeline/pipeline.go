@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"strings"
 	"time"
 
@@ -32,6 +34,7 @@ import (
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 )
 
@@ -51,7 +54,8 @@ var ErrServiceUnavailable = errors.New("service unavailable")
 
 // UpstreamError carries the HTTP status a step received from an upstream
 // service (render, gateway). The server forwards a 4xx status to the client
-// (the request was the root cause) and treats 5xx as a 502 gateway fault.
+// (the request was the root cause) and a 503 (the service cannot serve the
+// request now), and treats any other 5xx as a 502 gateway fault.
 // Body holds the upstream response and stays out of Error() (which may be
 // logged), since it can carry prompt or user data. For a 4xx the client gets
 // only the message of a JSON error envelope in Body.
@@ -147,6 +151,19 @@ func (p *Pipeline) Steps() []Step {
 	return p.steps
 }
 
+// Close releases resources held by any pipeline step implementing io.Closer.
+func (p *Pipeline) Close() error {
+	var errs []error
+	for _, s := range p.steps {
+		if c, ok := s.(io.Closer); ok {
+			if err := c.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", s.Name(), err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // SetMaxStepReruns sets how many times one request may honor a
 // StepRerunError. Zero, the default, disables re-runs. Call it before the
 // pipeline serves requests.
@@ -210,8 +227,13 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	if reqCtx.RevisionDecisionID == "" {
 		reqCtx.RevisionDecisionID = uuid.NewString()
 	}
+	defer reqCtx.RunDeferred()
 
 	timings := make([]stepTiming, len(p.steps))
+	var headersBeforeStep []map[string]string
+	if p.maxStepReruns > 0 {
+		headersBeforeStep = make([]map[string]string, len(p.steps))
+	}
 	started := map[string]bool{}
 	executed := map[string]bool{}
 	cancelledIn := ""
@@ -237,12 +259,13 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			coordmetrics.IncExecutionPath(reqCtx.Model, path)
 			span.SetAttributes(semconv.LLMDCoordinatorPipelineExecutionPath(path))
 		}
-		// Render populates TokenIDs on every JSON success path (including a
-		// valid empty prompt array in the completions branch), so gate on the
-		// step having run rather than on len > 0. gRPC Generate skips render
-		// and leaves TokenIDs unset.
 		if executed["render"] && !reqCtx.IsGRPC() {
-			coordmetrics.RecordRequestInputTokens(reqCtx.Model, len(reqCtx.TokenIDs))
+			if reqCtx.OriginalPath != reqcommon.PathSGLangGenerate {
+				// An empty completions prompt is a valid zero-token observation.
+				coordmetrics.RecordRequestInputTokens(reqCtx.Model, len(reqCtx.TokenIDs))
+			} else if reqCtx.SGLangInputTokens != nil {
+				coordmetrics.RecordRequestInputTokens(reqCtx.Model, *reqCtx.SGLangInputTokens)
+			}
 		}
 		coordmetrics.RecordEncodeSubrequests(reqCtx.Route, reqCtx.EncodeFanout)
 	}()
@@ -253,6 +276,11 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			cancelled := fmt.Errorf("pipeline cancelled: %w", err)
 			span.SetStatus(codes.Error, cancelled.Error())
 			return cancelled
+		}
+		if headersBeforeStep != nil {
+			// Clone on every entry so a rewind sees the latest run of earlier steps
+			// and mutations during the step cannot alter the restored snapshot.
+			headersBeforeStep[idx] = maps.Clone(reqCtx.downstreamHeaders)
 		}
 		name := step.Name()
 		started[name] = true
@@ -269,13 +297,16 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			if errors.As(err, &rerun) && reqCtx.stepRerunsLeft > 0 && ctx.Err() == nil {
 				reqCtx.stepRerunsLeft--
 				restart := p.rerunStart(idx, rerun.From)
+				if headersBeforeStep != nil {
+					reqCtx.downstreamHeaders = headersBeforeStep[restart]
+				}
 				failedStep := rerun.Step
 				if failedStep == "" {
 					failedStep = name
 				}
 				coordmetrics.IncStepRerunTotal(failedStep)
 				logger.V(logutil.DEFAULT).Info("re-running steps after a retryable upstream failure",
-					"step", failedStep, "from", p.steps[restart].Name(), "rerunsLeft", reqCtx.stepRerunsLeft)
+					"step", failedStep, "from", p.steps[restart].Name(), "rerunsLeft", reqCtx.stepRerunsLeft, "error", rerun.Cause)
 				// The loop increment moves idx to restart.
 				idx = restart - 1
 				continue

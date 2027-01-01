@@ -51,6 +51,15 @@ jobs:
         run: |
           grep -E '^pkg: |^Benchmark.* ns/op' bench-raw.txt | sed -E 's# ns/op.*# ns/op#' > bench.txt
 
+      - name: Extract B/op and allocs/op
+        id: parse-mem
+        shell: bash
+        run: |
+          python3 hack/parse_go_bench_mem.py \
+            --input bench-raw.txt \
+            --bytes-output bench-bytes.json \
+            --allocs-output bench-allocs.json
+
       - name: Compare with the previous results
         id: compare
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
@@ -60,6 +69,41 @@ jobs:
           external-data-json-path: benchmark-data.json
           github-token: ${{ github.token }} # Reads the commit; schedule events do not carry one.
           ref: ${{ github.sha }} # main may move during the run; store the commit that was tested.
+          alert-threshold: '120%'
+          fail-on-alert: true
+          fail-threshold: '200%'
+          summary-always: true
+          max-items-in-chart: 90
+
+      # Note: github-action-benchmark returns ratio=1 when 0->0 and Infinity when 0-> >0.
+      - name: Compare B/op with previous results
+        id: compare-bytes
+        if: ${{ !cancelled() && steps.parse-mem.outcome == 'success' && steps.parse-mem.outputs.has_bytes == 'true' }}
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: Go Memory (B/op)
+          tool: customSmallerIsBetter
+          output-file-path: bench-bytes.json
+          external-data-json-path: benchmark-data.json
+          github-token: ${{ github.token }}
+          ref: ${{ github.sha }}
+          alert-threshold: '120%'
+          fail-on-alert: true
+          fail-threshold: '200%'
+          summary-always: true
+          max-items-in-chart: 90
+
+      - name: Compare allocs/op with previous results
+        id: compare-allocs
+        if: ${{ !cancelled() && steps.parse-mem.outcome == 'success' && steps.parse-mem.outputs.has_allocs == 'true' }}
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: Go Allocations (allocs/op)
+          tool: customSmallerIsBetter
+          output-file-path: bench-allocs.json
+          external-data-json-path: benchmark-data.json
+          github-token: ${{ github.token }}
+          ref: ${{ github.sha }}
           alert-threshold: '120%'
           fail-on-alert: true
           fail-threshold: '200%'

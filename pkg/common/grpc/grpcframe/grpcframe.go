@@ -99,8 +99,10 @@ func headerKeys(name string) [3]string {
 // ("application/grpc" or "application/grpc+<subtype>").
 func IsContentType(contentType string) bool {
 	mediaType, _, _ := strings.Cut(contentType, ";")
-	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-	return mediaType == MediaType || strings.HasPrefix(mediaType, MediaType+"+")
+	mediaType = strings.TrimSpace(mediaType)
+	return len(mediaType) >= len(MediaType) &&
+		strings.EqualFold(mediaType[:len(MediaType)], MediaType) &&
+		(len(mediaType) == len(MediaType) || mediaType[len(MediaType)] == '+')
 }
 
 // HasTETrailers reports whether value contains the "trailers" TE coding

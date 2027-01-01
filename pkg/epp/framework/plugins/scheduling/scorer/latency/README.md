@@ -61,10 +61,11 @@ effectively routing to the endpoint with the lowest predicted latency.
 | `least` (default) | Prefer endpoints closest to SLO (bin-packing to preserve capacity) |
 | `most` | Prefer endpoints with most headroom (conservative, max safety margin) |
 
-`least` applies to both positive and negative headroom (closest to SLO boundary in
-either direction). `most` only applies to positive headroom endpoints. For negative
-headroom, `least` is always used regardless of config, since `most` would incorrectly
-prefer the most overloaded endpoint.
+`headroomSelectionStrategy` applies only to the positive headroom tier. In
+negative headroom buckets (idle endpoints and deficit buckets), the scorer
+normalizes signed headroom and always prefers higher signed headroom regardless
+of config: smaller deficits on violated dimensions, larger margins on satisfied
+dimensions, and satisfied dimensions ahead of violated ones.
 
 ### Range-based weight re-normalization
 

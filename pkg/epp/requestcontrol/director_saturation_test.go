@@ -35,7 +35,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 )
 
@@ -69,8 +68,8 @@ func TestHandleRequestSaturatedAfterFlowControlRelease(t *testing.T) {
 		map[string]fwksched.SchedulerProfile{"default": profile}))
 
 	body := []byte(`{"model":"m","prompt":"p"}`)
-	reqCtx := &handlers.RequestContext{
-		Request: &handlers.Request{
+	reqCtx := &RequestContext{
+		Request: &Request{
 			ID: "released-then-saturated",
 			Headers: map[string]string{
 				reqcommon.RequestIDHeaderKey: "released-then-saturated",

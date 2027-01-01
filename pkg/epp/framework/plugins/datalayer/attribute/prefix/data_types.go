@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"math"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -45,10 +46,18 @@ var PrefixHashSetDataKey = plugin.NewDataKey("PrefixHashSetDataKey", approxprefi
 // are ordered oldest to newest.
 type PrefixHashSet struct {
 	Prompts [][]uint64
+	// Base is the generation of Prompts[0]. Prompts[i] is at generation Base+i.
+	// A retraction element occupies a slot too, so later generations stay put.
+	Base uint64
+	// drops[i].on means Prompts[i] retracts generation drops[i].gen. Not
+	// serialized. Callers must not resize Prompts directly after AppendRetract.
+	drops []dropSlot
 	// digest caches ContentDigest for the Produce hot path. Not serialized.
-	digest       uint64
-	digestCached bool
+	digest       atomic.Uint64
+	digestCached atomic.Bool
 }
+
+var emptyPromptsDigest = hashPrompts(nil)
 
 // ContentDigest returns a content hash of Prompts. The value is cached on s
 // because Prompts are not mutated after the set is published.
@@ -56,12 +65,16 @@ func (s *PrefixHashSet) ContentDigest() uint64 {
 	if s == nil {
 		return 0
 	}
-	if s.digestCached {
-		return s.digest
+	if len(s.Prompts) == 0 {
+		return emptyPromptsDigest
 	}
-	s.digest = hashPrompts(s.Prompts)
-	s.digestCached = true
-	return s.digest
+	if s.digestCached.Load() {
+		return s.digest.Load()
+	}
+	d := hashPrompts(s.Prompts)
+	s.digest.Store(d)
+	s.digestCached.Store(true)
+	return d
 }
 
 // hashPrompts is length-prefixed so adjacent equal hashes from different
@@ -97,15 +110,15 @@ func (s *PrefixHashSet) Clone() fwkdl.Cloneable {
 	if s == nil {
 		return nil
 	}
-	out := &PrefixHashSet{Prompts: make([][]uint64, len(s.Prompts))}
+	out := &PrefixHashSet{Prompts: make([][]uint64, len(s.Prompts)), Base: s.Base, drops: append([]dropSlot(nil), s.drops...)}
 	for i, p := range s.Prompts {
 		cp := make([]uint64, len(p))
 		copy(cp, p)
 		out.Prompts[i] = cp
 	}
-	if s.digestCached {
-		out.digest = s.digest
-		out.digestCached = true
+	if s.digestCached.Load() {
+		out.digest.Store(s.digest.Load())
+		out.digestCached.Store(true)
 	}
 	return out
 }
@@ -123,12 +136,13 @@ type ReusablePrefixTokens int
 // instance reached for the request in PreRequest.
 var P2PSourceDecisionDataKey = plugin.NewDataKey("P2PSourceDecisionDataKey", p2psourceconstants.P2PSourcePluginType)
 
-// P2PSourceDecision is a p2p-source-producer's decision for one request: the
-// outcome and endpoint_role it recorded in
-// llm_d_epp_p2p_source_decisions_total.
+// P2PSourceDecision associates the pull decision with its prefix prediction.
 type P2PSourceDecision struct {
-	Outcome      string
-	EndpointRole string
+	Outcome        string
+	EndpointRole   string
+	PrefixMatchKey plugin.DataKey
+	// PulledTokens is the predicted lead of a requested pull.
+	PulledTokens int
 }
 
 // SpeculativeTierKey is the CachedBlocksByTier key for speculative index
@@ -140,6 +154,7 @@ const (
 	tierHasGPU
 	tierHasCPU
 	tierHasSpec
+	tierHasNodeCPU
 	tierOverflow
 )
 
@@ -158,6 +173,7 @@ type PrefixCacheMatchInfo struct {
 	// the prefix-based PD decider) get an accurate cached-token figure rather
 	// than a tier-attenuated one. Defaults to matchBlocks when not set.
 	cachedBlockCount int
+	cachedTokens     int
 	// unweighted count of contiguous cached prefix blocks confirmed by the
 	// engine. Speculative index entries are excluded, while confirmed blocks
 	// can move between device tiers across the prefix. Defaults to
@@ -169,8 +185,10 @@ type PrefixCacheMatchInfo struct {
 	gpuBlocks          int32
 	cpuBlocks          int32
 	specBlocks         int32
+	nodeCPUBlocks      int32
 	tierMask           uint8
 	hasMM              bool
+	hasCachedTokens    bool
 	cachedBlocksByTier map[string]int
 	// optional multimodal block-match attribution
 	mmVal MMMatchInfo
@@ -243,6 +261,25 @@ func (p *PrefixCacheMatchInfo) CachedBlockCount() int {
 	return p.cachedBlockCount
 }
 
+// WithCachedTokens sets the producer's token estimate across all prompts.
+func (p *PrefixCacheMatchInfo) WithCachedTokens(tokens int) *PrefixCacheMatchInfo {
+	p.cachedTokens = tokens
+	p.hasCachedTokens = true
+	return p
+}
+
+// HasCachedTokens reports whether the producer supplied a token estimate, including zero.
+func (p *PrefixCacheMatchInfo) HasCachedTokens() bool { return p.hasCachedTokens }
+
+// CachedTokens returns the producer's estimate, or the unweighted block count
+// in tokens when the producer supplies only block counts.
+func (p *PrefixCacheMatchInfo) CachedTokens() int {
+	if p.hasCachedTokens {
+		return p.cachedTokens
+	}
+	return p.cachedBlockCount * p.blockSizeTokens
+}
+
 // WithConfirmedCachedBlockCount sets the unweighted contiguous count of
 // confirmed, non-speculative cached blocks and returns the receiver for
 // chaining.
@@ -257,36 +294,41 @@ func (p *PrefixCacheMatchInfo) ConfirmedCachedBlockCount() int {
 	return p.confirmedCachedBlockCount
 }
 
-// WithCachedBlocksByTier sets the per-device-tier contiguous cached-block
-// counts and returns the receiver for chaining. Takes ownership of the map;
+// WithCachedBlocksByTier sets the tier counts described by CachedBlocksByTier
+// and returns the receiver for chaining. Takes ownership of the map;
 // the caller must not mutate it after the call.
 func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[string]int) *PrefixCacheMatchInfo {
 	p.gpuBlocks = 0
 	p.cpuBlocks = 0
 	p.specBlocks = 0
+	p.nodeCPUBlocks = 0
 	p.tierMask = 0
 	p.cachedBlocksByTier = nil
 	if cachedBlocksByTier == nil {
 		return p
 	}
 	mask := tierDataPresent
-	var gpu, cpu, spec int32
+	var gpu, cpu, spec, nodeCPU int32
 	for tier, count := range cachedBlocksByTier {
 		if count < math.MinInt32 || count > math.MaxInt32 {
 			p.tierMask = tierDataPresent | tierOverflow
 			p.cachedBlocksByTier = cachedBlocksByTier
 			return p
 		}
+		n := int32(count) // #nosec G115 -- bounded by math.MinInt32 and math.MaxInt32 above.
 		switch tier {
 		case kvcache.GPUTier:
 			mask |= tierHasGPU
-			gpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+			gpu = n
 		case kvcache.CPUTier:
 			mask |= tierHasCPU
-			cpu = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+			cpu = n
 		case kvcache.SpeculativeTier:
 			mask |= tierHasSpec
-			spec = int32(count) // #nosec G115 -- bounds checked against math.MinInt32..math.MaxInt32 above.
+			spec = n
+		case kvcache.NodeCPUTier:
+			mask |= tierHasNodeCPU
+			nodeCPU = n
 		default:
 			p.tierMask = tierDataPresent | tierOverflow
 			p.cachedBlocksByTier = cachedBlocksByTier
@@ -297,6 +339,7 @@ func (p *PrefixCacheMatchInfo) WithCachedBlocksByTier(cachedBlocksByTier map[str
 	p.gpuBlocks = gpu
 	p.cpuBlocks = cpu
 	p.specBlocks = spec
+	p.nodeCPUBlocks = nodeCPU
 	return p
 }
 
@@ -328,9 +371,12 @@ func (p *PrefixCacheMatchInfo) RangeCachedBlocksByTier(fn func(tier string, bloc
 	if p.tierMask&tierHasSpec != 0 {
 		fn(kvcache.SpeculativeTier, int(p.specBlocks))
 	}
+	if p.tierMask&tierHasNodeCPU != 0 {
+		fn(kvcache.NodeCPUTier, int(p.nodeCPUBlocks))
+	}
 }
 
-// CachedBlocksForTier returns the contiguous cached-block count for tier and
+// CachedBlocksForTier returns the prefix length for tier and
 // reports whether the tier is present. Standard tiers are read inline without
 // allocating a map.
 func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
@@ -354,12 +400,17 @@ func (p *PrefixCacheMatchInfo) CachedBlocksForTier(tier string) (int, bool) {
 		if p.tierMask&tierHasSpec != 0 {
 			return int(p.specBlocks), true
 		}
+	case kvcache.NodeCPUTier:
+		if p.tierMask&tierHasNodeCPU != 0 {
+			return int(p.nodeCPUBlocks), true
+		}
 	}
 	return 0, false
 }
 
-// CachedBlocksByTier returns, per device tier, the unweighted count of
-// contiguous cached prefix blocks the endpoint holds in that tier. Nil means
+// CachedBlocksByTier returns unweighted prefix lengths by tier. For shared
+// CPU readers, node_cpu includes the GPU prefix plus the credited shared
+// suffix and is absent when private matching wins. Nil means
 // the producer supplies no tier data. Callers must not mutate the map.
 // This method allocates a map when tier counts are stored inline. Hot-path
 // callers should use CachedBlocksForTier or RangeCachedBlocksByTier.
@@ -380,6 +431,9 @@ func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
 	if p.tierMask&tierHasSpec != 0 {
 		n++
 	}
+	if p.tierMask&tierHasNodeCPU != 0 {
+		n++
+	}
 	out := make(map[string]int, n)
 	if p.tierMask&tierHasGPU != 0 {
 		out[kvcache.GPUTier] = int(p.gpuBlocks)
@@ -389,6 +443,9 @@ func (p *PrefixCacheMatchInfo) CachedBlocksByTier() map[string]int {
 	}
 	if p.tierMask&tierHasSpec != 0 {
 		out[kvcache.SpeculativeTier] = int(p.specBlocks)
+	}
+	if p.tierMask&tierHasNodeCPU != 0 {
+		out[kvcache.NodeCPUTier] = int(p.nodeCPUBlocks)
 	}
 	return out
 }

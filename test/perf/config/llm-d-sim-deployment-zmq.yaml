@@ -160,3 +160,10 @@ spec:
             cpu: '1'
             memory: 8Gi
         restartPolicy: Always
+        startupProbe:
+          failureThreshold: 600
+          httpGet:
+            path: /health
+            port: 8082
+          initialDelaySeconds: 2
+          periodSeconds: 1

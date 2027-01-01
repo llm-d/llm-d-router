@@ -29,6 +29,10 @@ const (
 // InferenceClient is the client API for Inference service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// A request that fails ends with a non-OK status. If the engine reported the
+// error, the status details hold a `google.rpc.ErrorInfo` with domain `vllm.ai`
+// and metadata `source: engine`, plus `code` when the engine gave one.
 type InferenceClient interface {
 	// Generates text given a prompt
 	Generate(ctx context.Context, in *GenerateRequest, opts ...grpc.CallOption) (*GenerateResponse, error)
@@ -76,6 +80,10 @@ type Inference_GenerateStreamClient = grpc.ServerStreamingClient[GenerateRespons
 // InferenceServer is the server API for Inference service.
 // All implementations must embed UnimplementedInferenceServer
 // for forward compatibility.
+//
+// A request that fails ends with a non-OK status. If the engine reported the
+// error, the status details hold a `google.rpc.ErrorInfo` with domain `vllm.ai`
+// and metadata `source: engine`, plus `code` when the engine gave one.
 type InferenceServer interface {
 	// Generates text given a prompt
 	Generate(context.Context, *GenerateRequest) (*GenerateResponse, error)

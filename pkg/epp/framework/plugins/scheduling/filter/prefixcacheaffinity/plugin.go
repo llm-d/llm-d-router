@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 
 	"go.opentelemetry.io/otel/trace"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,10 +37,12 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -98,7 +101,7 @@ type Config struct {
 	// MaxTTFTPenaltyMs is the max TTFT penalty (ms) before breaking stickiness.
 	// If the best sticky endpoint's TTFT exceeds the best non-sticky endpoint's
 	// TTFT by more than this value, all endpoints are kept. Set to 0 to always
-	// stick. Default: 18000.
+	// stick. Default: 5000.
 	MaxTTFTPenaltyMs float64 `json:"maxTTFTPenaltyMs,omitempty"`
 
 	// TTFTSource selects where the load gate reads per-endpoint TTFT from.
@@ -129,9 +132,9 @@ type Config struct {
 	QueueWaitKVCacheThreshold float64 `json:"queueWaitKVCacheThreshold,omitempty"`
 
 	// MaxColdKVCacheUsage is the KV cache usage ceiling, in [0, 1], for non-sticky
-	// endpoints considered by the TTFT load gate. Non-sticky endpoints at or above
-	// this usage are excluded from spillover; when none remain below it, stickiness
-	// is kept. Set to 0 to disable. Default: 0.85.
+	// endpoints that take over from sticky ones, by the TTFT load gate or for a full
+	// queue. Non-sticky endpoints at or above this usage are excluded from spillover;
+	// when none remain below it, stickiness is kept. Set to 0 to disable. Default: 0.85.
 	MaxColdKVCacheUsage float64 `json:"maxColdKVCacheUsage,omitempty"`
 
 	PrefixMatchInfoProducerName       string `json:"prefixMatchInfoProducerName,omitempty"`
@@ -148,7 +151,7 @@ type Config struct {
 var DefaultConfig = Config{
 	AffinityThreshold:      0.80,
 	ExplorationProbability: 0,
-	MaxTTFTPenaltyMs:       18000,
+	MaxTTFTPenaltyMs:       5000,
 	TTFTSource:             TTFTSourcePrefillThroughput,
 
 	// Calibrated for Qwen 32B on 2x H100 80GB (TP=2), vLLM 0.19; see README.
@@ -175,7 +178,16 @@ type pairedPlugin struct {
 	*Plugin
 }
 
-// affinityOutcome is the outcome Filter stores on the request for PreRequest.
+func outcomeKey(name string) fwkplugin.DataKey {
+	return fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name)
+}
+
+// Decision returns the affinity decision for a named filter in the profile.
+func Decision(request *fwksched.InferenceRequest, name string) string {
+	outcome, _ := fwksched.ReadRequestAttribute[affinityOutcome](request, outcomeKey(name))
+	return string(outcome)
+}
+
 type affinityOutcome string
 
 func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
@@ -199,7 +211,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(config.PrefixMatchInfoProducerName),
 		latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(config.LatencyPredictionInfoProducerName),
 		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
-		outcomeDataKey:               fwkplugin.NewDataKey("affinity-outcome", PluginType).WithNonEmptyProducerName(name),
+		outcomeDataKey:               outcomeKey(name),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
 	}
@@ -312,8 +324,33 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 	if len(sticky) == 0 {
 		logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: no sticky endpoints",
 			"affinityThreshold", p.config.AffinityThreshold, "total", len(endpoints))
-		p.decide(request, span, outcomeNoMatch)
+		p.decide(request, span, OutcomeNoMatch)
 		return endpoints
+	}
+
+	// An engine rejects the request when its waiting queue is full.
+	stickyTrimmed := false
+	if withRoom := without(sticky, p.atQueueCap); len(withRoom) < len(sticky) {
+		if len(withRoom) == 0 {
+			// A result that shares nonSticky's array would move that array to the heap on every call.
+			var targets []fwksched.Endpoint
+			for _, ep := range nonSticky {
+				if !p.coldKVFull(ep) && !p.atQueueCap(ep) {
+					targets = append(targets, ep)
+				}
+			}
+			logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: every sticky endpoint is at its queue cap",
+				"sticky", len(sticky), "targets", len(targets), "total", len(endpoints))
+			if len(targets) == 0 {
+				p.decide(request, span, outcomeColdTargetGuard)
+				return sticky
+			}
+			p.decide(request, span, outcomeQueueCapOverride)
+			return targets
+		}
+		// The full endpoints are no candidates for the rest of the decision either.
+		sticky = withRoom
+		stickyTrimmed = true
 	}
 
 	// TTFT load gate: break stickiness if sticky endpoints are too slow.
@@ -326,16 +363,19 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate skipped, missing signal",
 					"stickyObserved", stickyOk, "nonStickyObserved", nonStickyOk)
 				p.decide(request, span, outcomeMissingSignal)
+				if stickyTrimmed {
+					return slices.Concat(sticky, nonSticky)
+				}
 				return endpoints
 			}
 			penalty := bestStickyTTFT - bestNonStickyTTFT
-			span.SetAttributes(semconv.LLMDEPPFilterTTFTPenaltyMs(penalty))
+			recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
 			if penalty > p.config.MaxTTFTPenaltyMs {
 				logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate broken",
 					"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
 					"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
-				p.decide(request, span, outcomeLoadOverride)
-				if len(eligibleNonSticky) == len(nonSticky) {
+				p.decide(request, span, OutcomeLoadOverride)
+				if !stickyTrimmed && len(eligibleNonSticky) == len(nonSticky) {
 					return endpoints
 				}
 				kept := make([]fwksched.Endpoint, 0, len(sticky)+len(eligibleNonSticky))
@@ -343,22 +383,38 @@ func (p *Plugin) Filter(ctx context.Context, request *fwksched.InferenceRequest,
 				kept = append(kept, eligibleNonSticky...)
 				return kept
 			}
+		} else {
+			// Every non-sticky endpoint is at or above MaxColdKVCacheUsage, so the
+			// sticky set is kept. Record when the gate would otherwise have broken it.
+			bestStickyTTFT, stickyOk := p.bestTTFT(sticky)
+			bestNonStickyTTFT, nonStickyOk := p.bestTTFT(nonSticky)
+			if stickyOk && nonStickyOk {
+				penalty := bestStickyTTFT - bestNonStickyTTFT
+				recordTTFTPenalty(span, bestStickyTTFT, bestNonStickyTTFT, penalty)
+				if penalty > p.config.MaxTTFTPenaltyMs {
+					logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: TTFT load gate break suppressed by maxColdKVCacheUsage",
+						"bestStickyTTFT", bestStickyTTFT, "bestNonStickyTTFT", bestNonStickyTTFT,
+						"penalty", penalty, "maxPenalty", p.config.MaxTTFTPenaltyMs)
+					p.decide(request, span, outcomeColdTargetGuard)
+					return sticky
+				}
+			}
 		}
 	}
 
 	logger.V(logutil.DEBUG).Info("PrefixCacheAffinityFilter: narrowed to sticky",
 		"affinityThreshold", p.config.AffinityThreshold, "sticky", len(sticky), "total", len(endpoints))
-	p.decide(request, span, outcomeSticky)
+	p.decide(request, span, OutcomeSticky)
 	return sticky
 }
 
-// decide records the outcome. With pairing on, a repeat call for the same
+// decide records the outcome. A repeat call for the same
 // request (the instance runs in several scheduling profiles) stores
 // outcomeMultiple.
 func (p *Plugin) decide(request *fwksched.InferenceRequest, span trace.Span, outcome string) {
 	recordDecision(p.typedName.Name, outcome)
 	span.SetAttributes(semconv.LLMDEPPFilterDecision(outcome))
-	if !p.pairsP2P() || request == nil {
+	if request == nil {
 		return
 	}
 	if _, decided := fwksched.ReadRequestAttribute[affinityOutcome](request, p.outcomeDataKey); decided {
@@ -375,7 +431,9 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 	required := map[fwkplugin.DataKey]any{
 		p.prefixMatchDataKey: attrprefix.PrefixCacheMatchInfo{},
 	}
-	var optional map[fwkplugin.DataKey]any
+	optional := map[fwkplugin.DataKey]any{
+		attrenginecapacity.EngineCapacityAttributeKey: attrenginecapacity.EngineCapacity{},
+	}
 	if p.config.MaxTTFTPenaltyMs > 0 {
 		if p.config.usesLatencyPredictor() {
 			required[p.latencyPredictionInfoDataKey] = attrlatency.LatencyPredictionInfo{}
@@ -384,10 +442,13 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 			if p.config.usesFullEstimate() {
 				required[p.uncachedRequestDataKey] = attrconcurrency.UncachedRequestTokens{}
 				if p.config.QueueWaitKVCacheThreshold > 0 {
-					optional = map[fwkplugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
+					optional[attrmetrics.DeferredQueueSizeDataKey] = attrmetrics.ScalarMetricValue(0)
 				}
 			}
 		}
+	}
+	if _, ok := required[p.inFlightLoadDataKey]; !ok {
+		optional[p.inFlightLoadDataKey] = attrconcurrency.InFlightLoad{}
 	}
 	return fwkplugin.DataDependencies{Required: required, Optional: optional}
 }
@@ -397,16 +458,12 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 // producer's PreRequest before this one.
 func (p *pairedPlugin) Consumes() fwkplugin.DataDependencies {
 	deps := p.Plugin.Consumes()
-	if deps.Optional == nil {
-		deps.Optional = make(map[fwkplugin.DataKey]any, 1)
-	}
 	deps.Optional[p.p2pDecisionDataKey] = attrprefix.P2PSourceDecision{}
 	return deps
 }
 
-// Produces declares the outcome Filter stores on the request; PreRequest reads
-// it back.
-func (p *pairedPlugin) Produces() map[fwkplugin.DataKey]any {
+// Produces declares the decision for each filter instance.
+func (p *Plugin) Produces() map[fwkplugin.DataKey]any {
 	return map[fwkplugin.DataKey]any{p.outcomeDataKey: affinityOutcome("")}
 }
 
@@ -429,11 +486,15 @@ func (p *pairedPlugin) PreRequest(_ context.Context, request *fwksched.Inference
 	return nil
 }
 
+// prefixCacheScore is the share of the prompt's blocks cached on ep, without
+// tier weights. MatchBlocks is a weighted sum rounded down, which would keep a
+// prompt cached entirely in a lower tier below the threshold; the weights rank
+// endpoints in the scorers that run after the filter.
 func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
-	if raw, ok := ep.Get(p.prefixMatchDataKey); ok {
+	if raw, ok := peekAttribute(ep, p.prefixMatchDataKey); ok {
 		info := raw.(*attrprefix.PrefixCacheMatchInfo)
 		if info.TotalBlocks() > 0 {
-			score := float64(info.MatchBlocks()) / float64(info.TotalBlocks())
+			score := float64(info.CachedBlockCount()) / float64(info.TotalBlocks())
 			if !math.IsNaN(score) {
 				return score
 			}
@@ -442,33 +503,88 @@ func (p *Plugin) prefixCacheScore(ep fwksched.Endpoint) float64 {
 	return 0
 }
 
-// eligibleColdTargets returns non-sticky endpoints with KV cache usage below
-// MaxColdKVCacheUsage. Endpoints without scraped metrics remain eligible.
-func (p *Plugin) eligibleColdTargets(nonSticky []fwksched.Endpoint) []fwksched.Endpoint {
-	if p.config.MaxColdKVCacheUsage <= 0 {
-		return nonSticky
+// recordTTFTPenalty sets the penalty and the two estimates it is the difference of.
+func recordTTFTPenalty(span trace.Span, sticky, nonSticky, penalty float64) {
+	if !span.IsRecording() {
+		return
 	}
-	var eligible []fwksched.Endpoint
+	span.SetAttributes(
+		semconv.LLMDEPPFilterStickyTTFTMs(sticky),
+		semconv.LLMDEPPFilterNonStickyTTFTMs(nonSticky),
+		semconv.LLMDEPPFilterTTFTPenaltyMs(penalty),
+	)
+}
+
+// without returns the endpoints for which drop is false, and the slice itself when that is all of them.
+func without(endpoints []fwksched.Endpoint, drop func(fwksched.Endpoint) bool) []fwksched.Endpoint {
+	var kept []fwksched.Endpoint
 	filtered := false
-	for i, ep := range nonSticky {
-		if metrics := ep.GetMetrics(); metrics != nil && metrics.KVCacheUsagePercent >= p.config.MaxColdKVCacheUsage {
+	for i, ep := range endpoints {
+		if drop(ep) {
 			if !filtered {
 				filtered = true
 				if i > 0 {
-					eligible = make([]fwksched.Endpoint, i, len(nonSticky)-1)
-					copy(eligible, nonSticky[:i])
+					kept = make([]fwksched.Endpoint, i, len(endpoints)-1)
+					copy(kept, endpoints[:i])
 				}
 			}
 			continue
 		}
 		if filtered {
-			eligible = append(eligible, ep)
+			kept = append(kept, ep)
 		}
 	}
 	if !filtered {
-		return nonSticky
+		return endpoints
 	}
-	return eligible
+	return kept
+}
+
+// atQueueCap reports whether the waiting queue of the endpoint's engine is full except for a fifth of
+// its places, and for at least one place when it has several. An engine rejects a request that finds
+// the queue full, and InFlightLoad misses the requests that are being placed at the same moment: it
+// counts a request from PreRequest on. The result is false when the engine's cap is unknown.
+func (p *Plugin) atQueueCap(ep fwksched.Endpoint) bool {
+	raw, _ := peekAttribute(ep, attrenginecapacity.EngineCapacityAttributeKey)
+	capacity, _ := raw.(*attrenginecapacity.EngineCapacity)
+	if capacity == nil || capacity.MaxQueuedRequests == nil {
+		return false
+	}
+	limit := *capacity.MaxQueuedRequests
+	if limit > 1 {
+		limit -= max(limit/5, 1)
+	}
+	var waiting, running int64
+	if metrics := ep.GetMetrics(); metrics != nil {
+		waiting, running = int64(metrics.WaitingQueueSize), int64(metrics.RunningRequestsSize)
+	}
+	slots := running
+	if waiting == 0 && capacity.MaxNumSeqs != nil {
+		// Nothing waited at the last scrape, so the requests sent since then take the free slots first.
+		slots = max(slots, *capacity.MaxNumSeqs)
+	}
+	if waiting >= limit && running >= slots {
+		// Full by the scrape alone, so the in-flight requests need no lookup.
+		return true
+	}
+	load, ok := p.inFlightLoad(ep)
+	return ok && load.Requests-slots >= limit
+}
+
+// coldKVFull reports whether the endpoint's KV cache usage is at or above MaxColdKVCacheUsage. It is
+// false for an endpoint without scraped metrics.
+func (p *Plugin) coldKVFull(ep fwksched.Endpoint) bool {
+	if p.config.MaxColdKVCacheUsage <= 0 {
+		return false
+	}
+	metrics := ep.GetMetrics()
+	return metrics != nil && metrics.KVCacheUsagePercent >= p.config.MaxColdKVCacheUsage
+}
+
+// eligibleColdTargets returns non-sticky endpoints with KV cache usage below
+// MaxColdKVCacheUsage. Endpoints without scraped metrics remain eligible.
+func (p *Plugin) eligibleColdTargets(nonSticky []fwksched.Endpoint) []fwksched.Endpoint {
+	return without(nonSticky, p.coldKVFull)
 }
 
 // bestTTFT returns the lowest per-endpoint TTFT (ms) across endpoints.
@@ -490,7 +606,7 @@ func (p *Plugin) bestTTFT(endpoints []fwksched.Endpoint) (float64, bool) {
 // the function returns false and the endpoint is excluded from the bestTTFT calculation.
 func (p *Plugin) endpointTTFT(ep fwksched.Endpoint) (float64, bool) {
 	if p.config.usesLatencyPredictor() {
-		if raw, ok := ep.Get(p.latencyPredictionInfoDataKey); ok {
+		if raw, ok := peekAttribute(ep, p.latencyPredictionInfoDataKey); ok {
 			info := raw.(*attrlatency.LatencyPredictionInfo)
 			return info.TTFT(), true
 		}
@@ -546,10 +662,22 @@ func (p *Plugin) queuedRequests(ep fwksched.Endpoint, load *attrconcurrency.InFl
 	return queued
 }
 
+type attributePeeker interface {
+	Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+}
+
+// peekAttribute reads an attribute without cloning it. The filter must not change the result.
+func peekAttribute(ep fwksched.Endpoint, key fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	if peeker, ok := ep.(attributePeeker); ok {
+		return peeker.Peek(key)
+	}
+	return ep.Get(key)
+}
+
 // inFlightLoad returns an endpoint's in-flight load. If the attribute is absent,
 // it returns ok=false so the caller can treat the signal as missing.
 func (p *Plugin) inFlightLoad(ep fwksched.Endpoint) (*attrconcurrency.InFlightLoad, bool) {
-	if raw, ok := ep.Get(p.inFlightLoadDataKey); ok {
+	if raw, ok := peekAttribute(ep, p.inFlightLoadDataKey); ok {
 		if load, ok := raw.(*attrconcurrency.InFlightLoad); ok && load != nil {
 			return load, true
 		}
@@ -561,7 +689,7 @@ func (p *Plugin) inFlightLoad(ep fwksched.Endpoint) (*attrconcurrency.InFlightLo
 // that this endpoint would need to prefill from scratch. If the attribute is
 // absent, it returns ok=false so the caller can treat the signal as missing.
 func (p *Plugin) uncachedRequestTokens(ep fwksched.Endpoint) (int64, bool) {
-	if raw, ok := ep.Get(p.uncachedRequestDataKey); ok {
+	if raw, ok := peekAttribute(ep, p.uncachedRequestDataKey); ok {
 		if uncached, ok := raw.(*attrconcurrency.UncachedRequestTokens); ok && uncached != nil {
 			return uncached.Tokens, true
 		}

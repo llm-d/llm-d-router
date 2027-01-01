@@ -156,19 +156,19 @@ Once a filter is defined, two steps are needed to make it available:
 
 ### 1. Register the factory
 
-Add an import and a `plugin.Register` call in [`runner.go`](https://github.com/llm-d/llm-d-router/blob/main/cmd/epp/runner/runner.go). New plugins should generally be registered with `plugin.StabilityAlpha` unless intended to be enabled by default:
+Add an import and a `fwkplugin.Register` call in `registerInTreePlugins` (called by `engine.RegisterInTreePlugins`) in [`pkg/epp/engine/plugins.go`](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/engine/plugins.go). Register new plugins with `fwkplugin.StabilityAlpha` unless you intend to enable them by default:
 
 ```go
 import (
     // ...existing imports...
-    "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+    fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
     "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
     // ...
 )
 
 func registerInTreePlugins() {
     // ...existing registrations...
-    plugin.Register(bylabel.LabelSelectorFilterType, plugin.StabilityAlpha, bylabel.SelectorFactory)
+    fwkplugin.Register(bylabel.LabelSelectorFilterType, fwkplugin.StabilityStable, bylabel.SelectorFactory)
 }
 ```
 

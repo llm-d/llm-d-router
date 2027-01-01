@@ -45,6 +45,8 @@ const (
 	// PluginType is the registered plugin type.
 	PluginType = "qos-contract"
 
+	streamIntervalField = "stream_interval"
+
 	// ClassHeader reports the class that served the request, or the class a rejection applied to.
 	ClassHeader = "x-llm-d-qos-class"
 	// ConcurrencyRemainingHeader reports the team's unused concurrency.
@@ -76,11 +78,13 @@ const (
 )
 
 var (
-	_ requesthandling.RequestHeaderProcessor  = &Plugin{}
-	_ requesthandling.ResponseHeaderProcessor = &Plugin{}
-	_ requesthandling.ResponseBodyProcessor   = &Plugin{}
-	_ requesthandling.RequestAbandoned        = &Plugin{}
-	_ plugin.ProducerPlugin                   = &Plugin{}
+	_ requesthandling.RequestHeaderProcessor      = &Plugin{}
+	_ requesthandling.ResponseHeaderProcessor     = &Plugin{}
+	_ requesthandling.ResponseBodyProcessor       = &Plugin{}
+	_ requesthandling.ResponseBodyEndOfStreamOnly = &Plugin{}
+	_ requesthandling.RequestAbandoned            = &Plugin{}
+	_ requesthandling.PriorityDeclarer            = &Plugin{}
+	_ plugin.ProducerPlugin                       = &Plugin{}
 )
 
 // teamState is the mutable accounting for one team contract.
@@ -118,7 +122,8 @@ type hold struct {
 	// concurrency slot and a daily-budget charge.
 	committed bool
 	// day is the UTC day whose budget the reservation was charged to.
-	day int
+	day           int
+	batchedStream bool
 	// errorStatus is set when the model server answered with a non-2xx status.
 	errorStatus atomic.Bool
 }
@@ -204,6 +209,19 @@ func newPlugin(name string, params Parameters, now func() time.Time) (*Plugin, e
 // TypedName returns the type and name tuple of this plugin instance.
 func (p *Plugin) TypedName() plugin.TypedName { return p.typedName }
 
+// DeclaredPriorities returns the class priorities, so flow control has a band for each. In
+// report-only mode the plugin sets no priority and declares none.
+func (p *Plugin) DeclaredPriorities() []int {
+	if p.reportOnly {
+		return nil
+	}
+	priorities := make([]int, len(p.classes))
+	for i, c := range p.classes {
+		priorities[i] = c.Priority
+	}
+	return priorities
+}
+
 func (p *Plugin) lookupTeam(request *scheduling.InferenceRequest) (string, *teamState) {
 	id, _ := metadata.GetLowerCaseHeaderValue(request.Headers, p.teamHeader)
 	if st, ok := p.teams[id]; ok {
@@ -238,6 +256,40 @@ func requestedOutput(request *scheduling.InferenceRequest) (int64, bool) {
 		return 0, false
 	}
 	return *request.Body.MaxOutputTokens, true
+}
+
+func streamBatchesOutput(request *scheduling.InferenceRequest) bool {
+	if request == nil || request.Body == nil || !request.Body.Stream {
+		return false
+	}
+	payload, ok := request.Body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return false
+	}
+	if fieldBatchesOutput(payload) {
+		return true
+	}
+	if request.Body.Generate != nil {
+		rawSP, hasSP := reqcommon.FieldValue(payload, reqcommon.FieldSamplingParams)
+		if !hasSP {
+			return false
+		}
+		sp, isMap := rawSP.(map[string]any)
+		return !isMap || fieldBatchesOutput(sp)
+	}
+	return false
+}
+
+func fieldBatchesOutput(payload map[string]any) bool {
+	value, set := reqcommon.FieldValue(payload, streamIntervalField)
+	if !set {
+		return false
+	}
+	interval, err := reqcommon.NonNegativeInt(value)
+	if err != nil {
+		return true
+	}
+	return interval > 1
 }
 
 // RequestHeader decides the request's class. A request within the team's contract (its size
@@ -337,6 +389,7 @@ func (p *Plugin) RequestHeader(_ context.Context, request *scheduling.InferenceR
 	rec := &hold{
 		team: team, servedClass: served.Name, reserved: cost, prompt: float64(prompt), committed: withinContract, day: budgetDay,
 		inputReserved: inputReserved, uncachedReserved: uncachedReserved,
+		batchedStream: streamBatchesOutput(request),
 	}
 	// The hold is settled exactly once: by RequestAbandoned when the request leaves the director
 	// before dispatch, otherwise at end of stream, which the handler forces for every dispatched
@@ -399,6 +452,11 @@ func (p *Plugin) RequestAbandoned(_ context.Context, request *scheduling.Inferen
 	p.finish(request.RequestID, nil)
 }
 
+// ResponseBodyEndOfStreamOnly implements requesthandling.ResponseBodyEndOfStreamOnly.
+func (p *Plugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
+}
+
 // ResponseBody settles the reservation at end of stream; see settled.
 func (p *Plugin) ResponseBody(_ context.Context, request *scheduling.InferenceRequest, response *requesthandling.Response, _ *datalayer.EndpointMetadata) {
 	if request == nil || response == nil || !response.EndOfStream {
@@ -420,6 +478,8 @@ type settlement struct {
 
 // settled returns what a dispatched request is charged at end of stream:
 //   - an error status from the model server with no usage is charged nothing;
+//   - a batched stream with no completion usage and at least one streamed event keeps the
+//     reservations, rather than charging its streamed events as output tokens;
 //   - a request with usage or streamed events is charged its prompt (the reported input tokens,
 //     else the estimate) plus its output (the reported output tokens, else the streamed events),
 //     however the stream ended. Usage can be partial: an Anthropic stream reports input tokens in
@@ -436,6 +496,8 @@ func (p *Plugin) settled(rec *hold, response *requesthandling.Response) settleme
 	switch {
 	case !hasUsage && rec.errorStatus.Load():
 		return settlement{}
+	case rec.batchedStream && usage.CompletionTokens <= 0 && response.StreamedEvents > 0:
+		return settlement{cost: rec.reserved, input: rec.inputReserved, uncached: rec.uncachedReserved}
 	case hasUsage || response.StreamedEvents > 0:
 		prompt := rec.prompt
 		uncached := prompt

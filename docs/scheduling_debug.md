@@ -44,7 +44,7 @@ This endpoint is available in the EPP controller-manager server path. The standa
           ],
           "scorers": [
             {
-              "type": "kv-cache-utilization-scorer",
+              "type": "endpoint-attribute-scorer",
               "name": "kv-cache-utilization-scorer",
               "weight": 1.0
             }
@@ -54,7 +54,7 @@ This endpoint is available in the EPP controller-manager server path. The standa
               "endpoint": "default/pod1",
               "weightedScore": 0.83,
               "scorerScores": {
-                "kv-cache-utilization-scorer/kv-cache-utilization-scorer": 0.83
+                "kv-cache-utilization-scorer/endpoint-attribute-scorer": 0.83
               }
             }
           ],

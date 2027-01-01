@@ -28,7 +28,9 @@ import (
 // SubscriberManager manages multiple ZMQ subscribers, one per LLM engine.
 type SubscriberManager struct {
 	pool         *Pool
+	options      []SubscriberOption
 	subscribers  map[string]*subscriberEntry
+	lookups      map[string]context.CancelFunc
 	replayTimers replayTimers
 	mu           sync.RWMutex
 }
@@ -45,12 +47,73 @@ type subscriberEntry struct {
 	done chan struct{}
 }
 
+// SubscriberOption configures the receivers owned by a subscriber manager.
+type SubscriberOption func(*zmqSubscriber)
+
+// WithResetOnLoss requires a single publisher with contiguous sequence
+// numbers. It resets the source's consumers on a sequence gap or repeat,
+// disconnect, malformed frame, undecodable payload or queue rejection
+// of a nonempty batch. It has no effect with a snapshot endpoint or
+// without a source endpoint.
+func WithResetOnLoss() SubscriberOption {
+	return func(z *zmqSubscriber) { z.resetOnLoss = z.sourceEndpoint != "" && z.snapshotEndpoint == "" }
+}
+
 // NewSubscriberManager creates a new subscriber manager.
-func NewSubscriberManager(pool *Pool) *SubscriberManager {
+func NewSubscriberManager(pool *Pool, options ...SubscriberOption) *SubscriberManager {
 	return &SubscriberManager{
 		pool:         pool,
+		options:      options,
 		subscribers:  make(map[string]*subscriberEntry),
+		lookups:      make(map[string]context.CancelFunc),
 		replayTimers: (replayTimers{}).withDefaults(),
+	}
+}
+
+func (sm *SubscriberManager) StartLookup(
+	ctx context.Context, key string,
+) context.Context {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	sm.cancelLookupLocked(key)
+
+	lookupCtx, cancel := context.WithCancel(ctx)
+	sm.lookups[key] = cancel
+
+	return lookupCtx
+}
+
+// FinishLookup applies a lookup result if the lookup is still valid.
+func (sm *SubscriberManager) FinishLookup(
+	subscriberCtx, lookupCtx context.Context,
+	podIdentifier, sourceEndpoint, endpoint,
+	snapshotEndpoint, topicFilter string,
+	publishes bool,
+) error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if lookupCtx.Err() != nil {
+		return nil
+	}
+
+	sm.cancelLookupLocked(podIdentifier)
+
+	if !publishes {
+		sm.removeSubscriberLocked(subscriberCtx, podIdentifier)
+		return nil
+	}
+
+	return sm.ensureSubscriberLocked(subscriberCtx, podIdentifier,
+		sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, true)
+}
+
+// cancelLookupLocked requires sm.mu to be held.
+func (sm *SubscriberManager) cancelLookupLocked(key string) {
+	if cancel := sm.lookups[key]; cancel != nil {
+		cancel()
+		delete(sm.lookups, key)
 	}
 }
 
@@ -63,10 +126,21 @@ func (sm *SubscriberManager) EnsureSubscriber(
 	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 	remoteSocket bool,
 ) error {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
-
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	sm.cancelLookupLocked(podIdentifier)
+	return sm.ensureSubscriberLocked(ctx, podIdentifier, sourceEndpoint,
+		endpoint, snapshotEndpoint, topicFilter, remoteSocket)
+}
+
+// ensureSubscriberLocked requires sm.mu to be held.
+func (sm *SubscriberManager) ensureSubscriberLocked(
+	ctx context.Context,
+	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
+	remoteSocket bool,
+) error {
+	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
 	// Check if subscriber already exists
 	if entry, exists := sm.subscribers[podIdentifier]; exists {
@@ -100,6 +174,9 @@ func (sm *SubscriberManager) EnsureSubscriber(
 	subscriber := newZMQSubscriber(
 		sm.pool, podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 	subscriber.replayTimers = sm.replayTimers
+	for _, opt := range sm.options {
+		opt(subscriber)
+	}
 
 	// Create a context and start subscriber
 	subCtx, cancel := context.WithCancel(ctx)
@@ -132,10 +209,18 @@ func (sm *SubscriberManager) EnsureSubscriber(
 
 // RemoveSubscriber removes a subscriber for the given pod identifier and reports whether it existed.
 func (sm *SubscriberManager) RemoveSubscriber(ctx context.Context, podIdentifier string) bool {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
-
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	sm.cancelLookupLocked(podIdentifier)
+	return sm.removeSubscriberLocked(ctx, podIdentifier)
+}
+
+// removeSubscriberLocked requires sm.mu to be held.
+func (sm *SubscriberManager) removeSubscriberLocked(
+	ctx context.Context, podIdentifier string,
+) bool {
+	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 
 	entry, exists := sm.subscribers[podIdentifier]
 	if !exists {
@@ -197,6 +282,9 @@ func (sm *SubscriberManager) Shutdown(ctx context.Context) {
 	debugLogger.Info("Shutting down subscriber manager")
 
 	sm.mu.Lock()
+	for key := range sm.lookups {
+		sm.cancelLookupLocked(key)
+	}
 	dones := make([]chan struct{}, 0, len(sm.subscribers))
 	for podIdentifier, entry := range sm.subscribers {
 		debugLogger.Info("Shutting down subscriber", "podIdentifier", podIdentifier)

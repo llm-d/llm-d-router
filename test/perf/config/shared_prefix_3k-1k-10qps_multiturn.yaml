@@ -1,0 +1,52 @@
+job:
+  image:
+    repository: quay.io/inference-perf/inference-perf
+    tag: 29ec1d4
+  serviceAccountName: inference-perf-sa
+
+  resources:
+    requests:
+      cpu: "10"
+      memory: "50Gi"
+
+logLevel: INFO
+
+token:
+  hfSecret:
+    name: hf-secret
+    key: token
+
+config:
+  load:
+    type: constant
+    stages:
+      - rate: 10
+        duration: 80
+    num_workers: 10
+    worker_max_concurrency: 100
+    worker_max_tcp_connections: 2500
+  api:
+    type: completion
+    streaming: true
+  server:
+    type: vllm
+    model_name: Qwen/Qwen3-8B
+    base_url: http://optimized-baseline-guide-epp:80
+    ignore_eos: true
+  data:
+    type: shared_prefix
+    shared_prefix:
+      num_groups: 20
+      num_prompts_per_group: 10
+      system_prompt_len: 1280
+      question_len: 1664
+      output_len: 1024
+      enable_multi_turn_chat: true
+  report:
+    request_lifecycle:
+      summary: true
+      per_stage: true
+      per_request: true
+  storage:
+    local_storage:
+      path: "./reports"

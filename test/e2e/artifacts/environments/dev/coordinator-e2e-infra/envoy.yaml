@@ -106,6 +106,11 @@ data:
                                 headers:
                                   - name: x-llm-d-epp-profile
                                     present_match: true
+                              # The pod response gets one name twice, like a pod that sends two
+                              # Set-Cookie headers. ext_proc sees both values.
+                              response_headers_to_add:
+                                - header: {key: x-e2e-repeated, value: first}
+                                - header: {key: x-e2e-repeated, value: last}
                               route:
                                 cluster: original_destination_cluster
                                 timeout: 86400s
@@ -170,7 +175,6 @@ data:
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-                          suppress_envoy_headers: true
                     http2_protocol_options:
                       max_concurrent_streams: 100
                       initial_stream_window_size: 65536
@@ -209,6 +213,14 @@ data:
           original_dst_lb_config:
             use_http_header: true
             http_header_name: x-gateway-destination-endpoint
+          # Match the downstream HTTP version so HTTP/1.1 pipeline calls stay on
+          # HTTP/1.1 and HTTP/2 gRPC calls reach workers over h2c.
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              use_downstream_protocol_config:
+                http_protocol_options: {}
+                http2_protocol_options: {}
         # Coordinator backend — TLS, resolved by Service DNS name. Serves
         # the default (no x-llm-d-epp-profile) route as the pipeline entry point.
         - name: coordinator
@@ -249,6 +261,15 @@ data:
               "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
               common_tls_context:
                 validation_context:
+          # Match the downstream HTTP version so HTTP/1.1 requests stay on
+          # HTTP/1.1 and HTTP/2 gRPC calls use HTTP/2 over TLS. Leave
+          # alpn_protocols unset so Envoy selects the matching ALPN protocol.
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              use_downstream_protocol_config:
+                http_protocol_options: {}
+                http2_protocol_options: {}
         # Single ext_proc cluster — the one EPP serving all three phases.
         - name: ext_proc_epd
           type: STRICT_DNS
@@ -265,6 +286,9 @@ data:
           health_checks:
             - timeout: 2s
               interval: 10s
+              # Envoy checks a cluster without traffic every 60s by default;
+              # the chart uses 1s.
+              no_traffic_interval: 1s
               unhealthy_threshold: 3
               healthy_threshold: 2
               reuse_connection: true

@@ -22,7 +22,7 @@
 #
 # Usage:
 #   REGISTRY=ghcr.io/llm-d OUTDIR=sbom ./scripts/collect-sboms.sh v0.11.0 \
-#     llm-d-router-endpoint-picker llm-d-router-disagg-sidecar llm-d-router-coordinator
+#     llm-d-router-endpoint-picker llm-d-router-disagg-sidecar llm-d-router-coordinator llm-d-router
 set -euo pipefail
 
 registry="${REGISTRY:-ghcr.io/llm-d}"

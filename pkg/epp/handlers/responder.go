@@ -17,68 +17,27 @@ limitations under the License.
 package handlers
 
 import (
-	"context"
 	"net/http"
-	"strings"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
-	"sigs.k8s.io/controller-runtime/pkg/log"
+	"google.golang.org/grpc/codes"
 
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
-	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
-	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 )
 
-// tryRespondLocally offers the request to each configured Responder in order. The first one
-// to return a response answers it, and the caller must stop and return the error it gets
-// back (nil on success; the response is stored on reqCtx and sent by the state machine).
-//
-// It reports false when no responder claimed the request, in which case normal routing
-// continues.
-func (s *StreamingServer) tryRespondLocally(ctx context.Context, reqCtx *RequestContext) (bool, error) {
-	if len(s.responders) == 0 {
-		return false, nil
-	}
-	// Only GET is supported; extend this check when a responder needs another method.
-	if reqCtx.Request.Headers[":method"] != http.MethodGet {
-		return false, nil
-	}
-
-	path, _, _ := strings.Cut(reqCtx.Request.Headers[":path"], "?")
-	request := &fwkrh.RequestLine{
-		Method: http.MethodGet,
-		Path:   path,
-	}
-
-	var endpoints []fwkdl.Endpoint
-	if s.datastore != nil {
-		endpoints = s.datastore.PodList(func(_ fwkdl.Endpoint) bool { return true })
-	}
-	for _, responder := range s.responders {
-		resp, err := responder.Respond(ctx, request, endpoints)
-		if err != nil {
-			return true, err
-		}
-		if resp == nil {
-			continue
-		}
-		reqCtx.localResp = immediateResponse(resp)
-		reqCtx.requestState = requestAnsweredLocal
-		log.FromContext(ctx).V(logutil.DEFAULT).Info("EPP answered request locally",
-			"responder", responder.TypedName(), "path", request.Path)
-		return true, nil
-	}
-	return false, nil
-}
-
-// immediateResponse renders a plugin response as the ext-proc message that ends the exchange.
-func immediateResponse(resp *fwkrh.LocalResponse) *extProcPb.ProcessingResponse {
-	statusCode := resp.StatusCode
+// localReplyToImmediateResponse renders an engine.LocalReply as the ext-proc
+// message that ends the exchange.
+func localReplyToImmediateResponse(reply *engine.LocalReply) *extProcPb.ProcessingResponse {
+	statusCode := reply.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
 	}
-
-	return envoy.BuildImmediateResponse(envoyTypePb.StatusCode(statusCode), envoy.GenerateHeadersMutation(resp.Headers), resp.Body, nil)
+	var grpcStatus *extProcPb.GrpcStatus
+	if reply.GRPCCode != codes.OK {
+		grpcStatus = &extProcPb.GrpcStatus{Status: uint32(reply.GRPCCode)}
+	}
+	//#nosec G115 -- an HTTP status from net/http
+	return envoy.BuildImmediateResponse(envoyTypePb.StatusCode(statusCode), envoy.GenerateHeadersMutation(reply.Headers), reply.Body, grpcStatus)
 }

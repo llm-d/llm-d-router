@@ -110,7 +110,7 @@ func TestSweepDropsStaleEmptyEndpoints(t *testing.T) {
 	m.ensureEndpointLocked("default/empty", 1000, t0)
 	held := m.ensureEndpointLocked("default/held", 1000, t0)
 	s := m.bindLocked("s1", held)
-	s.lastActivity = t0.Add(endpointStaleAfter + time.Second)
+	s.committedTokens, s.lastActivity = 300, t0.Add(endpointStaleAfter+time.Second)
 
 	m.sweep(t0.Add(endpointStaleAfter))
 	require.Contains(t, m.endpoints, "default/empty")
@@ -120,16 +120,21 @@ func TestSweepDropsStaleEmptyEndpoints(t *testing.T) {
 	require.Contains(t, m.endpoints, "default/held")
 }
 
-// A session is new until it has an endpoint and a dispatched turn: a session
-// Pick reserved onto a pod but PreRequest has not bound yet is still new, and
-// so is a paused session whose pod left the pool.
+// A session is new until it has an endpoint and a turn in flight or accepted:
+// a session Pick reserved onto a pod but PreRequest has not bound yet is still
+// new, and so are a session whose only turn the model server rejected and a
+// paused session whose pod left the pool.
 func TestSessionClass(t *testing.T) {
 	m := newSessionManager(testConfig())
 	ep := m.ensureEndpointLocked("default/ep-a", 1000, t0)
 
 	s := m.bindLocked("s1", ep)
 	require.Equal(t, classNew, s.class(), "bound, never dispatched")
-	s.turnCount = 1
+	s.inflightTokens = 100
+	require.Equal(t, classAdmitted, s.class(), "turn in flight")
+	s.inflightTokens = 0
+	require.Equal(t, classNew, s.class(), "only turn rejected")
+	s.committedTokens = 300
 	require.Equal(t, classAdmitted, s.class())
 	s.paused = true
 	require.Equal(t, classPaused, s.class())
@@ -143,7 +148,7 @@ func TestSessionClass(t *testing.T) {
 // The accounting rule: a live reservation counts its reserved size, a paused
 // session counts nothing, any other session its full size.
 func TestFootprint(t *testing.T) {
-	s := &session{committedTokens: 300, inflightTokens: 500, turnCount: 1}
+	s := &session{committedTokens: 300, inflightTokens: 500}
 	require.Equal(t, float64(500), s.footprint(t0), "in-flight estimate above the committed total")
 	s.inflightTokens = 0
 	require.Equal(t, float64(300), s.footprint(t0))
@@ -160,7 +165,7 @@ func TestFootprint(t *testing.T) {
 func TestReclaimable(t *testing.T) {
 	m := newSessionManager(testConfig())
 	idle := func() *session {
-		return &session{committedTokens: 300, turnCount: 1, lastResponseAt: t0}
+		return &session{committedTokens: 300, lastResponseAt: t0}
 	}
 	later := t0.Add(time.Minute)
 	m.idleGracePeriod = time.Minute
@@ -179,8 +184,8 @@ func TestReclaimable(t *testing.T) {
 	s.reservedUntil = later.Add(time.Second)
 	require.False(t, m.reclaimableLocked(s, later), "live reservation")
 	s = idle()
-	s.turnCount = 0
-	require.False(t, m.reclaimableLocked(s, later), "never dispatched")
+	s.committedTokens = 0
+	require.False(t, m.reclaimableLocked(s, later), "no turn accepted")
 }
 
 // A session with a turn queued is never offered for reclaim, and the
@@ -190,7 +195,7 @@ func TestIdleSessionsSkipQueued(t *testing.T) {
 	ep := m.ensureEndpointLocked("default/ep-a", 1000, t0)
 	for id, tokens := range map[string]int64{"s1": 300, "s2": 200} {
 		s := m.bindLocked(id, ep)
-		s.committedTokens, s.turnCount, s.lastResponseAt = tokens, 1, t0
+		s.committedTokens, s.lastResponseAt = tokens, t0
 	}
 	later := t0.Add(time.Minute)
 
@@ -209,7 +214,7 @@ func TestReclaimLongestIdleFirst(t *testing.T) {
 	ep := m.ensureEndpointLocked("default/ep-a", 1000, t0)
 	for id, idleFor := range map[string]time.Duration{"old": 3 * time.Minute, "mid": 2 * time.Minute, "new": time.Minute} {
 		s := m.bindLocked(id, ep)
-		s.committedTokens, s.turnCount = 300, 1
+		s.committedTokens = 300
 		s.lastResponseAt = t0.Add(-idleFor)
 	}
 
@@ -220,23 +225,32 @@ func TestReclaimLongestIdleFirst(t *testing.T) {
 	require.False(t, m.sessions["new"].paused)
 }
 
-// A live reservation keeps a never-dispatched session through the sweep;
-// once it expires the session is dropped, but a dispatched session whose
-// reservation expired stays until the idle TTL.
+// A live reservation keeps a session that holds no KV through the sweep;
+// once it expires the session is dropped, even if its only turn was rejected
+// within the idle TTL and a retry is queued, but a session that holds KV
+// stays until the idle TTL.
 func TestSweepReservationExpiry(t *testing.T) {
 	m := newSessionManager(testConfig())
 	ep := m.ensureEndpointLocked("default/ep-a", 1000, t0)
 	fresh := m.bindLocked("fresh", ep)
 	fresh.reservedTokens, fresh.reservedUntil = 100, t0.Add(reservationTTL)
+	rejected := m.bindLocked("rejected", ep)
+	rejected.lastResponseAt, rejected.lastActivity = t0, t0
+	rejected.reservedTokens, rejected.reservedUntil = 100, t0.Add(reservationTTL)
+	m.recordPending("rejected", "retry")
 	resumed := m.bindLocked("resumed", ep)
-	resumed.turnCount, resumed.paused, resumed.lastActivity = 1, true, t0
+	resumed.committedTokens, resumed.paused, resumed.lastActivity = 300, true, t0
 	resumed.reservedTokens, resumed.reservedUntil = 100, t0.Add(reservationTTL)
 
 	m.sweep(t0)
 	require.Contains(t, m.sessions, "fresh")
+	require.Contains(t, m.sessions, "rejected")
 
 	m.sweep(t0.Add(reservationTTL))
 	require.NotContains(t, m.sessions, "fresh")
+	require.NotContains(t, m.sessions, "rejected")
+	require.NotContains(t, ep.sessions, "rejected")
+	require.Equal(t, 1, m.pendingBySession["rejected"])
 	require.Contains(t, m.sessions, "resumed")
 }
 
@@ -246,9 +260,9 @@ func TestSnapshotCountsPaused(t *testing.T) {
 	m := newSessionManager(testConfig())
 	ep := m.ensureEndpointLocked("default/ep-a", 1000, t0)
 	idle := m.bindLocked("idle", ep)
-	idle.committedTokens, idle.turnCount, idle.lastActivity = 300, 1, t0
+	idle.committedTokens, idle.lastActivity = 300, t0
 	paused := m.bindLocked("paused", ep)
-	paused.committedTokens, paused.turnCount, paused.lastActivity, paused.paused = 200, 1, t0, true
+	paused.committedTokens, paused.lastActivity, paused.paused = 200, t0, true
 
 	snap := m.snapshot(t0)
 	require.Equal(t, 1, snap.idle)
@@ -277,7 +291,7 @@ func TestRemoveEndpointClearsPaused(t *testing.T) {
 	m := newSessionManager(testConfig())
 	ep := m.ensureEndpointLocked("default/pod-a", 1000, t0)
 	s := m.bindLocked("s1", ep)
-	s.committedTokens, s.turnCount, s.paused = 300, 1, true
+	s.committedTokens, s.paused = 300, true
 
 	m.removeEndpoint("default/pod-a")
 

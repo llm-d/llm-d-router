@@ -19,10 +19,6 @@ package dcgm
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-
-	"github.com/prometheus/common/expfmt"
-	"github.com/prometheus/common/model"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
@@ -37,10 +33,6 @@ const (
 	defaultDCGMPort               = 9400
 	defaultDCGMInsecureSkipVerify = true
 )
-
-// maxResponseBytes caps the payload read from one scrape, so a hostile or broken
-// exporter cannot exhaust memory in the parser. It matches the metrics source cap.
-const maxResponseBytes = 8 << 20 // 8 MiB
 
 type dcgmDatasourceParams struct {
 	Scheme             string `json:"scheme"`
@@ -62,9 +54,10 @@ type dcgmDatasourceParams struct {
 // NewHTTPDCGMDataSource constructs a DCGMDataSource with the given parameters.
 // Use this function directly in tests to bypass JSON parameter marshaling.
 func NewHTTPDCGMDataSource(scheme, path string, port int, name string, opts ...http.Option) (*http.HTTPDataSource[metrics.PrometheusMetricMap], error) {
-	opts = append([]http.Option{http.WithPortOverride(port)}, opts...)
+	parser, observer := metrics.NewFilteringParser()
+	opts = append([]http.Option{http.WithPortOverride(port), observer}, opts...)
 	return http.NewHTTPDataSource(scheme, path, http.TLSOptions{SkipVerify: defaultDCGMInsecureSkipVerify},
-		DCGMDataSourceType, name, parsePrometheus, opts...)
+		DCGMDataSourceType, name, parser, opts...)
 }
 
 // DCGMDataSourceFactory instantiates a dcgm-data-source plugin from configuration.
@@ -91,10 +84,11 @@ func DCGMDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Handl
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, intervalOpt, sharedOpt)
+	parser, observer := metrics.NewFilteringParser()
+	opts = append(opts, intervalOpt, sharedOpt, observer)
 
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path, http.TLSOptions{SkipVerify: cfg.InsecureSkipVerify},
-		DCGMDataSourceType, name, parsePrometheus, opts...)
+		DCGMDataSourceType, name, parser, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create DCGM data source: %w", err)
 	}
@@ -108,9 +102,4 @@ func defaultDCGMConfigParams() *dcgmDatasourceParams {
 		Port:               defaultDCGMPort,
 		InsecureSkipVerify: defaultDCGMInsecureSkipVerify,
 	}
-}
-
-func parsePrometheus(data io.Reader) (metrics.PrometheusMetricMap, error) {
-	parser := expfmt.NewTextParser(model.LegacyValidation)
-	return parser.TextToMetricFamilies(io.LimitReader(data, maxResponseBytes))
 }

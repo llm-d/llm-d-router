@@ -31,8 +31,10 @@ import (
 const (
 	EndpointAttributeScorerType = "endpoint-attribute-scorer"
 
-	algorithmLinearLowerIsBetter  = "linear_lower_is_better"
-	algorithmLinearHigherIsBetter = "linear_higher_is_better"
+	// AlgorithmLinearLowerIsBetter scores the lowest attribute value highest.
+	AlgorithmLinearLowerIsBetter = "linear_lower_is_better"
+	// AlgorithmLinearHigherIsBetter scores the highest attribute value highest.
+	AlgorithmLinearHigherIsBetter = "linear_higher_is_better"
 )
 
 // compile-time type assertion
@@ -101,10 +103,10 @@ func NewEndpointAttributeScorer(name string, params parameters) (*EndpointAttrib
 		return nil, errors.New("endpoint attribute scorer requires a non-empty attributeKey")
 	}
 	switch params.Algorithm.Type {
-	case algorithmLinearLowerIsBetter, algorithmLinearHigherIsBetter:
+	case AlgorithmLinearLowerIsBetter, AlgorithmLinearHigherIsBetter:
 	default:
 		return nil, fmt.Errorf("endpoint attribute scorer algorithm.type must be %q or %q, got %q",
-			algorithmLinearLowerIsBetter, algorithmLinearHigherIsBetter, params.Algorithm.Type)
+			AlgorithmLinearLowerIsBetter, AlgorithmLinearHigherIsBetter, params.Algorithm.Type)
 	}
 
 	normalization := params.Algorithm.Normalization
@@ -124,7 +126,7 @@ func NewEndpointAttributeScorer(name string, params parameters) (*EndpointAttrib
 	return &EndpointAttributeScorer{
 		typedName:     fwkplugin.TypedName{Type: EndpointAttributeScorerType, Name: name},
 		dataKey:       dataKey,
-		lowerIsBetter: params.Algorithm.Type == algorithmLinearLowerIsBetter,
+		lowerIsBetter: params.Algorithm.Type == AlgorithmLinearLowerIsBetter,
 		fixedRange:    normalization.FixedRange,
 	}, nil
 }

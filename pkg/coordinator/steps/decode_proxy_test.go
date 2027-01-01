@@ -170,6 +170,33 @@ func TestNewDecodeProxyRequest_SignsWhenTrustedCallerAuthConfigured(t *testing.T
 	})
 }
 
+func TestNewDecodeProxyRequest_SignsCapturedRoutingHeaders(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+	body := map[string]any{"model": "llama-3-8b"}
+
+	t.Run("signed_when_configured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"}, gateway.WithTrustedCallerAuth(auth))
+		req, err := newDecodeProxyRequest(t.Context(), logr.Discard(), DecodeStepName, newCapturedRevisionRequestContext(t), gwClient, body, nil)
+		require.NoError(t, err)
+
+		wireBody, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		require.Equal(t, capturedRevision, req.Header.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+		verified, err := auth.VerifyRoutingHeaders(req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey), gateway.PhaseDecode, wireBody)
+		require.NoError(t, err)
+		require.Equal(t, capturedRevision, verified.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	})
+
+	t.Run("omitted_when_unconfigured", func(t *testing.T) {
+		gwClient := gateway.New(config.GatewayConfig{Address: "http://example.invalid"})
+		req, err := newDecodeProxyRequest(t.Context(), logr.Discard(), DecodeStepName, newCapturedRevisionRequestContext(t), gwClient, body, nil)
+		require.NoError(t, err)
+		require.Equal(t, capturedRevision, req.Header.Get(reqcommon.DisaggregatedRevisionHeaderKey))
+		require.Empty(t, req.Header.Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	})
+}
+
 // TestNewDecodeProxy_StripsPeerTopologyFromClientResponse verifies that
 // x-llm-d-peer-topology never reaches the client, even if a decode profile's
 // response carries it (e.g. topology-stamp-handler misconfigured on decode
@@ -194,6 +221,34 @@ func TestNewDecodeProxy_StripsPeerTopologyFromClientResponse(t *testing.T) {
 
 	if got := rec.Header().Get(reqcommon.PeerTopologyHeaderKey); got != "" {
 		t.Fatalf("x-llm-d-peer-topology leaked to client response, got %q", got)
+	}
+}
+
+// The gateway's Envoy sets x-envoy-upstream-service-time for EPP. The client
+// listener suppresses the x-envoy-* headers, so the coordinator must not pass
+// this one on from the gateway's reply.
+func TestNewDecodeProxy_StripsEnvoyServiceTimeFromClientResponse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(reqcommon.HeaderEnvoyUpstreamServiceTime, "12")
+		w.Header().Set("x-keep", "kept")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, upstream.URL, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+
+	proxy, _ := newDecodeProxy(logr.Discard(), http.DefaultTransport, nil)
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(reqcommon.HeaderEnvoyUpstreamServiceTime); got != "" {
+		t.Errorf("%s reached the client: %q", reqcommon.HeaderEnvoyUpstreamServiceTime, got)
+	}
+	if got := rec.Header().Get("x-keep"); got != "kept" {
+		t.Errorf("x-keep = %q, want kept", got)
 	}
 }
 
@@ -410,26 +465,38 @@ func TestNewDecodeProxy_GenerateTransportErrorsKeepEmptyBody(t *testing.T) {
 }
 
 // The vLLM generate route has no error envelope, so an empty 5xx gets a bare
-// 502, as a transport failure does, without being recorded as one.
+// 502, as a transport failure does, without being recorded as one. An empty 503
+// stays a 503.
 func TestNewDecodeProxy_VLLMGenerateEmpty5xxKeepsEmptyBody(t *testing.T) {
-	transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode:    http.StatusInternalServerError,
-			Header:        http.Header{},
-			Body:          http.NoBody,
-			ContentLength: 0,
-		}, nil
-	})
-	proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
-	rec := httptest.NewRecorder()
+	for _, tc := range []struct {
+		name     string
+		upstream int
+		want     int
+	}{
+		{name: "internal_server_error", upstream: http.StatusInternalServerError, want: http.StatusBadGateway},
+		{name: "service_unavailable", upstream: http.StatusServiceUnavailable, want: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := roundTripperFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    tc.upstream,
+					Header:        http.Header{},
+					Body:          http.NoBody,
+					ContentLength: 0,
+				}, nil
+			})
+			proxy, outcome := newDecodeProxy(logr.Discard(), transport, nil)
+			rec := httptest.NewRecorder()
 
-	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
+			proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, reqcommon.PathVLLMGenerate, nil))
 
-	require.Equal(t, http.StatusBadGateway, rec.Code)
-	require.Empty(t, rec.Body.String())
-	require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
-	require.Equal(t, http.StatusInternalServerError, outcome.Status)
-	require.NoError(t, outcome.TransportErr)
+			require.Equal(t, tc.want, rec.Code)
+			require.Empty(t, rec.Body.String())
+			require.Empty(t, rec.Header().Get(reqcommon.HeaderContentType))
+			require.Equal(t, tc.upstream, outcome.Status)
+			require.NoError(t, outcome.TransportErr)
+		})
+	}
 }
 
 func TestNewDecodeProxy_UpstreamErrorsAreForwarded(t *testing.T) {
@@ -1023,7 +1090,7 @@ func TestPrefillStep_LargeRawFieldUsesSegmentedBody(t *testing.T) {
 	}
 	probe := newReqCtx()
 	format := resolveFormat(step.workerFormat, probe.OriginalPath)
-	expectedBody, err := step.buildPrefillBody(context.Background(), probe, format)
+	expectedBody, _, err := step.buildPrefillBody(context.Background(), probe, format)
 	require.NoError(t, err)
 	want, err := reqcommon.MarshalRequestBody(expectedBody)
 	require.NoError(t, err)

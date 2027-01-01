@@ -55,9 +55,10 @@ const (
 )
 
 var (
-	_ plugin.ConsumerPlugin                   = &Plugin{}
-	_ requesthandling.ResponseHeaderProcessor = &Plugin{}
-	_ requesthandling.ResponseBodyProcessor   = &Plugin{}
+	_ plugin.ConsumerPlugin                       = &Plugin{}
+	_ requesthandling.ResponseHeaderProcessor     = &Plugin{}
+	_ requesthandling.ResponseBodyProcessor       = &Plugin{}
+	_ requesthandling.ResponseBodyEndOfStreamOnly = &Plugin{}
 )
 
 // Parameters is the plugin configuration.
@@ -97,6 +98,9 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		return nil, err
 	}
 	if handle != nil {
+		if err := plugin.ValidateProfileName(handle, params.PrefillProfileName); err != nil {
+			return nil, fmt.Errorf("%s plugin %q: invalid prefillProfileName: %w", PluginType, name, err)
+		}
 		if err := registerMetrics(handle.Metrics()); err != nil {
 			return nil, err
 		}
@@ -162,6 +166,11 @@ func (p *Plugin) ResponseHeader(_ context.Context, request *scheduling.Inference
 		status = response.Headers["status"]
 	}
 	p.statuses.Store(request.RequestID, status)
+}
+
+// ResponseBodyEndOfStreamOnly implements requesthandling.ResponseBodyEndOfStreamOnly.
+func (p *Plugin) ResponseBodyEndOfStreamOnly() bool {
+	return true
 }
 
 // ResponseBody records the request's outcome and latency at end of stream.

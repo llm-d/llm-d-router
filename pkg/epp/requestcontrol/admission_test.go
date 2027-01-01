@@ -38,7 +38,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -145,9 +144,9 @@ func TestLegacyAdmissionController_Admit(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			reqCtx := &handlers.RequestContext{
+			reqCtx := &RequestContext{
 				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
-				Request: &handlers.Request{
+				Request: &Request{
 					Metadata: map[string]any{},
 				},
 			}
@@ -333,9 +332,9 @@ func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			reqCtx := &handlers.RequestContext{
+			reqCtx := &RequestContext{
 				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
-				Request:           &handlers.Request{Metadata: map[string]any{}},
+				Request:           &Request{Metadata: map[string]any{}},
 			}
 			detector := queueLoad
 			if tc.detector != nil {
@@ -363,9 +362,9 @@ func TestLegacyAdmissionController_AdmitByStage(t *testing.T) {
 // as is and must not cost an allocation per endpoint.
 func TestLegacyAdmissionController_Admit_SingleStagePoolAllocations(t *testing.T) {
 	ctx := context.Background()
-	reqCtx := &handlers.RequestContext{
+	reqCtx := &RequestContext{
 		SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
-		Request:           &handlers.Request{Metadata: map[string]any{}},
+		Request:           &Request{Metadata: map[string]any{}},
 	}
 	for name, labels := range map[string]map[string]string{
 		"unlabeled":    nil,
@@ -471,9 +470,9 @@ func TestFlowControlAdmissionController_RequestTTL(t *testing.T) {
 			if tc.headerPresent {
 				headers[tc.headerName] = tc.header
 			}
-			reqCtx := &handlers.RequestContext{
+			reqCtx := &RequestContext{
 				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
-				Request:           &handlers.Request{Headers: headers, Metadata: map[string]any{}},
+				Request:           &Request{Headers: headers, Metadata: map[string]any{}},
 			}
 			fc := &mockFlowController{outcome: fctypes.QueueOutcomeDispatched}
 			controller := NewFlowControlAdmissionController(fc, "pool", &mocks.MockEndpointCandidates{})
@@ -653,9 +652,9 @@ func TestFlowControlAdmissionController_Admit(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			reqCtx := &handlers.RequestContext{
+			reqCtx := &RequestContext{
 				SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
-				Request: &handlers.Request{
+				Request: &Request{
 					Metadata: map[string]any{},
 				},
 			}
@@ -685,10 +684,10 @@ func TestFlowControlAdmissionController_StampsQueueDuration(t *testing.T) {
 	t.Parallel()
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
 
-	newReqCtx := func() *handlers.RequestContext {
-		return &handlers.RequestContext{
+	newReqCtx := func() *RequestContext {
+		return &RequestContext{
 			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "test-req"},
-			Request:           &handlers.Request{Metadata: map[string]any{}},
+			Request:           &Request{Metadata: map[string]any{}},
 		}
 	}
 

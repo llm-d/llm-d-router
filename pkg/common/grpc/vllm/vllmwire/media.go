@@ -68,6 +68,23 @@ func (r *Request) MediaItems() ([]MediaItem, error) {
 	return items, nil
 }
 
+// MediaItems parses per-item metadata from MediaBodies without copying raw
+// bytes.
+func (p *PreparedPrompt) MediaItems() ([]MediaItem, error) {
+	if p == nil || len(p.MediaBodies) == 0 {
+		return nil, nil
+	}
+	items := make([]MediaItem, len(p.MediaBodies))
+	for i, body := range p.MediaBodies {
+		item, err := parseMediaItem(body)
+		if err != nil {
+			return nil, err
+		}
+		items[i] = item
+	}
+	return items, nil
+}
+
 func parseMediaItem(body []byte) (MediaItem, error) {
 	item := MediaItem{Body: body}
 	err := protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
@@ -210,40 +227,4 @@ func featuresBodySizeWithOffset(body []byte, offset uint64) int {
 		size += protowire.SizeTag(featOffset) + protowire.SizeVarint(offset)
 	}
 	return size
-}
-
-// mediaMetadataSize returns the size of a MediaItem body after dropping
-// url, data_uri, raw_bytes, and features.kwargs.
-func mediaMetadataSize(body []byte) int {
-	size := 0
-	_ = protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, field []byte) error {
-		switch {
-		case num == mediaURL || num == mediaDataURI || num == mediaRawBytes:
-		case num == mediaFeatures && wt == protowire.BytesType:
-			inner, _ := protoscan.SizeWithout(value, featKwargs)
-			size += protowire.SizeTag(mediaFeatures) + protowire.SizeBytes(inner)
-		default:
-			size += len(field)
-		}
-		return nil
-	})
-	return size
-}
-
-// appendMediaMetadata appends the MediaMetadataOnly view of body to dst.
-func appendMediaMetadata(dst, body []byte) []byte {
-	_ = protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, field []byte) error {
-		switch {
-		case num == mediaURL || num == mediaDataURI || num == mediaRawBytes:
-		case num == mediaFeatures && wt == protowire.BytesType:
-			inner, _ := protoscan.SizeWithout(value, featKwargs)
-			dst = protowire.AppendTag(dst, mediaFeatures, protowire.BytesType)
-			dst = protoscan.AppendLen(dst, inner)
-			dst, _ = protoscan.AppendWithout(dst, value, featKwargs)
-		default:
-			dst = append(dst, field...)
-		}
-		return nil
-	})
-	return dst
 }

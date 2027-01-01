@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"time"
 
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -29,6 +30,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -45,8 +47,12 @@ type ConditionalDecodeStep struct {
 	gwClient          *gateway.Client
 	promptTokenParity string
 	forwardTokenIDs   bool
-	// budget is set when the pipeline enables force-streaming.
-	budget *forceStreamBudget
+	// budget is set when the pipeline enables force-streaming, with the
+	// delivery its forced replies take.
+	budget   *forceStreamBudget
+	delivery forceStreamDelivery
+	// headerTimeout is pipeline.decode_header_timeout (see SetDecodeHeaderTimeout).
+	headerTimeout time.Duration
 }
 
 func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -57,6 +63,9 @@ func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (
 		return nil, err
 	}
 	if err := rejectForceStreamParams(ConditionalDecodeStepName, params); err != nil {
+		return nil, err
+	}
+	if err := rejectUnknownParams(ConditionalDecodeStepName, params, ParamPromptTokenParity, ParamForwardPromptTokenIDs); err != nil {
 		return nil, err
 	}
 	parity, err := parsePromptTokenParity(params)
@@ -72,7 +81,9 @@ func NewConditionalDecodeStep(gwClient *gateway.Client, params map[string]any) (
 
 func (s *ConditionalDecodeStep) Name() string { return ConditionalDecodeStepName }
 
-func (s *ConditionalDecodeStep) enableForceStream(budget *forceStreamBudget) { s.budget = budget }
+func (s *ConditionalDecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
+	s.budget, s.delivery = budget, delivery
+}
 
 func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	switch g := reqCtx.GRPC.(type) {
@@ -108,6 +119,8 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		return nil
 	}
 
+	callCtx := withPreTokenizedPrompt(ctx, s.gwClient, reqCtx)
+
 	// A non-streaming request the worker serves is force-streamed as decode
 	// would serve it. A decline or a fallback re-sends body through the probe
 	// below; the probe body names no KV handoff, so the re-send is safe. Its
@@ -126,8 +139,9 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 					forcedStatus = resp.StatusCode
 					return deferOnCacheMiss(reqCtx, resp)
 				},
+				headerTimeout: s.headerTimeout,
 			}
-			result, _, err := tryForceStream(ctx, logger, s.gwClient, s.budget, leg, reqCtx, body, shape, parity)
+			result, _, err := tryForceStream(callCtx, logger, s.gwClient, s.budget, s.delivery, leg, reqCtx, body, shape, parity)
 			if errors.Is(err, errCacheMiss) {
 				logCacheMiss(logger, forcedStatus)
 				return nil
@@ -136,6 +150,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 				if probe := forcedProbeResult(forcedStatus, err); probe != "" {
 					coordmetrics.IncConditionalDecodeProbes(probe)
 				}
+				abortCommitted(err)
 				if err != nil {
 					return err
 				}
@@ -148,12 +163,21 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 
 	logger.V(logutil.DEFAULT).Info("sending request", "path", reqCtx.OriginalPath)
 
-	proxyReq, err := newDecodeProxyRequest(ctx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
+	sendCtx := callCtx
+	if reqCtx.Stream {
+		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
+	}
+	var sseObs *usage.SSEResponseObserver
+	if s.gwClient.IsInProcess() && willScanSSEStream(reqCtx, parity) {
+		sseObs = usage.NewSSEResponseObserver()
+		sendCtx = usage.WithSSEResponseObserver(sendCtx, sseObs)
+	}
+	proxyReq, err := newDecodeProxyRequest(sendCtx, logger, ConditionalDecodeStepName, reqCtx, s.gwClient, body, probeHeaders)
 	if err != nil {
 		return err
 	}
 
-	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage)
+	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage, sseObs)
 	out := serveDecode(logger, s.gwClient.Transport(), writer, proxyReq, coordmetrics.UpstreamConditionalDecode, onProbeResponse)
 
 	if err := finalize(); err != nil {
@@ -251,7 +275,7 @@ func (s *ConditionalDecodeStep) prepareBody(reqCtx *pipeline.RequestContext) (ma
 			body[reqcommon.FieldKVTransferParams] = map[string]any{reqcommon.FieldPromptTokenIDs: reqCtx.TokenIDs}
 		}
 	case reqcommon.APITypeCompletions:
-		if len(reqCtx.TokenIDs) > 0 {
+		if forwardsCompletionsTokenIDs(reqCtx) {
 			body[reqcommon.FieldPrompt] = reqCtx.TokenIDs
 		}
 	case reqcommon.APITypeVLLMGenerate:

@@ -30,14 +30,22 @@ import (
 // Decision outcome labels. Each Filter call records exactly one of these,
 // capturing whether kv-cache affinity or load decided the candidate set.
 const (
-	// outcomeSticky: the affinity gate narrowed the set to endpoints whose
+	// OutcomeSticky: the affinity gate narrowed the set to endpoints whose
 	// prefix cache score met the threshold, and the load gate kept them.
-	outcomeSticky = "sticky"
-	// outcomeNoMatch: no endpoint met the affinity threshold, so all were kept.
-	outcomeNoMatch = "no_match"
-	// outcomeLoadOverride: the TTFT load gate broke stickiness because sticky
+	OutcomeSticky = "sticky"
+	// OutcomeNoMatch: no endpoint met the affinity threshold, so all were kept.
+	OutcomeNoMatch = "no_match"
+	// OutcomeLoadOverride: the TTFT load gate broke stickiness because sticky
 	// endpoints were too slow, reopening eligible non-sticky endpoints.
-	outcomeLoadOverride = "load_override"
+	OutcomeLoadOverride = "load_override"
+	// outcomeColdTargetGuard: the TTFT load gate or the queue caps of the sticky
+	// endpoints would have broken stickiness, but no non-sticky endpoint could
+	// take the request (KV cache usage at or above MaxColdKVCacheUsage, or a full
+	// queue), so the sticky set was kept.
+	outcomeColdTargetGuard = "cold_target_guard"
+	// outcomeQueueCapOverride: every sticky endpoint was at its engine's queue
+	// cap, so only the non-sticky endpoints with room were kept.
+	outcomeQueueCapOverride = "queue_cap_override"
 	// outcomeExploration: the gate was skipped for exploration.
 	outcomeExploration = "exploration"
 	// outcomeNotApplicable: the filter had nothing to decide (a single

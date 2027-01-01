@@ -449,3 +449,76 @@ func TestScoreEndpointWithoutPredictionDoesNotOutscoreNegative(t *testing.T) {
 		})
 	}
 }
+
+func TestScoreNegativeTierPreservesHeadroomSign(t *testing.T) {
+	tests := []struct {
+		name                     string
+		dispatchedA, dispatchedB int
+		ttftA, tpotA             float64
+		ttftB, tpotB             float64
+		wantExactBounds          bool
+	}{
+		{
+			name:        "idle_mixed_sign_ttft",
+			dispatchedA: 0, dispatchedB: 0,
+			ttftA: 380, tpotA: -6,
+			ttftB: -110, tpotB: -6,
+		},
+		{
+			name:        "idle_mixed_sign_tpot",
+			dispatchedA: 0, dispatchedB: 0,
+			ttftA: -45, tpotA: 24,
+			ttftB: -45, tpotB: -8,
+		},
+		{
+			name:        "busy_neg_tpot_only_dominance",
+			dispatchedA: 3, dispatchedB: 7,
+			ttftA: 390, tpotA: -5,
+			ttftB: 30, tpotB: -48,
+		},
+		{
+			name:        "busy_neg_ttft_only_margin",
+			dispatchedA: 3, dispatchedB: 7,
+			ttftA: -25, tpotA: 18,
+			ttftB: -25, tpotB: 2,
+		},
+		{
+			name:        "busy_both_neg_smallest_deficit",
+			dispatchedA: 3, dispatchedB: 7,
+			ttftA: -12, tpotA: -4,
+			ttftB: -110, tpotB: -32,
+			wantExactBounds: true,
+		},
+	}
+
+	for _, strategy := range []HeadroomSelectionStrategy{StrategyLeast, StrategyMost} {
+		for _, tt := range tests {
+			t.Run(string(strategy)+"_"+tt.name, func(t *testing.T) {
+				cfg := DefaultConfig
+				cfg.HeadroomSelectionStrategy = strategy
+				scorer := NewPlugin(cfg)
+
+				epA := makeLatencyScorerEndpoint("better", 0.3, 0, tt.dispatchedA)
+				epB := makeLatencyScorerEndpoint("worse", 0.7, 4, tt.dispatchedB)
+				epA.Put(attrlatency.LatencyPredictionInfoDataKey,
+					attrlatency.NewLatencyPredictionInfo(tt.ttftA >= 0, tt.tpotA >= 0, tt.ttftA, tt.tpotA, 100, 45, tt.dispatchedA))
+				epB.Put(attrlatency.LatencyPredictionInfoDataKey,
+					attrlatency.NewLatencyPredictionInfo(tt.ttftB >= 0, tt.tpotB >= 0, tt.ttftB, tt.tpotB, 500, 88, tt.dispatchedB))
+
+				scores := scorer.Score(context.Background(), nil, []fwksched.Endpoint{epA, epB})
+				if scores[epA] <= scores[epB] {
+					t.Errorf("better endpoint (%g, %g) should outscore worse endpoint (%g, %g): better=%f worse=%f",
+						tt.ttftA, tt.tpotA, tt.ttftB, tt.tpotB, scores[epA], scores[epB])
+				}
+				if tt.wantExactBounds {
+					if scores[epA] != 1.0 {
+						t.Errorf("better endpoint score = %f, want 1.0", scores[epA])
+					}
+					if scores[epB] != 1.0/float64(wMax+1) {
+						t.Errorf("worse endpoint score = %f, want %f", scores[epB], 1.0/float64(wMax+1))
+					}
+				}
+			})
+		}
+	}
+}

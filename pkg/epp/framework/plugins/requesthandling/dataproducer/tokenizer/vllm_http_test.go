@@ -53,6 +53,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -318,9 +319,7 @@ func TestProduce_ChatCompletionsVLLMHTTPUsesRawPayload(t *testing.T) {
 
 	req := &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
 			Payload: fwkrequest.PayloadMap{
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 				"model":    "caller-supplied-model",
@@ -345,7 +344,7 @@ func TestProduce_ChatCompletionsVLLMHTTPUsesRawPayload(t *testing.T) {
 }
 
 func TestProduce_VLLMHTTPForwardsAuthorization(t *testing.T) {
-	t.Setenv(vllmAPIKeyEnvVar, "warmup-secret")
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "warmup-secret")
 	srv, cap := httpFixture(t,
 		[]renderResponse{{TokenIDs: []uint32{1}}}, renderResponse{TokenIDs: []uint32{2}})
 	defer srv.Close()
@@ -356,10 +355,8 @@ func TestProduce_VLLMHTTPForwardsAuthorization(t *testing.T) {
 		return &scheduling.InferenceRequest{
 			Headers: map[string]string{"authorization": "Bearer secret-token"},
 			Body: &fwkrequest.InferenceRequestBody{
-				RawBody: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
-				ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-					Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-				},
+				RawBody:         []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+				ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
 			},
 		}
 	}
@@ -378,10 +375,8 @@ func TestProduce_VLLMHTTPForwardsAuthorization(t *testing.T) {
 	cap.chatAuth = ""
 	require.NoError(t, p.Produce(context.Background(), &scheduling.InferenceRequest{
 		Body: &fwkrequest.InferenceRequestBody{
-			RawBody: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
-			ChatCompletions: &fwkrequest.ChatCompletionsRequest{
-				Messages: []fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}},
-			},
+			RawBody:         []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+			ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: "hi"}}}),
 		},
 	}, nil))
 	assert.Empty(t, cap.chatAuth, "request without Authorization must not send one")
@@ -424,12 +419,12 @@ func TestRenderBackend_WarmupUsesAPIKeyEnv(t *testing.T) {
 		[]renderResponse{{TokenIDs: []uint32{1}}}, renderResponse{TokenIDs: []uint32{2}})
 	defer srv.Close()
 
-	t.Setenv(vllmAPIKeyEnvVar, "warmup-secret")
+	t.Setenv(reqcommon.VLLMAPIKeyEnvVar, "warmup-secret")
 	r := newHTTPRenderer(t, srv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), warmupRetryInterval/2)
 	defer cancel()
-	renderBackend{tk: r, warmupAuth: vllmWarmupAuthHeader()}.warmup(ctx) // wired as in NewPlugin
+	renderBackend{tk: r, warmupAuth: reqcommon.VLLMAPIKeyAuthorization()}.warmup(ctx) // wired as in NewPlugin
 
 	assert.Equal(t, "Bearer warmup-secret", cap.chatAuth)
 	assert.NoError(t, ctx.Err(), "warmup must succeed and return before the retry interval")
@@ -529,6 +524,30 @@ func TestPluginFactory_HTTPBackend_BadTimeout(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, p)
 	assert.Contains(t, err.Error(), "invalid 'timeout'")
+}
+
+func TestPluginFactory_HTTPBackend_RejectsNonPositiveTimeouts(t *testing.T) {
+	tests := []struct {
+		name    string
+		vllm    string
+		wantErr string
+	}{
+		{name: "rejects_zero_timeout", vllm: `{"timeout": "0s"}`, wantErr: "invalid 'timeout'"},
+		{name: "rejects_negative_timeout", vllm: `{"timeout": "-1s"}`, wantErr: "invalid 'timeout'"},
+		{name: "rejects_zero_mm_timeout", vllm: `{"mmTimeout": "0s"}`, wantErr: "invalid 'mmTimeout'"},
+		{name: "rejects_negative_mm_timeout", vllm: `{"mmTimeout": "-5s"}`, wantErr: "invalid 'mmTimeout'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params := `{"modelName": "m", "vllm": ` + tt.vllm + `}`
+			handle := plugin.NewEppHandle(t.Context(), nil)
+			p, err := PluginFactory("test", plugin.StrictDecoder(json.RawMessage(params)), handle)
+			require.Error(t, err)
+			assert.Nil(t, p)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Contains(t, err.Error(), "must be a positive duration")
+		})
+	}
 }
 
 // The render transport must inject W3C trace context so the vLLM pod shares
@@ -923,7 +942,10 @@ func TestVLLMHTTPRenderer_RenderChatResponseBodies(t *testing.T) {
 		{"short_after_long", "{\"token_ids\":[8]}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var want renderResponse
+			var want struct {
+				TokenIDs []uint32          `json:"token_ids"`
+				Features *renderMMFeatures `json:"features"`
+			}
 			require.NoError(t, json.Unmarshal([]byte(tc.body), &want))
 			renderer := &vllmHTTPRenderer{
 				endpointPicker: fixedEndpointPicker(defaultHTTPRenderURL),

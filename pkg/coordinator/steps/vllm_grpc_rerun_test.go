@@ -46,41 +46,53 @@ import (
 )
 
 const (
-	stepRerunMetric = "llm_d_coordinator_step_reruns_total"
-	rerunMediaHash  = "hash-img-1"
+	stepRerunMetric        = "llm_d_coordinator_step_reruns_total"
+	rerunMediaHash         = "hash-img-1"
+	rerunCustomRouteHeader = "x-custom-route"
 )
 
 var unavailableWire = grpcStatusWire{status: unavailableStatus}
 
-// rerunGateway is a fake gateway that records the request of each worker leg.
+// rerunGateway is a fake gateway that records the request and headers of each worker leg.
 type rerunGateway struct {
-	mu   sync.Mutex
-	reqs map[string][]*vllmpb.GenerateRequest
+	mu      sync.Mutex
+	reqs    map[string][]*vllmpb.GenerateRequest
+	headers map[string][]http.Header
 }
 
 // newRerunGateway starts a fake gateway. For each worker leg it records the
-// request, then calls respond with the phase and the attempt number of that
-// phase. The attempt number starts at 1.
-func newRerunGateway(t *testing.T, respond func(w http.ResponseWriter, phase string, attempt int)) (*gateway.Client, *rerunGateway) {
+// request and headers, then calls respond with the phase and the attempt number
+// of that phase. The attempt number starts at 1.
+func newRerunGateway(t *testing.T, respond func(w http.ResponseWriter, phase string, attempt int), opts ...gateway.Option) (*gateway.Client, *rerunGateway) {
 	t.Helper()
-	gw := &rerunGateway{reqs: map[string][]*vllmpb.GenerateRequest{}}
+	gw := &rerunGateway{
+		reqs:    map[string][]*vllmpb.GenerateRequest{},
+		headers: map[string][]http.Header{},
+	}
 	srv := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := &vllmpb.GenerateRequest{}
 		grpctest.ReadRequest(t, r, req)
 		phase := r.Header.Get(reqcommon.EPPProfileHeaderKey)
 		gw.mu.Lock()
 		gw.reqs[phase] = append(gw.reqs[phase], req)
+		gw.headers[phase] = append(gw.headers[phase], r.Header.Clone())
 		attempt := len(gw.reqs[phase])
 		gw.mu.Unlock()
 		respond(w, phase, attempt)
 	}))
-	return gateway.New(config.GatewayConfig{Address: srv.URL}), gw
+	return gateway.New(config.GatewayConfig{Address: srv.URL}, opts...), gw
 }
 
 func (g *rerunGateway) requests(phase string) []*vllmpb.GenerateRequest {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return slices.Clone(g.reqs[phase])
+}
+
+func (g *rerunGateway) requestHeaders(phase string) []http.Header {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.headers[phase])
 }
 
 // attemptHost returns the host that a successful leg reports for its attempt,
@@ -96,9 +108,17 @@ func writeLegOK(t *testing.T, w http.ResponseWriter, phase string, attempt int) 
 	finish := &vllmpb.FinishInfo{FinishReason: vllmpb.FinishInfo_LENGTH, NumOutputTokens: 1}
 	out := &vllmpb.SequenceOutput{FinishInfo: finish}
 	host := attemptHost(phase, attempt)
+	prompt := &vllmpb.PromptInfo{NumPromptTokens: 4}
 	var err error
 	switch phase {
 	case gateway.PhaseEncode:
+		prompt.TokenIds = []uint32{1, 32000, 32000, 2}
+		prompt.Media = []*vllmpb.MediaItem{{
+			Modality: vllmpb.Modality_MODALITY_IMAGE,
+			Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+				Identifier: rerunMediaHash, MmHash: proto.String(host), Offset: 1, Length: 2, Kwargs: []byte{0x80},
+			}},
+		}}
 		finish.EcTransferParams, err = structpb.NewStruct(map[string]any{
 			rerunMediaHash: map[string]any{"remote_host": host},
 		})
@@ -116,7 +136,7 @@ func writeLegOK(t *testing.T, w http.ResponseWriter, phase string, attempt int) 
 	}
 	require.NoError(t, err)
 	grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
-		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 4},
+		PromptInfo: prompt,
 		Outputs:    out,
 	})
 }
@@ -276,9 +296,15 @@ func TestVLLMGRPCRerun_DecodeUnavailableBeforeFirstToken(t *testing.T) {
 				require.NoError(t, newRerunPipeline(t, gwClient, 1).Execute(rerunTestContext(t), reqCtx))
 
 				require.Len(t, gw.requests(gateway.PhaseEncode), 1, "the re-run starts at prefill")
-				require.Len(t, gw.requests(gateway.PhasePrefill), 2)
+				prefills := gw.requests(gateway.PhasePrefill)
+				require.Len(t, prefills, 2)
+				require.Equal(t, []uint32{1, 32000, 32000, 2}, prefills[0].GetTokenIds().GetIds())
+				require.Len(t, prefills[0].GetMedia(), 1)
+				require.Equal(t, attemptHost(gateway.PhaseEncode, 1), prefills[0].GetMedia()[0].GetFeatures().GetMmHash())
+				requireVLLMPrompt(t, prefills[0], prefills[1])
 				decodes := gw.requests(gateway.PhaseDecode)
 				require.Len(t, decodes, 2)
+				requireVLLMPrompt(t, prefills[0], decodes[1])
 				require.Equal(t, attemptHost(gateway.PhasePrefill, 2), remoteHost(decodes[1].GetKv().GetKvTransferParams()),
 					"the second decode loads the KV blocks of the second prefill")
 
@@ -307,9 +333,15 @@ func TestVLLMGRPCRerun_PrefillUnavailable(t *testing.T) {
 
 			require.NoError(t, newRerunPipeline(t, gwClient, 1).Execute(rerunTestContext(t), reqCtx))
 
-			require.Len(t, gw.requests(gateway.PhaseEncode), 2, "the re-run starts at encode")
+			encodes := gw.requests(gateway.PhaseEncode)
+			require.Len(t, encodes, 2, "the re-run starts at encode")
+			require.Len(t, encodes[0].GetMedia(), 1)
+			require.Equal(t, "data:image/png;base64,AAAA", encodes[0].GetMedia()[0].GetDataUri())
+			requireVLLMPrompt(t, encodes[0], encodes[1])
 			prefills := gw.requests(gateway.PhasePrefill)
 			require.Len(t, prefills, 2)
+			require.Len(t, prefills[1].GetMedia(), 1)
+			require.Equal(t, attemptHost(gateway.PhaseEncode, 2), prefills[1].GetMedia()[0].GetFeatures().GetMmHash())
 			require.Equal(t,
 				map[string]any{rerunMediaHash: map[string]any{"remote_host": attemptHost(gateway.PhaseEncode, 2)}},
 				prefills[1].GetKv().GetEcTransferParams().AsMap(),
@@ -322,6 +354,37 @@ func TestVLLMGRPCRerun_PrefillUnavailable(t *testing.T) {
 			require.InDelta(t, 1.0, counterValue(t, reg, stepRerunMetric, map[string]string{"step": PrefillStepName}), 1e-9)
 		})
 	}
+}
+
+func TestVLLMGRPCRerun_EncoderOmitsMediaOnRetry(t *testing.T) {
+	respond := failFirst(t, gateway.PhasePrefill, func(w http.ResponseWriter) {
+		writeStatusInHeaders(w, codes.Unavailable)
+	})
+	gwClient, gw := newRerunGateway(t, func(w http.ResponseWriter, phase string, attempt int) {
+		if phase == gateway.PhaseEncode && attempt == 2 {
+			grpctest.WriteFrames(t, w, &vllmpb.GenerateResponse{
+				PromptInfo: &vllmpb.PromptInfo{TokenIds: []uint32{1, 32000, 32000, 2}},
+			})
+			return
+		}
+		respond(w, phase, attempt)
+	})
+	reqCtx, _ := newRerunRequest(t, nil, false)
+	require.NoError(t, newRerunPipeline(t, gwClient, 1).Execute(rerunTestContext(t), reqCtx))
+
+	require.Nil(t, reqCtx.GRPC.(*pipeline.VLLMGRPCRequest).PreparedPrompt)
+	encodes := gw.requests(gateway.PhaseEncode)
+	prefills := gw.requests(gateway.PhasePrefill)
+	decodes := gw.requests(gateway.PhaseDecode)
+	require.Len(t, encodes, 2)
+	require.Len(t, prefills, 2)
+	require.Len(t, decodes, 1)
+	require.Len(t, prefills[0].GetMedia(), 1)
+	require.Equal(t, []byte{0x80}, prefills[0].GetMedia()[0].GetFeatures().GetKwargs())
+	requireVLLMPrompt(t, encodes[0], encodes[1])
+	requireVLLMPrompt(t, encodes[0], prefills[1])
+	require.Nil(t, prefills[1].GetKv().GetEcTransferParams())
+	requireVLLMPrompt(t, encodes[0], decodes[0])
 }
 
 // In a pipeline without prefill, decode loads the encoder cache of encode.
@@ -481,27 +544,28 @@ func (f funcStep) Execute(_ context.Context, reqCtx *pipeline.RequestContext) er
 }
 
 func TestRerunOnUnavailable(t *testing.T) {
-	vllm := func(encodeRan, prefillRan bool) pipeline.GRPCRequest {
-		return &pipeline.VLLMGRPCRequest{EncodeRan: encodeRan, PrefillRan: prefillRan}
+	vllm := func(encodeRan bool) pipeline.GRPCRequest {
+		return &pipeline.VLLMGRPCRequest{EncodeRan: encodeRan}
 	}
 	cases := []struct {
-		name      string
-		step      string
-		status    grpcStatusWire
-		grpc      pipeline.GRPCRequest
-		maxReruns int
-		wantFrom  string // "" expects no re-run
+		name       string
+		step       string
+		status     grpcStatusWire
+		prefillRan bool
+		grpc       pipeline.GRPCRequest
+		maxReruns  int
+		wantFrom   string // "" expects no re-run
 	}{
-		{name: "decode restarts at prefill", step: DecodeStepName, status: unavailableWire, grpc: vllm(true, true), maxReruns: 1, wantFrom: PrefillStepName},
-		{name: "decode without prefill restarts at encode", step: DecodeStepName, status: unavailableWire, grpc: vllm(true, false), maxReruns: 1, wantFrom: EncodeStepName},
-		{name: "decode alone runs again", step: DecodeStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1, wantFrom: DecodeStepName},
-		{name: "prefill restarts at encode", step: PrefillStepName, status: unavailableWire, grpc: vllm(true, false), maxReruns: 1, wantFrom: EncodeStepName},
-		{name: "second prefill restarts at encode", step: PrefillStepName, status: unavailableWire, grpc: vllm(true, true), maxReruns: 1, wantFrom: EncodeStepName},
-		{name: "prefill alone runs again", step: PrefillStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1, wantFrom: PrefillStepName},
-		{name: "encode does not run again", step: EncodeStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1},
-		{name: "conditional-decode does not run again", step: ConditionalDecodeStepName, status: unavailableWire, grpc: vllm(false, false), maxReruns: 1},
-		{name: "other status", step: DecodeStepName, status: grpcStatusWire{status: failedPreconditionStatus}, grpc: vllm(true, true), maxReruns: 1},
-		{name: "no re-run left", step: DecodeStepName, status: unavailableWire, grpc: vllm(true, true)},
+		{name: "decode restarts at prefill", step: DecodeStepName, status: unavailableWire, prefillRan: true, grpc: vllm(true), maxReruns: 1, wantFrom: PrefillStepName},
+		{name: "decode without prefill restarts at encode", step: DecodeStepName, status: unavailableWire, grpc: vllm(true), maxReruns: 1, wantFrom: EncodeStepName},
+		{name: "decode alone runs again", step: DecodeStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1, wantFrom: DecodeStepName},
+		{name: "prefill restarts at encode", step: PrefillStepName, status: unavailableWire, grpc: vllm(true), maxReruns: 1, wantFrom: EncodeStepName},
+		{name: "second prefill restarts at encode", step: PrefillStepName, status: unavailableWire, prefillRan: true, grpc: vllm(true), maxReruns: 1, wantFrom: EncodeStepName},
+		{name: "prefill alone runs again", step: PrefillStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1, wantFrom: PrefillStepName},
+		{name: "encode does not run again", step: EncodeStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1},
+		{name: "conditional-decode does not run again", step: ConditionalDecodeStepName, status: unavailableWire, grpc: vllm(false), maxReruns: 1},
+		{name: "other status", step: DecodeStepName, status: grpcStatusWire{status: failedPreconditionStatus}, prefillRan: true, grpc: vllm(true), maxReruns: 1},
+		{name: "no re-run left", step: DecodeStepName, status: unavailableWire, prefillRan: true, grpc: vllm(true)},
 		{name: "SGLang request", step: DecodeStepName, status: unavailableWire, grpc: &pipeline.SGLangGRPCRequest{}, maxReruns: 1},
 		{name: "HTTP worker protocol", step: DecodeStepName, status: unavailableWire, maxReruns: 1},
 	}
@@ -513,7 +577,7 @@ func TestRerunOnUnavailable(t *testing.T) {
 				got = rerunOnUnavailable(tc.step, reqCtx, tc.status)
 			})})
 			p.SetMaxStepReruns(tc.maxReruns)
-			require.NoError(t, p.Execute(context.Background(), &pipeline.RequestContext{GRPC: tc.grpc}))
+			require.NoError(t, p.Execute(context.Background(), &pipeline.RequestContext{PrefillRan: tc.prefillRan, GRPC: tc.grpc}))
 
 			if tc.wantFrom == "" {
 				require.NoError(t, got)
@@ -525,7 +589,72 @@ func TestRerunOnUnavailable(t *testing.T) {
 			require.Equal(t, tc.wantFrom, rerun.From)
 			var upstream *pipeline.UpstreamError
 			require.ErrorAs(t, got, &upstream)
-			require.Equal(t, http.StatusBadGateway, upstream.StatusCode)
+			require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
 		})
 	}
+}
+
+func TestVLLMGRPCRerun_RestoresForwardedHeadersOnDecodeUnavailable(t *testing.T) {
+	auth, err := reqcommon.NewTrustedCallerAuth([][]byte{[]byte("test-shared-secret-key-000000001")}, 0)
+	require.NoError(t, err)
+	gwClient, gw := newRerunGateway(t, func(w http.ResponseWriter, phase string, attempt int) {
+		switch {
+		case phase == gateway.PhasePrefill && attempt == 1:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-draining")
+			w.Header().Set(rerunCustomRouteHeader, "shard-old")
+			writeLegOK(t, w, phase, attempt)
+		case phase == gateway.PhaseDecode && attempt == 1:
+			writeStatusInHeaders(w, codes.Unavailable)
+		case phase == gateway.PhasePrefill && attempt == 2:
+			w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, "rev-healthy")
+			writeLegOK(t, w, phase, attempt)
+		default:
+			writeLegOK(t, w, phase, attempt)
+		}
+	}, gateway.WithTrustedCallerAuth(auth))
+
+	connectors := map[string]any{ParamKVConnector: kv.NIXL, ParamECConnector: ec.NIXL}
+	prefill, err := NewPrefillStep(gwClient, connectors)
+	require.NoError(t, err)
+	decode, err := NewDecodeStep(gwClient, connectors)
+	require.NoError(t, err)
+	p, err := pipeline.NewWithForwardResponseHeaders(
+		[]pipeline.Step{prefill, decode},
+		[]string{reqcommon.DisaggregatedRevisionHeaderKey, rerunCustomRouteHeader},
+	)
+	require.NoError(t, err)
+	p.SetMaxStepReruns(1)
+
+	reqCtx, rec := newRerunRequest(t, nil, true)
+	require.NoError(t, p.Execute(rerunTestContext(t), reqCtx))
+
+	prefillHdrs := gw.requestHeaders(gateway.PhasePrefill)
+	decodeHdrs := gw.requestHeaders(gateway.PhaseDecode)
+	require.Len(t, prefillHdrs, 2)
+	require.Len(t, decodeHdrs, 2)
+
+	decisionID := prefillHdrs[0].Get(reqcommon.RevisionDecisionIDHeaderKey)
+	require.NotEmpty(t, decisionID)
+	require.Equal(t, decisionID, reqCtx.RevisionDecisionID)
+
+	require.Empty(t, prefillHdrs[0].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, prefillHdrs[0].Get(rerunCustomRouteHeader))
+	require.Empty(t, prefillHdrs[0].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+
+	require.Equal(t, "rev-draining", decodeHdrs[0].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Equal(t, "shard-old", decodeHdrs[0].Get(rerunCustomRouteHeader))
+	require.NotEmpty(t, decodeHdrs[0].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	require.Equal(t, decisionID, decodeHdrs[0].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Empty(t, prefillHdrs[1].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, prefillHdrs[1].Get(rerunCustomRouteHeader))
+	require.Empty(t, prefillHdrs[1].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	require.Equal(t, decisionID, prefillHdrs[1].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Equal(t, "rev-healthy", decodeHdrs[1].Get(reqcommon.DisaggregatedRevisionHeaderKey))
+	require.Empty(t, decodeHdrs[1].Get(rerunCustomRouteHeader))
+	require.NotEmpty(t, decodeHdrs[1].Get(reqcommon.TrustedRoutingAuthHeaderKey))
+	require.Equal(t, decisionID, decodeHdrs[1].Get(reqcommon.RevisionDecisionIDHeaderKey))
+
+	require.Equal(t, grpcframe.StatusOK, rec.Header().Get(http.TrailerPrefix+grpcframe.HeaderStatus))
 }

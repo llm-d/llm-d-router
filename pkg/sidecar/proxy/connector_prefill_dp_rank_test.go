@@ -294,15 +294,38 @@ func TestPrefillDataParallelRank(t *testing.T) {
 				routing.KVCachePrefillHeader:          prefillP2PHostPort(path.prefillHostPort),
 				routing.DataParallelRankHeader:        tc.decodeRank,
 				routing.PrefillDataParallelRankHeader: tc.prefillRankHeader,
+				// SGLang applies the override ahead of the body, so a copy on the
+				// prefill request would send it to the decode rank.
+				reqcommon.SGLangOverrideRoutedDPRankHeaderKey: tc.decodeRank,
 			})
 			defer resp.Body.Close()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 
 			waitForCompletionCount(t, path.prefill, 1)
-			require.Equal(t, tc.wantPrefillRank, path.prefill.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
-			require.Equal(t, tc.decodeRank, path.decode.GetCompletionHeaders()[0].Get(routing.DataParallelRankHeader))
+			prefillHeaders := path.prefill.GetCompletionHeaders()[0]
+			decodeHeaders := path.decode.GetCompletionHeaders()[0]
+			require.Equal(t, tc.wantPrefillRank, prefillHeaders.Get(routing.DataParallelRankHeader))
+			require.Equal(t, tc.decodeRank, decodeHeaders.Get(routing.DataParallelRankHeader))
+			require.Empty(t, prefillHeaders.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
+			require.Empty(t, decodeHeaders.Values(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
 		})
 	}
+}
+
+// A request without a prefill or encoder stage keeps the EPP's override, which
+// SGLang's native /generate reads in place of x-data-parallel-rank.
+func TestDecodeOnlyKeepsSGLangRankOverride(t *testing.T) {
+	path := startPrefillRankTestProxy(t, constants.KVConnectorNIXLV2, false, 0)
+	resp := sendChatCompletionsRequest(t, path.baseAddr, map[string]string{
+		routing.DataParallelRankHeader:                "2",
+		reqcommon.SGLangOverrideRoutedDPRankHeaderKey: "2",
+	})
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	waitForCompletionCount(t, path.decode, 1)
+	require.Equal(t, "2", path.decode.GetCompletionHeaders()[0].Get(reqcommon.SGLangOverrideRoutedDPRankHeaderKey))
+	require.Zero(t, path.prefill.RequestCount.Load())
 }
 
 // With --moriio-dp-size 1 the sidecar keeps the rank headers, so both MoRI-IO

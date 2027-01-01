@@ -10,7 +10,7 @@ The Metrics Data Source is a data layer plugin that polls a Prometheus-compatibl
 ## What it does
 
 1.  Periodically (or when triggered) performs an HTTP GET request to a configured metrics endpoint (e.g., `http://<endpoint-ip>:8080/metrics`).
-2.  Parses the Prometheus text format response into a `PrometheusMetricMap`. The parser reads at most 8 MiB of a response. This applies to the pod source and the multi-cluster source. A family with a sample of 16 or more labels, such as `vllm:cache_config_info`, is parsed once and reused while its lines in the response stay the same.
+2.  Parses the Prometheus text format response into a `PrometheusMetricMap`. The parser reads at most 8 MiB of a response, and a response that reaches that cap fails the scrape. This applies to the pod source and the multi-cluster source. A gauge, counter or untyped family with one `TYPE` line, at most one `HELP` line, its lines together, a sample of 16 or more labels and no `_bucket`, `_sum` or `_count` suffix, such as `vllm:cache_config_info`, is cached and reused while its lines in the response stay the same. Each metrics source keeps up to 1024 such families of at most 64 KiB of text each, within an estimated 32 MiB of memory, and drops the least recently used ones first. A response in which a kept line has a quote in the metric name before its labels is parsed without the cache.
 3.  Provides the parsed metrics to any registered extractors (like the `core-metrics-extractor`).
 
 ## Outputs produced
@@ -40,14 +40,31 @@ The plugin config supports:
     base tick. When the source runs `core-metrics-extractor`, keep the period at or below the
     `metricsStalenessThreshold` of the
     [utilization detector](../../../flowcontrol/saturationdetector/utilization/README.md).
--   `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same scrape URL
-    share one scrape per TTL (e.g. `"500ms"`), and coalesces concurrent scrapes of that URL.
-    Use it on a data-parallel pool with several ranks behind one port (see
-    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)),
-    so the model server is scraped once per TTL instead of once per rank; each rank still
-    reads its own series from the shared payload. Requires `interval` and must be shorter
-    than it; `interval` is rounded to the base tick, so leave headroom. Omit to scrape every
-    endpoint separately.
+-   `sharedScrapeTTL` (string, optional, default `"auto"`): Lets endpoints that resolve to the
+    same scrape URL share one scrape, as on a data-parallel pool with several ranks behind one
+    port (see
+    [Data-parallel ranks behind one port](../../../../../../../docs/data-parallel-ranks.md)).
+    Each rank still reads its own series from the shared payload, with the time of that scrape
+    as the sample time. A failed shared scrape counts as a failed poll for every rank on the
+    URL. If `pollFailureThreshold` and `pollFailureDuration` of the
+    [endpoint health filter](../../../scheduling/filter/endpointhealth/README.md) are set low,
+    those ranks can be marked unhealthy together. Set `sharedScrapeTTL: "0s"` to poll each rank
+    independently.
+    -   `"auto"`: the endpoints of one host and port are polled at the same time, and share the
+        scrape of each URL in each scrape period, rounded as described for `interval`. Works with or
+        without `interval`. An endpoint that is alone on its host and port scrapes for itself, as with
+        `"0s"`. Ranks that are added within one base tick share their first scrape, and their
+        second poll follows within one period. When a poll of a rank ends at or after the end of
+        its period, its next poll scrapes the URL again instead of reading a result from before
+        it. Each rank whose poll overran can scrape again, so with a 50ms
+        period the number of scrapes can come close to the number without sharing. When the
+        scrape address of an existing endpoint changes, one gap between its scrapes can be up to
+        about one period longer.
+    -   A duration (e.g. `"500ms"`): each URL is scraped once per TTL. Requires `interval` and
+        must be shorter than it; `interval` is rounded to the base tick, so leave headroom. A
+        new server that gets the address of a removed one can read the removed server's last
+        result until the TTL ends.
+    -   `""` or `"0s"`: every endpoint is scraped separately.
 -   `families` (list of strings, optional): Metric families to keep in addition to the ones
     the source's extractors declare. Every other line of the response is dropped before
     parsing, which cuts the scrape's CPU and allocations when the model server exposes far
@@ -57,16 +74,46 @@ The plugin config supports:
     extractor makes the source parse the whole response. A family is named as it appears in
     the `# TYPE` line: a counter by its `_total` name, a histogram or summary by its base name,
     which keeps its `_bucket`, `_sum` and `_count` samples.
--   `filterByQueryParam` (bool, default false): Appends repeated Prometheus `name[]` query
-    parameters derived from bound `FamilyReader` extractors (unioned with `families`) to each
-    scrape URL so supporting endpoints serialize only requested metrics. Note that
-    `prometheus_client` filters by sample name (gauges and `_total` counters match directly;
-    histograms/summaries also need their `_bucket`/`_sum`/`_count` sample names in `families`).
-    When an opaque extractor without `FamilyReader` is bound and `families` is empty, query
-    filtering is disabled automatically. If a filtered scrape returns an empty HTTP 200 payload
-    (for example, multiprocess Prometheus servers without `support_collectors_without_names=True`),
-    the source falls back to an unfiltered scrape and remembers that fallback per base scrape URL
-    for 5 minutes before re-probing.
+-   `filterByQueryParam` (bool, default true): Appends repeated Prometheus `name[]` query
+    parameters to each scrape URL so supporting endpoints serialize only the requested
+    metrics. Set it to `false` to stop sending the generated `name[]` values; `name[]`
+    values in the configured `path` are still sent. It applies to
+    `metrics-data-source` only; `multicluster-metrics-data-source` always scrapes unfiltered. Each endpoint's request names the families of its own engine, which
+    `core-metrics-extractor` resolves from the endpoint's engine label (`engineLabelKey`). An
+    endpoint whose label is missing, empty or not a configured engine gets the families of
+    `defaultEngine`. The `families` list and the families of other `FamilyReader` extractors
+    are included for every engine. When extractors read different engine label keys, every
+    endpoint gets the union of all declared families instead, and the families an answer must
+    carry come from the engine each reader resolves for that endpoint. Each name is also requested with
+    the `_total`, `_bucket`, `_sum` and `_count` suffixes, and a name ending in `_bucket`,
+    `_sum` or `_count` also requests its parent family with that family's `_bucket`, `_sum` and
+    `_count` samples, because `prometheus_client` filters by
+    sample name and `client_golang` by family name. The expansion creates no aliases: declare
+    a counter by its exposed `_total` name. When the configured path, its own query and the
+    encoded query together exceed 8 KiB less the request-line framing, the query is not sent
+    and that engine is scraped unfiltered, keeping the request line under NGINX's default
+    8 KiB header buffer. With `proxyURL` set, 267 bytes more are reserved for the scheme and
+    authority that an `http` scrape's absolute-form request target carries to the proxy. An
+    `https` scrape tunnels through `CONNECT` and does not need them.
+    When an opaque extractor without `FamilyReader` is bound and `families` is empty,
+    query filtering is disabled. If a filtered scrape returns an empty HTTP 200 payload (for
+    example, multiprocess Prometheus servers without `support_collectors_without_names=True`)
+    or, when an engine reader is bound, lacks a family whose absence fails extraction for the
+    endpoint's engine (queue, running, KV usage, the configured cache families, or a custom
+    metric not marked `optional`), the source retries unfiltered. Unless the unfiltered answer
+    holds fewer of those families, the source keeps it and scrapes that base URL unfiltered for
+    5 minutes before re-probing; otherwise it keeps the filtered answer. If the unfiltered
+    scrape fails, a filtered answer holding some of the families is kept and the next poll
+    sends `name[]` again, except when the poll was cancelled or reached its deadline, which
+    fails the poll and starts the memo. A server that
+    ignores `name[]` returns its full response. The source keeps that answer without a second
+    fetch, even when it lacks a required family, and starts the same 5-minute memo. A filtered scrape answered with HTTP
+    400, 413, 414 or 431 is retried once without `name[]` and starts the same memo whatever the
+    retry returns. Servers known to ignore `name[]` are `client_golang` releases before 1.24 and
+    vLLM builds affected by
+    [vllm-project/vllm#53140](https://github.com/vllm-project/vllm/issues/53140). SGLang
+    in multiprocess mode returns an empty filtered response and is scraped unfiltered
+    ([sgl-project/sglang#35752](https://github.com/sgl-project/sglang/issues/35752)).
 
 ### Example Configuration
 

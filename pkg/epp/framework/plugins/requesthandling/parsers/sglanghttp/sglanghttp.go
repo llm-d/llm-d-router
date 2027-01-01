@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -136,7 +135,7 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 	// Keep the full body as a map so model or priority can be injected; when
 	// nothing is mutated, WirePayload forwards RawBody unchanged. Large token,
 	// text, and media fields stay as raw JSON slices of rawBody.
-	bodyMap, err := parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	bodyMap, tokenIDs, strict, err := decodeGenerateEnvelope(rawBody)
 	if err != nil {
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
@@ -147,6 +146,19 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 	hasText := hasJSONValue(textRaw)
 	if !hasInputIDs && !hasText {
 		return nil, errors.New("invalid generate request: input_ids or text must be provided")
+	}
+
+	stream, err := parseStream(bodyMap["stream"])
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+
+	batched, err := checkBatchedPrompts(inputIDsRaw, textRaw, hasInputIDs)
+	if err != nil {
+		return nil, fmt.Errorf("invalid generate request: %w", err)
+	}
+	if batched {
+		return batchedGenerateResult(bodyMap, rawBody, stream), nil
 	}
 
 	cacheSalt, err := parseCacheSalt("cache_salt", bodyMap["cache_salt"])
@@ -162,26 +174,22 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 		return nil, fmt.Errorf("invalid generate request: %w", err)
 	}
 
-	stream, err := parseStream(bodyMap["stream"])
-	if err != nil {
-		return nil, fmt.Errorf("invalid generate request: %w", err)
-	}
-
-	var tokenIDs []uint32
 	var text string
-	if hasInputIDs {
-		tokenIDs, err = parseInputIDs(inputIDsRaw)
+	switch {
+	case tokenIDs != nil:
+	case hasInputIDs:
+		tokenIDs, err = parseInputIDs(inputIDsRaw, !strict)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
-	} else {
+	default:
 		text, err = parseText(textRaw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid generate request: %w", err)
 		}
 	}
 
-	features, err := extractMMFeatures(ctx, bodyMap)
+	features, hasMedia, err := extractMMFeatures(ctx, bodyMap)
 	if err != nil {
 		return nil, err
 	}
@@ -193,15 +201,53 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 			CacheSalt: cacheSalt,
 			Features:  features,
 		},
-		Payload:         request.PayloadMap(bodyMap),
-		RawBody:         rawBody,
-		MaxOutputTokens: maxOutputTokens(rawJSONField(bodyMap, "sampling_params")),
-		Stream:          stream,
+		Payload:              request.PayloadMap(bodyMap),
+		RawBody:              rawBody,
+		MaxOutputTokens:      maxOutputTokens(rawJSONField(bodyMap, "sampling_params")),
+		Stream:               stream,
+		HasMedia:             hasMedia,
+		TruncatePromptTokens: bodyMap[reqcommon.FieldTruncatePromptTokens] != nil,
 	}
 	if model, ok := bodyMap["model"].(string); ok {
 		body.Model = model
 	}
 	return &fwkrh.ParseResult{Body: body, JSONValidated: true, SkipResponseProcessing: false}, nil
+}
+
+// decodeGenerateEnvelope reads the envelope of the body and, in the same scan,
+// input_ids. tokenIDs is nil if input_ids is not a flat array of token IDs.
+// strict is false if the strict scan refused the body, which then goes through
+// parserutil.UnmarshalEnvelope without reading input_ids.
+func decodeGenerateEnvelope(rawBody []byte) (bodyMap map[string]any, tokenIDs []uint32, strict bool, err error) {
+	bodyMap, strict = parserutil.UnmarshalStrictEnvelopeFunc(rawBody, func(key []byte, i int) (int, bool) {
+		if string(key) == reqcommon.FieldInputIDs {
+			if ids, end, ok := request.ScanCanonicalTokenIDs(rawBody, i); ok {
+				tokenIDs = ids
+				return end, true
+			}
+		}
+		return i, true
+	}, generateEnvelopeRawFields...)
+	if !strict {
+		tokenIDs = nil
+		bodyMap, err = parserutil.UnmarshalEnvelope(rawBody, generateEnvelopeRawFields...)
+	}
+	return bodyMap, tokenIDs, strict, err
+}
+
+// batchedGenerateResult keeps a batch in the payload map so the director
+// sanitizes and rewrites it. The empty GenerateRequest makes token producers skip it.
+func batchedGenerateResult(bodyMap map[string]any, rawBody []byte, stream bool) *fwkrh.ParseResult {
+	body := &request.InferenceRequestBody{
+		Generate: &request.GenerateRequest{},
+		Payload:  request.PayloadMap(bodyMap),
+		RawBody:  rawBody,
+		Stream:   stream,
+	}
+	if model, ok := bodyMap["model"].(string); ok {
+		body.Model = model
+	}
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true, OpaqueResponse: true}
 }
 
 // RewriteModelName writes the resolved model into the request payload map.
@@ -255,19 +301,28 @@ func parseStream(value any) (bool, error) {
 }
 
 func parseText(data json.RawMessage) (string, error) {
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
+	if data[0] != '"' {
 		return "", errors.New("text must be a string")
 	}
+	value := reqcommon.DecodeValidJSONString(data, false)
 	if len(value) == 0 {
 		return "", errors.New("text cannot be empty")
 	}
 	return value, nil
 }
 
-func parseInputIDs(data json.RawMessage) ([]uint32, error) {
-	if ids, ok := request.ParseCanonicalTokenIDs(data); ok {
-		return ids, nil
+// parseInputIDs decodes a flat input_ids array. tryCanonical is false if the
+// caller has already tried request.ParseCanonicalTokenIDs on it.
+func parseInputIDs(data json.RawMessage, tryCanonical bool) ([]uint32, error) {
+	// Strict on purpose: the fallback is a []uint32 decode, which refuses every
+	// decimal form, and the raw input_ids are forwarded to SGLang either way.
+	// Reading "1.0" here would pass on a value the fallback rejects, and would
+	// still refuse "1e0", so the two paths would disagree on which decimals a
+	// client may send.
+	if tryCanonical {
+		if ids, ok := request.ParseCanonicalTokenIDs(data); ok {
+			return ids, nil
+		}
 	}
 
 	var ids []uint32
@@ -278,6 +333,86 @@ func parseInputIDs(data json.RawMessage) ([]uint32, error) {
 		return nil, errors.New("input_ids cannot be empty")
 	}
 	return ids, nil
+}
+
+var (
+	errBatchedInputIDs = errors.New("batched input_ids must be non-empty arrays of uint32 integers")
+	errBatchedText     = errors.New("batched text must be an array of non-empty strings")
+)
+
+// checkBatchedPrompts reports whether the prompt field holds a batch: an array
+// of token-ID arrays for input_ids, or an array for text. Each prompt is
+// validated in place without decoding it.
+func checkBatchedPrompts(inputIDs, text json.RawMessage, useInputIDs bool) (bool, error) {
+	if useInputIDs {
+		if !startsWithNestedArray(inputIDs) {
+			return false, nil
+		}
+		return true, checkBatch(inputIDs, isTokenIDArray, errBatchedInputIDs)
+	}
+	if bytes.TrimSpace(text)[0] != '[' {
+		return false, nil
+	}
+	return true, checkBatch(text, isNonEmptyString, errBatchedText)
+}
+
+func startsWithNestedArray(data json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	trimmed = bytes.TrimSpace(trimmed[1:])
+	return len(trimmed) > 0 && trimmed[0] == '['
+}
+
+func checkBatch(data json.RawMessage, valid func(json.RawMessage) bool, errInvalid error) error {
+	count := 0
+	ok, err := reqcommon.VisitJSONArrayElements(data, func(elem json.RawMessage) error {
+		if !valid(elem) {
+			return errInvalid
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !ok || count == 0 {
+		return errInvalid
+	}
+	return nil
+}
+
+// isTokenIDArray reports whether elem is a non-empty array of integers in the
+// uint32 range. elem must be valid JSON, so digits are never split by spaces.
+func isTokenIDArray(elem json.RawMessage) bool {
+	if len(elem) < 2 || elem[0] != '[' {
+		return false
+	}
+	value, digits := uint64(0), 0
+	for _, c := range elem[1 : len(elem)-1] {
+		switch {
+		case c >= '0' && c <= '9':
+			value = value*10 + uint64(c-'0')
+			if value > math.MaxUint32 {
+				return false
+			}
+			digits++
+		case c == ',':
+			if digits == 0 {
+				return false
+			}
+			value, digits = 0, 0
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+		default:
+			return false
+		}
+	}
+	return digits > 0
+}
+
+func isNonEmptyString(elem json.RawMessage) bool {
+	return len(elem) > 2 && elem[0] == '"'
 }
 
 func maxOutputTokens(data json.RawMessage) *int64 {
@@ -293,37 +428,38 @@ func maxOutputTokens(data json.RawMessage) *int64 {
 	return single.MaxNewTokens
 }
 
-func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenization.MultiModalFeatures, error) {
+func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenization.MultiModalFeatures, bool, error) {
 	imageCount, err := countMediaInputs("image_data", rawJSONField(bodyMap, "image_data"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	videoCount, err := countMediaInputs("video_data", rawJSONField(bodyMap, "video_data"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	audioCount, err := countMediaInputs("audio_data", rawJSONField(bodyMap, "audio_data"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	routingLabels, err := parseStringListField("mm_routing_labels", rawJSONField(bodyMap, "mm_routing_labels"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	mmHashes, err := parseStringListField("mm_hashes", rawJSONField(bodyMap, "mm_hashes"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	flatPlaceholders, mapPlaceholders, err := parseMMPlaceholders(rawJSONField(bodyMap, "mm_placeholders"))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	totalMedia := imageCount + videoCount + audioCount
+	hasMedia := totalMedia > 0
 	if len(routingLabels) > 0 {
 		if totalMedia != len(routingLabels) {
-			return nil, fmt.Errorf("invalid generate request: mm_routing_labels length (%d) does not match media input count (%d)", len(routingLabels), totalMedia)
+			return nil, false, fmt.Errorf("invalid generate request: mm_routing_labels length (%d) does not match media input count (%d)", len(routingLabels), totalMedia)
 		}
 		if hasAnyNonEmptyString(routingLabels) {
 			hashesByModality, placeholdersByModality := groupRoutingLabels(
@@ -332,7 +468,7 @@ func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenizati
 			return &tokenization.MultiModalFeatures{
 				MMHashes:       hashesByModality,
 				MMPlaceholders: placeholdersByModality,
-			}, nil
+			}, hasMedia, nil
 		}
 	}
 
@@ -342,10 +478,10 @@ func extractMMFeatures(ctx context.Context, bodyMap map[string]any) (*tokenizati
 	if hasAnyNonEmptyString(mmHashes) {
 		return &tokenization.MultiModalFeatures{
 			MMHashes: groupMMHashes(mmHashes, imageCount, videoCount, audioCount),
-		}, nil
+		}, hasMedia, nil
 	}
 
-	return nil, nil //nolint:nilnil
+	return nil, hasMedia, nil
 }
 
 // countMediaInputs counts non-null media entries in place without copying
@@ -386,26 +522,23 @@ func parseStringListField(field string, data json.RawMessage) ([]string, error) 
 	if trimmed[0] != '[' {
 		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
 	}
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
-		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+	values := []string{}
+	ok, err := reqcommon.VisitJSONArrayElements(trimmed, func(elem json.RawMessage) error {
+		switch elem[0] {
+		case '"':
+			values = append(values, reqcommon.DecodeValidJSONString(elem, false))
+			return nil
+		case '[':
+			return fmt.Errorf("unsupported generate request: batched %s is not supported", field)
+		default:
+			return fmt.Errorf("invalid generate request: %s must be an array of strings", field)
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
-	values := make([]string, 0, len(rawItems))
-	for _, item := range rawItems {
-		it := bytes.TrimSpace(item)
-		if len(it) > 0 && it[0] == '[' {
-			return nil, fmt.Errorf("unsupported generate request: batched %s is not supported", field)
-		}
-		// Reject JSON null and non-string items because json.Unmarshal decodes
-		// null into an empty string.
-		if len(it) == 0 || it[0] != '"' {
-			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
-		}
-		var s string
-		if err := json.Unmarshal(it, &s); err != nil {
-			return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
-		}
-		values = append(values, s)
+	if !ok {
+		return nil, fmt.Errorf("invalid generate request: %s must be an array of strings", field)
 	}
 	return values, nil
 }
@@ -589,7 +722,7 @@ func (p *SGLangHTTPParser) ParseResponse(_ context.Context, body []byte, headers
 	if len(body) == 0 {
 		return nil, nil //nolint:nilnil
 	}
-	if isEventStream(headers) {
+	if contentType, _ := request.HeaderValue(headers, reqcommon.HeaderContentType); reqcommon.IsEventStream(contentType) {
 		return parseStreamingResponse(body), nil
 	}
 	usage, err := parseGenerateResponseUsage(body)
@@ -630,16 +763,6 @@ func parseGenerateResponseUsage(body []byte) (*request.Usage, error) {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 	return usage, nil
-}
-
-func isEventStream(headers map[string]string) bool {
-	for key, value := range headers {
-		if strings.EqualFold(key, reqcommon.HeaderContentType) &&
-			strings.Contains(strings.ToLower(value), reqcommon.MediaTypeEventStream) {
-			return true
-		}
-	}
-	return false
 }
 
 // parseStreamingResponse counts SSE data events and reads usage from terminal

@@ -33,7 +33,6 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
-	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
 )
 
 func TestConfigApplyDataProducerPhases(t *testing.T) {
@@ -93,11 +92,11 @@ func (p *recordingProducer) Produce(_ context.Context, _ *fwksched.InferenceRequ
 	return nil
 }
 
-func requestHandlingTestRequest(t *testing.T, id string) (*handlers.RequestContext, *handlers.Request) {
+func requestHandlingTestRequest(t *testing.T, id string) (*RequestContext, *Request) {
 	t.Helper()
 	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p"})
 	require.NoError(t, err)
-	request := &handlers.Request{
+	request := &Request{
 		ID: id,
 		Headers: map[string]string{
 			reqcommon.RequestIDHeaderKey: id,
@@ -105,7 +104,7 @@ func requestHandlingTestRequest(t *testing.T, id string) (*handlers.RequestConte
 		},
 		RawBody: body,
 	}
-	reqCtx := &handlers.RequestContext{Request: request, Parser: openai.NewOpenAIParser()}
+	reqCtx := &RequestContext{Request: request, Parser: openai.NewOpenAIParser()}
 	return reqCtx, request
 }
 

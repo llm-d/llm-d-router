@@ -161,18 +161,30 @@ func newDrainEstimator() *drainEstimator {
 	}
 }
 
-func (e *drainEstimator) syncBusy(priorities []int, registry contracts.FlowRegistry, poolEmpty bool, now time.Time) {
+// syncBusy refreshes the drain estimates and reports whether any work is still
+// queued after the dispatch cycle. It reports occupancy regardless of whether
+// the endpoint pool is empty: an empty pool still holds items waiting for a
+// backend, and a snapshot error means the cycle could not prove the queue idle.
+func (e *drainEstimator) syncBusy(
+	priorities []int, registry contracts.FlowRegistry, poolEmpty bool, now time.Time,
+) bool {
 	var (
 		globalLen   uint64
+		anyQueued   bool
+		anyError    bool
 		anyBandBusy bool
 	)
 	for _, priority := range priorities {
 		snapshot, err := registry.CapacitySnapshot(priority)
 		if err != nil {
 			// The band was removed between listing priority levels and taking the snapshot.
+			anyError = true
 			continue
 		}
 		globalLen = snapshot.Global.Len
+		if snapshot.Band.Len > 0 {
+			anyQueued = true
+		}
 		bandNowBusy := !poolEmpty && snapshot.Band.Len > 0
 		if bandNowBusy {
 			anyBandBusy = true
@@ -196,6 +208,8 @@ func (e *drainEstimator) syncBusy(priorities []int, registry contracts.FlowRegis
 			delete(e.perBand, p)
 		}
 	}
+
+	return anyError || anyQueued || globalLen > 0
 }
 
 func (e *drainEstimator) recordDispatch(priority int, now time.Time) {

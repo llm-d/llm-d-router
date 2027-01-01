@@ -18,6 +18,8 @@ package envoy
 
 import (
 	"errors"
+	"fmt"
+	"maps"
 	"testing"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -235,6 +237,87 @@ func TestBuildErrResponse(t *testing.T) {
 				key, value := h.GetHeader().GetKey(), string(h.GetHeader().GetRawValue())
 				if want := tt.wantHeaders[key]; value != want {
 					t.Errorf("header %q = %q, want %q", key, value, want)
+				}
+			}
+		})
+	}
+}
+
+// BuildErrResponse formats the error without its headers, so the caller's error
+// must keep them.
+func TestBuildErrResponse_LeavesErrorHeaders(t *testing.T) {
+	failure := errcommon.Error{
+		Code:    errcommon.ResourceExhausted,
+		Msg:     "no capacity",
+		Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
+	}
+	if _, err := BuildErrResponse(failure, reqcommon.APITypeCompletions, "req-1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := map[string]string{errcommon.RetryAfterHeaderKey: "5"}; !maps.Equal(failure.Headers, want) {
+		t.Errorf("error headers = %v, want %v", failure.Headers, want)
+	}
+}
+
+// BuildErrResponse reads the headers from the error itself, so it must
+// recognize an error in the same forms as FormatError.
+func TestBuildErrResponse_HeadersMatchFormatError(t *testing.T) {
+	failure := errcommon.Error{
+		Code:    errcommon.ResourceExhausted,
+		Msg:     "no capacity",
+		Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
+	}
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "value", err: failure},
+		{name: "pointer", err: &failure},
+		{name: "wrapped", err: fmt.Errorf("rejected: %w", failure)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			formatted, formatErr := errcommon.FormatError(tt.err, reqcommon.APITypeCompletions, "req-1")
+			resp, err := BuildErrResponse(tt.err, reqcommon.APITypeCompletions, "req-1")
+			if formatErr != nil {
+				if err == nil {
+					t.Fatalf("FormatError failed with %v, BuildErrResponse returned a reply", formatErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			got := map[string]string{}
+			for _, h := range resp.GetImmediateResponse().GetHeaders().GetSetHeaders() {
+				got[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+			}
+			want := map[string]string{reqcommon.HeaderContentType: reqcommon.ContentTypeJSON}
+			maps.Copy(want, formatted.Headers)
+			if !maps.Equal(got, want) {
+				t.Errorf("reply headers = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkBuildErrResponse(b *testing.B) {
+	for _, bm := range []struct {
+		name string
+		err  errcommon.Error
+	}{
+		{name: "plain", err: errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "no capacity"}},
+		{name: "retry_after", err: errcommon.Error{
+			Code:    errcommon.ResourceExhausted,
+			Msg:     "no capacity",
+			Headers: map[string]string{errcommon.RetryAfterHeaderKey: "5"},
+		}},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := BuildErrResponse(bm.err, reqcommon.APITypeCompletions, "req-1"); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})

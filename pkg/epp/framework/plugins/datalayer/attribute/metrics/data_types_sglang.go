@@ -22,8 +22,26 @@ const (
 	// SGLangDecodePreallocQueueReqsKey holds the number of decode requests
 	// waiting for KV-cache preallocation in SGLang disaggregated serving.
 	SGLangDecodePreallocQueueReqsKey = "sglang_decode_prealloc_queue_reqs"
+
+	// SGLangPrefillBootstrapQueueReqsKey holds the number of prefill requests
+	// waiting in the bootstrap handshake queue in SGLang disaggregated serving.
+	SGLangPrefillBootstrapQueueReqsKey = "sglang_prefill_bootstrap_queue_reqs"
+
+	// SGLangPrefillInflightQueueReqsKey holds the number of prefill requests
+	// with KV-cache transfer in flight in SGLang disaggregated serving.
+	SGLangPrefillInflightQueueReqsKey = "sglang_prefill_inflight_queue_reqs"
 )
 
-// SGLangDecodePreallocQueueReqsDataKey reads the summed decode prealloc queue
-// count extracted for an SGLang disaggregated decode endpoint.
-var SGLangDecodePreallocQueueReqsDataKey = ScalarMetricDataKey(SGLangDecodePreallocQueueReqsKey)
+var (
+	// SGLangDecodePreallocQueueReqsDataKey reads the summed decode prealloc queue
+	// count extracted for an SGLang disaggregated decode endpoint.
+	SGLangDecodePreallocQueueReqsDataKey = ScalarMetricDataKey(SGLangDecodePreallocQueueReqsKey)
+
+	// SGLangPrefillBootstrapQueueReqsDataKey reads the summed prefill bootstrap
+	// queue count extracted for an SGLang disaggregated prefill endpoint.
+	SGLangPrefillBootstrapQueueReqsDataKey = ScalarMetricDataKey(SGLangPrefillBootstrapQueueReqsKey)
+
+	// SGLangPrefillInflightQueueReqsDataKey reads the summed prefill inflight
+	// queue count extracted for an SGLang disaggregated prefill endpoint.
+	SGLangPrefillInflightQueueReqsDataKey = ScalarMetricDataKey(SGLangPrefillInflightQueueReqsKey)
+)

@@ -4,17 +4,25 @@
 
 DataProducer that owns the precise KV-block index and publishes
 per-endpoint `PrefixCacheMatchInfo`. Pairs with the generic
-[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/); the scorer
-must reference this producer by name:
+[`prefix-cache-scorer`](../../../scheduling/scorer/prefix/) and the other
+consumers of that data.
+
+When it is the only plugin in `plugins:` that produces `PrefixCacheMatchInfo`
+and a consumer reads the default name, `approx-prefix-cache-producer`, it also
+publishes under that name. Consumers then read it without naming it, and the EPP
+does not create an approximate producer. A consumer that names
+`approx-prefix-cache-producer` explicitly reads it too. A startup log line
+reports the second name.
+
+To run the approximate producer beside it, list `approx-prefix-cache-producer`
+in `plugins:`. With a second producer of `PrefixCacheMatchInfo` in the
+configuration, consumers must reference this one by name:
 
 ```yaml
 - type: prefix-cache-scorer
   parameters:
     prefixMatchInfoProducerName: precise-prefix-cache-producer
 ```
-
-Without the `prefixMatchInfoProducerName` field, the scorer falls back
-to the auto-spawned approx producer.
 
 Pipeline per request:
 - Consume `TokenizedPrompt` from `token-producer`.
@@ -37,14 +45,19 @@ no `TokenizedPrompt` is a no-op.
 | `indexerConfig` | object | `kvcache.NewDefaultConfig()` | `kvcache.Indexer` config. |
 | `kvEventsConfig` | object | `kvevents.DefaultConfig()` | KV-events pool config. |
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
-| `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. |
+| `sharedCPUEventsSourceRef` | string | _(none)_ | Name of a [`shared-cpu-events-source`](../../../datalayer/source/kvevents/README.md#shared-cpu-event-publishers). Pool hits extend a reader's confirmed GPU prefix. Incompatible with `indexerConfig.kvBlockIndexConfig.redisConfig` because Redis retains subscription IDs after the EPP exits. The `node_cpu` tier has default weight 0.8 and stays separate from private `cpu` hits used for P2P. An explicit `indexerConfig.kvCacheBackendConfigs` list must include `node_cpu` with positive weight. |
+| `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. With `sharedCPUEventsSourceRef`, the factory rejects hints when `minLoadTokens` exceeds one router block. |
 | `speculativeTTL` | duration | `2s` | Lifetime of a hint. A request routed to the same endpoint with the same blocks renews it. |
 | `speculativeLifecycleRelease` | bool | `false` | Release a request's speculative hints immediately when the request is abandoned, returns an HTTP 4xx/5xx or non-zero gRPC error status, terminates abnormally before the first token, or is answered by the EPP without forwarding (a conditional-decode cache miss), while keeping `speculativeTTL` on successful natural completions and mid-decode aborts after the first token so engine KV-event flushes are not raced. Registers no response-body hook unless both `speculativeIndexing` and `speculativeLifecycleRelease` are `true`. |
 | `seedDecodeWhenDisaggregated` | bool | `false` | Also hint a disaggregated request's decode endpoint. By default only the prefill endpoint is hinted: the decode endpoint holds no KV until the P/D transfer lands, so a same-prefix request inside the TTL would see a full hit there, `prefix-based-pd-decider` would skip prefill, and the decode endpoint would recompute the whole prompt. Decode-side affinity for those requests comes from confirmed KV events. |
 
 Set `kvEventsConfig.engineType` to `sglang` for SGLang KV-events. It defaults
 to `vllm` when omitted. SGLang publishes the configured `topic` verbatim without
-a model suffix. In SGLang's `--kv-events-config`, set `topic` to
+a model suffix, except that a storage backend publishing under a cache owner
+appends `/owner/<sha256 hex>`, which the SGLang adapter removes from the model
+name. SGLang publishes under a cache owner only with `"format": "dynamo"` and a
+publisher bound to a reachable TCP endpoint, so use pod discovery for these
+publishers. In SGLang's `--kv-events-config`, set `topic` to
 `kv@<model-name>` for pod discovery, or `kv@<pod-id>@<model-name>` for
 `zmqEndpoint`. Keep `kvEventsConfig.topicFilter` at `kv@`. Without
 `@<model-name>`, the adapter records an empty model name and lookups miss
@@ -70,17 +83,38 @@ Plain-token workers use `tokenProcessorConfig.blockSizeTokens`.
 
 Set `kvEventsConfig.tracing` to `true` to emit OpenTelemetry spans for the
 KV-event pipeline (`events_receive`, `events_process`, `events_decode`) and for
-the index writes the events cause (`index_add`, `index_evict`). It defaults to
+the index writes the events cause (`index_add`, `index_evict`). The Redis index
+writes the events of a message in batches: `index_add` and `index_evict` then
+cover queueing the writes, `index_flush` each batch sent to Redis, and
+`index_resolve` each read of engine key mappings. The field defaults to
 `false`: KV events arrive at many times the inference request rate,
 so with a shared head sampler always-on event spans crowd request traces out of
 the exported volume. With `kvEventsSourceRef`, the `tracing` field of that
 `kv-events-source` decides instead. The EPP `--tracing` flag gates tracing as a
 whole, so this field has no effect while that is off.
 
+Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
+sliding-window KV cache groups of hybrid models (for example gpt-oss) once a
+group's events report its window size, and the Mamba groups of models with
+recurrent layers. Their stores and removals go to a separate in-memory window
+index, keyed by group, which scoring does not read. A Mamba group has an entry
+only at the blocks where the engine saved a state, the positions it can resume
+from. The option defaults to `false`, and these stores are then skipped. With it on,
+a store whose engine blocks are larger than `blockSizeTokens` is skipped too,
+since the prefix index resolves such a block to only its last canonical block.
+`kvEventsConfig.windowIndexConfig` sizes the window index (`size` and
+`podCacheSize`, as in `inMemoryConfig`); it defaults to
+`indexerConfig.kvBlockIndexConfig.inMemoryConfig`. The residency
+gauges (`llm_d_epp_kv_cache_index_resident_keys` and
+`llm_d_epp_kv_cache_index_resident_bytes`) keep describing the prefix index;
+the memory backend's counters include the window index.
+
 Set `kvEventsConfig.podDiscoveryConfig.snapshotSocketPort` to the port where
-vLLM serves KV-event snapshots (offset by data-parallel rank like `socketPort`)
-to warm a pod's index from its current cache state. This is experimental: it
-requires a vLLM build with
+the engine serves KV-event snapshots (offset by data-parallel rank like
+`socketPort`) to warm a pod's index from its current cache state. This is
+experimental: it requires an SGLang build that includes
+[sgl-project/sglang#54706](https://github.com/sgl-project/sglang/pull/54706) or
+a vLLM build with
 [vllm-project/vllm#57789](https://github.com/vllm-project/vllm/pull/57789),
 whose wire format can still change.
 
@@ -92,18 +126,45 @@ ranks of one pod are scored separately. Without pod discovery, the index learns
 a pod's identity from the event topic, and all ranks of a pod share one score.
 
 A rank endpoint's subscriber dials `socketPort` plus the endpoint's
-data-parallel rank, as vLLM offsets each engine's publisher and snapshot ports.
+data-parallel rank, as vLLM and SGLang offset each engine's publisher and
+snapshot ports.
+
+For SGLang global rank discovery, set `kvEventsConfig.podDiscoveryConfig.grpcBasePort`.
+When using `kvEventsSourceRef`, configure it on the referenced source instead.
+See [KV-event discovery](../../../../../../../docs/discovery.md#per-worker-kv-events).
 
 A subscriber that joins mid-stream, sees the engine restart, or sees a gap in
 the event sequence loads the snapshot, then follows live events after the
 snapshot's sequence number. A restart shows as a sequence that moves backwards
-or as a new publisher identity, which vLLM sends with every batch and snapshot.
-While the snapshot fails, is unavailable or comes from another publisher
-identity, the pod is indexed from live events alone and the load is retried
-after a 30-second cooldown. A sequence gap clears the pod's indexed state
-before the load, so a failed load after a gap leaves the pod to rebuild from
-live events. A snapshot that loads replaces that state. `replaySocketPort` is
-deprecated and ignored.
+or as a new publisher identity, which a vLLM or SGLang publisher that serves
+snapshots sends with every batch and snapshot. While the snapshot fails, is
+unavailable or comes from another publisher identity, the pod is indexed from
+live events alone and the load is retried after a 30-second cooldown. An SGLang
+publisher that reports a failed state is asked again only after it restarts
+with a new identity, and one that reports it is busy is asked again within the
+same load. A restart clears the pod's indexed state before the load. After a gap,
+the pod keeps its indexed state until a snapshot loads and replaces it. Once an
+SGLang publisher has reported a failed state, no load follows a gap.
+`replaySocketPort` is deprecated and ignored.
+
+An SGLang subscriber loads the snapshot as soon as it connects. Once the live
+stream has been silent for 5 seconds, the subscriber also asks the snapshot
+port every 5 seconds for the engine's last sequence number and publisher
+identity, so it sees a restart or a gap while the engine is idle. A sequence
+number that keeps moving while no live frame arrives
+means the connection delivers nothing, so the subscriber reconnects and loads
+the snapshot on connect. The pod keeps its indexed state through the reconnect.
+If that load fails and its reply does not show a restart, the state stays, with
+live events added to it, until a later load replaces it.
+
+Every SGLang reply names the engine's topic. When the topic does not start with
+`topicFilter`, which drops all of that engine's live events, the subscriber logs
+an error with both values and does not load the snapshot. It keeps asking for
+the sequence number, and loads a snapshot once the engine restarts with a
+matching topic.
+
+`kvEventsConfig.maxQueueDepth` bounds the events queued for each worker. See
+[KV-Events](../../../../../../kvevents/README.md#how-it-works).
 
 `kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait

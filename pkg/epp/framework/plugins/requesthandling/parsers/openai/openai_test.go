@@ -24,12 +24,14 @@ import (
 	"errors"
 	"mime/multipart"
 	"net/textproto"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/utils/ptr"
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
@@ -224,6 +226,12 @@ func TestOpenAIParser_RequestStreamUsage(t *testing.T) {
 		{
 			name:    "chat render",
 			path:    "/v1/chat/completions/render",
+			payload: request.PayloadMap{"stream": true},
+			want:    map[string]any{"stream": true},
+		},
+		{
+			name:    "responses_render",
+			path:    "/v1/responses/render",
 			payload: request.PayloadMap{"stream": true},
 			want:    map[string]any{"stream": true},
 		},
@@ -436,12 +444,10 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "system", Content: request.Content{Raw: "this is a system message"}},
-						{Role: "user", Content: request.Content{Raw: "hello"}},
-					},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "system", Content: request.Content{Raw: "this is a system message"}},
+					{Role: "user", Content: request.Content{Raw: "hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -482,25 +488,16 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "user", Content: request.Content{Raw: "List files"}},
-						{
-							Role:    "assistant",
-							Content: request.Content{Raw: "Reflection."},
-							ToolCalls: []any{
-								map[string]any{
-									"id":   "chatcmpl-tool-1",
-									"type": "function",
-									"function": map[string]any{
-										"name":      "bash",
-										"arguments": `{"command":"ls -la"}`,
-									},
-								},
-							},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "user", Content: request.Content{Raw: "List files"}},
+					{
+						Role:    "assistant",
+						Content: request.Content{Raw: "Reflection."},
+						ToolCalls: []json.RawMessage{
+							json.RawMessage(`{"function":{"arguments":"{\"command\":\"ls -la\"}","name":"bash"},"id":"chatcmpl-tool-1","type":"function"}`),
 						},
 					},
-				},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -531,9 +528,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}}),
 				Payload: request.PayloadMap{
 					"model":    "test",
 					"messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -548,9 +543,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hi"}}}),
 				Payload: request.PayloadMap{
 					"model":    "test",
 					"messages": []any{map[string]any{"role": "user", "content": "hi"}},
@@ -575,6 +568,22 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			},
 		},
 		{
+			name:    "responses_render_sub_path",
+			headers: map[string]string{":path": "/v1/responses/render"},
+			body: map[string]any{
+				"model": "test",
+				"input": "hi",
+			},
+		},
+		{
+			name:    "responses_render_sub_path_with_trailing_slash",
+			headers: map[string]string{":path": "/v1/responses/render/"},
+			body: map[string]any{
+				"model": "test",
+				"input": "hi",
+			},
+		},
+		{
 			name:    "chat completions render sub-path with multimodal content",
 			headers: map[string]string{":path": "/v1/chat/completions/render"},
 			body: map[string]any{
@@ -590,14 +599,12 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "user", Content: request.Content{Structured: []request.ContentBlock{
-							{Type: "image_url", ImageURL: request.ImageBlock{URL: "data:image/png;base64,abc"}},
-							{Type: "text", Text: "describe"},
-						}}},
-					},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "user", Content: request.Content{Structured: []request.ContentBlock{
+						{Type: "image_url", ImageURL: request.ImageBlock{URL: "data:image/png;base64,abc"}},
+						{Type: "text", Text: "describe"},
+					}}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -641,26 +648,24 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "system", Content: request.Content{
-							Structured: []request.ContentBlock{
-								{
-									Text: "Describe this image in one sentence.",
-									Type: "text",
-								},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "system", Content: request.Content{
+						Structured: []request.ContentBlock{
+							{
+								Text: "Describe this image in one sentence.",
+								Type: "text",
 							},
-						}},
-						{Role: "user", Content: request.Content{
-							Structured: []request.ContentBlock{
-								{
-									Type:     "image_url",
-									ImageURL: request.ImageBlock{URL: "https://example.com/images/dui.jpg."},
-								},
+						},
+					}},
+					{Role: "user", Content: request.Content{
+						Structured: []request.ContentBlock{
+							{
+								Type:     "image_url",
+								ImageURL: request.ImageBlock{URL: "https://example.com/images/dui.jpg."},
 							},
-						}},
-					},
-				},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -714,22 +719,20 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "user", Content: request.Content{
-							Structured: []request.ContentBlock{
-								{
-									Type:       "input_audio",
-									InputAudio: request.AudioBlock{Data: "base64data", Format: "wav"},
-								},
-								{
-									Type:     "video_url",
-									VideoURL: request.VideoBlock{URL: "https://example.com/video.mp4"},
-								},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{
+					{Role: "user", Content: request.Content{
+						Structured: []request.ContentBlock{
+							{
+								Type:       "input_audio",
+								InputAudio: request.AudioBlock{Data: "base64data", Format: "wav"},
 							},
-						}},
-					},
-				},
+							{
+								Type:     "video_url",
+								VideoURL: request.VideoBlock{URL: "https://example.com/video.mp4"},
+							},
+						},
+					}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -773,8 +776,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"chat_template_kwargs":         map[string]any{"key": "value"},
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages:                  []request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}},
+				ChatCompletions: (&request.ChatCompletionsRequest{
 					Tools:                     []json.RawMessage{json.RawMessage(`{"type":"function"}`)},
 					Modalities:                []string{"text", "audio"},
 					Documents:                 []json.RawMessage{json.RawMessage(`{"content":"doc"}`)},
@@ -783,7 +785,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 					ContinueFinalMessage:      true,
 					AddGenerationPrompt:       true,
 					ChatTemplateKWArgs:        map[string]any{"key": "value"},
-				},
+				}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -983,13 +985,12 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"cache_salt": "Z3V2bmV3aGxza3ZubGFoZ3Zud3V3ZWZ2bmd0b3V2bnZmc2xpZ3RoZ2x2aQ==",
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{
-						{Role: "system", Content: request.Content{Raw: "this is a system message"}},
-						{Role: "user", Content: request.Content{Raw: "hello"}},
-					},
+				ChatCompletions: (&request.ChatCompletionsRequest{
 					CacheSalt: "Z3V2bmV3aGxza3ZubGFoZ3Zud3V3ZWZ2bmd0b3V2bnZmc2xpZ3RoZ2x2aQ==",
-				},
+				}).WithMessages([]request.Message{
+					{Role: "system", Content: request.Content{Raw: "this is a system message"}},
+					{Role: "user", Content: request.Content{Raw: "hello"}},
+				}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -1013,10 +1014,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"instructions": "You are a coding assistant that talks like a pirate.",
 			},
 			want: &request.InferenceRequestBody{
-				Responses: &request.ResponsesRequest{
-					Input:        "How do I check if a Python object is an instance of a class?",
-					Instructions: "You are a coding assistant that talks like a pirate.",
-				},
+				Responses: (&request.ResponsesRequest{}).
+					WithInstructions("You are a coding assistant that talks like a pirate.").
+					WithInput("How do I check if a Python object is an instance of a class?"),
 				Payload: request.PayloadMap{
 					"model":        "gpt-4o",
 					"input":        "How do I check if a Python object is an instance of a class?",
@@ -1033,10 +1033,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"cache_salt": "abc123",
 			},
 			want: &request.InferenceRequestBody{
-				Responses: &request.ResponsesRequest{
-					Input:     "test input",
+				Responses: (&request.ResponsesRequest{
 					CacheSalt: "abc123",
-				},
+				}).WithInput("test input"),
 				Payload: request.PayloadMap{
 					"model":      "gpt-4o",
 					"input":      "test input",
@@ -1442,9 +1441,7 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				"stream": true,
 			},
 			want: &request.InferenceRequestBody{
-				ChatCompletions: &request.ChatCompletionsRequest{
-					Messages: []request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}},
-				},
+				ChatCompletions: (&request.ChatCompletionsRequest{}).WithMessages([]request.Message{{Role: "user", Content: request.Content{Raw: "hello"}}}),
 				Payload: request.PayloadMap{
 					"model": "test",
 					"messages": []any{
@@ -1545,10 +1542,68 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 			},
 		},
 		{
+			name:    "embeddings request with messages",
+			headers: map[string]string{":path": "/v1/embeddings"},
+			body: map[string]any{
+				"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+				"messages": []any{map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/page.png"}},
+				}}},
+			},
+			want: &request.InferenceRequestBody{
+				Embeddings: &request.EmbeddingsRequest{
+					Messages: request.EmbeddingsMessages{{{Role: "user", Content: request.Content{Structured: []request.ContentBlock{
+						{Type: "image_url", ImageURL: request.ImageBlock{URL: "https://example.com/page.png"}},
+					}}}}},
+				},
+				Payload: request.PayloadMap{
+					"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+					"messages": []any{map[string]any{"role": "user", "content": []any{
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/page.png"}},
+					}}},
+				},
+			},
+		},
+		{
+			name:    "embeddings request with conversations as input",
+			headers: map[string]string{":path": "/v1/embeddings"},
+			body: map[string]any{
+				"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+				"input": []any{
+					[]any{map[string]any{"role": "query", "content": "first"}},
+					[]any{map[string]any{"role": "document", "content": "second"}},
+				},
+			},
+			want: &request.InferenceRequestBody{
+				Embeddings: &request.EmbeddingsRequest{
+					Messages: request.EmbeddingsMessages{
+						{{Role: "query", Content: request.Content{Raw: "first"}}},
+						{{Role: "document", Content: request.Content{Raw: "second"}}},
+					},
+				},
+				Payload: request.PayloadMap{
+					"model": "nvidia/llama-nemotron-embed-vl-1b-v2",
+					"input": []any{
+						[]any{map[string]any{"role": "query", "content": "first"}},
+						[]any{map[string]any{"role": "document", "content": "second"}},
+					},
+				},
+			},
+		},
+		{
 			name:    "embeddings request missing input",
 			headers: map[string]string{":path": "/v1/embeddings"},
 			body: map[string]any{
 				"model": "text-embedding-3-small",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "embeddings request with empty messages",
+			headers: map[string]string{":path": "/v1/embeddings"},
+			body: map[string]any{
+				"model":    "text-embedding-3-small",
+				"messages": []any{},
 			},
 			wantErr: true,
 		},
@@ -1674,6 +1729,9 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				if !got.SkipResponseProcessing {
 					t.Fatal("render response must pass through")
 				}
+				if !got.JSONValidated {
+					t.Fatal("render request must count as validated JSON")
+				}
 				if !got.Body.RenderRequest || string(got.Body.RawBody) != string(bodyBytes) || got.Body.Model != tt.body["model"] {
 					t.Fatal("render request must preserve bytes and model routing metadata")
 				}
@@ -1684,31 +1742,46 @@ func TestOpenAIParser_ParseRequest(t *testing.T) {
 				t.Errorf("ParseRequest() got.SkipResponseProcessing = %v, want false", got.SkipResponseProcessing)
 			}
 
-			if rawFields := wantEnvelopeRawFields(tt.want); rawFields != nil {
-				tt.want.RawBody = bodyBytes
-				payload, _ := tt.want.Payload.AsMap()
-				for key, value := range payload {
-					raw, err := json.Marshal(value)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if slices.Contains(rawFields, key) || raw[0] == '{' || raw[0] == '[' {
-						payload[key] = json.RawMessage(raw)
-					}
+			tt.want.RawBody = bodyBytes
+			payload, _ := tt.want.Payload.AsMap()
+			for key, value := range payload {
+				raw, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(wantEnvelopeRawFields(tt.want), key) || raw[0] == '{' || raw[0] == '[' {
+					payload[key] = json.RawMessage(raw)
 				}
 			}
 			// Model is extracted from the request body's "model" field.
 			tt.want.Model, _ = tt.body["model"].(string)
 
-			if diff := cmp.Diff(tt.want, got.Body); diff != "" {
+			if diff := cmp.Diff(tt.want, got.Body, ignoreLazyFields); diff != "" {
 				t.Errorf("ParseRequest() mismatch (-want +got):\n%s", diff)
+			}
+			if tt.want.ChatCompletions != nil {
+				if diff := cmp.Diff(tt.want.ChatCompletions.Messages(), got.Body.ChatCompletions.Messages()); diff != "" {
+					t.Errorf("ParseRequest() messages mismatch (-want +got):\n%s", diff)
+				}
+			}
+			if tt.want.Responses != nil {
+				if diff := cmp.Diff(tt.want.Responses.Instructions(), got.Body.Responses.Instructions()); diff != "" {
+					t.Errorf("ParseRequest() instructions mismatch (-want +got):\n%s", diff)
+				}
+				if diff := cmp.Diff(tt.want.Responses.Input(), got.Body.Responses.Input()); diff != "" {
+					t.Errorf("ParseRequest() input mismatch (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}
 }
 
-// wantEnvelopeRawFields returns the string fields an envelope-only payload keeps
-// opaque for the API the expected body belongs to, or nil for a fully decoded payload.
+// ignoreLazyFields lets cmp compare requests without their messages and input,
+// which tests compare through Messages and Input.
+var ignoreLazyFields = cmpopts.IgnoreUnexported(request.ChatCompletionsRequest{}, request.ResponsesRequest{})
+
+// wantEnvelopeRawFields returns the string fields that the payload keeps opaque
+// for the API the expected body belongs to.
 func wantEnvelopeRawFields(want *request.InferenceRequestBody) []string {
 	switch {
 	case want.Responses != nil:
@@ -1717,6 +1790,8 @@ func wantEnvelopeRawFields(want *request.InferenceRequestBody) []string {
 		return envelopeRawFields[chatCompletionsAPI]
 	case want.TextToSpeech != nil:
 		return envelopeRawFields[audioSpeechAPI]
+	case want.Embeddings != nil:
+		return envelopeRawFields[embeddingsAPI]
 	default:
 		return nil
 	}
@@ -1955,6 +2030,7 @@ func TestOpenAIParser_ParseRequestCompletionsPromptEmbeds(t *testing.T) {
 		{name: "null prompt with prompt_embeds", body: `{"model":"m","prompt":null,"prompt_embeds":"AAAA"}`},
 		{name: "empty prompt with prompt_embeds", body: `{"model":"m","prompt":"","prompt_embeds":"AAAA"}`},
 		{name: "prompt_embeds without prompt", body: `{"model":"m","prompt_embeds":["AAAA","BBBB"]}`},
+		{name: "empty_embeddings_without_prompt", body: `{"model":"m","prompt_embeds":[]}`, wantErr: true},
 		{name: "null prompt without prompt_embeds", body: `{"model":"m","prompt":null}`, wantErr: true},
 		{name: "null prompt_embeds", body: `{"model":"m","prompt_embeds":null}`, wantErr: true},
 	} {
@@ -1971,6 +2047,39 @@ func TestOpenAIParser_ParseRequestCompletionsPromptEmbeds(t *testing.T) {
 			}
 			if got.Body.Completions == nil || got.Body.Model != "m" {
 				t.Fatalf("ParseRequest() body = %+v, want completions request for model m", got.Body)
+			}
+		})
+	}
+}
+
+func TestOpenAIParser_OutputChoiceCount(t *testing.T) {
+	parser := NewOpenAIParser()
+	for _, tt := range []struct {
+		name string
+		path string
+		body string
+		want int
+	}{
+		{name: "omitted", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "null", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":null}`},
+		{name: "zero", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":0}`},
+		{name: "one", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1}`},
+		{name: "negative", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":-1}`},
+		{name: "fractional", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1.5}`},
+		{name: "string", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":"4"}`},
+		{name: "overflow", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1e20}`},
+		{name: "uppercase", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"N":4}`},
+		{name: "integer", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":4}`, want: 4},
+		{name: "integral_float", path: reqcommon.PathChatCompletions, body: `{"model":"m","messages":[{"role":"user","content":"hi"}],"n":4.0}`, want: 4},
+		{name: "completions", path: reqcommon.PathCompletions, body: `{"model":"m","prompt":"hi","n":4}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(t.Context(), []byte(tt.body), map[string]string{":path": tt.path})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.OutputChoiceCount != tt.want {
+				t.Errorf("OutputChoiceCount = %d, want %d", got.Body.OutputChoiceCount, tt.want)
 			}
 		})
 	}
@@ -2040,6 +2149,270 @@ func TestOpenAIParser_ParseRequestCompletionsExactCasePrompt(t *testing.T) {
 	}
 }
 
+// vLLM decodes request bodies with pydantic, which matches field names with
+// exact case and ignores a case-variant key such as "Messages" or "Content".
+// The router must score and hash the same exact-case value vLLM serves,
+// regardless of where the case-variant key sits in the body.
+func TestParseRequestReadsExactCaseKeysAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": reqcommon.PathChatCompletions}
+
+	for _, tt := range []struct {
+		name          string
+		body          string
+		wantText      string
+		wantCacheSalt string
+	}{
+		{
+			name:     "exact_case_keys_only",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_Messages_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}],"Messages":[{"role":"user","content":"INJECTED"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_Messages_before",
+			body:     `{"model":"m","Messages":[{"role":"user","content":"INJECTED"}],"messages":[{"role":"user","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "messages_ignores_wrong_typed_Messages_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi"}],"Messages":123}`,
+			wantText: "hi",
+		},
+		{
+			name:     "content_ignores_Content_after",
+			body:     `{"model":"m","messages":[{"role":"user","content":"hi","Content":"INJECTED"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:     "content_ignores_Content_before",
+			body:     `{"model":"m","messages":[{"role":"user","Content":"INJECTED","content":"hi"}]}`,
+			wantText: "hi",
+		},
+		{
+			name:          "cache_salt_ignores_Cache_Salt_after",
+			body:          `{"model":"m","cache_salt":"tenant-a","Cache_Salt":"tenant-b","messages":[{"role":"user","content":"hi"}]}`,
+			wantText:      "hi",
+			wantCacheSalt: "tenant-a",
+		},
+		{
+			name:          "cache_salt_ignores_Cache_Salt_before",
+			body:          `{"model":"m","Cache_Salt":"tenant-b","cache_salt":"tenant-a","messages":[{"role":"user","content":"hi"}]}`,
+			wantText:      "hi",
+			wantCacheSalt: "tenant-a",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.ChatCompletions == nil || len(got.Body.ChatCompletions.Messages()) != 1 {
+				t.Fatalf("ChatCompletions = %+v, want one message", got.Body.ChatCompletions)
+			}
+			if text := got.Body.ChatCompletions.Messages()[0].Content.Raw; text != tt.wantText {
+				t.Fatalf("Messages[0].Content.Raw = %q, want %q", text, tt.wantText)
+			}
+			if salt := got.Body.ChatCompletions.CacheSalt; salt != tt.wantCacheSalt {
+				t.Fatalf("CacheSalt = %q, want %q", salt, tt.wantCacheSalt)
+			}
+		})
+	}
+}
+
+func TestParseRequestReadsExactCaseCompletionsCacheSaltAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	headers := map[string]string{":path": reqcommon.PathCompletions}
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "exact_case_cache_salt_only", body: `{"model":"m","prompt":"hi","cache_salt":"tenant-a"}`},
+		{name: "cache_salt_ignores_Cache_Salt_after", body: `{"model":"m","prompt":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`},
+		{name: "cache_salt_ignores_Cache_Salt_before", body: `{"model":"m","prompt":"hi","Cache_Salt":"tenant-b","cache_salt":"tenant-a"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), headers)
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if got.Body.Completions == nil {
+				t.Fatal("ParseRequest() Completions = nil")
+			}
+			if salt := got.Body.Completions.CacheSalt; salt != "tenant-a" {
+				t.Fatalf("CacheSalt = %q, want %q", salt, "tenant-a")
+			}
+		})
+	}
+}
+
+// vLLM and vLLM-Omni decode these bodies with pydantic, which ignores a
+// case-variant key such as "Input" beside "input".
+func TestParseRequestReadsExactCaseTypedBodyKeysAsVLLMDoes(t *testing.T) {
+	parser := NewOpenAIParser()
+	hiConversation := request.EmbeddingsMessages{{{Role: "user", Content: request.Content{Raw: "hi"}}}}
+
+	for _, tt := range []struct {
+		name string
+		path string
+		body string
+		want *request.InferenceRequestBody
+	}{
+		{
+			name: "responses_input_ignores_Input_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{}).WithInput("hi")},
+		},
+		{
+			name: "responses_input_ignores_Input_before",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","Input":"INJECTED","input":"hi"}`,
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{}).WithInput("hi")},
+		},
+		{
+			name: "responses_ignores_Instructions",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","Instructions":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{}).WithInput("hi")},
+		},
+		{
+			name: "responses_cache_salt_ignores_Cache_Salt_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`,
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{CacheSalt: "tenant-a"}).WithInput("hi")},
+		},
+		{
+			name: "responses_previous_response_id_ignores_Previous_Response_Id_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","previous_response_id":"resp_1","Previous_Response_Id":""}`,
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{PreviousResponseID: "resp_1"}).WithInput("hi")},
+		},
+		{
+			name: "responses_conversation_ignores_Conversation_after",
+			path: reqcommon.PathResponses,
+			body: `{"model":"m","input":"hi","conversation":"conv_1","Conversation":null}`,
+			want: &request.InferenceRequestBody{Responses: (&request.ResponsesRequest{Conversation: "conv_1"}).WithInput("hi")},
+		},
+		{
+			name: "conversations_items_ignores_Items_after",
+			path: reqcommon.PathConversations,
+			body: `{"items":[{"type":"message","role":"user","content":"hi"}],"Items":[{"type":"message","role":"user","content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Conversations: &request.ConversationsRequest{
+				Items: []request.ConversationItem{{Type: "message", Role: "user", Content: "hi"}},
+			}},
+		},
+		{
+			name: "conversations_item_content_ignores_Content_after",
+			path: reqcommon.PathConversations,
+			body: `{"items":[{"type":"message","role":"user","content":"hi","Content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Conversations: &request.ConversationsRequest{
+				Items: []request.ConversationItem{{Type: "message", Role: "user", Content: "hi"}},
+			}},
+		},
+		{
+			name: "audio_speech_input_ignores_Input_after",
+			path: reqcommon.PathAudioSpeech,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{TextToSpeech: &request.TextToSpeechRequest{Input: "hi"}},
+		},
+		{
+			name: "audio_speech_voice_ignores_Voice_after",
+			path: reqcommon.PathAudioSpeech,
+			body: `{"model":"m","input":"hi","voice":"alice","Voice":"bob"}`,
+			want: &request.InferenceRequestBody{TextToSpeech: &request.TextToSpeechRequest{Input: "hi", Voice: "alice"}},
+		},
+		{
+			name: "audio_generate_input_ignores_Input_after",
+			path: reqcommon.PathAudioGenerate,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{AudioGenerate: &request.AudioGenerateRequest{Input: "hi"}},
+		},
+		{
+			name: "embeddings_input_ignores_Input_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":"hi","Input":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}}},
+		},
+		{
+			name: "embeddings_input_ignores_Input_before",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","Input":"INJECTED","input":"hi"}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}}},
+		},
+		{
+			name: "embeddings_cache_salt_ignores_Cache_Salt_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":"hi","cache_salt":"tenant-a","Cache_Salt":"tenant-b"}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}, CacheSalt: "tenant-a"}},
+		},
+		{
+			name: "embeddings_input_ignores_Messages",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":"hi","Messages":[{"role":"user","content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Input: request.EmbeddingsInput{Raw: "hi"}}},
+		},
+		{
+			name: "embeddings_messages_content_ignores_Content_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","messages":[{"role":"user","content":"hi","Content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Messages: hiConversation}},
+		},
+		{
+			name: "embeddings_messages_batch_content_ignores_Content_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","messages":[[{"role":"user","content":"hi","Content":"INJECTED"}]]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Messages: hiConversation}},
+		},
+		{
+			name: "embeddings_input_conversation_content_ignores_Content_after",
+			path: reqcommon.PathEmbeddings,
+			body: `{"model":"m","input":[{"role":"user","content":"hi","Content":"INJECTED"}]}`,
+			want: &request.InferenceRequestBody{Embeddings: &request.EmbeddingsRequest{Messages: hiConversation}},
+		},
+		{
+			name: "images_prompt_ignores_Prompt_after",
+			path: reqcommon.PathImagesGenerations,
+			body: `{"model":"m","prompt":"hi","Prompt":"INJECTED"}`,
+			want: &request.InferenceRequestBody{Images: &request.ImagesGenerationsRequest{Prompt: "hi"}},
+		},
+		{
+			name: "images_resolution_ignores_Resolution_after",
+			path: reqcommon.PathImagesGenerations,
+			body: `{"model":"m","prompt":"hi","resolution":512,"Resolution":1024}`,
+			want: &request.InferenceRequestBody{Images: &request.ImagesGenerationsRequest{Prompt: "hi", Resolution: ptr.To[int64](512)}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseRequest(context.Background(), []byte(tt.body), map[string]string{":path": tt.path})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			typed := &request.InferenceRequestBody{
+				Responses:     got.Body.Responses,
+				Conversations: got.Body.Conversations,
+				TextToSpeech:  got.Body.TextToSpeech,
+				AudioGenerate: got.Body.AudioGenerate,
+				Embeddings:    got.Body.Embeddings,
+				Images:        got.Body.Images,
+			}
+			if tt.want.Responses != nil && typed.Responses != nil {
+				if diff := cmp.Diff(tt.want.Responses.Input(), typed.Responses.Input()); diff != "" {
+					t.Errorf("ParseRequest() input mismatch (-want +got):\n%s", diff)
+				}
+			}
+			if diff := cmp.Diff(tt.want, typed, ignoreLazyFields); diff != "" {
+				t.Errorf("ParseRequest() typed body mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
@@ -2075,10 +2448,46 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 			wantErr:   "invalid responses request: input.0.maximum: cannot unmarshal number 1e400 into float64",
 		},
 		{
+			name: "responses_long_number_out_of_range", path: reqcommon.PathResponses, body: `{"input":[` + strings.Repeat("9", 400) + `]}`, wantField: "input",
+			wantErr: "invalid responses request: input.0: cannot unmarshal number " + strings.Repeat("9", 400) + " into float64",
+		},
+		{
+			name: "responses_number_out_of_range_after_escaped_quote", path: reqcommon.PathResponses, body: `{"input":["\\\"","\\\\",1e400]}`, wantField: "input",
+			wantErr: "invalid responses request: input.2: cannot unmarshal number 1e400 into float64",
+		},
+		{
+			name: "responses_number_out_of_range_in_repeated_input", path: reqcommon.PathResponses, body: `{"input":[1e400],"input":"b"}`, wantField: "input",
+			wantErr: "invalid responses request: input.0: cannot unmarshal number 1e400 into float64",
+		},
+		{
+			name: "responses_instructions_out_of_range", path: reqcommon.PathResponses, body: `{"input":"a","instructions":[1e400]}`, wantField: "instructions",
+			wantErr: "invalid responses request: instructions.0: cannot unmarshal number 1e400 into float64",
+		},
+		{
+			name: "responses_cache_salt_type", path: reqcommon.PathResponses, body: `{"input":"a","cache_salt":1}`, wantField: "cache_salt",
+			wantErr: "invalid responses request: cache_salt: cannot unmarshal number into string",
+		},
+		{
+			name: "responses_first_of_two_errors", path: reqcommon.PathResponses, body: `{"previous_response_id":{},"input":[1e400]}`, wantField: "previous_response_id",
+			wantErr: "invalid responses request: previous_response_id: cannot unmarshal object into string",
+		},
+		{
+			name: "responses_field_error_before_missing_input", path: reqcommon.PathResponses, body: `{"cache_salt":1}`, wantField: "cache_salt",
+			wantErr: "invalid responses request: cache_salt: cannot unmarshal number into string",
+		},
+		{name: "responses_missing_input", path: reqcommon.PathResponses, body: `{"model":"m"}`, wantErr: "invalid responses request: must have input field"},
+		{name: "responses_null_input", path: reqcommon.PathResponses, body: `{"input":null}`, wantErr: "invalid responses request: must have input field"},
+		{name: "responses_malformed_JSON", path: reqcommon.PathResponses, body: `{"input":[`, wantErr: "unexpected end of JSON input"},
+		{name: "responses_trailing_data", path: reqcommon.PathResponses, body: `{"input":"a"} {}`, wantErr: "invalid character '{' after top-level value"},
+		{
 			name: "completions string field from number", path: reqcommon.PathCompletions, body: `{"prompt":"hi","cache_salt":1}`, wantField: "cache_salt",
 			wantErr: "invalid completions request: cache_salt: cannot unmarshal number into string",
 		},
 		{name: "missing messages", body: `{"tools":[]}`, wantErr: "invalid chat completions request: must have valid messages field"},
+		{name: "only_case_variant_Messages", body: `{"Messages":[{"role":"user","content":"hi"}]}`, wantErr: "invalid chat completions request: must have valid messages field"},
+		{name: "responses_only_case_variant_Input", path: reqcommon.PathResponses, body: `{"Input":"hi"}`, wantErr: "invalid responses request: must have input field"},
+		{name: "embeddings_only_case_variant_Input", path: reqcommon.PathEmbeddings, body: `{"Input":"hi"}`, wantErr: "invalid embeddings request: must have input or messages field"},
+		{name: "images_only_case_variant_Prompt", path: reqcommon.PathImagesGenerations, body: `{"Prompt":"hi"}`, wantErr: "invalid images generations request: must have prompt field"},
 		{name: "malformed JSON", body: `{"tools":[`, wantErr: "unexpected end of JSON input"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2110,16 +2519,17 @@ func TestOpenAIParser_RequestFieldErrors(t *testing.T) {
 	}
 }
 
-// TestOpenAIParser_ToolsStayRawJSON checks that tool and document definitions
-// are kept as the client's raw JSON instead of being decoded, so their nested
-// JSON Schema costs no allocations per node and is never rejected for values
-// the EPP does not read.
+// TestOpenAIParser_ToolsStayRawJSON checks that tool definitions, document
+// definitions, and message tool calls are kept as the client's raw JSON
+// instead of being decoded, so their nested JSON costs no allocations per node
+// and is never rejected for values the EPP does not read.
 func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 	const tool = `{"type":"function","function":{"name":"f","parameters":{"type":"object","maximum":1e400}}}`
+	const toolCall = `{"id":"call_1","type":"function","function":{"name":"f","limit":1e400,"arguments":"{}"}}`
 	const doc = `{"title":"t","text":"body"}`
 
 	t.Run("chat_completions", func(t *testing.T) {
-		body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` + tool + `],"documents":[` + doc + `]}`
+		body := `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[` + toolCall + `]}],"tools":[` + tool + `],"documents":[` + doc + `]}`
 		got, err := NewOpenAIParser().ParseRequest(context.Background(), []byte(body), map[string]string{":path": reqcommon.PathChatCompletions})
 		if err != nil {
 			t.Fatalf("ParseRequest: %v", err)
@@ -2133,6 +2543,13 @@ func TestOpenAIParser_ToolsStayRawJSON(t *testing.T) {
 		}
 		if len(chat.Documents) != 1 || string(chat.Documents[0]) != doc {
 			t.Fatalf("Documents = %q, want [%s]", chat.Documents, doc)
+		}
+		calls := chat.Messages()[0].ToolCalls
+		if len(calls) != 1 || string(calls[0]) != toolCall {
+			t.Fatalf("ToolCalls = %q, want [%s]", calls, toolCall)
+		}
+		if cap(calls[0]) != len(calls[0]) {
+			t.Fatalf("cap(ToolCalls[0]) = %d, want %d", cap(calls[0]), len(calls[0]))
 		}
 	})
 
@@ -2195,6 +2612,133 @@ func TestOpenAIParser_RepackagePreservesLargeJSONInteger(t *testing.T) {
 	}
 }
 
+// The typed Responses fields hold what encoding/json gives for the client body,
+// which differs from the exact-case, last-key-wins payload map for some bodies.
+func TestOpenAIParser_ResponsesTypedFields(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		body             string
+		wantInput        any
+		wantInstructions any
+		want             request.ResponsesRequest
+	}{
+		{name: "string", body: `{"input":"h\u00e9\n"}`, wantInput: "h\u00e9\n"},
+		{name: "empty_string", body: `{"input":""}`, wantInput: ""},
+		{name: "scalar", body: `{"input":7}`, wantInput: 7.0},
+		{
+			name:      "items_with_numbers",
+			body:      `{"input":[{"role":"user","content":"1e400"},1.5,-2e3,9007199254740993,true,null]}`,
+			wantInput: []any{map[string]any{"role": "user", "content": "1e400"}, 1.5, -2000.0, 9007199254740992.0, true, nil},
+		},
+		{name: "repeated_key_in_item", body: `{"input":[{"a":1,"a":2}]}`, wantInput: []any{map[string]any{"a": 2.0}}},
+		{name: "invalid_utf8", body: "{\"input\":\"a\xffb\"}", wantInput: "a\ufffdb"},
+		{name: "unicode_case_variant", body: `{"input":"a","in\u017ftructions":"b"}`, wantInput: "a"},
+		{name: "repeated_input", body: `{"input":"a","input":["b"]}`, wantInput: []any{"b"}},
+		{name: "null_after_string_field", body: `{"input":"a","cache_salt":"s","cache_salt":null}`, wantInput: "a", want: request.ResponsesRequest{CacheSalt: "s"}},
+		{
+			name:      "all_fields",
+			body:      `{"input":"a","instructions":"i","tools":[ {"z":1e400} ],"cache_salt":"s","previous_response_id":"p","conversation":{"id":1}}`,
+			wantInput: "a", wantInstructions: "i",
+			want: request.ResponsesRequest{
+				Tools: json.RawMessage(`[ {"z":1e400} ]`), CacheSalt: "s",
+				PreviousResponseID: "p", Conversation: map[string]any{"id": 1.0},
+			},
+		},
+		{
+			name:      "null_fields",
+			body:      `{"input":"a","instructions":null,"tools":null,"cache_salt":null,"previous_response_id":null,"conversation":null}`,
+			wantInput: "a", want: request.ResponsesRequest{Tools: json.RawMessage(`null`)},
+		},
+		{
+			name:      "scalar_instructions_and_tools",
+			body:      `{"input":"a","instructions":5,"tools":"t"}`,
+			wantInput: "a", wantInstructions: 5.0, want: request.ResponsesRequest{Tools: json.RawMessage(`"t"`)},
+		},
+		{name: "number_conversation", body: `{"input":"a","conversation":5}`, wantInput: "a", want: request.ResponsesRequest{Conversation: 5.0}},
+		{name: "string_conversation", body: `{"input":"a","conversation":"c"}`, wantInput: "a", want: request.ResponsesRequest{Conversation: "c"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewOpenAIParser().ParseRequest(t.Context(), []byte(tt.body), map[string]string{":path": reqcommon.PathResponses})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.wantInput, got.Body.Responses.Input()); diff != "" {
+				t.Errorf("input mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantInstructions, got.Body.Responses.Instructions()); diff != "" {
+				t.Errorf("instructions mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(&tt.want, got.Body.Responses, ignoreLazyFields); diff != "" {
+				t.Errorf("fields mismatch (-want +got):\n%s", diff)
+			}
+			if string(got.Body.RawBody) != tt.body {
+				t.Errorf("RawBody = %s, want the client body", got.Body.RawBody)
+			}
+		})
+	}
+}
+
+// Parsing must not decode input or instructions: its allocations do not depend on
+// the number of items, unlike those of the first read. Later reads reuse the value.
+func TestOpenAIParser_ResponsesFieldsDecodedOnFirstRead(t *testing.T) {
+	for _, tt := range []struct {
+		name, before string
+		read         func(*request.ResponsesRequest) any
+	}{
+		{name: "input", before: `{"model":"m","tools":null,"temperature":1e-5,"input":`, read: (*request.ResponsesRequest).Input},
+		{name: "instructions", before: `{"input":"a","instructions":`, read: (*request.ResponsesRequest).Instructions},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			allocations := func(items, reads int) float64 {
+				item := `{"type":"message","role":"user","content":"say \"hi\""}`
+				body := []byte(tt.before + `[` + strings.Repeat(item+",", items-1) + item + `]}`)
+				return testing.AllocsPerRun(20, func() {
+					result, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathResponses})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for range reads {
+						if len(tt.read(result.Body.Responses).([]any)) != items {
+							t.Fatal("wrong item count")
+						}
+					}
+				})
+			}
+			if one, many := allocations(1, 0), allocations(1000, 0); many > one+5 {
+				t.Errorf("ParseRequest allocations = %v for 1000 items, %v for one", many, one)
+			}
+			unread, once, twice := allocations(1000, 0), allocations(1000, 1), allocations(1000, 2)
+			if once < unread+1000 {
+				t.Errorf("allocations with a read = %v, without = %v; want the field decoded by the read", once, unread)
+			}
+			if twice > once+5 {
+				t.Errorf("allocations with two reads = %v, with one = %v; want the field decoded once", twice, once)
+			}
+		})
+	}
+}
+
+// Every field of ResponsesRequest needs a case in parseResponsesEnvelope, which
+// otherwise leaves it unset.
+func TestOpenAIParser_ResponsesSetsEveryField(t *testing.T) {
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[request.ResponsesRequest]()) {
+		if !field.IsExported() {
+			continue
+		}
+		key, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		t.Run(key, func(t *testing.T) {
+			body := []byte(`{"input":"a","` + key + `":"x"}`)
+			got, err := NewOpenAIParser().ParseRequest(t.Context(), body, map[string]string{":path": reqcommon.PathResponses})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			if reflect.ValueOf(got.Body.Responses).Elem().FieldByIndex(field.Index).IsZero() {
+				t.Errorf("%s is not set from %s", field.Name, body)
+			}
+		})
+	}
+}
+
 func TestOpenAIParser_ResponsesWirePayloadKeepsClientBytes(t *testing.T) {
 	// Tool parameters are rendered into the prompt as JSON, so a reordered key changes the tokens.
 	body := []byte(`{"model":"test","input":"hi","tools":[{"type":"function","name":"lookup",` +
@@ -2210,6 +2754,45 @@ func TestOpenAIParser_ResponsesWirePayloadKeepsClientBytes(t *testing.T) {
 	}
 	if !bytes.Equal(got, body) {
 		t.Errorf("WirePayload() =\n%s\nwant the client body\n%s", got, body)
+	}
+}
+
+// A responses render request keeps string input and instructions as received,
+// also after a model rewrite makes the payload map the forwarded body.
+func TestOpenAIParser_ResponsesRenderKeepsStringFieldsRaw(t *testing.T) {
+	const (
+		input        = `"a < b && c > d \u00e9"`
+		instructions = `"use <b> & \"quotes\""`
+	)
+	body := []byte(`{"model":"test","input":` + input + `,"instructions":` + instructions + `}`)
+
+	parser := NewOpenAIParser()
+	result, err := parser.ParseRequest(context.Background(), body, map[string]string{":path": "/v1/responses/render"})
+	if err != nil {
+		t.Fatalf("ParseRequest() error = %v", err)
+	}
+	payload := result.Body.Payload.(request.PayloadMap)
+	for field, want := range map[string]string{reqcommon.FieldInput: input, reqcommon.FieldInstructions: instructions} {
+		raw, ok := payload[field].(json.RawMessage)
+		if !ok {
+			t.Fatalf("payload[%q] = %T, want json.RawMessage", field, payload[field])
+		}
+		if string(raw) != want {
+			t.Errorf("payload[%q] = %s, want %s", field, raw, want)
+		}
+	}
+
+	rewritten, err := parser.RewriteModelName(payload, "backend-model")
+	if err != nil {
+		t.Fatalf("RewriteModelName() error = %v", err)
+	}
+	got, err := reqcommon.MarshalRequestBody(rewritten.(request.PayloadMap))
+	if err != nil {
+		t.Fatalf("MarshalRequestBody() error = %v", err)
+	}
+	want := `{"input":` + input + `,"instructions":` + instructions + `,"model":"backend-model"}`
+	if string(got) != want {
+		t.Errorf("rewritten body = %s, want %s", got, want)
 	}
 }
 
@@ -2754,6 +3337,7 @@ func TestOpenAIParser_Claims(t *testing.T) {
 			conversationsAPI,
 			chatCompletionsAPI + "/render",
 			completionsAPI + "/render",
+			responsesAPI + "/render",
 			imagesGenerationsAPI,
 			imagesEditsAPI,
 			videosAPI,
@@ -2831,15 +3415,13 @@ func BenchmarkExtractRequestData_ChatCompletionsWithOptionals(b *testing.B) {
 		"add_generation_prompt":        true,
 		"chat_template_kwargs":         map[string]any{"key": "value"},
 	}
-	apiType := determineAPITypeFromPath("/v1/chat/completions")
-
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		jsonBytes, err := json.Marshal(body)
 		if err != nil {
 			b.Errorf("body cannot be marshalled to JSON bytes")
 		}
-		_, err = extractRequestBody(apiType, jsonBytes)
+		_, _, err = parseChatCompletionsBodyAndEnvelope(jsonBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -3872,5 +4454,154 @@ func TestOpenAIParser_ParseRequestFormStream(t *testing.T) {
 				t.Errorf("%s accepted stream=%q", path, value)
 			}
 		}
+	}
+}
+
+func TestOpenAIParser_ExtraKeyCacheSalt(t *testing.T) {
+	t.Parallel()
+
+	parser := NewOpenAIParser()
+	tests := []struct {
+		name             string
+		path             string
+		body             string
+		wantCacheSalt    string
+		wantPayloadExtra any
+		wantHasExtraKey  bool
+		wantPayloadSalt  any
+		wantHasCacheSalt bool
+	}{
+		{
+			name:             "chat completions with extra_key only",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":"tenant-a"}`,
+			wantCacheSalt:    `["tenant-a",""]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+		},
+		{
+			name:             "chat completions with extra_key and cache_salt",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":"tenant-a","cache_salt":"salt-b"}`,
+			wantCacheSalt:    `["tenant-a","salt-b"]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions with empty extra_key keeps cache_salt",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":"","cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: "",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions with null extra_key keeps cache_salt",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":null,"cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: nil,
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions ignores non-string extra_key",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"extra_key":7,"cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: json.Number("7"),
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "chat completions ignores case-variant Extra_Key",
+			path:             "/v1/chat/completions",
+			body:             `{"model":"m","messages":[{"role":"user","content":"hello"}],"Extra_Key":"tenant-a","cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "completions with extra_key only",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":"tenant-a"}`,
+			wantCacheSalt:    `["tenant-a",""]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+		},
+		{
+			name:             "completions with extra_key and cache_salt",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":"tenant-a","cache_salt":"salt-b"}`,
+			wantCacheSalt:    `["tenant-a","salt-b"]`,
+			wantPayloadExtra: "tenant-a",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "completions with empty extra_key keeps cache_salt",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":"","cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: "",
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+		{
+			name:             "completions ignores non-string extra_key",
+			path:             "/v1/completions",
+			body:             `{"model":"m","prompt":"hello","extra_key":7,"cache_salt":"salt-b"}`,
+			wantCacheSalt:    "salt-b",
+			wantPayloadExtra: json.Number("7"),
+			wantHasExtraKey:  true,
+			wantPayloadSalt:  "salt-b",
+			wantHasCacheSalt: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := parser.ParseRequest(context.Background(), []byte(tc.body), map[string]string{":path": tc.path})
+			if err != nil {
+				t.Fatalf("ParseRequest() error = %v", err)
+			}
+			var gotSalt string
+			switch tc.path {
+			case "/v1/chat/completions":
+				if res.Body.ChatCompletions == nil {
+					t.Fatal("ChatCompletions is nil")
+				}
+				gotSalt = res.Body.ChatCompletions.CacheSalt
+			case "/v1/completions":
+				if res.Body.Completions == nil {
+					t.Fatal("Completions is nil")
+				}
+				gotSalt = res.Body.Completions.CacheSalt
+			}
+			if gotSalt != tc.wantCacheSalt {
+				t.Errorf("CacheSalt = %q, want %q", gotSalt, tc.wantCacheSalt)
+			}
+			payload, ok := res.Body.Payload.(request.PayloadMap)
+			if !ok {
+				t.Fatalf("Payload type = %T, want request.PayloadMap", res.Body.Payload)
+			}
+			gotExtra, hasExtra := payload[reqcommon.FieldExtraKey]
+			if hasExtra != tc.wantHasExtraKey || !cmp.Equal(gotExtra, tc.wantPayloadExtra) {
+				t.Errorf("Payload[extra_key] = (%#v, %v), want (%#v, %v)", gotExtra, hasExtra, tc.wantPayloadExtra, tc.wantHasExtraKey)
+			}
+			gotPayloadSalt, hasSalt := payload[reqcommon.FieldCacheSalt]
+			if hasSalt != tc.wantHasCacheSalt || !cmp.Equal(gotPayloadSalt, tc.wantPayloadSalt) {
+				t.Errorf("Payload[cache_salt] = (%#v, %v), want (%#v, %v)", gotPayloadSalt, hasSalt, tc.wantPayloadSalt, tc.wantHasCacheSalt)
+			}
+		})
 	}
 }

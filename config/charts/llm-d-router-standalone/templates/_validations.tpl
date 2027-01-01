@@ -24,6 +24,9 @@ standalone validations
   {{- if or (empty .Values.router.modelServers) (not .Values.router.modelServers.matchLabels) -}}
     {{- fail ".Values.router.modelServers.matchLabels is required when .Values.router.inferencePool.create=false: standalone mode renders the EPP --endpoint-selector from matchLabels and cannot start with an empty selector" -}}
   {{- end -}}
+{{- else -}}
+  {{- /* An explicit modelServers: null from a values file or --set would otherwise reach the proxy fallback helper first and fail there with a nil pointer, so run the common check here too. */ -}}
+  {{- include "llm-d-router.validations.gateway.common" . -}}
 {{- end -}}
 {{- $failOpen := index $proxy "failOpen" -}}
 {{- if and (not (kindIs "invalid" $failOpen)) (not (kindIs "bool" $failOpen)) -}}

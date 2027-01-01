@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strings"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
@@ -33,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -58,10 +60,12 @@ type PluginConfig struct {
 	// KVEventsSourceRef names the kv-events-source whose decoded batches this
 	// producer indexes in place of its own subscriptions. kvEventsConfig is
 	// rejected alongside it: the source owns the transport.
-	KVEventsSourceRef    string                        `json:"kvEventsSourceRef,omitempty" pluginRef:""`
-	TokenProcessorConfig *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
-	IndexerConfig        *kvcache.Config               `json:"indexerConfig"`
-	KVEventsConfig       *kvevents.Config              `json:"kvEventsConfig"`
+	KVEventsSourceRef string `json:"kvEventsSourceRef,omitempty" pluginRef:""`
+	// SharedCPUEventsSourceRef names the separate node pool event source.
+	SharedCPUEventsSourceRef string                        `json:"sharedCPUEventsSourceRef,omitempty" pluginRef:""`
+	TokenProcessorConfig     *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
+	IndexerConfig            *kvcache.Config               `json:"indexerConfig"`
+	KVEventsConfig           *kvevents.Config              `json:"kvEventsConfig"`
 	// SpeculativeIndexing hints the request's blocks as held by the selected
 	// endpoint(s) immediately after a routing decision, so the next
 	// same-prefix request matches them without waiting for engine
@@ -83,15 +87,17 @@ type PluginConfig struct {
 }
 
 var (
-	_ fwkrh.DataProducer          = &Producer{}
-	_ fwkrh.RequestAbandoned      = &Producer{}
-	_ fwkrh.ResponseBodyProcessor = &speculativeLifecycleReleaser{}
-	_ plugin.StateDumper          = &Producer{}
+	_ fwkrh.DataProducer                = &Producer{}
+	_ fwkrh.RequestAbandoned            = &Producer{}
+	_ fwkrh.ResponseBodyProcessor       = &speculativeLifecycleReleaser{}
+	_ fwkrh.ResponseBodyEndOfStreamOnly = &speculativeLifecycleReleaser{}
+	_ plugin.StateDumper                = &Producer{}
 )
 
 // subscriberManager is the subset of kvevents.SubscriberManager the producer
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
+	srckvevents.SubscriberLookup
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
@@ -106,7 +112,8 @@ type subscriberManager interface {
 // index by subscribing to engine KV-events and writes per-endpoint
 // PrefixCacheMatchInfo for each request. Operators pair it with the
 // generic prefix-cache-scorer (set prefixMatchInfoProducerName to this
-// producer's instance name) to route requests by precise cache locality.
+// producer's instance name, or omit it when no other plugin produces
+// PrefixCacheMatchInfo) to route requests by precise cache locality.
 //
 // Speculative-indexing logic lives in prerequest.go; per-pod ZMQ subscriber
 // lifecycle in extractor.go.
@@ -119,6 +126,9 @@ type Producer struct {
 	podSelector        labels.Selector // nil matches every endpoint.
 
 	dk plugin.DataKey
+	// aliasSlot publishes the match info under a default key as well. Nil unless
+	// EnableDefaultKeyAlias set a key.
+	aliasSlot *datalayer.Slot[*attrprefix.PrefixCacheMatchInfo]
 
 	pluginState *plugin.PluginState
 
@@ -133,13 +143,16 @@ type Producer struct {
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
 	subscriberCtx context.Context
+
 	// sharedEvents is the index consumer bound to the kv-events-source named
 	// by kvEventsSourceRef; nil when the producer subscribes on its own.
 	sharedEvents *kvevents.Pool
+	poolEvents   *kvevents.Pool
+	sharedCPU    *srckvevents.SharedCPU
 }
 
 // ConfigParser decodes the plugin parameters over their defaults. The loader
-// uses it to order this producer after the plugin kvEventsSourceRef names.
+// uses the source references to instantiate both event sources first.
 func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	indexerConfig, err := kvcache.NewDefaultConfig()
 	if err != nil {
@@ -170,8 +183,26 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	if parameters.IndexerConfig == nil {
 		return nil, errors.New("indexerConfig is required")
 	}
+	if index := parameters.IndexerConfig.KVBlockIndexConfig; parameters.SharedCPUEventsSourceRef != "" && index != nil && index.RedisConfig != nil {
+		return nil, errors.New("sharedCPUEventsSourceRef cannot be used with indexerConfig.kvBlockIndexConfig.redisConfig")
+	}
 	if parameters.IndexerConfig.BackendConfigs == nil {
 		parameters.IndexerConfig.BackendConfigs = kvcache.DefaultKVCacheBackendConfig()
+	}
+	if parameters.SharedCPUEventsSourceRef != "" {
+		var weight float64
+		// Match tierScoringFromBackends: the last configured weight wins.
+		for _, backend := range parameters.IndexerConfig.BackendConfigs {
+			if backend == nil {
+				return nil, errors.New("indexerConfig.kvCacheBackendConfigs cannot contain null entries")
+			}
+			if strings.ToLower(backend.Name) == kvcache.NodeCPUTier {
+				weight = backend.Weight
+			}
+		}
+		if weight <= 0 {
+			return nil, errors.New("sharedCPUEventsSourceRef requires a positive node_cpu weight in indexerConfig.kvCacheBackendConfigs")
+		}
 	}
 	if parameters.KVEventsSourceRef != "" {
 		var fields struct {
@@ -205,14 +236,36 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 		}
 	}
 
+	var pools *srckvevents.SharedCPU
+	if ref := parameters.SharedCPUEventsSourceRef; ref != "" {
+		if source == nil {
+			cfg := parameters.KVEventsConfig
+			if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
+				return nil, errors.New("sharedCPUEventsSourceRef requires per-endpoint engine discovery")
+			}
+		}
+		if pools, err = plugin.PluginByType[*srckvevents.SharedCPU](handle, ref); err != nil {
+			return nil, fmt.Errorf("sharedCPUEventsSourceRef: %w", err)
+		}
+	}
 	p, err := New(handle.Context(), name, parameters)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
+	}
+	if pools != nil && parameters.SpeculativeIndexing && pools.MinLoadTokens() > p.blockSizeTokens {
+		return nil, errors.New("speculativeIndexing requires a shared CPU minimum load of at most one router block")
 	}
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p.sharedEvents); err != nil {
 			return nil, fmt.Errorf("failed to create %s plugin: %w", PluginType, err)
 		}
+	}
+	if pools != nil {
+		err = pools.AddConsumer(p.TypedName(), p.poolEvents, p.blockSizeTokens)
+		if err != nil {
+			return nil, fmt.Errorf("bind shared CPU source: %w", err)
+		}
+		p.sharedCPU = pools
 	}
 	if p.speculative != nil && p.speculativeLifecycleRelease {
 		return &speculativeLifecycleReleaser{Producer: p}, nil
@@ -222,7 +275,8 @@ func PluginFactory(name string, rawParameters *json.Decoder, handle plugin.Handl
 
 // New constructs a precise-prefix-cache-producer. The instance name becomes
 // the producer name on PrefixCacheMatchInfoDataKey, which downstream
-// consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName).
+// consumers must match (see prefix-cache-scorer's prefixMatchInfoProducerName)
+// unless EnableDefaultKeyAlias adds the key they read by default.
 // The kvcache indexer, KV-events pool, and any local ZMQ subscriber start
 // in background goroutines bound to ctx. Callers that want the conditional
 // ResponseBodyProcessor hook for SpeculativeLifecycleRelease should construct
@@ -262,7 +316,13 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	if shared {
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
+		sharedEvents.SetEventFreshness(indexer.EventFreshness())
 	} else {
+		if kc := config.KVEventsConfig; kc.IndexSlidingWindowGroups && kc.WindowIndexConfig == nil &&
+			config.IndexerConfig.KVBlockIndexConfig != nil {
+			kc.WindowIndexConfig = config.IndexerConfig.KVBlockIndexConfig.InMemoryConfig
+		}
+
 		adapter, err := engineadapter.NewAdapter(config.KVEventsConfig.EngineType)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events engine adapter: %w", err)
@@ -272,6 +332,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 			return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
 		}
 		indexer.SetCacheFormats(pool.CacheFormats())
+		pool.SetEventFreshness(indexer.EventFreshness())
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)
@@ -321,6 +382,10 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
 		blockSizeTokens:             tokenProcessor.BlockSize(),
 		subscriberCtx:               ctx,
+	}
+	if config.SharedCPUEventsSourceRef != "" {
+		producer.poolEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
+		producer.poolEvents.SetEventFreshness(indexer.EventFreshness())
 	}
 	if subscribersManager != nil {
 		producer.subscribersManager = subscribersManager
@@ -388,10 +453,28 @@ func sortedCapped(in []string, limit int) []string {
 	return out
 }
 
-// Produces declares the PrefixCacheMatchInfoDataKey published per endpoint,
-// name-bound to this producer instance.
+// Produces declares the endpoint matches, under the default key as well once
+// EnableDefaultKeyAlias was called, and the request's prefix prediction.
 func (p *Producer) Produces() map[plugin.DataKey]any {
-	return map[plugin.DataKey]any{p.dk: attrprefix.PrefixCacheMatchInfo{}}
+	produced := map[plugin.DataKey]any{
+		p.dk: attrprefix.PrefixCacheMatchInfo{},
+		prefixmetrics.OutcomeKey(p.typedName.Name): prefixmetrics.Outcome{},
+	}
+	if p.aliasSlot != nil {
+		produced[p.aliasSlot.DataKey()] = attrprefix.PrefixCacheMatchInfo{}
+	}
+	return produced
+}
+
+// EnableDefaultKeyAlias makes the producer publish its match info under
+// defaultKey as well; the empty key turns that off. The engine calls it at
+// startup, before the first request.
+func (p *Producer) EnableDefaultKeyAlias(defaultKey plugin.DataKey) {
+	if defaultKey == (plugin.DataKey{}) {
+		p.aliasSlot = nil
+		return
+	}
+	p.aliasSlot = datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](defaultKey)
 }
 
 // Consumes declares the TokenizedRequest dependency from token-producer so
@@ -622,8 +705,37 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
 	perPromptServable []int, format kvblock.CacheFormat,
 ) (formatMatchAggregate, error) {
-	blockSizeTokens := format.BlockSize
 	endpointSet := extractEndpointSet(endpoints)
+	if p.sharedCPU != nil && format.BlockSize == p.blockSizeTokens && !format.Bigram && !format.MaskMMTokens &&
+		request.Body.TokenizedRequest.CacheSalt == "" && !hasLabeledMMFeatures(request) {
+		version := p.sharedCPU.Version()
+		var readers map[string]kvcache.SharedCPUReader
+		for _, ep := range endpoints {
+			if reader, ok := p.sharedCPU.Reader(ep.endpoint.GetMetadata(), request.TargetModel, format.BlockSize); ok {
+				if readers == nil {
+					readers = make(map[string]kvcache.SharedCPUReader)
+				}
+				readers[ep.podID] = reader
+			}
+		}
+		if len(readers) > 0 {
+			agg, err := p.matchPrompts(ctx, span, request, endpointSet, readers, perPromptKeys, perPromptMMContent, perPromptServable, format)
+			if err != nil || version == p.sharedCPU.Version() {
+				return agg, err
+			}
+			// A version change invalidates the reader snapshot. Recompute
+			// private hits for the format so tail-only scoring stays consistent.
+		}
+	}
+	return p.matchPrompts(ctx, span, request, endpointSet, nil, perPromptKeys, perPromptMMContent, perPromptServable, format)
+}
+
+func (p *Producer) matchPrompts(ctx context.Context, span trace.Span,
+	request *scheduling.InferenceRequest, endpointSet sets.Set[string], readers map[string]kvcache.SharedCPUReader,
+	perPromptKeys [][]kvblock.BlockHash, perPromptMMContent []*mmPromptContent,
+	perPromptServable []int, format kvblock.CacheFormat,
+) (formatMatchAggregate, error) {
+	blockSizeTokens := format.BlockSize
 
 	// A multi-prompt request scores as the sum of its prompts' matches. The
 	// first prompt's result is the aggregate, so single-prompt requests copy
@@ -633,13 +745,17 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	// pod.
 	var agg formatMatchAggregate
 	for i, blockKeys := range perPromptKeys {
-		// Match only the blocks the engine can serve; the total still counts
-		// every block of the prompt.
 		agg.totalBlocks += len(blockKeys)
 		var promptMatches map[string]kvcache.PodMatch
-		if servable := blockKeys[:perPromptServable[i]]; len(servable) > 0 {
+		if servable := perPromptServable[i]; servable > 0 {
 			var err error
-			promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, servable, endpointSet)
+			if len(readers) > 0 {
+				// The last key can complete a CPU chunk even when it cannot score.
+				promptMatches, err = p.kvCacheIndexer.MatchBlockKeysWithSharedCPU(ctx, blockKeys, servable, endpointSet, readers)
+			} else {
+				// Private matching uses only servable blocks. The total includes every key.
+				promptMatches, err = p.kvCacheIndexer.MatchBlockKeys(ctx, blockKeys[:servable], endpointSet)
+			}
 			if err != nil {
 				span.SetStatus(codes.Error, err.Error())
 				return agg, fmt.Errorf("failed to match block keys: %w", err)
@@ -735,6 +851,9 @@ func (p *Producer) matchAndPublishFormat(ctx context.Context, span trace.Span,
 		}
 		populateMatchInfo(&scratch, candidate.podID, &agg)
 		slot.Put(ep, &scratch)
+		if p.aliasSlot != nil {
+			p.aliasSlot.Put(ep, &scratch)
+		}
 		p.accumulateResult(state, md.ID, &scratch, capacityHint,
 			&totalBlocks, &maxMatch, &maxMMMatch, &mmTracked)
 	}
@@ -807,6 +926,9 @@ func (p *Producer) publishEndpointResults(ctx context.Context, results []endpoin
 	slot := datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](p.dk)
 	for _, result := range results {
 		slot.Put(result.endpoint, result.info)
+		if p.aliasSlot != nil {
+			p.aliasSlot.Put(result.endpoint, result.info)
+		}
 	}
 	return nil
 }

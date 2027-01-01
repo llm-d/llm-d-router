@@ -155,6 +155,11 @@ func TestFactory_Errors(t *testing.T) {
 			wantErr: `stages entry a has unsupported stage "encode"`,
 		},
 		{
+			name:    "unsupported_required_stage",
+			params:  `{"detectors":["a"],"requiredStages":["encode"]}`,
+			wantErr: `requiredStages has unsupported stage "encode"`,
+		},
+		{
 			name:    "malformed parameters",
 			params:  `{"detectors":"not-a-list"}`,
 			wantErr: "failed to unmarshal",
@@ -422,4 +427,61 @@ func TestReservationsBoundSaturation_EmptyComposite(t *testing.T) {
 
 	d := newDetector("empty", nil, nil, nil, logr.Discard())
 	assert.False(t, d.ReservationsBoundSaturation())
+}
+
+func TestFactory_RequiredStages(t *testing.T) {
+	t.Parallel()
+	h := newHandle(t)
+	h.AddPlugin("a", mockDetector("a", 0.5))
+
+	inner, err := MaxSaturationDetectorFactory("inner", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["a"],"stages":{"a":["prefill"]},"requiredStages":["decode"]}`)), h)
+	require.NoError(t, err)
+	assert.Equal(t, []string{flowcontrol.SaturationStageDecode}, inner.(flowcontrol.RequiredStagesDetector).RequiredStages(),
+		"scoping a child to a stage does not make the pool require it")
+
+	h.AddPlugin("inner", inner)
+	outer, err := MaxSaturationDetectorFactory("outer", fwkplugin.StrictDecoder([]byte(
+		`{"detectors":["a","inner"],"requiredStages":["prefill"]}`)), h)
+	require.NoError(t, err)
+	assert.Equal(t, []string{flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode},
+		outer.(flowcontrol.RequiredStagesDetector).RequiredStages(), "a nested composite contributes its required stages")
+
+	none, err := MaxSaturationDetectorFactory("none", fwkplugin.StrictDecoder([]byte(`{"detectors":["a"]}`)), h)
+	require.NoError(t, err)
+	assert.Empty(t, none.(flowcontrol.RequiredStagesDetector).RequiredStages())
+}
+
+func TestMetricsStalenessThreshold(t *testing.T) {
+	t.Parallel()
+
+	silent := mockDetector("silent", 0.5)
+	short := utilization.NewDetector("short",
+		utilization.Config{MetricsStalenessThreshold: 200 * time.Millisecond}, logr.Discard())
+	long := utilization.NewDetector("long",
+		utilization.Config{MetricsStalenessThreshold: 5 * time.Second}, logr.Discard())
+	nested := newDetector("nested", []string{"silent", "long"},
+		[]flowcontrol.SaturationDetector{silent, long}, [][]string{nil, {flowcontrol.SaturationStageDecode}}, logr.Discard())
+
+	tests := []struct {
+		name     string
+		children []flowcontrol.SaturationDetector
+		want     time.Duration
+	}{
+		{name: "no_children", want: 0},
+		{name: "no_reporting_child", children: []flowcontrol.SaturationDetector{silent}, want: 0},
+		{name: "one_child", children: []flowcontrol.SaturationDetector{short}, want: 200 * time.Millisecond},
+		{name: "reporting_child_after_silent_child", children: []flowcontrol.SaturationDetector{silent, short}, want: 200 * time.Millisecond},
+		{name: "largest_first", children: []flowcontrol.SaturationDetector{long, short}, want: 5 * time.Second},
+		{name: "largest_last", children: []flowcontrol.SaturationDetector{short, long}, want: 5 * time.Second},
+		{name: "nested_composite_with_stage_scoped_child", children: []flowcontrol.SaturationDetector{short, nested}, want: 5 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newDetector("combined", make([]string, len(tc.children)), tc.children,
+				make([][]string, len(tc.children)), logr.Discard())
+			assert.Equal(t, tc.want, d.MetricsStalenessThreshold())
+		})
+	}
 }

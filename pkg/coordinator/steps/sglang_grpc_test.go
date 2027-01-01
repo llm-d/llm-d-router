@@ -55,7 +55,7 @@ func TestGRPCAndHTTPStatusMappings(t *testing.T) {
 		{grpcStatus: strconv.Itoa(int(codes.ResourceExhausted)), wantHTTP: http.StatusTooManyRequests},
 		{grpcStatus: strconv.Itoa(int(codes.DeadlineExceeded)), wantHTTP: http.StatusGatewayTimeout},
 		{grpcStatus: strconv.Itoa(int(codes.Internal)), wantHTTP: http.StatusBadGateway},
-		{grpcStatus: strconv.Itoa(int(codes.Unavailable)), wantHTTP: http.StatusBadGateway},
+		{grpcStatus: strconv.Itoa(int(codes.Unavailable)), wantHTTP: http.StatusServiceUnavailable},
 		{grpcStatus: "not-a-number", wantHTTP: http.StatusBadGateway},
 	}
 	for _, tc := range grpcToHTTP {

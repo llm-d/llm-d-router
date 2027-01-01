@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 )
 
@@ -182,12 +181,24 @@ func WithRequestID(msg, requestID string) string {
 	return msg + suffix
 }
 
-// validRequestID bounds a client-supplied x-request-id to alphanumerics and
-// dashes, at most 128 characters.
-var validRequestID = regexp.MustCompile(`^[a-zA-Z0-9\-]{1,128}$`)
+// maxRequestIDLen bounds a client-supplied x-request-id.
+const maxRequestIDLen = 128
 
 // ValidRequestID reports whether a client-supplied x-request-id may appear in
-// error responses, which keeps attacker-controlled content out of them.
+// error responses and on responses to the client, which keeps attacker-controlled
+// content out of them: alphanumerics and dashes, at most maxRequestIDLen bytes.
+// The check runs on every request, so it walks the bytes rather than taking a
+// matcher from regexp's pool.
 func ValidRequestID(id string) bool {
-	return validRequestID.MatchString(id)
+	if len(id) == 0 || len(id) > maxRequestIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }

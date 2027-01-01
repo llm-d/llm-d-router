@@ -60,18 +60,22 @@ func (s *MultiClusterScorer) Consumes() fwkplugin.DataDependencies {
 		Required: map[fwkplugin.DataKey]any{
 			attrmetrics.MultiClusterQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
 		},
+		Optional: map[fwkplugin.DataKey]any{
+			attrmetrics.MultiClusterReadyEndpointsDataKey: attrmetrics.ScalarMetricValue(0),
+		},
 	}
 }
 
 // Score scores each cluster endpoint by its pool queue depth, min-max normalized
 // across the cluster candidates: the shortest queue scores 1, the longest 0, and
-// equal queues score a neutral 1. Endpoints without the attribute are unscored.
+// equal queues score a neutral 1. Endpoints without the attribute, or whose pool
+// reports no ready pods, are unscored and left out of the normalization.
 func (s *MultiClusterScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	queues := make(map[fwksched.Endpoint]float64, len(endpoints))
 	minQ, maxQ := math.MaxFloat64, -math.MaxFloat64
 	for _, ep := range endpoints {
 		q, ok := attrmetrics.ReadScalarMetricValue(ep, attrmetrics.MultiClusterQueueSizeDataKey)
-		if !ok {
+		if !ok || attrmetrics.MultiClusterNoReadyEndpoints(ep) {
 			continue
 		}
 		queues[ep] = float64(q)

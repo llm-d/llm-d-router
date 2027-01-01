@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 )
 
@@ -557,6 +558,41 @@ func TestDropBootstrap(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRewriteRoutedDPRank(t *testing.T) {
+	// testRequest carries routed_dp_rank 7; a second copy must go as well.
+	payload := mustMarshal(t, testRequest())
+	payload = protowire.AppendVarint(protowire.AppendTag(payload, reqRoutedDPRank, protowire.VarintType), 4)
+	frame, err := grpcframe.FramePayload(payload)
+	require.NoError(t, err)
+
+	for _, rank := range []int64{0, 3, 63} {
+		framed, err := RewriteRoutedDPRank(frame, rank)
+		require.NoError(t, err)
+		body, err := grpcframe.ParsePayload(framed)
+		require.NoError(t, err)
+		require.Len(t, framed, grpcframe.HeaderLen+len(body))
+		var got sglangapiv1.GenerateRequest
+		require.NoError(t, proto.Unmarshal(body, &got))
+		// Every other field, bootstrap_* and disagg_prefill_dp_rank included, is kept.
+		want := testRequest()
+		want.RoutedDpRank = proto.Int64(rank)
+		if diff := cmp.Diff(want, &got, protocmp.Transform()); diff != "" {
+			t.Fatalf("rank %d mismatch (-want +got):\n%s", rank, diff)
+		}
+		require.Equal(t, 1, bytes.Count(body, protowire.AppendTag(nil, reqRoutedDPRank, protowire.VarintType)))
+	}
+
+	// Rank 0 is a real rank, so a request without the field gets it.
+	noRank, err := grpcframe.FramePayload(mustMarshal(t, &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)}))
+	require.NoError(t, err)
+	framed, err := RewriteRoutedDPRank(noRank, 0)
+	require.NoError(t, err)
+	var out sglangapiv1.GenerateRequest
+	require.NoError(t, proto.Unmarshal(framed[grpcframe.HeaderLen:], &out))
+	require.NotNil(t, out.RoutedDpRank)
+	require.Zero(t, out.GetRoutedDpRank())
+}
+
 func TestRewritePriority(t *testing.T) {
 	clientPrio := int64(99)
 	req := &sglangapiv1.GenerateRequest{
@@ -686,6 +722,66 @@ func TestScanStreamItem(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ScanStreamItem(payload[:len(payload)-1])
 	require.ErrorIs(t, err, ErrMalformed)
+}
+
+func TestStreamErrorStatus(t *testing.T) {
+	marshal := func(item *sglangapiv1.GenerateStreamItem) []byte {
+		b, err := proto.Marshal(item)
+		require.NoError(t, err)
+		return b
+	}
+	errItem := func(streamErr *sglangapiv1.GenerateStreamError) []byte {
+		return marshal(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: streamErr}})
+	}
+	withCode := func(code uint32) []byte {
+		return errItem(&sglangapiv1.GenerateStreamError{Error: &sglangapiv1.ErrorBody{Message: "kv transfer failed", Code: code}})
+	}
+	frame := marshal(&sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{
+		Text:     "hi",
+		MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: 9, CompletionTokens: 1},
+	}}})
+	indexed := errItem(&sglangapiv1.GenerateStreamError{Error: &sglangapiv1.ErrorBody{Code: 503}, Index: proto.Uint32(0)})
+	// An ErrorBody whose message is not valid UTF-8 does not decode.
+	badBody := protowire.AppendBytes(protowire.AppendTag(nil, protoscan.FieldNum(&sglangapiv1.ErrorBody{}, "message"), protowire.BytesType), []byte{0xff})
+	badStreamErr := protowire.AppendBytes(protowire.AppendTag(nil, protoscan.FieldNum(&sglangapiv1.GenerateStreamError{}, "error"), protowire.BytesType), badBody)
+	undecodable := protowire.AppendBytes(protowire.AppendTag(nil, itemError, protowire.BytesType), badStreamErr)
+	frames := func(payloads ...[]byte) []byte {
+		var out []byte
+		for _, p := range payloads {
+			framed, err := grpcframe.FramePayload(p)
+			require.NoError(t, err)
+			out = append(out, framed...)
+		}
+		return out
+	}
+
+	tests := []struct {
+		name   string
+		frames []byte
+		want   int
+	}{
+		{name: "frame", frames: frames(frame), want: 0},
+		{name: "server_error_code", frames: frames(withCode(502)), want: 502},
+		{name: "client_error_code", frames: frames(withCode(400)), want: 400},
+		{name: "no_code", frames: frames(withCode(0)), want: 500},
+		{name: "code_out_of_range", frames: frames(withCode(600)), want: 500},
+		{name: "empty_error", frames: frames(errItem(&sglangapiv1.GenerateStreamError{})), want: 500},
+		{name: "undecodable_error", frames: frames(undecodable), want: 500},
+		{name: "indexed_error", frames: frames(indexed), want: 0},
+		{name: "error_after_frame_and_indexed_error", frames: frames(frame, indexed, withCode(504)), want: 504},
+		{name: "first_error_wins", frames: frames(withCode(400), withCode(502)), want: 400},
+		{name: "frame_then_error_in_one_message", frames: frames(slices.Concat(frame, withCode(502))), want: 502},
+		{name: "error_then_frame_in_one_message", frames: frames(slices.Concat(withCode(502), frame)), want: 0},
+		{name: "no_frames", frames: nil, want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, StreamErrorStatus(tc.frames))
+		})
+	}
+
+	healthy := frames(frame, frame)
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = StreamErrorStatus(healthy) }))
 }
 
 // Concatenated messages merge on the wire. frame and error share the item

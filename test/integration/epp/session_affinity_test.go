@@ -46,7 +46,14 @@ apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
   - type: openai-parser
-  - type: queue-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: session-affinity-filter
   - type: mock-metrics-source
   - type: core-metrics-extractor
@@ -183,7 +190,14 @@ plugins:
 %s
   - type: prefill-filter
   - type: decode-filter
-  - type: queue-scorer
+  - name: queue-scorer
+    type: endpoint-attribute-scorer
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          adaptiveRange: {}
   - type: max-score-picker
   - type: session-affinity-filter
     name: session-affinity-decode

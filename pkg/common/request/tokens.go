@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"strconv"
@@ -78,7 +79,9 @@ func CapSingleToken(body map[string]any, apiType APIType) map[string]any {
 	delete(limits, FieldN)
 	delete(limits, FieldPromptLogprobs)
 	delete(limits, FieldPromptLogprobTokenIDs)
+	delete(limits, FieldPromptLogprobStart)
 	delete(limits, FieldLogprobs)
+	delete(limits, FieldLogprobTokenIDs)
 	delete(limits, FieldTopLogprobs)
 	delete(body, FieldEcho)
 	delete(body, FieldReturnPromptText)
@@ -161,6 +164,142 @@ func OutputChoiceCount(body map[string]any, apiType APIType) int {
 		return n
 	}
 	return 1
+}
+
+// SkipsExternalKV reports whether vLLM computes the whole prompt of body
+// itself and does not load KV from its KV connector, as it does for a request
+// that asks for prompt logprobs. KV that a prefill pod transfers for such a
+// request goes unused. CapSingleToken removes the prompt logprob fields.
+func SkipsExternalKV(body map[string]any, apiType APIType) bool {
+	switch apiType {
+	case APITypeVLLMGenerate:
+		v, _ := FieldValue(body, FieldSamplingParams)
+		sp, _ := v.(map[string]any)
+		// vLLM up to v0.33 loads connector KV for prompt logprobs when
+		// skip_reading_prefix_cache is false; later versions do not.
+		return fieldTrue(sp, FieldSkipReadingPrefixCache) ||
+			fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
+	case APITypeCompletions:
+		// vLLM derives prompt_logprobs from logprobs when echo is set.
+		return fieldSet(body, FieldPromptLogprobs) ||
+			fieldTrue(body, FieldEcho) && fieldSet(body, FieldLogprobs)
+	case APITypeChatCompletions:
+		// vLLM derives prompt_logprobs from top_logprobs, which defaults to 0,
+		// when echo is set. Its Rust frontend does so only for a non-streaming
+		// request and loads connector KV for a streaming one, so a streaming
+		// echo keeps P/D.
+		return fieldSet(body, FieldPromptLogprobs) ||
+			fieldTrue(body, FieldEcho) && !fieldTrue(body, FieldStream)
+	default:
+		return false
+	}
+}
+
+// errTokenIDList stops the scan of a flat token-ID list at its first element.
+var errTokenIDList = errors.New("flat token-ID list")
+
+// PromptCount returns the number of prompts vLLM reads from a /v1/completions
+// body. A string, a flat token-ID list, and a single embedding are one prompt
+// each, and prompt_embeds add to prompt.
+func PromptCount(body map[string]any) int {
+	return countPrompts(body[FieldPrompt]) + countPrompts(body[FieldPromptEmbeds])
+}
+
+func countPrompts(v any) int {
+	switch p := v.(type) {
+	case nil:
+		return 0
+	case json.RawMessage:
+		if string(bytes.TrimSpace(p)) == "null" {
+			return 0
+		}
+		n := 0
+		isArray, err := VisitJSONArrayElements(p, func(elem json.RawMessage) error {
+			if elem[0] != '"' && elem[0] != '[' {
+				return errTokenIDList
+			}
+			n++
+			return nil
+		})
+		if !isArray || err != nil {
+			return 1
+		}
+		return n
+	case []any:
+		if len(p) > 0 {
+			switch p[0].(type) {
+			case string, []any:
+			default:
+				return 1
+			}
+		}
+		return len(p)
+	default:
+		return 1
+	}
+}
+
+// SkipsPrefixCache reports whether to assume vLLM skips prefix cache reads.
+func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
+	switch apiType {
+	case APITypeVLLMGenerate:
+		v, _ := FieldValue(body, FieldSamplingParams)
+		sp, _ := v.(map[string]any)
+		// An explicit false allows cache reads even with prompt logprobs on
+		// vLLM through v0.33. Later versions limit reuse to prompt_logprob_start.
+		skip, _ := FieldValue(sp, FieldSkipReadingPrefixCache)
+		if b, ok := skip.(bool); ok {
+			return b
+		}
+		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
+	case APITypeCompletions, APITypeChatCompletions:
+		// Beam search computes no prompt logprobs.
+		return SkipsExternalKV(body, apiType) && !BoolFieldEnabled(body, FieldUseBeamSearch)
+	default:
+		return false
+	}
+}
+
+func fieldSet(body map[string]any, field string) bool {
+	_, set := FieldValue(body, field)
+	return set
+}
+
+func fieldTrue(body map[string]any, field string) bool {
+	v, _ := FieldValue(body, field)
+	b, _ := v.(bool)
+	return b
+}
+
+// PlaceholderIsEmbed reads the optional is_embed mask of a JSON-decoded
+// mm_placeholders entry. Absent or null means every position takes an
+// embedding and returns nil. vLLM rejects a mask whose length is not the span
+// length, so a mask must be an array of exactly length booleans.
+func PlaceholderIsEmbed(raw any, length int) ([]bool, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("must be an array of booleans or null, got %T", raw)
+	}
+	if len(arr) != length {
+		return nil, fmt.Errorf("has %d entries, want length %d", len(arr), length)
+	}
+	if length == 0 {
+		// gRPC cannot tell an empty repeated field from an absent one, so the
+		// HTTP body sends no key either.
+		return nil, nil
+	}
+	mask := make([]bool, len(arr))
+	for i, v := range arr {
+		b, isBool := v.(bool)
+		if !isBool {
+			return nil, fmt.Errorf("entry %d must be a boolean, got %T", i, v)
+		}
+		mask[i] = b
+	}
+	return mask, nil
 }
 
 // NonNegativeInt coerces a JSON-decoded number into a non-negative int. A client
@@ -246,14 +385,14 @@ func RejectStatefulResponsesFields(body map[string]any) error {
 			return fmt.Errorf("field %q is not supported by the router", field)
 		}
 	}
-	if backgroundRequested(body) {
+	if BoolFieldEnabled(body, FieldBackground) {
 		return fmt.Errorf("field %q is not supported by the router", FieldBackground)
 	}
-	items, readable := arrayFromAny(body[FieldInput])
+	hasFile, readable := InputReferencesFile(body[FieldInput])
 	if !readable {
 		return fmt.Errorf("field %q could not be read as a JSON array or string", FieldInput)
 	}
-	if ReferencesFile(items) {
+	if hasFile {
 		return fmt.Errorf("field %q is not supported by the router", FieldFileID)
 	}
 	return nil
@@ -276,50 +415,109 @@ func FieldValue(body map[string]any, field string) (any, bool) {
 		return nil, false
 	}
 	if raw, isRaw := v.(json.RawMessage); isRaw {
-		if err := json.Unmarshal(raw, &v); err != nil {
+		var decoded any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
 			return nil, true
 		}
+		return decoded, decoded != nil
 	}
 	return v, v != nil
 }
 
-// backgroundRequested reports whether body asks for a background response. An
-// absent field, an explicit null and a JSON bool false do not ask; any other
-// value does. vLLM coerces background through pydantic, so a value this package
-// cannot read as false could arrive there as true, and refusing all of them
-// avoids reimplementing that coercion.
-func backgroundRequested(body map[string]any) bool {
-	v, set := FieldValue(body, FieldBackground)
+// BoolFieldEnabled reports whether body[field] enables a boolean option. An
+// absent field, an explicit null, and a JSON bool false are off; any other
+// value (including non-boolean values and undecodable raw bytes) is treated
+// as enabled because downstream engines such as vLLM coerce fields through
+// pydantic and may interpret values this package cannot read as false as true.
+func BoolFieldEnabled(body map[string]any, field string) bool {
+	v, set := FieldValue(body, field)
 	if !set {
 		return false
 	}
-	background, isBool := v.(bool)
-	return !isBool || background
+	enabled, isBool := v.(bool)
+	return !isBool || enabled
 }
 
-// arrayFromAny coerces a JSON-decoded value, or the json.RawMessage a caller
-// that decodes selectively leaves behind, into a []any. An absent value and a
-// string both yield a nil slice the caller walks as empty; anything else reports
-// false so the caller refuses an input it could not inspect. UseNumber keeps that
-// refusal off bodies the model server parses: a number outside float64 range
-// fails a default []any decode while leaving the document valid.
-func arrayFromAny(v any) ([]any, bool) {
+var (
+	rawFileIDKey     = []byte(`"` + FieldFileID + `"`)
+	rawUnicodeEscape = []byte(`\u`)
+)
+
+// InputReferencesFile reports whether a Responses input value (decoded or raw)
+// nests a Files API file_id reference. readable is false when v is neither
+// absent, null, a JSON string, nor a valid JSON array.
+func InputReferencesFile(v any) (hasFile, readable bool) {
 	switch t := v.(type) {
 	case nil, string:
-		return nil, true
+		return false, true
 	case []any:
-		return t, true
+		return ReferencesFile(t), true
 	case json.RawMessage:
-		dec := json.NewDecoder(bytes.NewReader(t))
-		dec.UseNumber()
-		var decoded []any
-		if dec.Decode(&decoded) == nil {
-			return decoded, true
-		}
-		var text string
-		return nil, json.Unmarshal(t, &text) == nil
+		return rawInputReferencesFile(t)
+	default:
+		return false, false
 	}
-	return nil, false
+}
+
+// rawInputReferencesFile validates a raw Responses input in place when it is a
+// string, null, or an array with no non-null file_id key. Arrays that may hold
+// one are decoded, with UseNumber if a number is outside float64 range: such an
+// input remains readable, matching what the model server parses.
+func rawInputReferencesFile(raw json.RawMessage) (hasFile, readable bool) {
+	raw = trimJSONSpace(raw)
+	if len(raw) == 0 {
+		return false, false
+	}
+	switch raw[0] {
+	case '"':
+		end, _, ok := scanJSONString(raw, 0)
+		return false, ok && end == len(raw)
+	case 'n':
+		return false, bytes.Equal(raw, jsonNull)
+	case '[':
+		if !mayContainNonNullFileID(raw) {
+			ok, _ := VisitJSONArrayElements(raw, func(json.RawMessage) error { return nil })
+			return false, ok
+		}
+		var decoded []any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) {
+				return false, false
+			}
+			decoded = nil
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if dec.Decode(&decoded) != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+				return false, false
+			}
+		}
+		return ReferencesFile(decoded), true
+	default:
+		return false, false
+	}
+}
+
+// mayContainNonNullFileID reports whether raw contains a \u escape (which could
+// spell FieldFileID) or a literal "file_id" key followed by a non-null value.
+func mayContainNonNullFileID(raw []byte) bool {
+	if bytes.Contains(raw, rawUnicodeEscape) {
+		return true
+	}
+	for {
+		_, after, found := bytes.Cut(raw, rawFileIDKey)
+		if !found {
+			return false
+		}
+		raw = after[skipJSONSpace(after, 0):]
+		if len(raw) == 0 || raw[0] != ':' {
+			continue
+		}
+		raw = raw[skipJSONSpace(raw, 1):]
+		if !bytes.HasPrefix(raw, jsonNull) {
+			return true
+		}
+	}
 }
 
 // fileHydrationPartTypes are the content part types whose FieldFileID names a

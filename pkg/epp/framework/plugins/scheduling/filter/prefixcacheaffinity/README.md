@@ -54,14 +54,30 @@ Can be instantiated multiple times with different thresholds (e.g., 0.99 for glo
 
 ## Behavior
 
-- Keep only endpoints with prefix cache score >= `affinityThreshold`
+- Keep only endpoints with prefix cache score >= `affinityThreshold`. The score is the share of the
+  prompt's blocks cached on the endpoint, counted without device-tier weights
 - If no endpoints pass, all are kept (no-op)
 - With probability `explorationProbability` (default 0, disabled), skip the gate entirely for exploration
+- Queue cap: an engine with a cap on its waiting queue (SGLang `--max-queued-requests`, vLLM
+  `--max-num-queued-reqs`) rejects a request that finds the queue full. With an
+  `engine-capacity-extractor` configured under its default name, the filter drops a sticky endpoint
+  whose queue has four fifths of its places taken. The rest, at least one place of a queue with
+  several, is for requests that are being placed at the same moment and are not counted yet. When every
+  sticky endpoint is full in this sense, only the non-sticky endpoints that are not full and are below
+  `maxColdKVCacheUsage` are kept, with the outcome `queue_cap_override`. When there is none, the sticky
+  set is kept, with the outcome `cold_target_guard`. The queue is the scraped one or, if larger, the
+  in-flight requests beyond the running slots of the engine, which also covers the requests sent since
+  the last scrape. The scraped running requests stand in for the slots when the scrape shows a queue or
+  when `MaxNumSeqs` is unknown, as for SGLang, so a burst on an idle SGLang pod counts toward the queue
+  cap until the next scrape. The check comes before the TTFT load gate and also applies with
+  `maxTTFTPenaltyMs: 0`. The extractor is an Alpha plugin and needs `--allow-experimental-plugins`
 - TTFT load gate: if best sticky endpoint's TTFT exceeds best eligible non-sticky by more than
   `maxTTFTPenaltyMs`, break stickiness and keep sticky plus eligible non-sticky endpoints
   (0 = always stick). When `maxColdKVCacheUsage > 0` (default `0.85`), non-sticky endpoints
   with KV cache usage at or above `maxColdKVCacheUsage` are excluded from spillover; if no
-  non-sticky endpoint remains below it, stickiness is kept. The
+  non-sticky endpoint remains below it, stickiness is kept, and the outcome is
+  `cold_target_guard` instead of `sticky` when best sticky TTFT exceeds best non-sticky by
+  more than `maxTTFTPenaltyMs`. The
   per-endpoint TTFT is estimated from in-flight tokens as
   `(inFlightTokens + uncachedRequestTokens) / peakPrefillThroughput * 1000` (ms) when
   `ttftSource` is `prefillThroughput` (default) and `ttftEstimate` is `full` (default);
@@ -138,14 +154,17 @@ documents the strategy and its calibration.
 | ----------- | ------ | ---------- | --------- | ------------- |
 | `affinityThreshold` | `float64` | No | `0.80` | Prefix cache score threshold for stickiness |
 | `explorationProbability` | `float64` | No | `0` | Probability of skipping the gate |
-| `maxTTFTPenaltyMs` | `float64` | No | `18000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
+| `maxTTFTPenaltyMs` | `float64` | No | `5000` | Max TTFT penalty (ms) before breaking stickiness. 0 = always stick |
 | `ttftSource` | `string` | No | `prefillThroughput` | TTFT source for the load gate: `prefillThroughput` or `latencyPredictor` |
 | `peakPrefillThroughput` | `float64` | No | `15928` | Peak prefill throughput (tokens/sec), used to estimate TTFT when `ttftSource` is `prefillThroughput` |
+| `prefixMatchInfoProducerName` | `string` | No | (empty) | Name of the prefix cache producer to read `PrefixCacheMatchInfo` from; empty reads `approx-prefix-cache-producer` |
+| `inFlightLoadProducerName` | `string` | No | (empty) | Name of the `inflight-load-producer` to read `InFlightLoad` (and `UncachedRequestTokens` when `ttftEstimate` is `full`) from when `maxTTFTPenaltyMs` > 0 and `ttftSource` is `prefillThroughput`; empty reads the default producer |
+| `latencyPredictionInfoProducerName` | `string` | No | (empty) | Name of the `predicted-latency-producer` to read `LatencyPredictionInfo` from when `ttftSource` is `latencyPredictor`; empty reads the default producer |
 | `p2pSourceProducerName` | `string` | No | (empty) | Name of the `p2p-source-producer` whose decision is paired with this filter's outcome per request; empty disables the pairing |
 | `ttftEstimate` | `string` | No | `full` | TTFT estimation method with `prefillThroughput` source: `full` or `backlog` |
 | `maxNumSeqs` | `int` | No | `0` | Model server's running-request limit (vLLM `max_num_seqs`); with `ttftEstimate: full`, a value > 0 adds the slot queue wait to the estimate |
 | `queueWaitKVCacheThreshold` | `float64` | No | `0.95` | KV cache usage in [0, 1] at or above which waiting requests wait for KV cache; with `ttftEstimate: full`, a value > 0 adds their wait to the estimate |
-| `maxColdKVCacheUsage` | `float64` | No | `0.85` | KV cache usage ceiling in [0, 1] for non-sticky spillover targets; non-sticky endpoints at or above it are excluded from `load_override` (0 disables) |
+| `maxColdKVCacheUsage` | `float64` | No | `0.85` | KV cache usage ceiling in [0, 1] for non-sticky spillover targets; non-sticky endpoints at or above it are excluded from `load_override` and `queue_cap_override` (0 disables) |
 
 The `peakPrefillThroughput` default of `15928` tokens/sec is calibrated for Qwen 32B on
 2x H100 80GB (TP=2) with vLLM 0.19, measured as the prefill throughput of a single
@@ -161,11 +180,24 @@ contains that extra prefill. A `backlog`-tuned `maxTTFTPenaltyMs` under `full` m
 stickiness later than intended. With `full`, set `maxTTFTPenaltyMs` lower than a
 `backlog`-tuned value.
 
+For shared-prefix workloads whose match ratios fall below `0.80` (for example, `0.50` to
+`0.75`), setting `affinityThreshold` in the `0.50` to `0.60` range can raise cache hit rates
+and lower TTFT when the pool has KV cache headroom and the TTFT load gate is calibrated
+(`peakPrefillThroughput` measured for the target model, GPU, and serving stack, paired with a
+matching `maxTTFTPenaltyMs`). Multi-turn pools running near KV cache saturation evict earlier
+prefixes across turns and see little gain until KV cache headroom is available. Without a
+calibrated load gate, a lower `affinityThreshold` marks more requests sticky and can pin
+bursts to one endpoint before `load_override` triggers. The default `affinityThreshold` stays
+`0.80` while `5000` ms is verified on dedicated GPUs against the outage and hotspot scenarios
+from [#4042](https://github.com/llm-d/llm-d-router/issues/4042)
+([#5603](https://github.com/llm-d/llm-d-router/issues/5603)).
+
 ## Dependencies
 
 - Reads `PrefixCacheMatchInfo` from endpoint attributes (from `prefix-cache-scorer`)
 - Reads `InFlightLoad` for the TTFT load gate when `ttftSource` is `prefillThroughput`, and with `ttftEstimate: full` the endpoint's `WaitingQueueSize` metric (from `in-flight-load-producer` and the metrics extractor)
 - Reads the endpoint's `KVCacheUsagePercent` metric (from the metrics extractor) when `maxColdKVCacheUsage > 0`, or when `ttftEstimate` is `full` with `queueWaitKVCacheThreshold > 0`
+- Reads `EngineCapacity` (from `engine-capacity-extractor`; optional), `InFlightLoad` and the endpoint's `WaitingQueueSize` and `RunningRequestsSize` metrics for the queue cap
 - Reads `UncachedRequestTokens` for the TTFT load gate when `ttftEstimate` is `full` (from `in-flight-load-producer`)
 - Reads `LatencyPredictionInfo` for the TTFT load gate when `ttftSource` is `latencyPredictor` (from `predicted-latency-producer`)
 - Reads `P2PSourceDecision` in `PreRequest` when `p2pSourceProducerName` is set (from `p2p-source-producer`; optional)

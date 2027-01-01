@@ -42,7 +42,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 )
 
-// BenchmarkProcessor_DrainBurstTick measures one drainBurst tick against a real FlowRegistry and a
+// BenchmarkProcessor_DrainBurstTick measures one burst tick against a real FlowRegistry and a
 // real requests-mode concurrency detector whose Saturation scans every endpoint on each step. Each
 // tick starts with maxDispatchesPerTick queued items and pool capacity for all of them, so a tick
 // ends at the dispatch cap or at burstDrainTimeBudget. Queue refill and reservation release run
@@ -102,12 +102,12 @@ func runDrainBurstTick(b *testing.B, servers int) {
 		iters++
 		b.StartTimer()
 
-		p.drainBurst(ctx)
+		p.dispatchTick(ctx)
 
 		b.StopTimer()
 		n := len(queued) - q.FlowQueueAccessor().Len()
 		if n < 1 {
-			b.Fatal("drainBurst dispatched nothing with capacity available")
+			b.Fatal("a burst tick dispatched nothing with capacity available")
 		}
 		dispatched += n
 		for _, id := range queued[:n] {

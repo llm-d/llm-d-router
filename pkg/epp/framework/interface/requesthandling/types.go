@@ -60,16 +60,36 @@ const (
 	TerminationCauseNotObserved TerminationCause = "not-observed"
 )
 
+// BatchPrefillProgress is a per-frame snapshot of a multi-prompt stream.
+type BatchPrefillProgress uint8
+
+const (
+	// BatchPrefillUntracked means the parser supplied no progress observer.
+	BatchPrefillUntracked BatchPrefillProgress = iota
+	// BatchPrefillPending means at least one prompt still lacks output.
+	BatchPrefillPending
+	// BatchPrefillDone marks the first frame covering all prompts, or the
+	// terminal frame if the batch could not be resolved earlier.
+	BatchPrefillDone
+	// BatchPrefillReported means an earlier frame already signaled completion.
+	BatchPrefillReported
+)
+
 // Response contains information from the response received to be passed to the Response requesthandling plugins
 type Response struct {
 	// RequestID is the unique identifier for the request; see scheduling.InferenceRequest.RequestID.
 	RequestID string
 	// Headers is a map of the response headers.
-	// At end of stream, a 2xx event stream that carried an error event reports the event's status
-	// as :status, so a plugin classifies it as it would the same failure without streaming.
+	// At end of stream, a 2xx event stream that carried an error event, or an SGLang gRPC stream
+	// that carried an error item, reports that status as :status, so a plugin classifies it as it
+	// would the same failure without streaming.
 	Headers map[string]string
-	// StartOfStream when true indicates that this invocation contains the first chunk of the response
+	// StartOfStream when true indicates that this invocation contains the first chunk of the response.
+	// The chunks a stream opens with before any content are not a chunk of the response: the SSE
+	// comment lines of an event stream, such as P/D sidecar keepalives, and the prefill progress
+	// frames of vLLM's gRPC stream.
 	StartOfStream bool
+	BatchPrefill  BatchPrefillProgress
 	// EndOfStream when true indicates that this invocation contains the last chunk of the response
 	EndOfStream bool
 	// ReqMetadata is a map of metadata that can be passed from Envoy.
@@ -94,8 +114,9 @@ type Response struct {
 	Completion *Completion
 	// ReceivedTimestamp is when the EPP received the request. Set only at end of stream.
 	ReceivedTimestamp time.Time
-	// FirstTokenTimestamp is when the first response body bytes were received; zero if none
-	// were. Set only at end of stream.
+	// FirstTokenTimestamp is when the first response body bytes were received, past the chunks a
+	// stream opens with before any content (see StartOfStream); zero if none were. Set only at end
+	// of stream.
 	FirstTokenTimestamp time.Time
 	// CompleteTimestamp is when the response completed; zero for a stream that ended without
 	// completing. Set only at end of stream.
@@ -130,7 +151,7 @@ func (r *Response) ChargedTokens(body *fwkrequest.InferenceRequestBody, requestS
 		if promptTokens == 0 && body != nil {
 			promptTokens = body.TokenizedRequest.TokenCount()
 		}
-	} else if promptTokens == 0 && completionTokens == 0 && r.ResponseSizeBytes > 0 && !r.isErrorResponse() {
+	} else if promptTokens == 0 && completionTokens == 0 && r.ResponseSizeBytes > 0 && !r.IsErrorResponse() {
 		completionTokens = max(r.ResponseSizeBytes/fwkrequest.BytesPerToken, 1)
 		if body != nil {
 			promptTokens = body.TokenizedRequest.TokenCount()
@@ -142,9 +163,12 @@ func (r *Response) ChargedTokens(body *fwkrequest.InferenceRequestBody, requestS
 	return promptTokens, completionTokens
 }
 
-// isErrorResponse reports whether the response headers carry a status other than a 2xx HTTP
+// IsErrorResponse reports whether the response headers carry a status other than a 2xx HTTP
 // status or an OK gRPC status. A status that is not a number counts as an error.
-func (r *Response) isErrorResponse() bool {
+func (r *Response) IsErrorResponse() bool {
+	if r == nil {
+		return false
+	}
 	status := r.Headers[reqcommon.PseudoHeaderStatus]
 	if status == "" {
 		status = r.Headers[reqcommon.HeaderStatus]

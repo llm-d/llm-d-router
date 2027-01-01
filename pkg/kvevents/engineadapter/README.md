@@ -26,6 +26,23 @@ replica of a model server can run with the same arguments.
 `NewAdapter` selects the adapter registered for a given engine type
 (`kvEventsConfig.engineType`).
 
+## Prefix index admission
+
+Decoding a KV event does not guarantee that its blocks enter the prefix index.
+For vLLM `BlockStored` events with `group_idx`, the pool applies a separate
+cache-kind check. The kind comes from the event or metadata learned for that group.
+
+| `kv_cache_spec_kind` | Cache-kind check |
+|----------------------|------------------|
+| `full_attention`, `mla_attention`, `sink_full_attention` | Allowed; other store validation still applies. |
+| `sliding_window`, `sliding_window_mla`, and all other kinds | Skipped with `unsupported_cache_kind`. |
+
+The pool skips rejected stores before `Index.Add`; learning group metadata does
+not mean that the blocks were indexed. See the [pool admission checks](../pool.go).
+
+Events without `group_idx` use the compatibility path and bypass this cache-kind
+check. That path does not establish support for sliding-window prefix matching.
+
 ## Adding an engine
 
 vLLM and SGLang register their adapters in this package. An engine with its own

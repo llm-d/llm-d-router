@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"math"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
@@ -71,7 +72,8 @@ func (s *RunningRequestsSizeScorer) Category() fwksched.ScorerCategory {
 func (s *RunningRequestsSizeScorer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{
-			attrmetrics.ScalarMetricDataKey(metrics.RunningRequestsSizeKey): attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarMetricDataKey(metrics.RunningRequestsSizeKey):       attrmetrics.ScalarMetricValue(0),
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldRunningRequestsSize): fwkdl.ScalarSample{},
 		},
 	}
 }
@@ -83,9 +85,9 @@ func (s *RunningRequestsSizeScorer) WithName(name string) *RunningRequestsSizeSc
 }
 
 // Score scores each endpoint by running-request count, min-max normalized
-// across endpoints that have written metrics: the fewest running requests
+// across endpoints whose latest scrape reported the count: the fewest running requests
 // score 1, the most score 0, and equal counts score a neutral 1. Endpoints
-// with no written metrics are left unscored and do not participate in the range.
+// whose latest scrape did not report it are left unscored and do not participate in the range.
 func (s *RunningRequestsSizeScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
 	sizes := make(map[fwksched.Endpoint]int, len(endpoints))
 	minSize := math.MaxInt
@@ -93,7 +95,10 @@ func (s *RunningRequestsSizeScorer) Score(_ context.Context, _ *fwksched.Inferen
 
 	for _, endpoint := range endpoints {
 		podMetrics := endpoint.GetMetrics()
-		if !podMetrics.Updated() {
+		// A scrape that reported other metrics still advances UpdateTime and leaves this field at zero or its
+		// last value, so require a sample from the latest scrape.
+		sample, ok := podMetrics.ScalarSample(fwkdl.ScalarFieldRunningRequestsSize)
+		if !ok || !sample.ScrapeTime.Equal(podMetrics.UpdateTime) {
 			continue
 		}
 		size := podMetrics.RunningRequestsSize

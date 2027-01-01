@@ -256,7 +256,7 @@ func TestHandleInference_Upstream5xxDoesNotForwardErrorMessage(t *testing.T) {
 
 func TestHandleInference_Upstream5xxMapsTo502(t *testing.T) {
 	// An upstream 5xx is a gateway fault, not the client's; report 502.
-	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusServiceUnavailable, Body: "down"})
+	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError, Body: "down"})
 	rec := postInference(t, newTestServer(stepErr))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 for upstream 5xx, got %d", rec.Code)
@@ -264,13 +264,31 @@ func TestHandleInference_Upstream5xxMapsTo502(t *testing.T) {
 }
 
 func TestHandleInference_ServiceUnavailableMapsTo503(t *testing.T) {
-	stepErr := fmt.Errorf("render request failed: %w: %w: dial tcp: connection refused",
-		pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: "render"})
-	rec := postInferenceWithRequestID(t, newTestServer(stepErr), "req-1")
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503", rec.Code)
+	tests := []struct {
+		name    string
+		stepErr error
+		want    string
+	}{
+		{
+			name: "unreachable",
+			stepErr: fmt.Errorf("render request failed: %w: %w: dial tcp: connection refused",
+				pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: "render"}),
+			want: `{"error":{"message":"render service unavailable (request_id: req-1)","type":"server_error","code":503}}`,
+		},
+		{
+			name: "answered_503",
+			stepErr: fmt.Errorf("wrapped: %w",
+				&pipeline.UpstreamError{Step: "encode", StatusCode: http.StatusServiceUnavailable, Body: "10.0.0.7 is draining"}),
+			want: `{"error":{"message":"encode service unavailable (request_id: req-1)","type":"server_error","code":503}}`,
+		},
 	}
-	require.JSONEq(t, `{"error":{"message":"render service unavailable (request_id: req-1)","type":"server_error","code":503}}`, rec.Body.String())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postInferenceWithRequestID(t, newTestServer(tt.stepErr), "req-1")
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			require.JSONEq(t, tt.want, rec.Body.String())
+		})
+	}
 }
 
 func TestHandleInference_SuccessMapsTo200(t *testing.T) {
@@ -799,8 +817,8 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
 	req.Header.Set(reqcommon.PeerTopologyHeaderKey, "host=attacker,zone=evil")
 	req.Header.Set(reqcommon.EPPProfileHeaderKey, "decode")
+	req.Header.Set(reqcommon.EPPVersionHeaderKey, "canary")
 	req.Header.Set("Prefer", "if-available")
-	req.Header.Set(reqcommon.RenderFingerprintHeaderKey, "spoofed")
 	req.Header.Set("x-user-data", "keep-me")
 	rec := httptest.NewRecorder()
 	srv.handleInference(rec, req)
@@ -808,14 +826,14 @@ func TestHandleInference_StripsClientSuppliedInternalHeaders(t *testing.T) {
 	if step.captured == nil {
 		t.Fatal("pipeline step did not run")
 	}
-	if got := step.captured.OriginalHeaders.Values(reqcommon.RenderFingerprintHeaderKey); len(got) != 0 {
-		t.Fatalf("client-supplied x-render-fingerprint must be stripped, got %q", got)
-	}
 	if got := step.captured.OriginalHeaders.Get(reqcommon.PeerTopologyHeaderKey); got != "" {
 		t.Fatalf("client-supplied x-llm-d-peer-topology must be stripped, got %q", got)
 	}
 	if got := step.captured.OriginalHeaders.Get(reqcommon.EPPProfileHeaderKey); got != "" {
 		t.Fatalf("client-supplied epp-profile must be stripped, got %q", got)
+	}
+	if got := step.captured.OriginalHeaders.Get(reqcommon.EPPVersionHeaderKey); got != "" {
+		t.Fatalf("client-supplied %s must be stripped, got %q", reqcommon.EPPVersionHeaderKey, got)
 	}
 	if got := step.captured.OriginalHeaders.Get("Prefer"); got != "" {
 		t.Fatalf("client-supplied Prefer must be stripped, got %q", got)
@@ -1011,7 +1029,7 @@ func TestHandleInference_SuccessRecordsRequestFamily(t *testing.T) {
 func TestHandleInference_UpstreamErrorRecordsErrorCode(t *testing.T) {
 	reg := newMetricsRegistry(t)
 
-	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusServiceUnavailable, Body: "down"})
+	stepErr := fmt.Errorf("wrapped: %w", &pipeline.UpstreamError{Step: "prefill", StatusCode: http.StatusInternalServerError, Body: "down"})
 	rec := postInference(t, newTestServer(stepErr))
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502, got %d", rec.Code)
@@ -1092,7 +1110,7 @@ func TestHandleInference_AbortedRequestAccounting(t *testing.T) {
 			name:       "upstream answered 503 before the client left",
 			returns:    &pipeline.UpstreamError{Step: "decode", StatusCode: http.StatusServiceUnavailable},
 			wantCode:   coordmetrics.ErrorCodeUpstream5xx,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusServiceUnavailable,
 		},
 	}
 	for _, tc := range cases {
@@ -1389,7 +1407,11 @@ func TestHandleInference_ParsedModelSwapsLabel(t *testing.T) {
 // cannot be mistaken for a legitimate 0 by promtestutil.ToFloat64.
 func mustRequestRunningGauge(t *testing.T, reg *prometheus.Registry, labels map[string]string) prometheus.Gauge {
 	t.Helper()
-	const name = "llm_d_coordinator_request_running"
+	return mustGauge(t, reg, "llm_d_coordinator_request_running", labels)
+}
+
+func mustGauge(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) prometheus.Gauge {
+	t.Helper()
 	mfs, err := reg.Gather()
 	require.NoError(t, err)
 	for _, mf := range mfs {

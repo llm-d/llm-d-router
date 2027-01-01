@@ -36,9 +36,10 @@ import (
 // Hijack method that delegates to the inner writer.
 type countingResponseWriter struct {
 	http.ResponseWriter
-	n           int
-	status      int
-	firstByteAt time.Time
+	n            int
+	status       int
+	firstByteAt  time.Time
+	transportErr error
 }
 
 func newCountingResponseWriter(w http.ResponseWriter) *countingResponseWriter {

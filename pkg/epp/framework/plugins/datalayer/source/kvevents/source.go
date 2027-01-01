@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -35,6 +36,17 @@ import (
 )
 
 const PluginType = "kv-events-source"
+
+// SubscriberLookup is the part of SubscriberManager used for rank discovery.
+type SubscriberLookup interface {
+	StartLookup(ctx context.Context, key string) context.Context
+	FinishLookup(
+		subscriberCtx, lookupCtx context.Context,
+		podIdentifier, sourceEndpoint, endpoint,
+		snapshotEndpoint, topicFilter string,
+		publishes bool,
+	) error
+}
 
 // consumer is a bound EventConsumer and the plugin that bound it.
 type consumer struct {
@@ -134,11 +146,25 @@ func Factory(name string, parameters *json.Decoder, handle plugin.Handle) (plugi
 }
 
 func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (*Source, error) {
+	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if err := s.start(s); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Source) start(consumer events.EventConsumer, opts ...events.SubscriberOption) error {
+	ctx, cfg := s.ctx, s.config
 	if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
-		return nil, errors.New("kv-events-source requires per-endpoint pod discovery without a global zmqEndpoint")
+		return fmt.Errorf("%s requires per-endpoint pod discovery without a global zmqEndpoint", s.typedName.Type)
 	}
 	if cfg.PodDiscoveryConfig.SocketPort <= 0 {
-		return nil, fmt.Errorf("kv-events-source socketPort must be positive, got %d", cfg.PodDiscoveryConfig.SocketPort)
+		return fmt.Errorf("%s socketPort must be positive, got %d", s.typedName.Type, cfg.PodDiscoveryConfig.SocketPort)
 	}
 	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
 	if port := cfg.PodDiscoveryConfig.ReplaySocketPort; port > 0 {
@@ -148,30 +174,25 @@ func New(ctx context.Context, name string, cfg *events.Config, opts ...Option) (
 	}
 	selector, err := labels.Parse(cfg.PodDiscoveryConfig.PodLabelSelector)
 	if err != nil {
-		return nil, fmt.Errorf("parse pod label selector: %w", err)
+		return fmt.Errorf("parse pod label selector: %w", err)
 	}
 	adapter, err := engineadapter.NewAdapter(cfg.EngineType)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	s := &Source{typedName: plugin.TypedName{Type: PluginType, Name: name}, ctx: ctx, config: cfg, selector: selector}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	s.pool, err = events.NewConsumerPool(cfg, adapter, s)
+	s.selector = selector
+	s.pool, err = events.NewConsumerPool(cfg, adapter, consumer)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	s.subscribers = events.NewSubscriberManager(s.pool)
+	s.subscribers = events.NewSubscriberManager(s.pool, opts...)
 	s.pool.Start(ctx)
 	go func() {
 		<-ctx.Done()
 		s.subscribers.Shutdown(ctx)
 		s.pool.Shutdown(ctx)
 	}()
-	return s, nil
+	return nil
 }
 
 func (s *Source) TypedName() plugin.TypedName { return s.typedName }
@@ -180,7 +201,7 @@ func (s *Source) TypedName() plugin.TypedName { return s.typedName }
 // an empty configured value to vLLM to match New.
 func (s *Source) EngineType() string {
 	if s.config == nil || s.config.EngineType == "" {
-		return engineadapter.EngineTypeVLLM
+		return events.EngineTypeVLLM
 	}
 	return s.config.EngineType
 }
@@ -194,15 +215,19 @@ func (s *Source) StampSessionID() bool {
 	if s.stampSessionID != nil {
 		return *s.stampSessionID
 	}
-	return s.EngineType() != engineadapter.EngineTypeSGLang
+	return s.EngineType() != events.EngineTypeSGLang
 }
 
 // RegisterDependencies subscribes the source to endpoint lifecycle events.
 func (s *Source) RegisterDependencies(r fwkdl.Registrar) error {
+	return s.register(r, s)
+}
+
+func (s *Source) register(r fwkdl.Registrar, extractor fwkdl.EndpointExtractor) error {
 	return r.Register(fwkdl.PendingRegistration{
 		Owner:      s.typedName,
 		SourceType: sourcenotifications.EndpointNotificationSourceType,
-		Extractor:  s,
+		Extractor:  extractor,
 		DefaultSource: sourcenotifications.NewEndpointDataSource(
 			sourcenotifications.EndpointNotificationSourceType, sourcenotifications.EndpointNotificationSourceType),
 	})
@@ -254,9 +279,7 @@ func (s *Source) DumpState() (json.RawMessage, error) {
 	})
 }
 
-// Extract opens a subscriber for an endpoint that matches the selector and
-// removes it when the endpoint is deleted or stops matching.
-func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+func (s *Source) sealConsumers() {
 	// Consumers run under the read lock, so only the first event takes the
 	// write lock.
 	s.mu.RLock()
@@ -267,6 +290,12 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 		s.started = true
 		s.mu.Unlock()
 	}
+}
+
+// Extract opens a subscriber for an endpoint that matches the selector and
+// removes it when the endpoint is deleted or stops matching.
+func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
+	s.sealConsumers()
 	meta := event.Endpoint.GetMetadata()
 	if meta == nil || meta.ID.Name == "" {
 		return nil
@@ -279,9 +308,57 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
+	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
+		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)
+		return nil
+	}
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
 		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// ReconcileSubscriberGRPC resolves the publisher rank without blocking Extract.
+func ReconcileSubscriberGRPC(
+	ctx context.Context, sm SubscriberLookup,
+	meta *fwkdl.EndpointMetadata, cfg *events.Config,
+) {
+	key := meta.ID.String()
+	lookupCtx := sm.StartLookup(ctx, key)
+	meta = meta.Clone()
+
+	go func() {
+		const maxRankRetryDelay = 30 * time.Second
+		delay := time.Second
+		logger := log.FromContext(ctx)
+		pd := cfg.PodDiscoveryConfig
+		rank, publishes, err := retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+		for err != nil {
+			if lookupCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errMissingDPRank) {
+				logger.Error(err, "Stopping KV-events rank lookup", "endpoint", key)
+				return
+			}
+			logger.Error(err, "GetServerInfo failed, retrying", "endpoint", key, "retryIn", delay)
+
+			select {
+			case <-lookupCtx.Done():
+				return
+			case <-time.After(delay):
+				rank, publishes, err = retrievePublisherRank(lookupCtx, meta, pd.GrpcBasePort)
+				delay = min(2*delay, maxRankRetryDelay)
+			}
+		}
+
+		sourceID := PodIdentifier(meta)
+		meta.RankIndex = int(rank)
+		endpoint, snapshot := SubscriberEndpoints(meta, pd)
+		if err := sm.FinishLookup(ctx, lookupCtx, key, sourceID,
+			endpoint, snapshot, cfg.TopicFilter, publishes); err != nil {
+			logger.Error(err, "Failed to ensure KV-events subscriber", "endpoint", key)
+		}
+	}()
 }
 
 // PodIdentifier returns the per-endpoint KV-block index key for pod-discovery

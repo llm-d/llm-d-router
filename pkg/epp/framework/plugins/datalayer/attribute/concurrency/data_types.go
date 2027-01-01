@@ -58,6 +58,12 @@ type InFlightLoad struct {
 	// Provisional: it may move to its own attribute, so new consumers should
 	// not depend on it.
 	CompletionsPerSecond float64
+
+	// KVGrowthTokens is the most KV cache tokens the requests running on this
+	// endpoint will need beyond what they hold, if each sequence decodes to its
+	// output cap and each request frees its tokens when it ends. Zero unless the
+	// producer sets kvGrowthMaxOutputTokens.
+	KVGrowthTokens int64
 }
 
 // Clone returns an independent copy of the InFlightLoad. The value-copy

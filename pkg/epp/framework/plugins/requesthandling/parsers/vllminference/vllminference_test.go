@@ -801,6 +801,28 @@ func TestVllmInferenceParser_DropTransferFields(t *testing.T) {
 		require.Nil(t, out.GetKv().GetKvTransferParamsEncoding())
 		require.Equal(t, "tenant-a", out.GetKv().GetCacheSalt())
 	})
+
+	t.Run("drops_client_kv_hints", func(t *testing.T) {
+		in := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "llama",
+			Prompt: &vllmpb.GenerateRequest_Text{Text: "hello"},
+			KvHints: &vllmpb.KVHintsEnvelope{
+				MessageId: "client",
+				Actions:   []*vllmpb.KVHintAction{{ActionType: "kv.fetch"}},
+			},
+		})
+		parsed, err := parser.ParseRequest(context.Background(), in, map[string]string{":path": vllmpb.Inference_Generate_FullMethodName})
+		require.NoError(t, err)
+		require.False(t, parsed.Body.Mutated, "the director drops kv_hints under the sanitization policy")
+
+		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadBytes(in))
+		require.NoError(t, err)
+		require.Equal(t, []string{"kv_hints"}, dropped)
+		var out vllmpb.GenerateRequest
+		grpctest.Unmarshal(t, rewritten.(fwkrequest.PayloadBytes), &out)
+		require.Nil(t, out.GetKvHints())
+		require.Equal(t, "hello", out.GetText())
+	})
 }
 
 func TestVllmInferenceParser_RewriteModelName_BaseModelsConfig(t *testing.T) {

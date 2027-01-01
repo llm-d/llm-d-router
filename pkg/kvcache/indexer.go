@@ -60,6 +60,10 @@ type Indexer struct {
 	// recordHits enables the contiguous-chain hit metrics, under the same
 	// option that instruments the index.
 	recordHits bool
+	// eventFreshness is written by the KV event pipeline and read when the
+	// index is matched or scored. Nil leaves the freshness attributes off
+	// both spans.
+	eventFreshness *EventFreshness
 }
 
 // NewKVCacheIndexer creates a KVCacheIndex given a Config. Callers tokenize
@@ -100,12 +104,20 @@ func newIndexer(tokenProcessor kvblock.TokenProcessor, kvBlockIndex kvblock.Inde
 		keyWalker:      keyWalker,
 		tierScoring:    tierScoringFromBackends(backends),
 		recordHits:     recordHits,
+		eventFreshness: NewEventFreshness(0),
 	}
 }
 
 // Run starts the indexer. Blocks until ctx is cancelled.
 func (k *Indexer) Run(ctx context.Context) {
 	<-ctx.Done()
+}
+
+// EventFreshness returns the tracker the KV event pipeline records applied
+// batches in. The pipeline is constructed after the indexer, so it takes the
+// tracker from here.
+func (k *Indexer) EventFreshness() *EventFreshness {
+	return k.eventFreshness
 }
 
 // KVBlockIndex returns the kvblock.Index used by the Indexer.
@@ -235,6 +247,28 @@ func (k *Indexer) ScoreTokens(
 		semconv.LLMDKVCacheBlockHitRatio(float64(blocksFound)/float64(len(blockKeys))),
 		semconv.LLMDKVCacheBlocksFound(blocksFound),
 	)
+	// The top-scoring pod is the one whose staleness explains where the
+	// request goes, and it is only known once the pods are scored. The age
+	// and links of the candidate set are reported by MatchBlockKeys, which
+	// every caller of the index reaches.
+	if top, ok := topScoringPod(podScores); ok {
+		if age, known := k.eventFreshness.ageFor(top); known {
+			span.SetAttributes(semconv.LLMDKVCacheIndexFreshnessTopPodAgeSeconds(age.Seconds()))
+		}
+	}
 
 	return podScores, nil
+}
+
+// topScoringPod returns the highest scoring pod, breaking a tie on the pod
+// identifier so one trace does not attribute staleness to a pod that map
+// iteration happened to reach first.
+func topScoringPod(podScores map[string]float64) (string, bool) {
+	best, bestScore := "", 0.0
+	for pod, score := range podScores {
+		if best == "" || score > bestScore || (score == bestScore && pod < best) {
+			best, bestScore = pod, score
+		}
+	}
+	return best, best != ""
 }

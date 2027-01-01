@@ -20,6 +20,17 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
+// Engine types select the inference engine adapter that decodes a batch.
+// Config.EngineType carries one, and engineadapter registers its adapters
+// under them. The set is closed, which is what bounds the engine_type metric
+// label.
+const (
+	// EngineTypeVLLM selects the vLLM adapter, and is the default.
+	EngineTypeVLLM = "vllm"
+	// EngineTypeSGLang selects the SGLang adapter.
+	EngineTypeSGLang = "sglang"
+)
+
 // KVCacheSpecKind identifies vLLM KV cache group semantics.
 type KVCacheSpecKind string
 
@@ -80,7 +91,8 @@ type RawMessage struct {
 	// subscriberMetrics guards decode-error writes after the receiver exits.
 	subscriberMetrics *metrics.SubscriberMetrics
 	// reset clears the message's pod before later messages on the same queue.
-	reset bool
+	reset              bool
+	resetOnDecodeError bool
 	// retire marks a final reset: the source endpoint has no subscribers left.
 	retire bool
 	// resync limits a reset or batch to the consumers that requested a resync.
@@ -137,6 +149,18 @@ type BlockStoredEvent struct {
 	// tokens with content-derived pad sentinels in KV events, so request hashing
 	// must mask labeled multimodal spans to kvblock.CanonicalMMToken.
 	MaskMMTokens bool
+	// LookaheadHashed reports that the engine hashed each block over its tokens
+	// and the token after it (vLLM lookahead hashing with EAGLE or MTP), with
+	// LookaheadToken the token after the last block. The blocks are the same
+	// windows as SGLang bigram pages, but the engine can serve one more prompt
+	// position from them: it caps a hit at the prompt length less one before,
+	// not after, taking the lookahead.
+	LookaheadHashed bool
+	// UnsupportedLookahead reports that the engine hashed the blocks over
+	// lookahead tokens the router cannot model, such as more than one token per
+	// block. The store is skipped: plain keys would give blocks with the same
+	// tokens and different next tokens one key.
+	UnsupportedLookahead bool
 }
 
 // Type returns the event type.
@@ -161,6 +185,7 @@ func (e *BlockRemovedEvent) Type() EventType {
 
 // AllBlocksClearedEvent represents all blocks being cleared from a pod's cache.
 type AllBlocksClearedEvent struct {
+	// DeviceTier limits the clear to one tier. Empty clears every tier.
 	DeviceTier string
 }
 
