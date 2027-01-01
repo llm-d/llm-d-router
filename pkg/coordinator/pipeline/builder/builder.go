@@ -146,6 +146,20 @@ func mergePipelineDefaults(stepType string, params map[string]any, cfg config.Pi
 	return out
 }
 
+// stepParams returns the params a step is built or reconfigured with: its own
+// params plus the pipeline defaults it inherits.
+func stepParams(stepCfg config.StepConfig, p config.PipelineConfig, workerFormat string) map[string]any {
+	params := mergePipelineDefaults(stepCfg.Type, stepCfg.Params, p)
+	if usesWorkerFormatParam(stepCfg.Type) {
+		_, hasFormat := params[config.ParamWorkerFormat]
+		_, hasLegacy := params[config.ParamUseOpenAIFormat]
+		if !hasFormat && !hasLegacy {
+			params[config.ParamWorkerFormat] = workerFormat
+		}
+	}
+	return params
+}
+
 // Build validates cfg.Pipeline and constructs its pipeline.
 func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, error) {
 	if err := validatePipeline(cfg.Pipeline); err != nil {
@@ -161,7 +175,7 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 	var brokerParams map[string]any
 	loopback := cfg.Server.Loopback.Engine == config.LoopbackEngineSGLang
 	for i, stepCfg := range cfg.Pipeline.Steps {
-		params := mergePipelineDefaults(stepCfg.Type, stepCfg.Params, cfg.Pipeline)
+		params := stepParams(stepCfg, cfg.Pipeline, workerFormat)
 		// Loopback callbacks lack the client headers epp-split keys on.
 		if stepCfg.Type == eppsplit.StepName && cfg.Server.Loopback.Engine != "" {
 			return nil, fmt.Errorf("the %q step cannot be used when server.loopback.engine is set", stepCfg.Type)
@@ -181,13 +195,6 @@ func Build(cfg *config.Config, gwClient *gateway.Client) (*pipeline.Pipeline, er
 		if stepCfg.Type == asyncbroker.StepName {
 			brokerParams = params
 			continue
-		}
-		if usesWorkerFormatParam(stepCfg.Type) {
-			_, hasFormat := params[config.ParamWorkerFormat]
-			_, hasLegacy := params[config.ParamUseOpenAIFormat]
-			if !hasFormat && !hasLegacy {
-				params[config.ParamWorkerFormat] = workerFormat
-			}
 		}
 		step, err := pipeline.Build(stepCfg.Type, gwClient, params)
 		if err != nil {

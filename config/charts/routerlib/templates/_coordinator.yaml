@@ -54,6 +54,15 @@ PodDisruptionBudget.
 {{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
 {{- $name := include "llm-d-router.coordinatorName" . -}}
 {{- $config := include "llm-d-router.coordinator.config" . -}}
+{{- $checksumConfig := $config -}}
+{{- if $coord.watchConfigFile -}}
+  {{- /* Reload applies the params of epp-split steps. */ -}}
+  {{- $parsed := $config | fromYaml -}}
+  {{- range ($parsed.pipeline | default dict).steps -}}
+    {{- if eq (toString .type) "epp-split" }}{{ $_ := unset . "params" }}{{ end -}}
+  {{- end -}}
+  {{- $checksumConfig = toYaml $parsed -}}
+{{- end -}}
 {{- $port := include "llm-d-router.coordinator.port" . | int -}}
 {{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
 {{- $scheme := ternary "HTTPS" "HTTP" (eq (include "llm-d-router.coordinator.secureServing" .) "true") -}}
@@ -99,7 +108,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        checksum/config: {{ $config | sha256sum }}
+        checksum/config: {{ $checksumConfig | sha256sum }}
         {{- with $coord.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -132,6 +141,9 @@ spec:
           args:
             - --config
             - /etc/coordinator/coordinator.yaml
+          {{- if $coord.watchConfigFile }}
+            - --watch-config-file
+          {{- end }}
           {{- range $coord.extraArgs }}
             - {{ . | quote }}
           {{- end }}

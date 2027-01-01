@@ -31,6 +31,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
+	"github.com/llm-d/llm-d-router/pkg/common/filewatch"
 	"github.com/llm-d/llm-d-router/pkg/epp/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	"github.com/llm-d/llm-d-router/pkg/epp/controller"
@@ -122,7 +123,7 @@ const startupConfigRevisionPrefix = "# llm-d-startup-config-revision: "
 
 func readWatchedStartupConfig(ctx context.Context, path, revision string, validateOnly bool) ([]byte, error) {
 	if revision == "" {
-		return config.ReadWatchedConfigFile(path)
+		return filewatch.ReadWatchedConfigFile(path)
 	}
 
 	// Read the revision and configuration together so a ConfigMap symlink swap
@@ -137,7 +138,7 @@ func readWatchedStartupConfig(ctx context.Context, path, revision string, valida
 		reason = observed
 	}
 	readRevision := func(context.Context) (bool, error) {
-		data, err := config.ReadWatchedConfigFile(path)
+		data, err := filewatch.ReadWatchedConfigFile(path)
 		if errors.Is(err, os.ErrNotExist) && !validateOnly {
 			recordWaitReason("config file not found")
 			return false, nil

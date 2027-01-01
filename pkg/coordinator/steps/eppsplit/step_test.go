@@ -323,8 +323,8 @@ func TestVersionNamesAreLowercased(t *testing.T) {
 		"percent": map[string]any{"Canary-V2": 10, "stable-v1": 80},
 		"routes":  []any{map[string]any{"values": []any{"team-a"}, "to": "Canary-V2"}},
 	})
-	if want := map[string]float64{"canary-v2": 10, "stable-v1": 90}; fmt.Sprint(step.state.split.shares) != fmt.Sprint(want) {
-		t.Fatalf("shares = %v, want %v", step.state.split.shares, want)
+	if want := map[string]float64{"canary-v2": 10, "stable-v1": 90}; fmt.Sprint(step.state.Load().split.shares) != fmt.Sprint(want) {
+		t.Fatalf("shares = %v, want %v", step.state.Load().split.shares, want)
 	}
 	reqCtx := chatRequest(map[string]string{metadata.FlowFairnessIDKey: "team-a", reqcommon.EPPVersionHeaderKey: "stable"}, msg("user", "q"))
 	if err := step.Execute(t.Context(), reqCtx); err != nil {
@@ -339,8 +339,8 @@ func TestVersionNamesAreLowercased(t *testing.T) {
 // percent.
 func TestDefaultGetsTheRest(t *testing.T) {
 	step := newStep(t, map[string]any{"percent": map[string]any{"stable": 20, "canary": 30}})
-	if want := map[string]float64{"canary": 30, "stable": 70}; fmt.Sprint(step.state.split.shares) != fmt.Sprint(want) {
-		t.Fatalf("shares = %v, want %v", step.state.split.shares, want)
+	if want := map[string]float64{"canary": 30, "stable": 70}; fmt.Sprint(step.state.Load().split.shares) != fmt.Sprint(want) {
+		t.Fatalf("shares = %v, want %v", step.state.Load().split.shares, want)
 	}
 }
 
@@ -355,7 +355,7 @@ func TestSessionHeadersInOrder(t *testing.T) {
 		"second": {map[string]string{"x-b": "two"}, "two"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			key, source := step.state.key(chatRequest(tc.headers, msg("user", "q")))
+			key, source := step.state.Load().key(chatRequest(tc.headers, msg("user", "q")))
 			if source != sourceSession || key != xxhash.Sum64String(tc.want) {
 				t.Fatalf("key by %q, want the session header %q", source, tc.want)
 			}
@@ -367,7 +367,28 @@ func TestSessionHeadersInOrder(t *testing.T) {
 // default, with no key needed.
 func TestNoSplitSendsAllToDefault(t *testing.T) {
 	step := newStep(t, map[string]any{})
-	if version, source := step.state.pick(chatRequest(nil, msg("user", "q"))); version != DefaultVersion || source != sourceSingle {
+	if version, source := step.state.Load().pick(chatRequest(nil, msg("user", "q"))); version != DefaultVersion || source != sourceSingle {
 		t.Fatalf("pick = %q by %q, want %q by %q", version, source, DefaultVersion, sourceSingle)
+	}
+}
+
+// PrepareReconfigure validates new params without touching the step, and the
+// returned apply switches every later pick to them.
+func TestReconfigureAppliesValidParamsAndRejectsInvalid(t *testing.T) {
+	step := newStep(t, map[string]any{"percent": map[string]any{"canary": 100}})
+	pick := func() string { return versionOf(t, step, chatRequest(nil, msg("user", "q"))) }
+	if _, err := step.PrepareReconfigure(map[string]any{"routes": []any{map[string]any{"values": []any{"x"}}}}); err == nil {
+		t.Fatal("a route without to was accepted")
+	}
+	apply, err := step.PrepareReconfigure(map[string]any{"default": "v2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pick(); got != "canary" {
+		t.Fatalf("version = %q before apply, want canary", got)
+	}
+	apply()
+	if got := pick(); got != "v2" {
+		t.Fatalf("version = %q after apply, want v2", got)
 	}
 }

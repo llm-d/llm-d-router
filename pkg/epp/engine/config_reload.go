@@ -25,7 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
-	"github.com/llm-d/llm-d-router/pkg/epp/config"
+	"github.com/llm-d/llm-d-router/pkg/common/filewatch"
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -83,7 +83,7 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 	reloadable := cfg.Scheduler
 	profiles := append([]configapiv1.SchedulingProfile(nil), cfg.Profiles...)
 	logger := log.FromContext(ctx).WithName("config-reloader").WithValues("path", cfg.ConfigFile)
-	handleAttempt := func(attempt config.FileAttempt) {
+	handleAttempt := func(attempt filewatch.FileAttempt) {
 		started := time.Now()
 		if attempt.Err != nil {
 			result := "read_error"
@@ -120,11 +120,11 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 		logger.Info("config reload completed", "result", "success", "generation", generation,
 			"duration", time.Since(started), "contentHash", hash, "scheduler-config", reload.SchedulerConfig)
 	}
-	watcher, err := config.NewFileWatcher(cfg.ConfigFile, cfg.StartupConfigBytes, handleAttempt)
+	watcher, err := filewatch.NewFileWatcher(cfg.ConfigFile, cfg.StartupConfigBytes, handleAttempt)
 	if err != nil {
 		metrics.RecordConfigReload("watch_error")
 		logger.Error(err, "config file watch setup failed, falling back to polling")
-		watcher = config.NewPollingFileWatcher(cfg.ConfigFile, cfg.StartupConfigBytes, handleAttempt)
+		watcher = filewatch.NewPollingFileWatcher(cfg.ConfigFile, cfg.StartupConfigBytes, handleAttempt)
 	} else {
 		logger.Info("watching config file for scheduling profile changes")
 	}
