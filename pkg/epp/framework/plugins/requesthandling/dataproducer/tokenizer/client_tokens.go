@@ -45,7 +45,7 @@ func expandedGeneratePrompt(ctx context.Context, request *scheduling.InferenceRe
 	if value == "" {
 		return nil
 	}
-	spans, err := reqcommon.ParseMMPlaceholderSpans(value, len(generate.TokenIDs), maxEstimatedPromptTokens)
+	spans, err := reqcommon.ParseMMPlaceholderSpans(value, len(generate.TokenIDs), reqcommon.MaxExpandedPromptTokens)
 	if err != nil {
 		log.FromContext(ctx).V(logging.DEFAULT).Info("ignoring "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
 		return nil

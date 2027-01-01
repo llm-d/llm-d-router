@@ -84,14 +84,16 @@ func withPreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCt
 }
 
 // withPrefillPreTokenizedPrompt attaches the full rendered prompt for in-process
-// prefill calls unless the wire body fell back to content_parts (collapsed
-// placeholders without features), where attaching expanded tokens would diverge
-// from remote-gateway routing.
-func withPrefillPreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCtx *pipeline.RequestContext, body map[string]any) context.Context {
+// prefill calls. The token_ids of a content_parts body are collapsed: with the
+// placeholder spans in headers the EPP expands them to that same prompt. Without
+// them, or when the prompt is too long to expand, it routes on the collapsed one,
+// as in remote-gateway mode.
+func withPrefillPreTokenizedPrompt(ctx context.Context, gwClient *gateway.Client, reqCtx *pipeline.RequestContext, body map[string]any, headers map[string]string) context.Context {
 	if !gwClient.IsInProcess() {
 		return ctx
 	}
-	if body["content_parts"] != nil {
+	if body["content_parts"] != nil &&
+		(headers[reqcommon.MMPlaceholderSpansHeaderKey] == "" || len(reqCtx.TokenIDs) > reqcommon.MaxExpandedPromptTokens) {
 		return reqcommon.WithPreTokenizedPrompt(ctx, nil)
 	}
 	return reqcommon.WithPreTokenizedPrompt(ctx, preTokenizedPrompt(reqCtx))

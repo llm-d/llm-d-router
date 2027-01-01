@@ -19,9 +19,11 @@ package steps
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -436,7 +438,7 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 		}
 	})
 
-	t.Run("prefill_mm_payload_none_skips_content_parts_and_shares_features", func(t *testing.T) {
+	t.Run("prefill_mm_payload_none_shares_full_prompt", func(t *testing.T) {
 		t.Parallel()
 		chatBody := func() map[string]any {
 			return map[string]any{
@@ -453,7 +455,7 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 			}
 		}
 
-		t.Run("content_parts_fallback_skips_prompt", func(t *testing.T) {
+		t.Run("content_parts_fallback_attaches_full_prompt", func(t *testing.T) {
 			t.Parallel()
 			rt := &preTokenizedCaptureTransport{
 				respond: func(*http.Request) *http.Response {
@@ -477,11 +479,48 @@ func TestSteps_AttachPreTokenizedPrompt(t *testing.T) {
 				TokenIDs:          fullTokens,
 				MultimodalEntries: entries,
 			}
-			outerCtx := reqcommon.WithPreTokenizedPrompt(context.Background(), wantFull)
-			require.NoError(t, step.Execute(outerCtx, reqCtx))
+			require.NoError(t, step.Execute(context.Background(), reqCtx))
 			require.Len(t, rt.calls, 1)
 			assert.Equal(t, gateway.PhasePrefill, rt.calls[0].phase)
-			assert.Nil(t, rt.calls[0].prompt)
+			assert.Equal(t, wantFull, rt.calls[0].prompt)
+
+			// The spans of so many images don't fit into the header, so a remote EPP routes on the collapsed prompt.
+			const images = 500
+			parts := slices.Repeat([]any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64,AAAA"}}}, images)
+			reqCtx = &pipeline.RequestContext{
+				RequestID:    "req-prefill-cp-many",
+				OriginalPath: reqcommon.PathChatCompletions,
+				Model:        testModelName,
+				MMPayload:    mmPayloadNone,
+				Body:         map[string]any{"model": testModelName, "messages": []any{map[string]any{"role": "user", "content": parts}}},
+				TokenIDs:     make([]uint32, 2*images),
+			}
+			for i := range images {
+				reqCtx.MultimodalEntries = append(reqCtx.MultimodalEntries, pipeline.MultimodalEntry{
+					Modality: reqcommon.ModalityImage, Hash: fmt.Sprintf("%064d", i), Placeholder: pipeline.PlaceholderRange{Offset: 2 * i, Length: 2},
+				})
+			}
+			outerCtx := reqcommon.WithPreTokenizedPrompt(context.Background(), wantFull)
+			require.NoError(t, step.Execute(outerCtx, reqCtx))
+			require.Len(t, rt.calls, 2)
+			assert.Nil(t, rt.calls[1].prompt)
+
+			// A remote EPP does not expand the span of a prompt this long.
+			const tokens = reqcommon.MaxExpandedPromptTokens + 1
+			reqCtx = &pipeline.RequestContext{
+				RequestID:    "req-prefill-cp-long",
+				OriginalPath: reqcommon.PathChatCompletions,
+				Model:        testModelName,
+				MMPayload:    mmPayloadNone,
+				Body:         chatBody(),
+				TokenIDs:     make([]uint32, tokens),
+				MultimodalEntries: []pipeline.MultimodalEntry{{
+					Modality: reqcommon.ModalityImage, Hash: "h", Placeholder: pipeline.PlaceholderRange{Offset: 0, Length: tokens},
+				}},
+			}
+			require.NoError(t, step.Execute(outerCtx, reqCtx))
+			require.Len(t, rt.calls, 3)
+			assert.Nil(t, rt.calls[2].prompt)
 		})
 
 		t.Run("mm_metadata_features_attaches_full_prompt", func(t *testing.T) {
