@@ -255,12 +255,8 @@ func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Pu
 	}
 	current := map[string]bool{}
 	for _, band := range snapshot.Bands {
-		recentWait := 0.0
-		if band.WaitCount > 0 {
-			recentWait = band.WaitSum / float64(band.WaitCount)
-		}
 		id := strconv.Itoa(band.Priority)
-		e.record(id, e.poolName, float64(band.Requests), recentWait, band.LastDispatch)
+		e.record(id, e.poolName, float64(band.Requests), band.recentWait(), band.LastDispatch)
 		current[id] = true
 	}
 	for id := range e.exported {

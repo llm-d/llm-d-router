@@ -34,8 +34,8 @@ const (
 )
 
 // waitTotals are the queue time and count of the requests that left the queue since this process
-// started, dispatched, expired or cancelled, the part of them cancelled by clients, and when the last
-// one was dispatched.
+// started (dispatched, expired or cancelled), the cancelled part of them, and when the last one was
+// dispatched.
 type waitTotals struct {
 	sum            float64
 	count          uint64
@@ -51,14 +51,27 @@ type waitSample struct {
 }
 
 // bandState is one priority band of a snapshot: the requests held now, the queue time and count of
-// the requests that left the queue in the last types.RecentWaitWindow, and when one was last
-// dispatched (Unix seconds, 0 when never). Fields are exported for gob.
+// the requests that left the queue in the last types.RecentWaitWindow, the cancelled part of them,
+// and when one was last dispatched (Unix seconds, 0 when never). Fields are exported for gob; a
+// replica without the cancelled fields decodes as no cancels.
 type bandState struct {
-	Priority     int
-	Requests     uint64
-	WaitSum      float64
-	WaitCount    uint64
-	LastDispatch float64
+	Priority       int
+	Requests       uint64
+	WaitSum        float64
+	WaitCount      uint64
+	CancelledSum   float64
+	CancelledCount uint64
+	LastDispatch   float64
+}
+
+// recentWait is the band's mean recent wait, 0 when nothing left the queue. It runs on the sum over
+// the replicas, so cancels are kept or dropped for the fleet as a whole.
+func (b bandState) recentWait() float64 {
+	sum, count := types.RecentWaitTotals(b.WaitSum, float64(b.WaitCount), b.CancelledSum, float64(b.CancelledCount))
+	if count == 0 {
+		return 0
+	}
+	return sum / count
 }
 
 // bandSnapshot is every priority band of a replica, sorted by priority so it encodes the same way
@@ -111,9 +124,8 @@ func (w *waitWindows) refresh(now time.Time, priorities []int) {
 			samples = samples[1:]
 		}
 		base := samples[0]
-		sum, count := types.RecentWaitTotals(cur.sum-base.sum, float64(cur.count-base.count),
-			cur.cancelledSum-base.cancelledSum, float64(cur.cancelledCount-base.cancelledCount))
-		value.WaitSum, value.WaitCount = sum, uint64(count)
+		value.WaitSum, value.WaitCount = cur.sum-base.sum, cur.count-base.count
+		value.CancelledSum, value.CancelledCount = cur.cancelledSum-base.cancelledSum, cur.cancelledCount-base.cancelledCount
 		w.history[priority], values[priority] = samples, value
 	}
 	w.values = values
@@ -166,6 +178,8 @@ func aggregateBandSnapshot(values []any) any {
 			total.Requests = saturatingAdd(total.Requests, b.Requests)
 			total.WaitSum += b.WaitSum
 			total.WaitCount = saturatingAdd(total.WaitCount, b.WaitCount)
+			total.CancelledSum += b.CancelledSum
+			total.CancelledCount = saturatingAdd(total.CancelledCount, b.CancelledCount)
 			total.LastDispatch = max(total.LastDispatch, b.LastDispatch)
 			byPriority[b.Priority] = total
 		}
