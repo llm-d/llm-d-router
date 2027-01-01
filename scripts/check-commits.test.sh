@@ -266,6 +266,17 @@ git -C "$r" config trailer.sob.key 'Signed-off-by: '
 git -C "$r" commit -q --allow-empty -m "feature work" -m $'some prose\nmore prose\nsigned-off-by: Dev <dev@example.com>'
 assert_fail_contains "local trailer alias does not turn prose into trailers" "$r" "(author email: dev@example.com)"
 
+# Settings from outside the repository must not add a sign-off either.
+r=$(new_repo outside-config)
+git -C "$r" commit -q --allow-empty -m "feature work" -m "Co-authored-by: Dev <dev@example.com>"
+printf '[trailer "co-authored-by"]\n\tkey = "Signed-off-by: "\n' >"${TMP_DIR}/alias.cfg"
+GIT_CONFIG_GLOBAL="${TMP_DIR}/alias.cfg" \
+  assert_fail_contains "global trailer alias does not add a sign-off" "$r" "(author email: dev@example.com)"
+GIT_CONFIG_NOSYSTEM=0 GIT_CONFIG_SYSTEM="${TMP_DIR}/alias.cfg" \
+  assert_fail_contains "system trailer alias does not add a sign-off" "$r" "(author email: dev@example.com)"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=trailer.Signed-off-by.command GIT_CONFIG_VALUE_0='echo "Dev <dev@example.com>"' \
+  assert_fail_contains "trailer command does not add a sign-off" "$r" "(author email: dev@example.com)"
+
 # A git wrapper that prints the real result and then fails one subcommand.
 real_git=$(command -v git)
 mkdir "${TMP_DIR}/bin"
