@@ -243,6 +243,67 @@ func TestModelServerStatusCode(t *testing.T) {
 	}
 }
 
+func TestResponseHTTPStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		headers  map[string]string
+		wantCode int
+		wantOK   bool
+	}{
+		{name: "nil_headers"},
+		{name: "empty_headers", headers: map[string]string{}},
+		{name: "pseudo_header", headers: map[string]string{":status": "200"}, wantCode: 200, wantOK: true},
+		{name: "bare_status_fallback", headers: map[string]string{"status": "503"}, wantCode: 503, wantOK: true},
+		{name: "pseudo_takes_precedence", headers: map[string]string{":status": "404", "status": "200"}, wantCode: 404, wantOK: true},
+		{name: "empty_pseudo_falls_back_to_bare", headers: map[string]string{":status": "  ", "status": "500"}, wantCode: 500, wantOK: true},
+		{name: "trimmed_whitespace", headers: map[string]string{":status": " 502 "}, wantCode: 502, wantOK: true},
+		{name: "unparsable_pseudo_does_not_fallback", headers: map[string]string{":status": "abc", "status": "200"}},
+		{name: "whitespace_only", headers: map[string]string{":status": "   "}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotCode, gotOK := ResponseHTTPStatus(tt.headers)
+			if gotCode != tt.wantCode || gotOK != tt.wantOK {
+				t.Errorf("ResponseHTTPStatus(%v) = (%d, %v), want (%d, %v)", tt.headers, gotCode, gotOK, tt.wantCode, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestIsResponseError(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers map[string]string
+		want    bool
+	}{
+		{name: "nil_headers", want: false},
+		{name: "empty_headers", headers: map[string]string{}, want: false},
+		{name: "whitespace_only_status", headers: map[string]string{":status": "  "}, want: false},
+		{name: "http_101", headers: map[string]string{":status": "101"}, want: false},
+		{name: "http_200", headers: map[string]string{":status": "200"}, want: false},
+		{name: "http_204", headers: map[string]string{":status": "204"}, want: false},
+		{name: "http_304", headers: map[string]string{":status": "304"}, want: false},
+		{name: "http_400", headers: map[string]string{":status": "400"}, want: true},
+		{name: "http_429", headers: map[string]string{":status": "429"}, want: true},
+		{name: "http_500_bare_status", headers: map[string]string{"status": "500"}, want: true},
+		{name: "http_503_trimmed", headers: map[string]string{":status": " 503 "}, want: true},
+		{name: "http_unparsable", headers: map[string]string{":status": "error"}, want: true},
+		{name: "grpc_ok", headers: map[string]string{":status": "200", "grpc-status": "0"}, want: false},
+		{name: "grpc_ok_trimmed", headers: map[string]string{":status": "200", "grpc-status": " 0 "}, want: false},
+		{name: "grpc_unavailable_on_http_200", headers: map[string]string{":status": "200", "grpc-status": "14"}, want: true},
+		{name: "grpc_error_without_http_status", headers: map[string]string{"grpc-status": "13"}, want: true},
+		{name: "grpc_non_numeric", headers: map[string]string{":status": "200", "grpc-status": "bad"}, want: true},
+		{name: "http_503_with_grpc_ok", headers: map[string]string{":status": "503", "grpc-status": "0"}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsResponseError(tt.headers); got != tt.want {
+				t.Errorf("IsResponseError(%v) = %v, want %v", tt.headers, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFormatError(t *testing.T) {
 	tests := []struct {
 		name      string

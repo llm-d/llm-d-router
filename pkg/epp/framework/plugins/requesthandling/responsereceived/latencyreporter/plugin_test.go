@@ -50,16 +50,17 @@ func newTestPlugin(t *testing.T, raw string) *Plugin {
 }
 
 type reqSpec struct {
-	priority   int
-	prompt     int
-	completion int
-	ttft       time.Duration
-	decode     time.Duration
-	streaming  bool
-	status     string
-	endStatus  string
-	cause      fwkrh.TerminationCause
-	scheduling *fwksched.SchedulingResult
+	priority      int
+	prompt        int
+	completion    int
+	ttft          time.Duration
+	decode        time.Duration
+	streaming     bool
+	status        string
+	endStatus     string
+	endGRPCStatus string
+	cause         fwkrh.TerminationCause
+	scheduling    *fwksched.SchedulingResult
 }
 
 func run(p *Plugin, id string, s reqSpec) {
@@ -89,8 +90,14 @@ func run(p *Plugin, id string, s reqSpec) {
 		CompleteTimestamp:   received.Add(s.ttft + s.decode),
 		Streaming:           s.streaming,
 	}
-	if s.endStatus != "" {
-		resp.Headers = map[string]string{":status": s.endStatus}
+	if s.endStatus != "" || s.endGRPCStatus != "" {
+		resp.Headers = map[string]string{}
+		if s.endStatus != "" {
+			resp.Headers[":status"] = s.endStatus
+		}
+		if s.endGRPCStatus != "" {
+			resp.Headers["grpc-status"] = s.endGRPCStatus
+		}
 	}
 	resp.Usage.PromptTokens = s.prompt
 	resp.Usage.CompletionTokens = s.completion
@@ -215,6 +222,27 @@ func TestOutcomeAndPath(t *testing.T) {
 		{
 			name:        "streamed success is completed",
 			spec:        reqSpec{prompt: 100, ttft: 100 * time.Millisecond, streaming: true, endStatus: "200"},
+			bucket:      "le1024",
+			path:        pathLocal,
+			wantOutcome: outcomeCompleted,
+		},
+		{
+			name:        "padded_success_status",
+			spec:        reqSpec{prompt: 100, status: " 200 "},
+			bucket:      "le1024",
+			path:        pathLocal,
+			wantOutcome: outcomeCompleted,
+		},
+		{
+			name:        "grpc_error_trailer_is_failed",
+			spec:        reqSpec{prompt: 100, ttft: 100 * time.Millisecond, streaming: true, endStatus: "200", endGRPCStatus: "14", cause: fwkrh.TerminationCauseError},
+			bucket:      "le1024",
+			path:        pathLocal,
+			wantOutcome: outcomeFailed,
+		},
+		{
+			name:        "grpc_ok_trailer_is_completed",
+			spec:        reqSpec{prompt: 100, ttft: 100 * time.Millisecond, streaming: true, endStatus: "200", endGRPCStatus: "0"},
 			bucket:      "le1024",
 			path:        pathLocal,
 			wantOutcome: outcomeCompleted,
