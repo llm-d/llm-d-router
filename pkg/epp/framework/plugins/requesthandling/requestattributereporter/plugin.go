@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/google/cel-go/cel"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -234,18 +235,23 @@ func (p *Plugin) calculateValue(ctx context.Context, celData any) (int64, error)
 		return 0, err // Error already logged
 	}
 
-	doubleVal, ok := val.(float64)
-	if !ok {
-		// Try int64 as well
-		int64Val, ok := val.(int64)
-		if !ok {
-			err := errors.New("type conversion error")
-			log.FromContext(ctx).Error(err, "Expression result could not be converted to float64 or int64", "expression", p.config.Attributes[0].Expression, "result", val)
+	switch value := val.(type) {
+	case int64:
+		return value, nil
+	case float64:
+		// float64(math.MaxInt64) rounds up to 2^63, the first value outside int64.
+		if math.IsNaN(value) || value < math.MinInt64 || value >= float64(math.MaxInt64) {
+			err := errors.New("expression result is not a finite number in int64 range")
+			// Not an error-level event: streaming chunks before usage arrives give 0/0.
+			log.FromContext(ctx).V(logutil.VERBOSE).Info("Skipping invalid expression result", "expression", p.config.Attributes[0].Expression, "result", value)
 			return 0, err
 		}
-		doubleVal = float64(int64Val)
+		return int64(value), nil
+	default:
+		err := errors.New("type conversion error")
+		log.FromContext(ctx).Error(err, "Expression result could not be converted to float64 or int64", "expression", p.config.Attributes[0].Expression, "result", val)
+		return 0, err
 	}
-	return int64(doubleVal), nil
 }
 
 func (p *Plugin) maybeExecuteProg(ctx context.Context, prog cel.Program, celData any, exprType string, expression string) (any, error) {
