@@ -1,0 +1,30 @@
+[
+  {
+    "id": "PD-2",
+    "invariant": "When two profiles share an endpoint, release one charge at stream start and the remaining charge at stream end. Request and token counts must return to zero.",
+    "signal": "llm_d_epp_inflight_requests and llm_d_epp_inflight_tokens by endpoint",
+    "file": "pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer_test.go",
+    "test": "TestInFlightLoadProducer_BalancedAddRelease_MultipleProfilesSameEndpoint",
+    "cases": [],
+    "source": "Operator requirement for accurate load, test/invariants/README.md#mandatory-prefill",
+    "scope": "Two profiles select the same endpoint. Both reservations count until their respective release events."
+  },
+  {
+    "id": "PD-5",
+    "source": "@nilig https://github.com/llm-d/llm-d-router/issues/3936",
+    "scope": "Distinct prefill and decode workers, including a renamed prefill profile.",
+    "invariant": "Release the selected prefill worker at first response regardless of profile name.",
+    "signal": "Compare per-endpoint requests and tokens at the first chunk for both profile names.",
+    "file": "pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/renamed_prefill_profile_test.go",
+    "test": "TestRenamedPrefillProfile",
+    "cases": [
+      "prefill-h200/addEstimatedOutputTokens=true",
+      "prefill-h200/addEstimatedOutputTokens=false",
+      "prefill/addEstimatedOutputTokens=false",
+      "prefill/addEstimatedOutputTokens=true"
+    ],
+    "inputs": [
+      "pkg/epp/framework/plugins/scheduling/profilehandler/disagg/disagg_profile_handler.go"
+    ]
+  }
+]

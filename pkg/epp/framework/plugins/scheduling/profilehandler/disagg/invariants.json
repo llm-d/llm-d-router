@@ -1,0 +1,44 @@
+[
+  {
+    "id": "PD-1",
+    "invariant": "When prefill is required and no worker is available, scheduling must fail.",
+    "signal": "llm_d_epp_disagg_decision_total must not count a successful decision.",
+    "file": "pkg/epp/framework/plugins/scheduling/profilehandler/disagg/disagg_profile_handler_test.go",
+    "test": "TestHandler_PD_PrefillRequiredButUnavailable",
+    "cases": [
+      "decider_requires_prefill,_none_available_->_error",
+      "decider_declines_prefill_->_decode-only,_no_error"
+    ],
+    "source": "Router deployment guide, docs/disaggregation.md#always-disagg-pd-decider",
+    "scope": "Required disaggregation at EPP profile selection. A decider that declines prefill may use decode only."
+  },
+  {
+    "id": "PD-4",
+    "invariant": "When EPP selects mandatory remote prefill, charge the chosen endpoint once and dispatch to that endpoint once. Reject unsupported shapes before scheduling.",
+    "signal": "Compare llm_d.epp.pd.disaggregation_used and llm_d.pd_proxy.disaggregation_used on the same request. Check llm_d_epp_inflight_requests separately by endpoint.",
+    "file": "pkg/sidecar/proxy/pd_invariant_test.go",
+    "test": "TestRequiredPrefillDispatch",
+    "cases": [
+      "nixlv2_single",
+      "nixlv2_batch",
+      "mooncake_single",
+      "mooncake_batch"
+    ],
+    "consumers": {
+      "pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload": {
+        "via": "SchedulingResult.ProfileResults",
+        "effect": "An unused prefill reservation inflates reported load until release. An omitted reservation hides real work."
+      },
+      "pkg/sidecar/proxy": {
+        "via": "routing.PrefillEndpointHeader (x-llm-d-prefiller-host-port)",
+        "effect": "The sidecar sends the request to the selected prefill endpoint through the P/D connector. Clearing the header target moves prefill to decode."
+      }
+    },
+    "inputs": [
+      "pkg/common/routing/common.go",
+      "pkg/common/routing/pdroutes.go"
+    ],
+    "source": "Operator requirement for mandatory remote prefill, test/invariants/README.md#mandatory-prefill",
+    "scope": "Mandatory P/D on the EPP and sidecar path with NIXLv2 or Mooncake. Observations stop at handler dispatch."
+  }
+]

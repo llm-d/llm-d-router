@@ -15,7 +15,15 @@ Optionally add one or more of the following kinds if applicable:
 -->
 
 **What this PR does / why we need it**:
-<!-- Plugin, hot-path, or core framework PRs: complete the pre-review checklist in docs/review/playbooks/prepare_a_pull_request.md. -->
+<!--
+For changes across components, trace one affected request.
+- What must hold under the affected configuration?
+- Who makes the decision, who acts on it, and who accounts for the work?
+- Which test would catch a violation? How would you see it at runtime?
+  Link the evidence and say what remains unverified.
+See docs/review/playbooks/prepare_a_pull_request.md for an example and the
+pre-review checklist for plugin, hot-path and core framework changes.
+-->
 
 **Which issue(s) this PR fixes**:
 <!--

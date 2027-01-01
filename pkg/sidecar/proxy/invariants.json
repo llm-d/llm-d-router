@@ -1,0 +1,23 @@
+[
+  {
+    "id": "PD-3",
+    "invariant": "The forward_request span must identify whether the sidecar used remote prefill and record multiple_prompts for the tested list bypass.",
+    "signal": "llm_d.pd_proxy.disaggregation_used and llm_d.pd_proxy.reason",
+    "file": "pkg/sidecar/proxy/dispatch_test.go",
+    "test": "TestServer_completionsPromptListSkipsPrefill",
+    "cases": [
+      "nixlv2_strings",
+      "nixlv2_token_id_lists",
+      "nixlv2_strings_with_pull_source",
+      "nixlv2_one_prompt",
+      "nixlv2_one_token_id_list",
+      "mooncake_strings",
+      "mooncake_one_prompt",
+      "offloading_strings",
+      "shared_storage_strings",
+      "sglang_strings"
+    ],
+    "source": "Operator requirement for observable dispatch, test/invariants/README.md#mandatory-prefill",
+    "scope": "Dispatch telemetry on the tested connector paths. This check cannot authorize fallback."
+  }
+]

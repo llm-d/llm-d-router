@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
@@ -276,6 +277,7 @@ func TestServer_completionsPromptListSkipsPrefill(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			spans := recordSpans(t)
 			s := NewProxy(Config{Port: "8000", KVConnector: tt.connector, EnableP2PPull: tt.source != ""})
 			s.allowlistValidator = &AllowlistValidator{}
 			var prefillBody, decodeBody string
@@ -294,6 +296,12 @@ func TestServer_completionsPromptListSkipsPrefill(t *testing.T) {
 			}
 
 			s.disaggregatedPrefillHandler(reqcommon.APITypeCompletions)(httptest.NewRecorder(), req)
+
+			forward := newSpanTree(t, spans.Ended()).span(t, "forward_request")
+			assert.Contains(t, forward.Attributes(), semconv.LLMDPDProxyDisaggregationUsed(tt.wantPrefill))
+			if !tt.wantPrefill {
+				assert.Contains(t, forward.Attributes(), semconv.LLMDPDProxyReason("multiple_prompts"))
+			}
 
 			wantBody := tt.wantBody
 			if wantBody == "" {

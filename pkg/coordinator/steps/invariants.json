@@ -1,0 +1,17 @@
+[
+  {
+    "id": "REQ-1",
+    "source": "@roytman https://github.com/llm-d/llm-d-router/issues/4127",
+    "scope": "Fresh prefill bodies for completions and generate.",
+    "invariant": "Forward cache_salt and priority when set. Keep absent fields absent.",
+    "signal": "Compare field presence and equality in synthetic stage requests. Never record raw prompts or salts.",
+    "file": "pkg/coordinator/steps/prefill_test.go",
+    "test": "TestPrefillStep_FreshBodyForwardsCacheSaltAndPriority",
+    "cases": [
+      "completions_with_salt_and_priority",
+      "generate_with_salt_and_priority",
+      "completions_without_salt_or_priority",
+      "generate_without_salt_or_priority"
+    ]
+  }
+]
