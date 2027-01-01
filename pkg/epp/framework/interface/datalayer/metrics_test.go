@@ -1,5 +1,6 @@
 /*
 Copyright 2025 The Kubernetes Authors.
+Copyright 2026 The llm-d Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -33,6 +34,10 @@ func TestMetricsClone(t *testing.T) {
 		WaitingQueueSize:        7,
 		KVCacheUsagePercent:     42.5,
 		KvCacheMaxTokenCapacity: 2048,
+		CacheBlockSize:          64,
+		CacheEffectiveBlockSize: 256,
+		CachePrefixMatchUnit:    32,
+		CacheNumBlocks:          1000,
 		UpdateTime:              time.Now(),
 	}
 
@@ -69,4 +74,23 @@ func TestMetricsUpdated(t *testing.T) {
 	m := NewMetrics()
 	m.UpdateTime = time.Now()
 	assert.True(t, m.Updated())
+}
+
+func TestMetricsEffectiveCacheBlockSize(t *testing.T) {
+	tests := []struct {
+		name    string
+		metrics *Metrics
+		want    int
+	}{
+		{name: "nil_metrics", metrics: nil, want: 0},
+		{name: "neither_set", metrics: &Metrics{}, want: 0},
+		{name: "block_size_only", metrics: &Metrics{CacheBlockSize: 64}, want: 64},
+		{name: "effective_overrides_block_size", metrics: &Metrics{CacheBlockSize: 64, CacheEffectiveBlockSize: 256}, want: 256},
+		{name: "effective_only", metrics: &Metrics{CacheEffectiveBlockSize: 128}, want: 128},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.metrics.EffectiveCacheBlockSize())
+		})
+	}
 }

@@ -52,9 +52,10 @@ const (
 	LoraInfoWaitingAdaptersMetricName = "waiting_lora_adapters"
 	LoraInfoMaxAdaptersMetricName     = "max_lora"
 
-	CacheConfigBlockSizeInfoMetricName   = "block_size"
-	CacheConfigNumGPUBlocksMetricName    = "num_gpu_blocks"
-	CacheConfigPrefixMatchUnitMetricName = "prefix_match_unit"
+	CacheConfigBlockSizeInfoMetricName      = "block_size"
+	CacheConfigEffectiveBlockSizeMetricName = "effective_attention_block_size"
+	CacheConfigNumGPUBlocksMetricName       = "num_gpu_blocks"
+	CacheConfigPrefixMatchUnitMetricName    = "prefix_match_unit"
 )
 
 var builtinScalarKeys = [...]string{
@@ -333,6 +334,7 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			}
 			populateCacheInfoMetrics(&clone, metric, blockSizeLabel, numBlocksLabel, &errs)
 			observe(blockSize, float64(clone.CacheBlockSize))
+			observe(effectiveBlockSize, float64(clone.CacheEffectiveBlockSize))
 			observe(prefixMatchUnit, float64(clone.CachePrefixMatchUnit))
 			observe(numBlocks, float64(clone.CacheNumBlocks))
 			updated = true
@@ -565,6 +567,7 @@ func populateLoRAMetrics(clone *fwkdl.Metrics, metric *dto.Metric, errs *[]error
 // label names other than "block_size" and "num_gpu_blocks".
 func populateCacheInfoMetrics(clone *fwkdl.Metrics, metric *dto.Metric, blockSizeLabelName, numBlocksLabelName string, errs *[]error) {
 	clone.CacheBlockSize = 0
+	clone.CacheEffectiveBlockSize = 0
 	clone.CachePrefixMatchUnit = 0
 	for _, label := range metric.GetLabel() {
 		switch label.GetName() {
@@ -580,6 +583,14 @@ func populateCacheInfoMetrics(clone *fwkdl.Metrics, metric *dto.Metric, blockSiz
 			if label.GetValue() != "" {
 				if val, err := strconv.Atoi(label.GetValue()); err == nil {
 					clone.CacheNumBlocks = val
+				} else {
+					*errs = append(*errs, err)
+				}
+			}
+		case CacheConfigEffectiveBlockSizeMetricName:
+			if label.GetValue() != "" && label.GetValue() != "None" {
+				if val, err := strconv.Atoi(label.GetValue()); err == nil {
+					clone.CacheEffectiveBlockSize = val
 				} else {
 					*errs = append(*errs, err)
 				}

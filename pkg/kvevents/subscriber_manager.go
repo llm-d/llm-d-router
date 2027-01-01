@@ -239,15 +239,19 @@ func (sm *SubscriberManager) removeSubscriberLocked(
 // RequestResync asks the subscribers of a serving endpoint to reset its
 // consumers and load the publisher's state again from its snapshot. A
 // subscriber without a snapshot endpoint has no state to load and keeps its
-// stream as is.
-func (sm *SubscriberManager) RequestResync(sourceEndpoint string) {
+// stream as is. Returns true when at least one snapshot-capable subscriber
+// was flagged for resync.
+func (sm *SubscriberManager) RequestResync(sourceEndpoint string) bool {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
+	requested := false
 	for _, entry := range sm.subscribers {
 		if entry.sourceEndpoint == sourceEndpoint && entry.snapshotEndpoint != "" {
 			entry.subscriber.resync.Store(true)
+			requested = true
 		}
 	}
+	return requested
 }
 
 // retireSubscriber stops a subscriber without waiting for its socket goroutine.

@@ -176,14 +176,15 @@ func (e *cancelOnMetadataEndpoint) GetMetadata() *fwkdl.EndpointMetadata {
 }
 
 func newProducerWithIndexer(ctx context.Context, idx kvCacheIndexer) *Producer {
-	return &Producer{
-		typedName:       plugin.TypedName{Type: PluginType, Name: "test"},
-		kvCacheIndexer:  idx,
-		kvEventsConfig:  &kvevents.Config{},
-		dk:              attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("test"),
-		pluginState:     plugin.NewPluginState(ctx),
-		blockSizeTokens: testBlockSize,
+	p := &Producer{
+		typedName:      plugin.TypedName{Type: PluginType, Name: "test"},
+		kvCacheIndexer: idx,
+		kvEventsConfig: &kvevents.Config{},
+		dk:             attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName("test"),
+		pluginState:    plugin.NewPluginState(ctx),
 	}
+	p.blockSizeTokens.Store(testBlockSize)
+	return p
 }
 
 func TestMatchEndpointBlockKeys_ReusesPodID(t *testing.T) {
@@ -313,7 +314,7 @@ func TestProduce_BigramLookahead(t *testing.T) {
 		return okA && okB
 	}, time.Second, time.Millisecond)
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = 2
+	p.blockSizeTokens.Store(2)
 	request := &scheduling.InferenceRequest{
 		RequestID: "bigram-lookahead", TargetModel: "test-model",
 		Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -392,7 +393,7 @@ func TestProduce_SGLangAndVLLMMultimodalCoexistence(t *testing.T) {
 	require.NoError(t, consumer.ProcessEvents(ctx, kvevents.EventSource{Endpoint: pod, ModelName: model}, vllmBatch))
 
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = blockSize
+	p.blockSizeTokens.Store(blockSize)
 	// Include one trailing token past the second block boundary so both full
 	// cached blocks are servable (the engine recomputes the last prompt token).
 	reqTokens := []uint32{1, 2, placeholder, placeholder, 5, 6, 7, 8, 9}
@@ -551,7 +552,7 @@ func TestProduce_SGLangHTTPParserFullPipelineParity(t *testing.T) {
 	require.NoError(t, tpPlugin.Produce(ctx, req, endpoints))
 
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = blockSize
+	p.blockSizeTokens.Store(blockSize)
 	require.NoError(t, p.Produce(ctx, req, endpoints))
 
 	value, ok := endpoints[0].Get(p.dk)
@@ -589,7 +590,7 @@ func TestProduce_MixedCacheFormats(t *testing.T) {
 		}))
 	}
 	p := newProducerWithIndexer(ctx, indexer)
-	p.blockSizeTokens = 2
+	p.blockSizeTokens.Store(2)
 	p.speculative = kvcache.NewSpeculativeIndex(time.Minute)
 	request := &scheduling.InferenceRequest{
 		RequestID: "mixed-formats", TargetModel: "test-model",
@@ -669,7 +670,7 @@ func TestProduce_LastPromptBlockIsNotCredited(t *testing.T) {
 			}))
 
 			p := newProducerWithIndexer(ctx, indexer)
-			p.blockSizeTokens = blockSize
+			p.blockSizeTokens.Store(blockSize)
 			request := &scheduling.InferenceRequest{
 				RequestID: "last-block", TargetModel: "test-model",
 				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
@@ -2087,6 +2088,7 @@ type fakeSubscriberManager struct {
 	sourceEndpoints   []string
 	endpoints         []string
 	snapshotEndpoints []string
+	resyncs           []string
 }
 
 func (*fakeSubscriberManager) StartLookup(ctx context.Context, _ string) context.Context {
@@ -2120,6 +2122,15 @@ func (f *fakeSubscriberManager) EnsureSubscriber(
 	return nil
 }
 func (f *fakeSubscriberManager) RemoveSubscriber(_ context.Context, _ string) bool { return false }
+func (f *fakeSubscriberManager) RequestResync(sourceEndpoint string) bool {
+	f.resyncs = append(f.resyncs, sourceEndpoint)
+	for i, src := range f.sourceEndpoints {
+		if src == sourceEndpoint && i < len(f.snapshotEndpoints) && f.snapshotEndpoints[i] != "" {
+			return true
+		}
+	}
+	return false
+}
 func (f *fakeSubscriberManager) GetActiveSubscribers() ([]string, []string) {
 	return f.ids, f.endpoints
 }
@@ -2133,8 +2144,8 @@ func TestDumpState(t *testing.T) {
 		typedName:          plugin.TypedName{Type: PluginType, Name: "x"},
 		subscribersManager: &fakeSubscriberManager{ids: []string{"ns/pod-b", "ns/pod-a"}},
 		speculative:        speculative,
-		blockSizeTokens:    64,
 	}
+	p.blockSizeTokens.Store(64)
 
 	payload, err := p.DumpState()
 	require.NoError(t, err)
