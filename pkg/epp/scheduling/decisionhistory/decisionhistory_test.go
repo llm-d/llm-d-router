@@ -54,7 +54,7 @@ func TestCollectorRecordsProfileRun(t *testing.T) {
 	c.FilterRan("test-filter", "my-filter", 3, 2)
 	c.ScorerRan(fwkplugin.TypedName{Type: "test-scorer", Name: "scorer-a"}, 0.25, map[string]float64{"pod1": 1, "pod2": 0.5})
 	c.ScorerRan(fwkplugin.TypedName{Type: "test-scorer", Name: "scorer-b"}, 0.75, map[string]float64{"pod1": 0, "pod2": 1})
-	c.Picked([]string{"pod2", "pod1"}, []float64{0.875, 0.25}, []string{"pod2"})
+	c.Picked("test-picker", []string{"pod2", "pod1"}, []float64{0.875, 0.25}, []string{"pod2"})
 	r.Commit(c, ts, "pod2", "")
 
 	got := r.Snapshot()
@@ -77,6 +77,7 @@ func TestCollectorRecordsProfileRun(t *testing.T) {
 	}, p.Scorers)
 	require.Equal(t, []string{"pod2"}, p.TargetEndpoints)
 	require.Empty(t, p.Error)
+	require.Equal(t, "test-picker", p.Picker)
 
 	require.Len(t, p.TopEndpoints, 2)
 	top := p.TopEndpoints[0]
@@ -93,13 +94,43 @@ func TestCollectorTrimsToTopK(t *testing.T) {
 	c := r.Begin("req-1", "model-a")
 	c.ProfileStarted("default", 3)
 	c.ScorerRan(fwkplugin.TypedName{Type: "test-scorer", Name: "scorer-a"}, 1, map[string]float64{"pod1": 1, "pod2": 0.5, "pod3": 0.25})
-	c.Picked([]string{"pod1"}, []float64{1}, []string{"pod1"})
+	c.Picked("test-picker", []string{"pod1"}, []float64{1}, []string{"pod1"})
 	r.Commit(c, time.Now(), "pod1", "")
 
 	p := r.Snapshot()[0].Profiles[0]
 	require.Len(t, p.TopEndpoints, 1)
 	require.Equal(t, "pod1", p.TopEndpoints[0].Endpoint)
 	require.Equal(t, map[string]float64{"scorer-a/test-scorer": 1}, p.TopEndpoints[0].ScorerScores)
+}
+
+// A caller's collector keeps every endpoint, also after the ring has taken its
+// share of the same decision.
+func TestNewCollectorKeepsEveryEndpoint(t *testing.T) {
+	r := NewRecorder(10, 1)
+	c := NewCollector("req-1", strings.Repeat("a", maxModelLength+10))
+	c.ProfileStarted("default", 2)
+	c.ScorerRan(fwkplugin.TypedName{Type: "test-scorer", Name: "scorer-a"}, 1, map[string]float64{"pod1": 1, "pod2": 0.5})
+	c.Picked("test-picker", []string{"pod1", "pod2"}, []float64{1, 0.5}, []string{"pod1"})
+	r.Commit(c, time.Now(), "pod1", "")
+
+	endpoints := func(p ProfileDecision) (names []string) {
+		for _, top := range p.TopEndpoints {
+			names = append(names, top.Endpoint)
+		}
+		return names
+	}
+	require.Equal(t, []string{"pod1", "pod2"}, endpoints(c.Profiles()[0]))
+	d := r.Snapshot()[0]
+	require.Equal(t, "req-1", d.RequestID)
+	require.Len(t, d.Model, maxModelLength)
+	require.Equal(t, []string{"pod1"}, endpoints(d.Profiles[0]))
+	require.Equal(t, 1, cap(d.Profiles[0].TopEndpoints), "the ring must not keep the other endpoints' scores alive")
+}
+
+func TestCommitWithoutCapacity(t *testing.T) {
+	r := NewRecorder(0, 5)
+	r.Commit(NewCollector("req-1", "model-a"), time.Now(), "pod1", "")
+	require.Empty(t, r.Snapshot())
 }
 
 func TestCollectorProfileFailed(t *testing.T) {
@@ -126,10 +157,11 @@ func TestNilRecorderAndCollectorAreNoOps(t *testing.T) {
 
 	var c *Collector
 	require.Equal(t, 0, c.TopK())
+	require.Nil(t, c.Profiles())
 	c.ProfileStarted("default", 1)
 	c.FilterRan("test-filter", "my-filter", 1, 0)
 	c.ScorerRan(fwkplugin.TypedName{Type: "test-scorer", Name: "scorer-a"}, 1, nil)
-	c.Picked([]string{"pod1"}, []float64{1}, []string{"pod1"})
+	c.Picked("test-picker", []string{"pod1"}, []float64{1}, []string{"pod1"})
 	c.ProfileFailed("boom")
 }
 
@@ -161,20 +193,19 @@ func TestCollectorSanitizesNonFiniteScores(t *testing.T) {
 		"pod2": math.Inf(1),
 		"pod3": 0.5,
 	})
-	c.Picked([]string{"pod1", "pod3"}, []float64{math.NaN(), 0.5}, []string{"pod3"})
-	r.Commit(c, time.Now(), "pod3", "")
+	c.Picked("test-picker", []string{"pod2", "pod3", "pod1"}, []float64{1, 0.5, math.NaN()}, []string{"pod2"})
+	r.Commit(c, time.Now(), "pod2", "")
 
 	d := r.Snapshot()[0]
 	require.Len(t, d.Profiles, 1)
-	p := d.Profiles[0]
-	require.Len(t, p.TopEndpoints, 2)
 
-	// A non-finite weighted score is recorded as 0, and the non-finite raw
-	// scores are dropped, so the entry stays marshalable.
-	require.InDelta(t, 0, p.TopEndpoints[0].WeightedScore, 0)
-	require.Empty(t, p.TopEndpoints[0].ScorerScores)
-	require.InDelta(t, 0.5, p.TopEndpoints[1].WeightedScore, 1e-9)
-	require.Equal(t, map[string]float64{"scorer-a/test-scorer": 0.5}, p.TopEndpoints[1].ScorerScores)
+	// Non-finite raw scores are recorded as the scheduler counts them, and a
+	// non-finite weighted score as 0, so the entry stays marshalable.
+	require.Equal(t, []EndpointScore{
+		{Endpoint: "pod2", WeightedScore: 1, ScorerScores: map[string]float64{"scorer-a/test-scorer": 1}},
+		{Endpoint: "pod3", WeightedScore: 0.5, ScorerScores: map[string]float64{"scorer-a/test-scorer": 0.5}},
+		{Endpoint: "pod1", WeightedScore: 0, ScorerScores: map[string]float64{"scorer-a/test-scorer": 0}},
+	}, d.Profiles[0].TopEndpoints)
 
 	_, err := json.Marshal(d)
 	require.NoError(t, err)

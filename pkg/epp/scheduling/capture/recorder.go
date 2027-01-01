@@ -467,7 +467,7 @@ type Status struct {
 	// PrefixProducer names the prefix producer whose match the records hold as
 	// predicted cached tokens.
 	PrefixProducer string `json:"prefixMatchInfoProducerName,omitempty"`
-	// Decisions counts the scheduling decisions made while the capture ran,
+	// Decisions counts the scheduling attempts made while the capture ran,
 	// and Sampled the ones it recorded.
 	Decisions int64 `json:"decisions"`
 	Sampled   int64 `json:"sampled"`

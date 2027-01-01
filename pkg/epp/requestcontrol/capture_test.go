@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,9 +32,14 @@ import (
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -88,6 +94,55 @@ func captureRequest(t *testing.T, recorder *capture.Recorder, scheduler Schedule
 	reqCtx.Usage = usage
 	director.HandleResponseBody(ctx, reqCtx, true)
 	require.Nil(t, reqCtx.Capture)
+}
+
+// captureDecision samples a decision whose result is known, so that no
+// scheduler runs in between.
+func captureDecision(ctx context.Context, d *Director, request *fwksched.InferenceRequest, result *fwksched.SchedulingResult) *capture.Pending {
+	_, sample := d.sampleDecision(ctx, request)
+	return sample.hold(ctx, request, result)
+}
+
+// nameScorer scores endpoints by name and leaves out the ones it does not know.
+type nameScorer struct {
+	name   string
+	scores map[string]float64
+}
+
+func (s nameScorer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "test-scorer", Name: s.name}
+}
+
+func (nameScorer) Category() fwksched.ScorerCategory { return fwksched.Balance }
+
+func (s nameScorer) Score(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) map[fwksched.Endpoint]float64 {
+	out := map[fwksched.Endpoint]float64{}
+	for _, endpoint := range endpoints {
+		if score, ok := s.scores[endpoint.GetMetadata().ID.Name]; ok {
+			out[endpoint] = score
+		}
+	}
+	return out
+}
+
+// endpointsScheduler schedules every request over its own endpoints and keeps
+// the result.
+type endpointsScheduler struct {
+	Scheduler
+	endpoints []fwksched.Endpoint
+	result    *fwksched.SchedulingResult
+}
+
+func (s *endpointsScheduler) Schedule(ctx context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) (_ *fwksched.SchedulingResult, err error) {
+	s.result, err = s.Scheduler.Schedule(ctx, request, s.endpoints)
+	return s.result, err
+}
+
+func scoringTestScheduler(scorers ...*scheduling.WeightedScorer) *scheduling.Scheduler {
+	return scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{
+			"default": scheduling.NewSchedulerProfile().WithScorers(scorers...).WithPicker(maxscore.NewMaxScorePicker(1)),
+		}))
 }
 
 // readCapture reads a stopped capture's NDJSON.
@@ -158,6 +213,9 @@ func TestHandleRequest_CapturesEachProfile(t *testing.T) {
 	require.Equal(t, wantHashes, decode.BlockHashes)
 	require.Equal(t, ptr.To(32), decode.PredictedCachedTokens)
 	require.Nil(t, decode.EngineCachedTokens)
+	// mockScheduler reports no profile run to the collector.
+	require.Empty(t, decode.Picker)
+	require.Empty(t, decode.Scorers)
 
 	require.Equal(t, "prefill", prefillRecord.Profile)
 	require.Equal(t, []string{"ns/prefill-a"}, prefillRecord.Candidates)
@@ -165,6 +223,127 @@ func TestHandleRequest_CapturesEachProfile(t *testing.T) {
 	require.Equal(t, wantHashes, prefillRecord.BlockHashes)
 	require.Nil(t, prefillRecord.PredictedCachedTokens)
 	require.Equal(t, ptr.To(32), prefillRecord.EngineCachedTokens)
+}
+
+// The scores in a record must add up to the scheduler's own weighted score of
+// every candidate, or a replay re-picks from other numbers.
+func TestHandleRequest_CapturesScoresOfEveryCandidate(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{})
+	require.NoError(t, err)
+	scheduler := &endpointsScheduler{
+		Scheduler: scoringTestScheduler(
+			scheduling.NewWeightedScorer(nameScorer{"affinity", map[string]float64{"pod-a": 0.25, "pod-b": 1.5, "pod-c": 0.75, "pod-d": math.Inf(1)}}, 2),
+			scheduling.NewWeightedScorer(nameScorer{"queue", map[string]float64{"pod-a": 1, "pod-b": -1, "pod-d": math.NaN()}}, 0.5),
+		),
+		endpoints: []fwksched.Endpoint{captureTestEndpoint("pod-c"), captureTestEndpoint("pod-a"), captureTestEndpoint("pod-d"), captureTestEndpoint("pod-b")},
+	}
+	captureRequest(t, &recorder, scheduler, captureTestRequest(4), fwkrequest.Usage{})
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	require.Len(t, records, 1)
+	record := records[0]
+	require.Equal(t, maxscore.MaxScorePickerType, record.Picker)
+	require.Equal(t, []capture.Scorer{{Name: "affinity/test-scorer", Weight: 2}, {Name: "queue/test-scorer", Weight: 0.5}}, record.Scorers)
+	require.Equal(t, []string{"ns/pod-a", "ns/pod-b", "ns/pod-c", "ns/pod-d"}, record.Candidates)
+	require.Equal(t, [][]float64{{0.25, 1}, {1.5, -1}, {0.75, 0}, {1, 0}}, record.Scores)
+
+	for _, scored := range scheduler.result.ProfileResults["default"].ScoredCandidates {
+		row := record.Scores[slices.Index(record.Candidates, endpointID(scored.Endpoint))]
+		sum := 0.0
+		for j, score := range row {
+			sum += min(max(score, 0), 1) * record.Scorers[j].Weight
+		}
+		require.InDelta(t, scored.Score, sum, 1e-9, endpointID(scored.Endpoint))
+	}
+}
+
+// rerunHandler picks its profiles twice and calls between before the second run.
+type rerunHandler struct {
+	fwksched.ProfileHandler
+	between func()
+	picks   int
+}
+
+func (h *rerunHandler) Pick(_ context.Context, _ *fwksched.InferenceRequest, profiles map[string]fwksched.SchedulerProfile,
+	_ map[string]*fwksched.ProfileRunResult) map[string]fwksched.SchedulerProfile {
+	h.picks++
+	switch h.picks {
+	case 1:
+		return profiles
+	case 2:
+		h.between()
+		return profiles
+	default:
+		return nil
+	}
+}
+
+// The result of a profile that ran twice is that of the second run, so the
+// record holds the scores of that run.
+func TestHandleRequest_CapturesScoresOfTheLastRun(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{})
+	require.NoError(t, err)
+	scorer := nameScorer{"affinity", map[string]float64{"pod-a": 0.25}}
+	handler := &rerunHandler{ProfileHandler: single.NewSingleProfileHandler(), between: func() { scorer.scores["pod-a"] = 0.75 }}
+	scheduler := &endpointsScheduler{
+		Scheduler: scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(handler, map[string]fwksched.SchedulerProfile{
+			"default": scheduling.NewSchedulerProfile().WithScorers(scheduling.NewWeightedScorer(scorer, 1)).WithPicker(maxscore.NewMaxScorePicker(1)),
+		})),
+		endpoints: []fwksched.Endpoint{captureTestEndpoint("pod-a")},
+	}
+	captureRequest(t, &recorder, scheduler, captureTestRequest(4), fwkrequest.Usage{})
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	require.Len(t, records, 1)
+	require.Equal(t, [][]float64{{0.75}}, records[0].Scores)
+}
+
+func TestHandleRequest_CapturesPickerWithoutScorers(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{})
+	require.NoError(t, err)
+	scheduler := &endpointsScheduler{Scheduler: scoringTestScheduler(), endpoints: []fwksched.Endpoint{captureTestEndpoint("pod-a")}}
+	captureRequest(t, &recorder, scheduler, captureTestRequest(4), fwkrequest.Usage{})
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	require.Len(t, records, 1)
+	require.Equal(t, maxscore.MaxScorePickerType, records[0].Picker)
+	require.Empty(t, records[0].Scorers)
+	require.Empty(t, records[0].Scores)
+}
+
+// Decode picks the pod, prefill finds none, and the handler fails the attempt.
+// Neither record names an endpoint, because the request went nowhere.
+func TestHandleRequest_CapturesFailedAttempt(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{BlockSize: 16})
+	require.NoError(t, err)
+	profile := func(role fwksched.Filter) fwksched.SchedulerProfile {
+		return scheduling.NewSchedulerProfile().WithFilters(role).WithPicker(maxscore.NewMaxScorePicker(1))
+	}
+	director, ctx := newSinglePodDirectorWith(t, scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"decode": profile(bylabel.NewDecodeRole()), "prefill": profile(bylabel.NewPrefillRole())})), NewConfig())
+	director.SetCaptureRecorder(&recorder)
+	request := captureTestRequest(16)
+	_, err = director.HandleRequest(ctx, &RequestContext{
+		Request: &Request{ID: request.RequestID, Headers: request.Headers},
+	}, request.Body)
+	require.Error(t, err)
+	recorder.Stop()
+
+	require.Equal(t, int64(1), session.Status().Decisions)
+	_, records := readCapture(t, session)
+	require.Len(t, records, 2)
+	for i, name := range []string{"decode", "prefill"} {
+		require.Equal(t, name, records[i].Profile)
+		require.Empty(t, records[i].Endpoint)
+		require.Len(t, records[i].BlockHashes, 1)
+	}
 }
 
 func TestHandleRequest_CapturesPredictionBoundedByPrompt(t *testing.T) {
@@ -252,6 +431,7 @@ func TestHandleRequest_CapturesNoPromptHeadersOrSessionID(t *testing.T) {
 	allowed := []string{
 		"schemaVersion", "time", "requestID", "profile", "candidates", "endpoint",
 		"hashScheme", "blockSize", "blockHashes", "predictedCachedTokens", "engineCachedTokens",
+		"scorers", "scores", "picker",
 	}
 	for name := range fields {
 		require.Contains(t, allowed, name)
@@ -266,16 +446,16 @@ func TestCaptureDecision_WithoutCaptureAllocatesNothing(t *testing.T) {
 	for name, recorder := range map[string]*capture.Recorder{"disabled": nil, "idle": {}} {
 		director := &Director{captureRecorder: recorder}
 		allocs := testing.AllocsPerRun(100, func() {
-			_ = director.captureDecision(ctx, request, result)
+			_ = captureDecision(ctx, director, request, result)
 		})
 		require.Zero(t, allocs, name)
 	}
 }
 
 // BenchmarkCaptureDecision measures what the capture adds to a scheduling
-// decision: with the capture endpoints disabled, enabled with no capture
-// running, and with a capture at sample rate 1 recording a 2,048-token prompt
-// picked from 16 candidates, its records written when the response ends.
+// decision with four scorers: with the capture endpoints disabled, enabled with
+// no capture running, and with a capture at sample rate 1 recording a
+// 2,048-token prompt, its records written when the response ends.
 //
 // Run:
 //
@@ -285,41 +465,56 @@ func TestCaptureDecision_WithoutCaptureAllocatesNothing(t *testing.T) {
 func BenchmarkCaptureDecision(b *testing.B) {
 	ctx := context.Background()
 	request := captureTestRequest(2048)
-	candidates := make([]fwksched.Endpoint, 16)
-	for i := range candidates {
-		candidates[i] = captureTestEndpoint(fmt.Sprintf("pod-%02d", i))
-		candidates[i].Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(i, 32, 64))
-	}
-	result := singleProfileResult(candidates[0], candidates...)
+	for _, pods := range []int{16, 128} {
+		candidates := make([]fwksched.Endpoint, pods)
+		scores := make(map[string]float64, pods)
+		for i := range candidates {
+			name := fmt.Sprintf("pod-%03d", i)
+			candidates[i] = captureTestEndpoint(name)
+			candidates[i].Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(i%32, 32, 64))
+			scores[name] = float64(i) / float64(pods)
+		}
+		scorers := make([]*scheduling.WeightedScorer, 4)
+		for i := range scorers {
+			scorers[i] = scheduling.NewWeightedScorer(nameScorer{fmt.Sprintf("scorer-%d", i), scores}, 1)
+		}
+		scheduler := scoringTestScheduler(scorers...)
+		decide := func(b *testing.B, director *Director) *capture.Pending {
+			scheduleCtx, sample := director.sampleDecision(ctx, request)
+			result, err := scheduler.Schedule(scheduleCtx, request, candidates)
+			require.NoError(b, err)
+			return sample.hold(ctx, request, result)
+		}
 
-	for _, bc := range []struct {
-		name     string
-		recorder *capture.Recorder
-	}{
-		{name: "disabled"},
-		{name: "idle", recorder: &capture.Recorder{}},
-	} {
-		director := &Director{captureRecorder: bc.recorder}
-		b.Run(bc.name, func(b *testing.B) {
+		for _, bc := range []struct {
+			name     string
+			recorder *capture.Recorder
+		}{
+			{name: "disabled"},
+			{name: "idle", recorder: &capture.Recorder{}},
+		} {
+			director := &Director{captureRecorder: bc.recorder}
+			b.Run(fmt.Sprintf("%s/pods=%d", bc.name, pods), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = decide(b, director)
+				}
+			})
+		}
+		b.Run(fmt.Sprintf("rate_1/pods=%d", pods), func(b *testing.B) {
+			var recorder capture.Recorder
+			defer recorder.Stop()
+			director := &Director{captureRecorder: &recorder}
 			b.ReportAllocs()
 			for b.Loop() {
-				_ = director.captureDecision(ctx, request, result)
+				pending := decide(b, director)
+				if pending == nil { // no capture yet, or the last one is full
+					_, err := recorder.Start(capture.Config{})
+					require.NoError(b, err)
+					continue
+				}
+				pending.Finish(nil)
 			}
 		})
 	}
-	b.Run("rate_1", func(b *testing.B) {
-		var recorder capture.Recorder
-		defer recorder.Stop()
-		director := &Director{captureRecorder: &recorder}
-		b.ReportAllocs()
-		for b.Loop() {
-			pending := director.captureDecision(ctx, request, result)
-			if pending == nil { // no capture yet, or the last one is full
-				_, err := recorder.Start(capture.Config{})
-				require.NoError(b, err)
-				continue
-			}
-			pending.Finish(nil)
-		}
-	})
 }

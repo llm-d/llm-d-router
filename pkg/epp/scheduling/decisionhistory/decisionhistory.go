@@ -17,13 +17,15 @@ limitations under the License.
 // Package decisionhistory retains the most recent scheduling decisions for
 // the /debug/scheduling/recent endpoint. A Recorder holds a fixed-capacity
 // ring of Decisions; collection happens through a per-request Collector
-// carried in the scheduling context. When no Recorder is configured the
-// context carries no Collector and every collection call site is a no-op.
+// carried in the scheduling context. When no Recorder is configured and the
+// caller of the scheduler brings no Collector, the context carries none and
+// every collection call site is a no-op.
 package decisionhistory
 
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -63,6 +65,7 @@ type ProfileDecision struct {
 	Scorers                 []ScorerEntry   `json:"scorers"`
 	TopEndpoints            []EndpointScore `json:"topEndpoints"`
 	TargetEndpoints         []string        `json:"targetEndpoints"`
+	Picker                  string          `json:"picker,omitempty"`
 	Error                   string          `json:"error,omitempty"`
 }
 
@@ -126,21 +129,28 @@ func (r *Recorder) Begin(requestID, model string) *Collector {
 	if r == nil || len(r.decisions) == 0 {
 		return nil
 	}
-	return &Collector{recorder: r, decision: Decision{
-		RequestID: requestID,
-		Model:     truncateModel(model),
-		Profiles:  []ProfileDecision{},
-	}}
+	c := NewCollector(requestID, model)
+	c.topK = r.topK
+	return c
 }
 
 // Commit stores the collected decision. timestamp is recorded as the
 // decision time; targetEndpoint and failureReason carry the attempt outcome,
-// with failureReason empty on success. No-op when c is nil.
+// with failureReason empty on success. No-op when c is nil or the recorder has
+// no capacity.
 func (r *Recorder) Commit(c *Collector, timestamp time.Time, targetEndpoint, failureReason string) {
-	if r == nil || c == nil {
+	if r == nil || c == nil || len(r.decisions) == 0 {
 		return
 	}
 	d := c.decision
+	if c.topK > r.topK {
+		// c came from NewCollector, and its caller still reads the profiles.
+		d.Profiles = slices.Clone(d.Profiles)
+		for i := range d.Profiles {
+			top := d.Profiles[i].TopEndpoints
+			d.Profiles[i].TopEndpoints = slices.Clone(top[:min(len(top), r.topK)])
+		}
+	}
 	d.Timestamp = timestamp.UTC()
 	d.TargetEndpoint = targetEndpoint
 	d.FailureReason = failureReason
@@ -173,9 +183,28 @@ func (r *Recorder) Snapshot() []Decision {
 // Collector accumulates one request's decision. A nil Collector is a no-op
 // for every method, so capture sites can call unconditionally.
 type Collector struct {
-	recorder *Recorder
+	topK     int
 	decision Decision
 	current  *profileCollector
+}
+
+// NewCollector returns a collector that keeps the scores of every endpoint, for
+// a caller that reads Profiles once the request is scheduled. The scheduler uses
+// it when the scheduling context carries it (see ContextWithCollector).
+func NewCollector(requestID, model string) *Collector {
+	return &Collector{topK: math.MaxInt, decision: Decision{
+		RequestID: requestID,
+		Model:     truncateModel(model),
+		Profiles:  []ProfileDecision{},
+	}}
+}
+
+// Profiles returns the profile runs collected so far, in run order.
+func (c *Collector) Profiles() []ProfileDecision {
+	if c == nil {
+		return nil
+	}
+	return c.decision.Profiles
 }
 
 // profileCollector holds the profile being collected. scorerKeys and
@@ -219,8 +248,7 @@ func (c *Collector) FilterRan(pluginType, name string, before, after int) {
 }
 
 // ScorerRan records a scorer's identity, weight, and raw per-endpoint scores
-// keyed by endpoint ID. Non-finite raw scores are dropped: a scorer that
-// returns NaN or Inf must not make the retained entry unmarshalable.
+// keyed by endpoint ID.
 func (c *Collector) ScorerRan(typedName fwkplugin.TypedName, weight float64, scores map[string]float64) {
 	if c == nil || c.current == nil {
 		return
@@ -231,25 +259,37 @@ func (c *Collector) ScorerRan(typedName fwkplugin.TypedName, weight float64, sco
 		Weight: weight,
 	})
 	c.current.scorerKeys = append(c.current.scorerKeys, typedName.String())
-	bounded := make(map[string]float64, len(scores))
+	finite := make(map[string]float64, len(scores))
 	for endpoint, score := range scores {
-		if math.IsNaN(score) || math.IsInf(score, 0) {
-			continue
-		}
-		bounded[endpoint] = score
+		finite[endpoint] = finiteScore(score)
 	}
-	c.current.scorerScores = append(c.current.scorerScores, bounded)
+	c.current.scorerScores = append(c.current.scorerScores, finite)
 }
 
-// Picked finishes the profile: topNames and topScores are the highest
-// weighted scores index-aligned in descending order, and targets holds the
-// picked endpoint IDs. Per-scorer scores are kept only for the top
-// endpoints. A non-finite weighted score is recorded as 0.
-func (c *Collector) Picked(topNames []string, topScores []float64, targets []string) {
+// finiteScore replaces a score that JSON cannot hold by the one the scheduler
+// counts for it: 1 for +Inf, 0 for NaN and -Inf.
+func finiteScore(score float64) float64 {
+	switch {
+	case math.IsInf(score, 1):
+		return 1
+	case math.IsNaN(score), math.IsInf(score, -1):
+		return 0
+	default:
+		return score
+	}
+}
+
+// Picked finishes the profile: picker is the type of its picker, topNames and
+// topScores are the highest weighted scores index-aligned in descending order,
+// and targets holds the picked endpoint IDs. Per-scorer scores are kept only
+// for the top endpoints. A non-finite weighted score is recorded as 0.
+func (c *Collector) Picked(picker string, topNames []string, topScores []float64, targets []string) {
 	if c == nil || c.current == nil {
 		return
 	}
 	pc := c.current
+	pc.profile.Picker = picker
+	pc.profile.TopEndpoints = make([]EndpointScore, 0, len(topNames))
 	for i, name := range topNames {
 		weighted := topScores[i]
 		if math.IsNaN(weighted) || math.IsInf(weighted, 0) {
@@ -285,13 +325,13 @@ func (c *Collector) commitProfile() {
 	c.current = nil
 }
 
-// TopK returns the per-profile endpoint cap the recorder was configured
-// with. Zero only on a nil Collector.
+// TopK returns how many endpoints per profile the collector keeps scores
+// for. Zero only on a nil Collector.
 func (c *Collector) TopK() int {
 	if c == nil {
 		return 0
 	}
-	return c.recorder.topK
+	return c.topK
 }
 
 type collectorContextKey struct{}
@@ -305,8 +345,8 @@ func ContextWithCollector(ctx context.Context, c *Collector) context.Context {
 	return context.WithValue(ctx, collectorContextKey{}, c)
 }
 
-// CollectorFromContext returns the context's collector, or nil when decision
-// recording is disabled.
+// CollectorFromContext returns the context's collector, or nil when nothing
+// collects the decision.
 func CollectorFromContext(ctx context.Context) *Collector {
 	c, _ := ctx.Value(collectorContextKey{}).(*Collector)
 	return c

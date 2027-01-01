@@ -90,6 +90,7 @@ func TestScheduleRecordsDecisionHistory(t *testing.T) {
 		{Type: "test-scorer", Name: "my-scorer", Weight: 2},
 	}, p.Scorers)
 	assert.Equal(t, []string{"/pod1"}, p.TargetEndpoints)
+	assert.Equal(t, maxscore.MaxScorePickerType, p.Picker)
 	assert.Empty(t, p.Error)
 
 	// pod1 and pod2 tie at weighted score 1 (0.5 raw x weight 2); the name is
@@ -201,6 +202,40 @@ func TestScheduleRecordsDecisionHistoryNilMetadata(t *testing.T) {
 	require.Len(t, p.TopEndpoints, 1)
 	assert.Empty(t, p.TopEndpoints[0].Endpoint)
 	assert.Equal(t, map[string]float64{"my-scorer/test-scorer": 1}, p.TopEndpoints[0].ScorerScores)
+}
+
+// A collector in the scheduling context gets every candidate's scores, with or
+// without a recorder, and the recorder still keeps no more than its own cap.
+func TestScheduleFillsCollectorFromContext(t *testing.T) {
+	scorer := &testPlugin{typedName: fwkplugin.TypedName{Type: "test-scorer", Name: "my-scorer"}, ScoreRes: 0.5}
+	profile := NewSchedulerProfile().WithScorers(NewWeightedScorer(scorer, 2)).WithPicker(maxscore.NewMaxScorePicker(1))
+	for name, tc := range map[string]struct {
+		recorder *decisionhistory.Recorder
+		want     []int // endpoints in the recorder's decision
+	}{
+		"no_recorder":              {},
+		"cap_below_the_candidates": {recorder: decisionhistory.NewRecorder(4, 1), want: []int{1}},
+		"cap_above_the_candidates": {recorder: decisionhistory.NewRecorder(4, 9), want: []int{3}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheduler := NewSchedulerWithConfig(NewSchedulerConfig(
+				single.NewSingleProfileHandler(),
+				map[string]fwksched.SchedulerProfile{"default": profile},
+			)).WithDecisionRecorder(tc.recorder)
+			req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), TargetModel: "model-a"}
+			collector := decisionhistory.NewCollector(req.RequestID, req.TargetModel)
+			_, err := scheduler.Schedule(decisionhistory.ContextWithCollector(t.Context(), collector), req, newDecisionHistoryEndpoints())
+			require.NoError(t, err)
+			require.Len(t, collector.Profiles(), 1)
+			assert.Len(t, collector.Profiles()[0].TopEndpoints, 3)
+
+			var got []int
+			for _, d := range tc.recorder.Snapshot() {
+				got = append(got, len(d.Profiles[0].TopEndpoints))
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // A scheduler without a recorder must behave exactly as before: no collector
