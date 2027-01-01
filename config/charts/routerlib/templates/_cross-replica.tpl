@@ -1,11 +1,22 @@
 {{- define "llm-d-router.crossReplica.passwordEnv" -}}EPP_REDIS_PASSWORD{{- end -}}
 
+{{/* "true" when the values turn cross-replica sync on, empty otherwise. */}}
+{{- define "llm-d-router.crossReplica.enabled" -}}
+{{- if (.Values.router.epp.crossReplica | default dict).enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+The syncer backend. An empty type follows the values: redis for an operator who configured a Redis
+server, p2p otherwise.
+*/}}
 {{- define "llm-d-router.crossReplica.type" -}}
 {{- $crossReplica := .Values.router.epp.crossReplica | default dict -}}
-{{- $raw := $crossReplica.type | default "redis" -}}
-{{- $type := toString $raw | trim | lower -}}
+{{- $type := toString ($crossReplica.type | default "") | trim | lower -}}
 {{- if eq $type "" -}}
-  {{- $type = "redis" -}}
+  {{- $redis := $crossReplica.redis | default dict -}}
+  {{- $type = ternary "redis" "p2p" (or (not (empty $redis.address)) (not (empty $redis.passwordSecretRef))) -}}
 {{- end -}}
 {{- if not (has $type (list "redis" "p2p")) -}}
   {{- fail (printf "router.epp.crossReplica.type must be \"redis\" or \"p2p\", got %q" (toString $crossReplica.type)) -}}
@@ -17,7 +28,7 @@
 The cross-replica type, empty when router.epp.crossReplica.enabled is false.
 */}}
 {{- define "llm-d-router.crossReplica.activeType" -}}
-{{- if (.Values.router.epp.crossReplica | default dict).enabled -}}
+{{- if include "llm-d-router.crossReplica.enabled" . -}}
   {{- include "llm-d-router.crossReplica.type" . -}}
 {{- end -}}
 {{- end -}}
@@ -48,7 +59,7 @@ The cross-replica type, empty when router.epp.crossReplica.enabled is false.
 
 {{/* Plugin dependencies are resolved by EPP, including custom plugin types. */}}
 {{- define "llm-d-router.crossReplica.notes" -}}
-{{- if (.Values.router.epp.crossReplica | default dict).enabled }}
+{{- if include "llm-d-router.crossReplica.enabled" . }}
 {{- $type := include "llm-d-router.crossReplica.type" . -}}
 {{- if eq $type "p2p" }}
 NOTE: Peer-to-peer cross-replica sync listens on unauthenticated plaintext gRPC port {{ include "llm-d-router.crossReplica.p2pPort" . }}.

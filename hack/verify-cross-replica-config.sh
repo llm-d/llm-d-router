@@ -201,7 +201,9 @@ EOF
   assert_rejected 'contradicts router.epp.haMode=leader-elected' "${sync[@]}" --set router.epp.haMode=leader-elected --set router.epp.flags.ha-enable-leader-election=false
   assert_rejected 'cannot be combined with router.epp.autoscaling.enabled=true' --set router.epp.haMode=leader-elected --set router.epp.autoscaling.enabled=true
   assert_rejected 'requires allow-experimental-plugins' "${sync[@]}" --set router.epp.flags.allow-experimental-plugins=false
-  assert_rejected 'redis.address is required' --set router.epp.haMode=all-active --set router.epp.crossReplica.enabled=true
+  assert_rejected 'redis.address is required' --set router.epp.haMode=all-active --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=redis
+  # A password without an address is an unfinished Redis setup, not a choice of p2p.
+  assert_rejected 'redis.address is required' --set router.epp.haMode=all-active --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth
   assert_rejected 'passwordSecretRef requires name and key' "${sync[@]}" --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth
   assert_rejected 'plaintext password' "${sync[@]}" --set router.epp.crossReplica.redis.password=never-inline
   assert_rejected 'reserved' "${sync[@]}" --set router.epp.crossReplica.redis.passwordSecretRef.name=redis-auth --set router.epp.crossReplica.redis.passwordSecretRef.key=password --set-json 'router.epp.env=[{"name":"EPP_REDIS_PASSWORD","value":"collision"}]'
@@ -414,6 +416,10 @@ EOF
   fi
 
   # Verify P2P active-active configuration.
+  # Without a type and without Redis settings, the chart uses p2p.
+  render --set router.epp.crossReplica.enabled=true --set router.epp.haMode=all-active
+  assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .dataLayer.crossReplica.syncerPluginRef == "p2p-syncer"'
+
   p2p=(--set router.epp.crossReplica.enabled=true
        --set router.epp.crossReplica.type=p2p
        --set router.epp.haMode=all-active
