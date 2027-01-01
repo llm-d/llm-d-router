@@ -342,15 +342,23 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		}
 
 		if z.snapshotEndpoint == "" {
-			// A backwards sequence signals a restart on a single publisher.
+			// A backwards sequence signals a restart on a single publisher. A gap
+			// is counted and keeps the pod state, most of which is still valid.
 			// Contiguous streams also reset on gaps and repeats. Reapplying a
 			// store twice would suppress its next removal in the dedup filter.
 			// A global socket interleaves independent publishers.
 			switch {
-			case z.resetOnLoss && z.hasLastLiveSeq && seq > z.lastLiveSeq && seq-z.lastLiveSeq > 1:
+			case z.sourceEndpoint != "" && z.hasLastLiveSeq && seq > z.lastLiveSeq && seq-z.lastLiveSeq > 1:
+				missed := seq - z.lastLiveSeq - 1
 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
-				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - z.lastLiveSeq - 1))
-				z.resetForSource(topic)
+				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(missed))
+				if z.resetOnLoss {
+					z.resetForSource(topic)
+				} else {
+					logger.Info("Detected event sequence gap without a snapshot endpoint, keeping pod state",
+						"lastLiveSeq", z.lastLiveSeq, "currentSeq", seq, "missed", missed,
+						"endpoint", z.endpoint)
+				}
 			case z.resetOnLoss && z.hasLastLiveSeq && seq == z.lastLiveSeq:
 				metrics.EventsSequenceRepeats.WithLabelValues(z.podIdentifier).Inc()
 				debugLogger.Info("Repeated event sequence, clearing pod state", "seq", seq, "endpoint", z.endpoint)

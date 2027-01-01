@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"slices"
 	"sync"
@@ -385,20 +386,26 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 	topic := []byte("kv@10.0.0.1:8000@TestModel")
 	malformed := []zmq4.Msg{zmq4.NewMsgFrom(topic, []byte{2}, []byte{1})}
 	undecodable := []zmq4.Msg{zmq4.NewMsgFrom(topic, seqFrame(2), []byte{0xc1})}
+	lastSeq := []zmq4.Msg{zmq4.NewMsgFrom(topic, seqFrame(math.MaxUint64), buildEventPayload(t))}
 	for _, tt := range []struct {
 		name        string
 		options     []kvevents.SubscriberOption
+		global      bool
 		before      []zmq4.Msg
 		seq         uint64
 		wantOldHits int
 		wantGaps    float64
+		wantMissed  float64
 		wantRepeats float64
 	}{
-		{name: "engine", seq: 7, wantOldHits: 1},
+		{name: "engine", seq: 7, wantOldHits: 1, wantGaps: 1, wantMissed: 5},
 		{name: "engine_repeat", seq: 1, wantOldHits: 1},
-		{name: "engine_malformed", before: malformed, seq: 3, wantOldHits: 1},
+		{name: "engine_malformed", before: malformed, seq: 3, wantOldHits: 1, wantGaps: 1, wantMissed: 1},
 		{name: "engine_undecodable", before: undecodable, seq: 3, wantOldHits: 1},
-		{name: "shared_pool", options: shared, seq: 7, wantGaps: 1},
+		// Only the jump to the last sequence is a gap. Its repeat is not.
+		{name: "engine_repeat_last_seq", before: lastSeq, seq: math.MaxUint64, wantOldHits: 1, wantGaps: 1, wantMissed: math.MaxUint64 - 2},
+		{name: "global_socket", global: true, seq: 7, wantOldHits: 1},
+		{name: "shared_pool", options: shared, seq: 7, wantGaps: 1, wantMissed: 5},
 		{name: "shared_repeat", options: shared, seq: 1, wantRepeats: 1},
 		{name: "shared_restart", options: shared, seq: 0},
 		{name: "shared_malformed", options: shared, before: malformed, seq: 3},
@@ -412,7 +419,11 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 			manager := kvevents.NewSubscriberManager(pool, tt.options...)
 			defer shutdownSubscriberManager(ctx, manager)
 			defer pub.Close()
-			require.NoError(t, manager.EnsureSubscriber(ctx, t.Name(), "10.0.0.1:8000", endpoint, "", "kv@", true))
+			source := "10.0.0.1:8000"
+			if tt.global {
+				source = ""
+			}
+			require.NoError(t, manager.EnsureSubscriber(ctx, t.Name(), source, endpoint, "", "kv@", true))
 			require.Eventually(t, func() bool {
 				return slices.Contains(pub.(zmq4.Topics).Topics(), "kv@")
 			}, 5*time.Second, 10*time.Millisecond)
@@ -436,7 +447,7 @@ func TestZMQSubscriber_LiveGapPolicy(t *testing.T) {
 			require.Len(t, hits[key], tt.wantOldHits)
 			require.Equal(t, gaps+tt.wantGaps, readCounterVec(t, metrics.EventsSequenceGaps, t.Name()))
 			require.Equal(t, repeats+tt.wantRepeats, readCounterVec(t, metrics.EventsSequenceRepeats, t.Name()))
-			require.Equal(t, missed+5*tt.wantGaps, readCounterVec(t, metrics.EventsMissed, t.Name()))
+			require.Equal(t, missed+tt.wantMissed, readCounterVec(t, metrics.EventsMissed, t.Name()))
 		})
 	}
 }
