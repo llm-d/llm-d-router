@@ -1503,18 +1503,6 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		s.FirstTokenTimestamp = now
 	}
 
-	if !beforeContent && s.ModelServerStreaming && len(responseBytes) > 0 {
-		if !s.lastChunkReceivedTimestamp.IsZero() {
-			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
-			if itl >= 0 && s.itlObserver == nil {
-				fairnessID, priority := s.extractFairnessAndPriority()
-				s.itlObserver = metrics.InterTokenLatencyObserver(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
-			}
-			metrics.ObserveInterTokenLatency(ctx, s.itlObserver, itl)
-		}
-		s.lastChunkReceivedTimestamp = now
-	}
-
 	if s.sseObserver != nil {
 		s.syncSSEResponseObserver(endOfStream)
 	} else {
@@ -1593,6 +1581,18 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 			s.Completion = parsedResp.Completion
 		}
 	}
+	// The chunk is parsed first, because an error event in it sets responseStatusCode.
+	if !beforeContent && s.responseStatusCode == "" && s.ModelServerStreaming && len(responseBytes) > 0 {
+		if !s.lastChunkReceivedTimestamp.IsZero() {
+			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
+			if itl >= 0 && s.itlObserver == nil {
+				fairnessID, priority := s.extractFairnessAndPriority()
+				s.itlObserver = metrics.InterTokenLatencyObserver(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority)
+			}
+			metrics.ObserveInterTokenLatency(ctx, s.itlObserver, itl)
+		}
+		s.lastChunkReceivedTimestamp = now
+	}
 	if endOfStream {
 		fairnessID, priority := s.extractFairnessAndPriority()
 		metrics.RecordInputTokens(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.Usage.PromptTokens)
@@ -1603,7 +1603,10 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		metrics.RecordNormalizedTimePerOutputToken(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.RequestReceivedTimestamp, s.ResponseCompleteTimestamp, s.Usage.CompletionTokens)
 		metrics.RecordRequestLatencies(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.RequestReceivedTimestamp, s.ResponseCompleteTimestamp)
 		metrics.RecordResponseSizes(s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ResponseSize)
-		ttftRecorded := metrics.RecordRequestTTFT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp)
+		// A failed response has no reliable first token: a model server can send a stream event
+		// ahead of the error that ends a request with no output.
+		ttftRecorded := s.responseStatusCode == "" &&
+			metrics.RecordRequestTTFT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp)
 		metrics.RecordRequestTPOT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp, s.ResponseCompleteTimestamp, s.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), s, ttftRecorded)
 	}
