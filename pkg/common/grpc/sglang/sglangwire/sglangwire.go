@@ -653,6 +653,16 @@ func StreamErrorStatus(frames []byte) int {
 	return status
 }
 
+// HasErrorItem reports whether whole gRPC frames hold a GenerateStreamItem error
+// item. Unlike StreamErrorStatus it counts items with an index.
+func HasErrorItem(frames []byte) bool {
+	found := false
+	_ = grpcframe.ForEachPayload(frames, func(payload []byte) {
+		found = found || isErrorItem(payload)
+	})
+	return found
+}
+
 // isErrorItem reports whether a GenerateStreamItem payload holds the error
 // member of the item oneof. It reads only the top-level fields, and the last
 // member on the wire wins, as in proto.Unmarshal.

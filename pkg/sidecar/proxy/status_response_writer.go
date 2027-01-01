@@ -382,6 +382,10 @@ func (w *deferredCommitWriter) flushCommitLocked() {
 			w.writeFailed = true
 		}
 		w.buffer.Reset()
+	} else if _, ok := grpcframe.Status(w.header); ok {
+		// A trailers-only gRPC response. A flush would send its header block
+		// without END_STREAM, and the client would not read the status in it.
+		return
 	}
 	if f, ok := w.dst.(http.Flusher); ok {
 		f.Flush()
@@ -477,6 +481,14 @@ func (w *deferredCommitWriter) failed() bool {
 		return true
 	}
 	return w.headerFlushed && grpcframe.HasErrorStatus(w.dst.Header())
+}
+
+// heldBody returns the output still held back from the client. Call only after
+// the decode goroutine exits so no writes remain in flight.
+func (w *deferredCommitWriter) heldBody() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buffer.Bytes()
 }
 
 // responseStarted reports whether decode's status/headers have reached the

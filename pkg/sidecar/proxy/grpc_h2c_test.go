@@ -24,7 +24,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,7 +36,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
@@ -137,7 +143,19 @@ func TestPlaintextH2CPassthroughStreamsFramesAndTrailers(t *testing.T) {
 	assert.Equal(t, int32(1), backendSawProtoMajor.Load())
 }
 
+// sglangErrorItemFrame is the whole-request failure SGLang sends in a stream
+// that ends with grpc-status OK.
+func sglangErrorItemFrame(t *testing.T) []byte {
+	t.Helper()
+	return grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{
+		Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+			Error: &sglangapiv1.ErrorBody{Code: http.StatusServiceUnavailable, Message: "prefill unavailable"},
+		}},
+	})
+}
+
 func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
+	errorItem := sglangErrorItemFrame(t)
 	tests := []struct {
 		name        string
 		writeError  func(w http.ResponseWriter)
@@ -170,6 +188,17 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 			wantCode:      "14",
 			wantMessage:   "prefill unavailable",
 			wantBody:      func() []byte { b, _ := grpcframe.FramePayload([]byte("partial")); return b }(),
+			wantInTrailer: true,
+		},
+		{
+			name: "sglang_error_item_with_ok_status",
+			writeError: func(w http.ResponseWriter) {
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				_, _ = w.Write(errorItem)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			},
+			wantCode:      grpcframe.StatusOK,
+			wantBody:      errorItem,
 			wantInTrailer: true,
 		},
 	}
@@ -262,14 +291,17 @@ func TestRunConcurrentPDRelaysGRPCPrefillError(t *testing.T) {
 
 func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.T) {
 	prefillFrame := grpctest.FramePayload(t, []byte("prefill token"))
+	errorItem := sglangErrorItemFrame(t)
 	for _, tc := range []struct {
 		name      string
 		connector string
 		path      string
 		request   proto.Message
-		// The prefill writes a frame and then fails. The SGLang relay
-		// forwards the prefill response with the status in its trailers;
+		// The prefill writes prefillBody and then ends with prefillStatus. The
+		// SGLang relay forwards the prefill response with the status in its trailers;
 		// the vLLM relay drops the frame and answers trailers-only.
+		prefillBody   []byte
+		prefillStatus codes.Code
 		wantBody      []byte
 		wantInTrailer bool
 	}{
@@ -281,7 +313,36 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 				Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
 				Stream: proto.Bool(true),
 			},
+			prefillBody:   prefillFrame,
+			prefillStatus: codes.ResourceExhausted,
 			wantBody:      prefillFrame,
+			wantInTrailer: true,
+		},
+		{
+			name:      "sglang_error_item_with_ok_status",
+			connector: constants.KVConnectorSGLang,
+			path:      sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{
+				Text:   &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+				Stream: proto.Bool(true),
+			},
+			prefillBody:   errorItem,
+			prefillStatus: codes.OK,
+			wantBody:      errorItem,
+			wantInTrailer: true,
+		},
+		{
+			// SGLang answers a unary request with a stream too, so decode sends
+			// its headers before prefill fails.
+			name:      "sglang_unary_error_item_with_ok_status",
+			connector: constants.KVConnectorSGLang,
+			path:      sglangapiv1.SglangService_Generate_FullMethodName,
+			request: &sglangapiv1.GenerateRequest{
+				Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hi"}},
+			},
+			prefillBody:   errorItem,
+			prefillStatus: codes.OK,
+			wantBody:      errorItem,
 			wantInTrailer: true,
 		},
 		{
@@ -292,6 +353,8 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 				Model:  "m",
 				Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2}}},
 			},
+			prefillBody:   prefillFrame,
+			prefillStatus: codes.ResourceExhausted,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,8 +371,8 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 				}
 				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(prefillFrame)
-				grpctest.WriteStatusTrailer(w, codes.ResourceExhausted, "overloaded")
+				_, _ = w.Write(tc.prefillBody)
+				grpctest.WriteStatusTrailer(w, tc.prefillStatus, "overloaded")
 			}))
 			decodeFrame := grpctest.FramePayload(t, []byte("decode token"))
 			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -367,8 +430,248 @@ func TestConcurrentPDGRPCStreamingPrefillFailureBeforeResponseCommit(t *testing.
 			require.True(t, ok, "expected grpc-status in the trailers=%v", tc.wantInTrailer)
 			_, moved := grpcframe.Status(statusNotIn)
 			assert.False(t, moved, "grpc-status must not be duplicated or moved")
-			assert.Equal(t, strconv.Itoa(int(codes.ResourceExhausted)), gotStatus)
+			assert.Equal(t, strconv.Itoa(int(tc.prefillStatus)), gotStatus)
 			assert.Equal(t, "overloaded", grpcframe.Message(statusIn))
+		})
+	}
+}
+
+// A prefill connection that breaks after an error item leaves no grpc-status to
+// relay, so the client gets the sidecar's own.
+func TestConcurrentPDGRPCPrefillResetAfterErrorItem(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+	defer cancel()
+	errorItem := sglangErrorItemFrame(t)
+	prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+		_, _ = w.Write(errorItem)
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	prefillURL, err := url.Parse(prefill.URL)
+	require.NoError(t, err)
+	decodeURL, err := url.Parse(decode.URL)
+	require.NoError(t, err)
+	base := startTestSidecar(t, Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSGLang})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+sglangapiv1.SglangService_Generate_FullMethodName,
+		bytes.NewReader(grpctest.Frame(t, &sglangapiv1.GenerateRequest{Stream: proto.Bool(true)})))
+	require.NoError(t, err)
+	req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+	req.Header.Set(routing.PrefillEndpointHeader, prefillURL.Host)
+
+	resp, err := grpctest.NewH2CClient().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Empty(t, body)
+	status, ok := grpcframe.Status(resp.Header)
+	require.True(t, ok, "expected a grpc-status in the headers")
+	assert.Equal(t, strconv.Itoa(int(codes.Unavailable)), status)
+}
+
+// SGLang ends a Generate stream that decode rejected with grpc-status OK, so
+// only the error item tells the sidecar to stop waiting for prefill.
+func TestConcurrentPDGRPCDecodeErrorItemCancelsPrefill(t *testing.T) {
+	indexedErrorItem := func(index uint32) []byte {
+		return grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{
+			Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{
+				Index: proto.Uint32(index),
+				Error: &sglangapiv1.ErrorBody{Code: http.StatusBadRequest, Message: "input too long"},
+			}},
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		stream     bool
+		decodeBody []byte
+	}{
+		{name: "unary", decodeBody: sglangErrorItemFrame(t)},
+		{name: "streaming", stream: true, decodeBody: sglangErrorItemFrame(t)},
+		{name: "unary_batch", decodeBody: slices.Concat(indexedErrorItem(0), indexedErrorItem(1))},
+		{name: "streaming_batch", stream: true, decodeBody: slices.Concat(indexedErrorItem(0), indexedErrorItem(1))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+
+			prefillStarted := make(chan struct{})
+			prefillCancelled := make(chan struct{})
+			prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				close(prefillStarted)
+				<-r.Context().Done()
+				close(prefillCancelled)
+			}))
+			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-prefillStarted:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				_, _ = w.Write(tc.decodeBody)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			}))
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+			base := startTestSidecar(t, Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSGLang})
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+sglangapiv1.SglangService_Generate_FullMethodName,
+				bytes.NewReader(grpctest.Frame(t, &sglangapiv1.GenerateRequest{Stream: proto.Bool(tc.stream)})))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			req.Header.Set(routing.PrefillEndpointHeader, prefillURL.Host)
+
+			before := snapshotStageMetrics(t)
+			resp, err := grpctest.NewH2CClient().Do(req)
+			require.NoError(t, err, "decode's error must not wait for prefill")
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.decodeBody, body)
+			status, ok := grpcframe.Status(resp.Trailer)
+			require.True(t, ok, "expected decode's grpc-status in the trailers")
+			assert.Equal(t, strconv.Itoa(int(codes.OK)), status)
+			select {
+			case <-prefillCancelled:
+			case <-ctx.Done():
+				t.Fatal("prefill was not cancelled after the decode error item")
+			}
+			var delta stageMetrics
+			require.Eventually(t, func() bool {
+				delta = snapshotStageMetrics(t).delta(before)
+				return delta.prefillCount == 1 && delta.decodeCount == 1
+			}, concurrentPDTestWait, 10*time.Millisecond)
+			assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, delta)
+		})
+	}
+}
+
+// SGLang decode starts only once it has prefill's KV, so a finished decode reply
+// does not wait for a prefill RPC that stays open.
+func TestConcurrentPDGRPCFinishedDecodeDoesNotWaitForPrefill(t *testing.T) {
+	answer := grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{
+		Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{Text: "answer"}},
+	})
+	for _, tc := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "unary"},
+		{name: "streaming", stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+
+			prefillStarted := make(chan struct{})
+			prefillRelease := make(chan struct{})
+			prefillCancelled := make(chan struct{})
+			prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				close(prefillStarted)
+				select {
+				case <-prefillRelease:
+				case <-r.Context().Done():
+					close(prefillCancelled)
+					return
+				}
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.WriteHeader(http.StatusOK)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			}))
+			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-prefillStarted:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				_, _ = w.Write(answer)
+				grpctest.WriteStatusTrailer(w, codes.OK, "")
+			}))
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+			base := startTestSidecar(t, Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSGLang})
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+sglangapiv1.SglangService_Generate_FullMethodName,
+				bytes.NewReader(grpctest.Frame(t, &sglangapiv1.GenerateRequest{Stream: proto.Bool(tc.stream)})))
+			require.NoError(t, err)
+			req.Header.Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+			req.Header.Set(routing.PrefillEndpointHeader, prefillURL.Host)
+
+			before := snapshotStageMetrics(t)
+			resp, err := grpctest.NewH2CClient().Do(req)
+			require.NoError(t, err, "decode's answer must not wait for prefill")
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, answer, body)
+			status, ok := grpcframe.Status(resp.Trailer)
+			require.True(t, ok, "expected decode's grpc-status in the trailers")
+			assert.Equal(t, strconv.Itoa(int(codes.OK)), status)
+			close(prefillRelease)
+			var delta stageMetrics
+			require.Eventually(t, func() bool {
+				delta = snapshotStageMetrics(t).delta(before)
+				return delta.prefillCount == 1 && delta.decodeCount == 1
+			}, concurrentPDTestWait, 10*time.Millisecond)
+			assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1}, delta)
+			select {
+			case <-prefillCancelled:
+				t.Fatal("prefill was cancelled although decode succeeded")
+			default:
+			}
+		})
+	}
+}
+
+// A gRPC client reads the status of a trailers-only response only when its headers
+// end the stream, so relaying a held one must not flush the headers on their own.
+func TestConcurrentPDGRPCRelaysTrailersOnlyDecodeError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stream bool
+	}{
+		{name: "unary"},
+		{name: "streaming", stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
+			defer cancel()
+			prefill := grpctest.NewH2CServer(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
+			}))
+			decode := grpctest.NewH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				grpcframe.WriteError(w, codes.InvalidArgument, "bad sampling params")
+			}))
+			prefillURL, err := url.Parse(prefill.URL)
+			require.NoError(t, err)
+			decodeURL, err := url.Parse(decode.URL)
+			require.NoError(t, err)
+			base := startTestSidecar(t, Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorSGLang})
+			conn, err := grpc.NewClient(strings.TrimPrefix(base, "http://"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			defer conn.Close()
+
+			ctx = metadata.AppendToOutgoingContext(ctx, routing.PrefillEndpointHeader, prefillURL.Host)
+			stream, err := sglangapiv1.NewSglangServiceClient(conn).Generate(ctx, &sglangapiv1.GenerateRequest{Stream: proto.Bool(tc.stream)})
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			assert.Equal(t, codes.InvalidArgument, status.Code(err), "got %v", err)
+			assert.Equal(t, "bad sampling params", status.Convert(err).Message())
 		})
 	}
 }

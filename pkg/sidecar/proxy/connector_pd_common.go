@@ -29,6 +29,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -272,8 +274,9 @@ func (s *Server) runConcurrentPD(
 
 	decodeReq = decodeReq.WithContext(dCtx)
 	decodeWriter, decodeStatus := captureResponseStatus(clientWriter)
+	decodeStreamError := false
 	decodeFailed := func() bool {
-		return decodeStatus.failed() ||
+		return decodeStreamError || decodeStatus.failed() ||
 			(deferred != nil && deferred.responseStarted() && deferred.failed()) ||
 			grpcframe.HasErrorStatus(decodeWriter.Header())
 	}
@@ -346,9 +349,18 @@ func (s *Server) runConcurrentPD(
 	if streaming {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
-		// trailers-only response or in the trailers the writer buffers.
-		decodeError := decodeStatus.statusCode >= http.StatusBadRequest ||
+		// trailers-only response or in the trailers the writer buffers. SGLang
+		// sends an error item with grpc-status OK instead. Decode has finished
+		// every item of a batch here, so an item with an index counts too.
+		sglangGenerate := r.URL.Path == sglangapiv1.SglangService_Generate_FullMethodName
+		decodeStreamError = sglangGenerate && sglangwire.HasErrorItem(deferred.heldBody())
+		decodeError := decodeStreamError || decodeStatus.statusCode >= http.StatusBadRequest ||
 			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
+		// SGLang decode starts only once it has prefill's KV, so a reply that
+		// finished with OK goes out without waiting for the prefill reply.
+		if status, _ := grpcframe.Status(decodeWriter.Header()); sglangGenerate && !decodeError && status == grpcframe.StatusOK {
+			deferred.commit(w)
+		}
 		if decodeError && deferred.commit(w) {
 			cancelPrefill()
 		} else if !deferred.responseStarted() {
@@ -457,6 +469,12 @@ func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedR
 		return true, synth
 	}
 	if isHTTPError(pw.statusCode) || grpcframe.HasErrorStatus(pw.headers) {
+		return true, pw
+	}
+	// SGLang reports a failed request as an error item in a stream that ends
+	// with grpc-status OK. A stream that broke has no status to relay.
+	if prefillErr == nil && prefillReq.URL.Path == sglangapiv1.SglangService_Generate_FullMethodName &&
+		sglangwire.StreamErrorStatus(pw.bodyBytes()) != 0 {
 		return true, pw
 	}
 	if !isVLLMGRPCRequest(prefillReq) {
