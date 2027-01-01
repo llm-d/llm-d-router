@@ -97,7 +97,7 @@ func TestValidateMetrics(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateMetrics(tc.cfg)
+			err := ValidateMetrics(tc.cfg)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.EqualError(t, err, tc.wantErr)
@@ -115,9 +115,96 @@ func TestValidateMetrics(t *testing.T) {
 func TestValidateMetricsReportsLaddersInAFixedOrder(t *testing.T) {
 	cfg := metricsConfig([]float64{}, []float64{})
 	for range 32 {
-		err := validateMetrics(cfg)
+		err := ValidateMetrics(cfg)
 		require.Error(t, err)
 		assert.EqualError(t, err, "metrics.requestTPOTBuckets: at least one bucket boundary is required")
+	}
+}
+
+func TestValidateMetricsHistogramBuckets(t *testing.T) {
+	metricsConfig := func(tpot, itl []float64, buckets map[string][]float64) *configapiv1.EndpointPickerConfig {
+		return &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+			HistogramBuckets:   buckets,
+			RequestTPOTBuckets: tpot,
+			RequestITLBuckets:  itl,
+		}}
+	}
+
+	testCases := []struct {
+		name    string
+		cfg     *configapiv1.EndpointPickerConfig
+		wantErr string
+	}{
+		{
+			name: "no histograms",
+			cfg:  metricsConfig(nil, nil, nil),
+		},
+		{
+			name: "known histograms",
+			cfg: metricsConfig(nil, nil, map[string][]float64{
+				"llm_d_epp_request_duration_seconds": {0.005, 0.05, 0.5, 5},
+				"llm_d_epp_request_input_tokens":     {1, 64, 1024},
+			}),
+		},
+		{
+			name: "unknown histogram",
+			cfg:  metricsConfig(nil, nil, map[string][]float64{"llm_d_epp_no_such_metric": {0.01}}),
+			wantErr: `metrics.histogramBuckets["llm_d_epp_no_such_metric"]: unknown histogram; ` +
+				"supported histograms are " + strings.Join(eppmetrics.OverridableHistogramNames(), ", "),
+		},
+		{
+			name:    "null edges",
+			cfg:     metricsConfig(nil, nil, map[string][]float64{"llm_d_epp_request_size_bytes": nil}),
+			wantErr: `metrics.histogramBuckets["llm_d_epp_request_size_bytes"]: at least one bucket boundary is required`,
+		},
+		{
+			name:    "non-increasing edges",
+			cfg:     metricsConfig(nil, nil, map[string][]float64{"llm_d_epp_request_size_bytes": {128, 64}}),
+			wantErr: `metrics.histogramBuckets["llm_d_epp_request_size_bytes"]: bucket boundary 1 is 64, want a value greater than the preceding 128`,
+		},
+		{
+			name: "conflict with the deprecated TPOT field",
+			cfg: metricsConfig([]float64{0.01}, nil, map[string][]float64{
+				eppmetrics.RequestTPOTHistogramName: {0.02},
+			}),
+			wantErr: `metrics.histogramBuckets["llm_d_epp_request_streaming_tpot_seconds"] and the deprecated metrics.requestTPOTBuckets both set it; use histogramBuckets`,
+		},
+		{
+			name: "conflict with the deprecated ITL field",
+			cfg: metricsConfig(nil, []float64{0.01}, map[string][]float64{
+				eppmetrics.RequestITLHistogramName: {0.02},
+			}),
+			wantErr: `metrics.histogramBuckets["llm_d_epp_request_streaming_itl_seconds"] and the deprecated metrics.requestITLBuckets both set it; use histogramBuckets`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateMetrics(tc.cfg)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestValidateMetricsHistogramBucketsReportsSortedOrder pins the order of the
+// map walk. A file with two invalid entries must always name the first in
+// sorted key order.
+func TestValidateMetricsHistogramBucketsReportsSortedOrder(t *testing.T) {
+	cfg := &configapiv1.EndpointPickerConfig{Metrics: &configapiv1.MetricsConfig{
+		HistogramBuckets: map[string][]float64{
+			"llm_d_epp_request_size_bytes":       {0.02, 0.01},
+			"llm_d_epp_request_duration_seconds": {0.02, 0.01},
+		},
+	}}
+	for range 32 {
+		err := ValidateMetrics(cfg)
+		require.Error(t, err)
+		assert.EqualError(t, err, `metrics.histogramBuckets["llm_d_epp_request_duration_seconds"]: bucket boundary 1 is 0.01, want a value greater than the preceding 0.02`)
 	}
 }
 
@@ -162,6 +249,22 @@ func TestMetricsBucketsRejectedOnTheConfigFilePath(t *testing.T) {
 			metricsFragment: "metrics:\n  requestTPOTBuckets: [" + strings.Join(edgeLiterals(eppmetrics.MaxHistogramBuckets+1), ", ") + "]\n",
 			wantErr: fmt.Sprintf("metrics validation failed: metrics.requestTPOTBuckets: %d bucket boundaries exceed the maximum of %d",
 				eppmetrics.MaxHistogramBuckets+1, eppmetrics.MaxHistogramBuckets),
+		},
+		{
+			name:            "histogramBuckets with a known histogram",
+			metricsFragment: "metrics:\n  histogramBuckets:\n    llm_d_epp_request_duration_seconds: [0.005, 0.05, 0.5, 5]\n",
+		},
+		{
+			name:            "histogramBuckets with an unknown histogram",
+			metricsFragment: "metrics:\n  histogramBuckets:\n    llm_d_epp_no_such_metric: [0.01]\n",
+			wantErr: `metrics validation failed: metrics.histogramBuckets["llm_d_epp_no_such_metric"]: unknown histogram; ` +
+				"supported histograms are " + strings.Join(eppmetrics.OverridableHistogramNames(), ", "),
+		},
+		{
+			name: "histogramBuckets set alongside the deprecated key",
+			metricsFragment: "metrics:\n  requestTPOTBuckets: [0.01]\n" +
+				"  histogramBuckets:\n    llm_d_epp_request_streaming_tpot_seconds: [0.02]\n",
+			wantErr: `metrics validation failed: metrics.histogramBuckets["llm_d_epp_request_streaming_tpot_seconds"] and the deprecated metrics.requestTPOTBuckets both set it; use histogramBuckets`,
 		},
 	}
 
