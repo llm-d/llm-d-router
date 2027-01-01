@@ -18,7 +18,9 @@ package bandselection
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 )
 
 // Saturation detectors report [0.0, 1.0+], so policies must handle values above 1.0.
@@ -43,6 +46,10 @@ func TestBandSelectionPolicyConformance(t *testing.T) {
 
 	policies := map[string]fwkplugin.FactoryFunc{
 		StrictBandSelectionPolicyType: StrictPolicyFactory,
+		crossbandfairness.PolicyType: func(name string, _ *json.Decoder, handle fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			params := json.NewDecoder(strings.NewReader(`{"activationThreshold":0.5}`))
+			return crossbandfairness.PolicyFactory(name, params, handle)
+		},
 	}
 
 	for name, factory := range policies {
