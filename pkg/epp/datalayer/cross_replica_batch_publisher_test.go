@@ -147,6 +147,20 @@ func TestCrossReplicaPublisher_BatchAggregatesFailureLogs(t *testing.T) {
 	require.True(t, strings.Contains(lines[0], `"failedEndpoints"=2`), lines[0])
 }
 
+func TestCrossReplicaPublisher_BatchCutShortByShutdownIsNotLogged(t *testing.T) {
+	var lines []string
+	ctx, cancel := context.WithCancel(log.IntoContext(context.Background(),
+		funcr.New(func(_, line string) { lines = append(lines, line) }, funcr.Options{})))
+	syncer := &batchSyncer{onBatch: func(ctx context.Context, _ fwkdl.CrossReplicaSpec, ids []string, _ time.Duration) map[string]error {
+		cancel()
+		return map[string]error{ids[0]: ctx.Err()}
+	}}
+	pub := testCrossReplicaPublisher(syncer, fakeContributor{key: "inflight:test"})
+	require.True(t, pub.registerEndpoint(testEndpoint("ep-a").GetMetadata().GetID()))
+	pub.publishAll(ctx)
+	require.Empty(t, lines)
+}
+
 func TestCrossReplicaPublisher_NonBatchPublishesEachEndpoint(t *testing.T) {
 	syncer := &fakeSyncer{}
 	pub := testCrossReplicaPublisher(syncer, fakeContributor{key: "inflight:test"}, fakeContributor{key: "queue:test"})

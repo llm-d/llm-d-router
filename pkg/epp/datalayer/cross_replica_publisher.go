@@ -338,7 +338,7 @@ func (p *crossReplicaPublisher) publishBatch(ctx context.Context, syncer fwkdl.C
 			failures := syncer.SetBatch(ctx, spec, endpointIDs, p.publishTimeout)
 			cycle.addBatch(spec.StateKey, len(endpointIDs), failures)
 			p.enqueueImports(i, gens, failures)
-			if len(failures) == 0 {
+			if len(failures) == 0 || ctx.Err() != nil {
 				return
 			}
 			p.publishFailureLog.Do(func() {
