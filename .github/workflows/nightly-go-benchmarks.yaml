@@ -9,7 +9,7 @@ permissions:
   contents: read
   actions: read
 
-# One run at a time, so history artifacts are uploaded in commit order and the newest is the baseline.
+# Serialize updates to the shared history artifact.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -60,10 +60,17 @@ jobs:
             --bytes-output bench-bytes.json \
             --allocs-output bench-allocs.json
 
-      - name: Compare with the previous results
+      # Hosted runners have different CPU models. Only the timing history is per model.
+      - name: Select the ns/op baseline
+        id: timing
+        run: python3 hack/go_bench_baseline.py bench-raw.txt benchmark-data.json
+
+      - name: Compare ns/op on the same CPU model
         id: compare
+        if: ${{ steps.timing.outputs.suite != '' }}
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
+          name: ${{ steps.timing.outputs.suite }}
           tool: go
           output-file-path: bench.txt
           external-data-json-path: benchmark-data.json
@@ -110,9 +117,12 @@ jobs:
           summary-always: true
           max-items-in-chart: 90
 
-      # Saved after an alert too, so a real regression becomes the baseline and does not fire every night.
+      # Keep memory results even when the runner has no usable CPU metadata.
       - name: Save the results
-        if: ${{ !cancelled() && steps.compare.outcome != 'skipped' && github.ref == 'refs/heads/main' && hashFiles('benchmark-data.json') != '' }}
+        if: >-
+          ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+              (steps.compare.outcome != 'skipped' || steps.compare-bytes.outcome != 'skipped' ||
+               steps.compare-allocs.outcome != 'skipped') && hashFiles('benchmark-data.json') != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: go-benchmark-history
