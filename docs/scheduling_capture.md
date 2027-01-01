@@ -36,6 +36,14 @@ go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
 
 `records` returns when the capture stops. With several router replicas, capture each and pass all files to `doctor analyze`, which merges them by time. `--fleet-kv-blocks` counts KV-cache blocks of the capture's block size.
 
+`doctor compare` takes two captures of the same requests, for example of two router versions:
+
+```console
+go run ./tools/doctor compare before.ndjson after.ndjson
+```
+
+It pairs the decisions of each profile in order, lists where the prompt blocks, the candidates, the endpoint or the predicted cached tokens differ, and fails if any do. It also fails on [records without block hashes](#what-a-record-holds), because nothing shows that both captures saw the same prompt.
+
 ## What a record holds
 
 A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens the prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
