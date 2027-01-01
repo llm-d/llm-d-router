@@ -22,12 +22,17 @@ the serving container's command line.
 
 ## Producers
 
-The following plugins produce this attribute:
+`engine-capacity-extractor` is the only producer of `EngineCapacity`. Each
+consumer reads one producer by name, so limits from a second producer would not
+merge with these.
 
-- **`engine-capacity-extractor`** (Data Layer): Resolves capacity per Pod from
-  explicit Pod annotations first, then from the serving container's command
-  line dispatched by the `llm-d.ai/engine-type` label (configurable via
-  `engineLabelKey`).
+- **`engine-capacity-extractor`** (Data Layer): Resolves each field per Pod in
+  this precedence order:
+  1. Explicit Pod annotation (`llm-d.ai/max-num-seqs`,
+     `llm-d.ai/max-queued-requests`).
+  2. Engine-reported runtime limit (e.g., `/server_info`; not yet implemented).
+  3. Serving container command line, dispatched by the `llm-d.ai/engine-type`
+     label (configurable via `engineLabelKey`).
 
   **Pod annotations** (highest precedence, merged per field; non-negative
   integers):
