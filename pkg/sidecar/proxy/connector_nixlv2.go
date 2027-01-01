@@ -1074,7 +1074,7 @@ func (s *Server) buildNIXLV2SerialPrefillKVParams(ctx context.Context, transferK
 			requestFieldRemoteDPRank:         globalDPRank,
 			requestFieldRemoteDPRankOverride: true,
 			requestFieldRemoteHandshakePort:  s.config.MoRIIODecodeHandshakePort,
-			requestFieldTransferID:           transferID,
+			reqcommon.FieldTransferID:        transferID,
 			"tp_size":                        s.config.MoRIIOTPSize,
 			"remote_dp_size":                 s.config.MoRIIODPSize,
 		}
@@ -1132,8 +1132,9 @@ func (s *Server) prepareNIXLV2SerialDecodeKVParams(
 		// vLLM's decode worker notifies prefill only when its global rank equals
 		// remote_dp_rank or is_request_leader is set, and the two ranks can differ.
 		pkv["is_request_leader"] = true
-		if _, present := pkv[requestFieldTransferID]; !present {
-			pkv[requestFieldTransferID] = moriioTransferID(transferKey)
+		if _, present := pkv[reqcommon.FieldTransferID]; !present {
+			pkv[reqcommon.FieldTransferID] = moriioTransferID(transferKey)
+
 		}
 		if _, present := pkv[requestFieldRemoteNotifyPort]; !present {
 			pkv[requestFieldRemoteNotifyPort] = s.config.MoRIIODecodeNotifyPort
@@ -1210,7 +1211,7 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		requestFieldRemoteDPRank:         dpRank,
 		requestFieldRemoteDPRankOverride: true,
 		requestFieldRemoteHandshakePort:  s.config.MoRIIODecodeHandshakePort,
-		requestFieldTransferID:           transferID,
+		reqcommon.FieldTransferID:        transferID,
 		"tp_size":                        s.config.MoRIIOTPSize,
 		"remote_dp_size":                 s.config.MoRIIODPSize,
 	}
@@ -1240,7 +1241,7 @@ func (s *Server) buildNIXLV2ParallelKVParams(
 		requestFieldRemoteDPRank:         dpRank,
 		requestFieldRemoteDPRankOverride: true,
 		requestFieldRemoteHandshakePort:  s.config.MoRIIOPrefillHandshakePort,
-		requestFieldTransferID:           transferID,
+		reqcommon.FieldTransferID:        transferID,
 		"tp_size":                        s.config.MoRIIOTPSize,
 		"remote_dp_size":                 dpLocal,
 		"is_request_leader":              true,

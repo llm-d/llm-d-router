@@ -24,6 +24,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
+
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -52,6 +53,9 @@ func validatePipeline(p config.PipelineConfig) error {
 	if p.MaxStepReruns < 0 {
 		return fmt.Errorf("pipeline.max_step_reruns must not be negative, got %d", p.MaxStepReruns)
 	}
+	if err := validateMooncakePipeline(p, workerFormat); err != nil {
+		return err
+	}
 	if p.DecodeHeaderTimeout < 0 {
 		return fmt.Errorf("pipeline.decode_header_timeout must not be negative, got %v", p.DecodeHeaderTimeout)
 	}
@@ -61,6 +65,7 @@ func validatePipeline(p config.PipelineConfig) error {
 	}
 	hasRender, hasPrefill := false, false
 	kvNoneStep := ""
+
 	for i, s := range p.Steps {
 		if _, ok := s.Params[steps.ParamKVConnectorParams]; ok {
 			return fmt.Errorf("%s: %s is not a step parameter; set pipeline.%s", s.Type, steps.ParamKVConnectorParams, steps.ParamKVConnectorParams)
@@ -107,6 +112,37 @@ func validatePipeline(p config.PipelineConfig) error {
 		}
 		if forward, _ := s.Params[steps.ParamForwardPromptTokenIDs].(bool); forward {
 			return fmt.Errorf("%s on the %q step requires a %q step (it sends token IDs that render produces)", steps.ParamForwardPromptTokenIDs, s.Type, steps.RenderStepName)
+		}
+	}
+	return nil
+}
+
+// Mooncake handoffs are single-use and this connector implements the HTTP
+// prefill/decode pair only.
+func validateMooncakePipeline(p config.PipelineConfig, workerFormat string) error {
+	usesMooncake := p.KVConnector == kv.Mooncake
+	for _, step := range p.Steps {
+		usesMooncake = usesMooncake || mergePipelineDefaults(step.Type, step.Params, p)[steps.ParamKVConnector] == kv.Mooncake
+	}
+	if !usesMooncake {
+		return nil
+	}
+	if p.WorkerProtocol == config.WorkerProtocolGRPC || workerFormat == config.WorkerFormatTokens {
+		return fmt.Errorf("%s requires HTTP workers and worker_format=passthrough", kv.Mooncake)
+	}
+	if len(p.Steps) != 2 || p.Steps[0].Type != steps.PrefillStepName || p.Steps[1].Type != steps.DecodeStepName {
+		return fmt.Errorf("%s requires pipeline steps prefill, decode in order", kv.Mooncake)
+	}
+	if p.ForceStream {
+		return fmt.Errorf("%s does not support force_stream", kv.Mooncake)
+	}
+	for _, step := range p.Steps {
+		params := mergePipelineDefaults(step.Type, step.Params, p)
+		if params[steps.ParamKVConnector] != kv.Mooncake {
+			return fmt.Errorf("%s requires the same connector on prefill and decode", kv.Mooncake)
+		}
+		if params[steps.ParamForceStream] == true || params[steps.ParamForwardPromptTokenIDs] == true {
+			return fmt.Errorf("%s does not support force_stream or forward_prompt_token_ids", kv.Mooncake)
 		}
 	}
 	return nil

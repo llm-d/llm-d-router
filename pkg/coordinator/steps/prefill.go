@@ -83,6 +83,9 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
 	}
+	if kvConn.Name() == kv.Mooncake && workerFormat == config.WorkerFormatTokens {
+		return nil, fmt.Errorf("prefill: %s requires worker_format=passthrough", kv.Mooncake)
+	}
 	ecConn, err := buildECConnector(params)
 	if err != nil {
 		return nil, fmt.Errorf("prefill: %w", err)
@@ -106,13 +109,34 @@ func NewPrefillStep(gwClient *gateway.Client, params map[string]any) (pipeline.S
 
 func (s *PrefillStep) Name() string { return PrefillStepName }
 
+// ValidateRequest reports whether the connector can carry this request. The
+// server runs it before scheduling so an unsupported request is rejected
+// without a prefill round trip.
+func (s *PrefillStep) ValidateRequest(reqCtx *pipeline.RequestContext) error {
+	if s.kv.Name() != kv.Mooncake {
+		return nil
+	}
+	return ValidateMooncakeRequest(reqCtx)
+}
+
 // KVConnectorName returns the resolved KV connector name.
 func (s *PrefillStep) KVConnectorName() string { return s.kv.Name() }
 
 // ECConnectorName returns the resolved EC connector name.
 func (s *PrefillStep) ECConnectorName() string { return s.ec.Name() }
 
-func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) error {
+func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) (err error) {
+	if s.kv.Name() == kv.Mooncake {
+		if err := ValidateMooncakeRequest(reqCtx); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				pipeline.AbandonMooncakeHandoff(reqCtx)
+			}
+		}()
+	}
+
 	switch g := reqCtx.GRPC.(type) {
 	case *pipeline.SGLangGRPCRequest:
 		return s.executeSGLangGRPC(ctx, reqCtx, g)

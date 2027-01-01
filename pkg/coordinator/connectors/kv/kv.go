@@ -80,8 +80,12 @@ func Build(name string, params map[string]any) (Connector, error) {
 		return newSGLangKV(params)
 	case Offloading:
 		c = offloadingKV{}
+	case Mooncake:
+		c = mooncakeKV{}
 	case None:
+
 		c = noneKV{}
+
 	default:
 		return nil, fmt.Errorf("unknown kv_connector: %q", name)
 	}

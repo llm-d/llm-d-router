@@ -23,5 +23,6 @@ const (
 	SharedStorage = "kv-shared-storage"
 	SGLang        = config.KVConnectorSGLang
 	Offloading    = "kv-offloading"
+	Mooncake      = "kv-mooncake"
 	None          = "kv-none"
 )

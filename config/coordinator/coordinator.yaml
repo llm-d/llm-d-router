@@ -206,9 +206,11 @@ pipeline:
   #   kv-shared-storage - shared filesystem / object store (default)
   #   kv-sglang         - SGLang-style KV bootstrap
   #   kv-offloading     - vLLM OffloadingConnector P2P tier
+  #   kv-mooncake       - experimental single-rank HTTP vLLM MooncakeConnector (prefill, decode)
   #   kv-none           - no KV transfer (non-disaggregated, e.g. [render, decode])
   # For native HTTP POST /generate, use kv-sglang for both prefill and
   # decode and end the pipeline with those two steps in that order.
+
   kv_connector: kv-shared-storage
 
   # kv_connector_params configures kv_connector; only kv-sglang takes any, and
