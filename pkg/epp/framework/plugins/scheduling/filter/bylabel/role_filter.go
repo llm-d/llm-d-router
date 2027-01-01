@@ -19,7 +19,9 @@ package bylabel
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 )
@@ -91,9 +93,11 @@ func DecodeRoleFactory(name string, _ *json.Decoder, _ plugin.Handle) (plugin.Pl
 	return NewDecodeRole().WithName(name), nil
 }
 
+var decodeRoles = []string{RoleDecode, RolePrefillDecode, RoleEncodePrefillDecode}
+
 // NewDecodeRole creates and returns an instance of the Filter configured for decode role.
 func NewDecodeRole() *RoleFilter {
-	return newRoleFilter(DecodeRoleType, true, RoleDecode, RolePrefillDecode, RoleEncodePrefillDecode)
+	return newRoleFilter(DecodeRoleType, true, decodeRoles...)
 }
 
 // PrefillRoleFactory defines the factory function for the Prefill filter.
@@ -129,4 +133,13 @@ func EncodeRoleFactory(name string, _ *json.Decoder, _ plugin.Handle) (plugin.Pl
 // NewEncodeRole creates and returns an instance of the Filter configured for encode role.
 func NewEncodeRole() *RoleFilter {
 	return newRoleFilter(EncodeRoleType, false, RoleEncode, RoleEncodePrefill, RoleEncodePrefillDecode)
+}
+
+// EndpointServesStages matches the role filters. Unlabeled endpoints serve decode.
+func EndpointServesStages(meta *datalayer.EndpointMetadata) (prefill, decode bool) {
+	if meta == nil {
+		return false, true
+	}
+	role, ok := meta.Labels[RoleLabel]
+	return slices.Contains(prefillRoles, role), !ok || slices.Contains(decodeRoles, role)
 }

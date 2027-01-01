@@ -32,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -2323,4 +2324,193 @@ func TestDetector_EndpointCapacity(t *testing.T) {
 			require.Zero(t, tokensBySource[source])
 		}
 	})
+}
+
+func TestDetector_StageHolds(t *testing.T) {
+	for _, mode := range []concurrencyMode{modeRequests, modeHybrid} {
+		t.Run(string(mode), func(t *testing.T) {
+			d := newDetector(t.Name(), config{mode: mode, maxConcurrency: 8, maxTokenConcurrency: 100}, logr.Discard())
+			ctx := flowcontrol.WithSaturationStage(t.Context(), "decode")
+			eps := []datalayer.Endpoint{newFakeEndpoint(newLocalRegistry(), "idle")}
+			check := func(with, without float64, changes ...bool) {
+				t.Helper()
+				require.NotContains(t, changes, false)
+				require.Equal(t, with, d.Saturation(ctx, eps))
+				require.Equal(t, without, d.Saturation(flowcontrol.WithoutStageHolds(ctx), eps))
+				require.Equal(t, without, d.Saturation(flowcontrol.WithSaturationStage(ctx, "prefill"), eps))
+			}
+			check(.125, .125, !d.AcquireHold("", "decode"), d.ReserveDispatch("a"), d.AcquireHold("a", "decode"), !d.AcquireHold("a", "decode"))
+			check(.125, 0, d.ReleaseDispatch("a"))
+			check(.25, .125, d.AcquireHold("b", "decode"), d.ReserveDispatch("b"))
+			require.Equal(t, .25, d.Saturation(t.Context(), eps))
+			check(.25, .125, d.ReleaseHold("b", "decode"))
+			check(.125, 0, d.ReleaseDispatch("b"), !d.ReleaseHold("a", "prefill"))
+			check(0, 0, d.ReleaseHold("a", "decode"), !d.ReleaseHold("a", "decode"))
+			require.Empty(t, d.claims.requests)
+			require.NoError(t, d.SetRunAheadLimit("decode", 2))
+			check(.2, .125, d.AcquireHold("a", "decode"), d.ReserveDispatch("r"))
+			d.SetPeerDemand(&fakePeers{dispatching: 1, current: true})
+			check(.3, .25)
+			require.Equal(t, .375, d.Saturation(flowcontrol.WithoutRunAhead(ctx), eps))
+		})
+	}
+}
+func TestDetector_RunAheadConfigAndReadOrder(t *testing.T) {
+	t.Run("share_is_rounded_down", func(t *testing.T) { checkBudget(t, 3, 9, 3, 7, .6, 0, 1) })
+	t.Run("limit_below_the_replica_count_is_zero", func(t *testing.T) { checkBudget(t, 3, 9, 3, 2, 1, 0, 1) })
+	for limit, mode := range map[int64]concurrencyMode{0: modeTokens, 2: modeTokens, -1: modeRequests, math.MaxInt32 + 1: modeRequests} {
+		require.Error(t, newDetector("test", config{mode: mode}, logr.Discard()).SetRunAheadLimit(flowcontrol.SaturationStageDecode, limit))
+	}
+	t.Run("placed_during_read", func(t *testing.T) {
+		d := newDetector("test", config{mode: modeRequests, maxConcurrency: 8}, logr.Discard())
+		require.True(t, d.ReserveDispatch("r"))
+		ep := datalayer.NewEndpoint(&datalayer.EndpointMetadata{}, nil)
+		ep.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &datalayer.DynamicAttribute{Get: func() datalayer.Cloneable {
+			require.False(t, d.transitionMu.TryLock())
+			ep.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: 1})
+			require.True(t, d.ReleaseDispatch("r"))
+			return &attrconcurrency.InFlightLoad{}
+		}})
+		d.WithLoadTransition(func() { require.False(t, d.transitionMu.TryRLock()) })
+		require.Equal(t, .125, d.Saturation(t.Context(), []datalayer.Endpoint{ep}), "while placing")
+		require.Equal(t, .125, d.Saturation(t.Context(), []datalayer.Endpoint{ep}), "after placing")
+	})
+}
+func TestFilter_DynamicBudgetZeroCapacity(t *testing.T) {
+	t.Run("zero_load_1", func(t *testing.T) { checkBudget(t, 2, 0, 1, 2, 1, 0, 0) })
+	t.Run("zero_load_0", func(t *testing.T) { checkBudget(t, 2, 0, 0, 2, 1, 0, 0) })
+	t.Run("unit_idle", func(t *testing.T) { checkBudget(t, 2, 1, 0, 2, 0, 1, 1) })
+	t.Run("unit_busy", func(t *testing.T) { checkBudget(t, 2, 1, 1, 2, .5, 0, 1) })
+	for name, limit := range map[string]int64{"hybrid_mixed_zero": 0, "hybrid_mixed_run_ahead": 2} {
+		t.Run(name, func(t *testing.T) {
+			reg := newLocalRegistry()
+			zero, busy := newFakeEndpoint(reg, "zero").(*liveEndpoint), newFakeEndpoint(reg, "busy")
+			zero.engineCapacity = &attrenginecapacity.EngineCapacity{MaxNumSeqs: new(int64)}
+			reg.update(busy.GetMetadata().ID.String(), func(l *attrconcurrency.InFlightLoad) { l.Requests, l.Tokens = 1, 100 })
+			d := newDetector(t.Name(), config{mode: modeHybrid, maxConcurrency: 8, maxTokenConcurrency: 100, failClosed: true}, logr.Discard())
+			require.NoError(t, d.SetRunAheadLimit(flowcontrol.SaturationStageDecode, limit))
+			ctx := flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode)
+			require.Equal(t, 1.0, d.Saturation(ctx, []datalayer.Endpoint{zero, busy}))
+		})
+	}
+}
+
+func TestDetector_HybridAtCeiling(t *testing.T) {
+	d := newDetector(t.Name(), config{
+		mode: modeHybrid, maxConcurrency: 8, maxTokenConcurrency: 100, headroom: 0.2, failClosed: true,
+	}, logr.Discard())
+	require.NoError(t, d.SetRunAheadLimit(flowcontrol.SaturationStageDecode, 1))
+	ctx := flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode)
+	loads := []attrconcurrency.InFlightLoad{{Requests: 9, Tokens: 9}, {Requests: 9, Tokens: 9}, {Requests: 1, Tokens: 84}}
+	eps := make([]datalayer.Endpoint, len(loads))
+	for i, load := range loads {
+		eps[i] = datalayer.NewEndpoint(&datalayer.EndpointMetadata{}, nil)
+		eps[i].GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &load)
+	}
+	// Rounding (27/25 + 27/25 + 84/100) / 3 below 1 would admit prefill.
+	assert.Equal(t, 1.0, d.Saturation(ctx, eps))
+	assert.Equal(t, 1.03, d.Saturation(flowcontrol.WithoutRunAhead(ctx), eps))
+}
+
+func TestDetector_HybridLargeCapacity(t *testing.T) {
+	cfg, err := buildConfig(&apiConfig{
+		ConcurrencyMode: ptr.To(modeHybrid),
+		MaxConcurrency:  ptr.To[int64](1),
+		EndpointOverrides: []apiEndpointOverride{{
+			LabelSelector:  metav1.LabelSelector{MatchLabels: map[string]string{"gpu": "big"}},
+			MaxConcurrency: ptr.To[int64](1 << 62),
+		}},
+	})
+	require.NoError(t, err)
+	reg := newLocalRegistry()
+	big := newFakeEndpoint(reg, "big")
+	big.GetMetadata().Labels = map[string]string{"gpu": "big"}
+	eps := make([]datalayer.Endpoint, 1, 4)
+	eps[0] = big
+	for _, name := range []string{"a", "b", "c"} {
+		reg.update(fullEndpointName(name), func(l *attrconcurrency.InFlightLoad) { l.Requests = 1 })
+		eps = append(eps, newFakeEndpoint(reg, name))
+	}
+	d := newDetector(t.Name(), *cfg, logr.Discard())
+	ctx := flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode)
+	assert.Equal(t, .75, d.Saturation(ctx, eps))
+	require.NoError(t, d.SetRunAheadLimit(flowcontrol.SaturationStageDecode, 0))
+	assert.Equal(t, .75, d.Saturation(ctx, eps))
+	require.NoError(t, d.SetRunAheadLimit(flowcontrol.SaturationStageDecode, 2))
+	assert.Equal(t, .75, d.Saturation(flowcontrol.WithoutRunAhead(ctx), eps))
+	assert.Equal(t, .5, d.Saturation(ctx, eps))
+
+	// Two overrides exceed int64 in aggregate. The aggregate ratio dominates the mean.
+	full := newFakeEndpoint(reg, "full")
+	full.GetMetadata().Labels = big.GetMetadata().Labels
+	reg.update(fullEndpointName("full"), func(l *attrconcurrency.InFlightLoad) { l.Requests = 1 << 62 })
+	assert.Equal(t, .5, d.Saturation(ctx, []datalayer.Endpoint{big, full, newFakeEndpoint(reg, "idle")}))
+}
+
+func checkBudget(t *testing.T, replicas int, capacity, load, limit int64, saturation float64, normal, continued int) {
+	ep := newStubSchedulingEndpoint(newLocalRegistry(), "x")
+	live := newFakeEndpoint(ep.reg, "x").(*liveEndpoint)
+	ep.engineCapacity = &attrenginecapacity.EngineCapacity{MaxNumSeqs: &capacity}
+	live.engineCapacity = ep.engineCapacity
+	d := newBudgetDetector(t, config{mode: modeRequests, dynamicBudget: true, budgetOversubscription: 1, failClosed: true, maxConcurrency: 100}, &fakeReplicaCounter{count: replicas, ok: true}, fakeLocalLoad{ep.id: load})
+	require.NoError(t, d.SetRunAheadLimit(flowcontrol.SaturationStageDecode, limit))
+	ctx := flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode)
+	require.Equal(t, saturation, d.Saturation(ctx, []datalayer.Endpoint{live}))
+	require.Len(t, d.Filter(ctx, nil, []fwksched.Endpoint{ep}), normal)
+	require.Len(t, d.Filter(flowcontrol.WithAdmittedDecodeContinuation(ctx), nil, []fwksched.Endpoint{ep}), continued)
+}
+func TestFilter_Continuation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mode                                        concurrencyMode
+		limit, capacity, requests, tokens, incoming int64
+		pods, normal, continued                     int
+		queue                                       *int64
+		warnings                                    []string
+	}{
+		"unset": {modeRequests, -1, 8, 8, 50, 2, 3, 0, 0, nil, nil}, "hybrid_unset": {modeHybrid, -1, 8, 8, 50, 2, 3, 0, 0, nil, nil},
+		"nearest": {modeRequests, 0, 8, 8, 50, 2, 3, 0, 1, nil, nil}, "hybrid_nearest": {modeHybrid, 0, 8, 8, 50, 2, 3, 0, 1, nil, nil},
+		"allowance": {modeRequests, 2, 8, 8, 50, 2, 3, 0, 2, nil, nil}, "hybrid_allowance": {modeHybrid, 2, 8, 8, 50, 2, 3, 0, 2, nil, nil},
+		"tokens": {modeTokens, -1, 8, 8, 50, 2, 3, 3, 3, nil, nil}, "tokens_veto": {modeTokens, -1, 8, 8, 99, 2, 1, 0, 0, nil, nil},
+		"zero": {modeRequests, 0, 0, 0, 0, 0, 1, 0, 0, nil, nil}, "zero_plus": {modeRequests, 2, 0, 0, 0, 0, 1, 0, 0, new(int64), nil},
+		"negcap": {modeRequests, 2, -1, 0, 0, 0, 1, 0, 0, nil, nil}, "neg_input": {modeHybrid, 2, 8, 8, 100, -1, 1, 0, 0, nil, nil},
+		"hybrid_veto": {modeHybrid, 2, 8, 8, 99, 2, 1, 0, 0, new(int64), nil}, "hybrid_exact": {modeHybrid, 2, 8, 8, 98, 2, 1, 0, 1, nil, nil},
+		"max_requests": {modeRequests, math.MaxInt32, 8, math.MaxInt64, 0, 0, 1, 0, 1, nil, nil}, "max_hybrid": {modeHybrid, 2, 8, math.MaxInt64, 50, 2, 1, 0, 1, nil, nil},
+		"wrap_hybrid": {modeHybrid, 2, 8, 8, 99, math.MaxInt64, 1, 0, 0, nil, nil}, "wrap_tokens": {modeTokens, -1, 8, 0, 99, math.MaxInt64, 1, 0, 0, nil, nil},
+		"idle_oversized":                           {modeTokens, -1, 8, 0, 0, math.MaxInt64, 1, 1, 1, nil, nil},
+		"limit_2_exceeds_8_0":                      {modeRequests, 2, 8, 8, 0, 0, 1, 0, 1, new(int64), []string{"default/x 10 8+0"}},
+		"limit_0_post_load_exceeds_8_0":            {modeRequests, 0, 8, 8, 0, 0, 1, 0, 1, new(int64), []string{"default/x 9 8+0"}},
+		"accepts_allowance_then_post_load_exceeds": {modeRequests, 2, 8, 8, 0, 0, 1, 0, 1, new(int64(2)), []string{"default/x 11 8+2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, warnings := engineLimitDetector(t, &apiConfig{ConcurrencyMode: &tc.mode, MaxTokenConcurrency: new(int64(100)), FailOpen: new(false)})
+			stage := flowcontrol.SaturationStageDecode
+			if tc.limit >= 0 {
+				require.NoError(t, d.SetRunAheadLimit(stage, tc.limit))
+			}
+			reg, eps := newLocalRegistry(), make([]fwksched.Endpoint, tc.pods+1)
+			for i, id := range []string{"x", "y", "z"}[:tc.pods] {
+				ep := newStubSchedulingEndpoint(reg, id)
+				ep.engineCapacity = &attrenginecapacity.EngineCapacity{MaxNumSeqs: &tc.capacity, MaxQueuedRequests: tc.queue}
+				ep.incomingTokens, eps[i+1] = tc.incoming, ep
+				reg.update(ep.id, func(l *attrconcurrency.InFlightLoad) { l.Requests, l.Tokens = tc.requests+int64(i), tc.tokens })
+			}
+			ctx := flowcontrol.WithAdmittedDecodeContinuation(t.Context())
+			require.Equal(t, eps[1:1+tc.normal], d.Filter(t.Context(), nil, eps))
+			if tc.queue != nil && *tc.queue > 0 {
+				require.Len(t, d.Filter(ctx, nil, eps), 1)
+				driveLoad(ctx, reg, d, "x", 2)
+			}
+			require.Empty(t, warnings())
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() { assert.Len(t, d.Filter(ctx, nil, eps), tc.continued) })
+			}
+			d.AcquireHold("held", stage)
+			d.Saturation(flowcontrol.WithSaturationStage(ctx, stage), []datalayer.Endpoint{newFakeEndpoint(reg, "x")})
+			d.ReleaseHold("held", stage)
+			wg.Wait()
+			require.Equal(t, eps[1:1+tc.continued], d.Filter(ctx, nil, eps))
+			require.Equal(t, tc.warnings, warnings())
+		})
+	}
 }
