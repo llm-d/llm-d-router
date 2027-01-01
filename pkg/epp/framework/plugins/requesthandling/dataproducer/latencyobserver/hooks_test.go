@@ -18,6 +18,7 @@ package latencyobserver
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,11 +26,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/latencyobservation"
 )
 
 const testProfile = "default"
@@ -241,4 +245,198 @@ func TestResponseBody(t *testing.T) {
 		_, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, "req-1", dispatchStateKey)
 		assert.Error(t, err, "dispatch record must not outlive the request")
 	})
+}
+
+func TestResponseBody_ErrorStatusSkipsObservation(t *testing.T) {
+	ctx := t.Context()
+
+	tests := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{name: "http_400", headers: map[string]string{reqcommon.PseudoHeaderStatus: "400"}},
+		{name: "http_429", headers: map[string]string{reqcommon.PseudoHeaderStatus: "429"}},
+		{name: "http_500", headers: map[string]string{reqcommon.PseudoHeaderStatus: "500"}},
+		{name: "http_503", headers: map[string]string{reqcommon.PseudoHeaderStatus: "503"}},
+		{name: "http_302", headers: map[string]string{reqcommon.PseudoHeaderStatus: "302"}},
+		{name: "status_fallback_503", headers: map[string]string{reqcommon.HeaderStatus: "503"}},
+		{name: "unparsable_status", headers: map[string]string{reqcommon.PseudoHeaderStatus: "error"}},
+		{
+			name: "grpc_status_unavailable",
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "200",
+				grpcframe.HeaderStatus:       "14",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newObserver(t)
+			p.stateFor(testEndpointID)
+			req := newRequest()
+			p.PluginState.Write(req.RequestID, inflightStateKey, inflightAtDispatch{testEndpointID: 6})
+			p.PluginState.Write(req.RequestID, dispatchStateKey, &dispatchInfo{
+				endpointID:   testEndpointID,
+				inflight:     6,
+				dispatchedAt: time.Now().Add(-3 * time.Millisecond),
+			})
+
+			p.ResponseBody(ctx, req, &fwkrh.Response{
+				Headers:       tt.headers,
+				StartOfStream: true,
+			}, nil)
+			p.ResponseBody(ctx, req, &fwkrh.Response{
+				Headers:          tt.headers,
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+			}, nil)
+
+			state := p.stateFor(testEndpointID)
+			state.mu.Lock()
+			observations := state.observations
+			windowCount := state.tracker.n
+			state.mu.Unlock()
+
+			assert.Zero(t, observations, "error response must not record a TTFT observation")
+			assert.Zero(t, windowCount, "error response must not enter the sliding window")
+			_, found := p.PluginState.LastAccessTime(req.RequestID)
+			assert.False(t, found, "end of stream must still release per-request state")
+		})
+	}
+}
+
+func TestResponseBody_SuccessStatusRecordsObservation(t *testing.T) {
+	ctx := t.Context()
+
+	tests := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{name: "http_200", headers: map[string]string{reqcommon.PseudoHeaderStatus: "200"}},
+		{
+			name: "grpc_status_ok",
+			headers: map[string]string{
+				reqcommon.PseudoHeaderStatus: "200",
+				grpcframe.HeaderStatus:       grpcframe.StatusOK,
+			},
+		},
+		{name: "missing_status_header", headers: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newObserver(t)
+			p.stateFor(testEndpointID)
+			req := newRequest()
+			p.PluginState.Write(req.RequestID, dispatchStateKey, &dispatchInfo{
+				endpointID:   testEndpointID,
+				inflight:     4,
+				dispatchedAt: time.Now().Add(-50 * time.Millisecond),
+			})
+
+			p.ResponseBody(ctx, req, &fwkrh.Response{
+				Headers:       tt.headers,
+				StartOfStream: true,
+			}, nil)
+			p.ResponseBody(ctx, req, &fwkrh.Response{
+				Headers:          tt.headers,
+				EndOfStream:      true,
+				TerminationCause: fwkrh.TerminationCauseNatural,
+			}, nil)
+
+			state := p.stateFor(testEndpointID)
+			state.mu.Lock()
+			observations := state.observations
+			lastTTFT := state.lastTTFT
+			state.mu.Unlock()
+
+			assert.Equal(t, int64(1), observations)
+			assert.Greater(t, lastTTFT, 0.0)
+			_, found := p.PluginState.LastAccessTime(req.RequestID)
+			assert.False(t, found, "end of stream must release per-request state")
+		})
+	}
+}
+
+func TestErrorBurstDoesNotPoisonFloorOrScore(t *testing.T) {
+	ctx := t.Context()
+	p := newObserverWithConfig(t, flushConfig())
+
+	healthyData := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Namespace: "default", Name: "healthy"},
+	}, nil)
+	failingData := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+		ID: types.NamespacedName{Namespace: "default", Name: "failing"},
+	}, nil)
+	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: healthyData}))
+	require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: failingData}))
+
+	healthyData.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: 5})
+	failingData.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: 5})
+
+	healthyID := healthyData.GetMetadata().ID.String()
+	failingID := failingData.GetMetadata().ID.String()
+
+	base := time.Now().Add(-10 * time.Second)
+	p.publish(ctx, healthyID, p.stateFor(healthyID), base)
+	p.publish(ctx, failingID, p.stateFor(failingID), base)
+
+	// Calibrate both endpoints with real streaming traffic so each has a closed floor bucket.
+	for i := range 8 {
+		ts := base.Add(time.Duration(i+1) * 50 * time.Millisecond)
+		inflight := int64(i + 1)
+		p.record(healthyID, 0.18+float64(i)*0.01, inflight, ts)
+		p.record(failingID, 0.32+float64(i)*0.01, inflight, ts)
+	}
+	t1 := base.Add(time.Second)
+	p.publish(ctx, healthyID, p.stateFor(healthyID), t1)
+	p.publish(ctx, failingID, p.stateFor(failingID), t1)
+
+	scorerCfg := latencyobservation.DefaultConfig
+	scorerCfg.TTFTPercentilesProducerName = p.TypedName().Name
+	scorerCfg.ExplorationRate = 0
+	scorer := latencyobservation.NewScorer(scorerCfg)
+
+	healthyEp := fwksched.NewEndpoint(healthyData.GetMetadata(), nil, healthyData.GetAttributes())
+	failingEp := fwksched.NewEndpoint(failingData.GetMetadata(), nil, failingData.GetAttributes())
+
+	beforeScores := scorer.Score(ctx, newRequest(), []fwksched.Endpoint{healthyEp, failingEp})
+	require.InDelta(t, 1.0, beforeScores[healthyEp], 1e-9, "healthy endpoint should win before the error burst")
+	require.InDelta(t, 0.0, beforeScores[failingEp], 1e-9)
+
+	// Failing endpoint starts returning fast 503 responses to streamed requests.
+	errHeaders := map[string]string{reqcommon.PseudoHeaderStatus: "503"}
+	for i := range 12 {
+		req := &fwksched.InferenceRequest{RequestID: fmt.Sprintf("err-%d", i)}
+		p.PluginState.Write(req.RequestID, dispatchStateKey, &dispatchInfo{
+			endpointID:   failingID,
+			inflight:     5,
+			dispatchedAt: time.Now().Add(-3 * time.Millisecond),
+		})
+		p.ResponseBody(ctx, req, &fwkrh.Response{
+			Headers:       errHeaders,
+			StartOfStream: true,
+		}, nil)
+		p.ResponseBody(ctx, req, &fwkrh.Response{
+			Headers:          errHeaders,
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseNatural,
+		}, nil)
+	}
+
+	// Roll the bucket covering the burst. Because t1 was 9s ago, burstFlush closes
+	// a bucket whose lookback [burstFlush-1s, burstFlush] covers the 503 burst.
+	burstFlush := time.Now().Add(10 * time.Millisecond)
+	p.publish(ctx, healthyID, p.stateFor(healthyID), burstFlush)
+	p.publish(ctx, failingID, p.stateFor(failingID), burstFlush)
+
+	failingSnapshot := p.stateFor(failingID).published.Load()
+	require.NotNil(t, failingSnapshot)
+	assert.Equal(t, int64(8), failingSnapshot.Observations, "503 responses must not add observations")
+	assert.Greater(t, failingSnapshot.FloorTTFT, 0.30, "503 burst must not poison the long-term floor")
+
+	afterScores := scorer.Score(ctx, newRequest(), []fwksched.Endpoint{healthyEp, failingEp})
+	assert.InDelta(t, 1.0, afterScores[healthyEp], 1e-9, "healthy endpoint must still outscore the failing endpoint")
+	assert.InDelta(t, 0.0, afterScores[failingEp], 1e-9, "failing endpoint must not flip to score 1.0")
 }
