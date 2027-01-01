@@ -23,6 +23,10 @@
 #   upgrade  the image in EPP_IMAGE, so chart and EPP move together.
 #   skew     the previous release's image, covering an operator who upgrades
 #            the chart ahead of the workload image.
+#   active-active  the image in EPP_IMAGE. The release starts with one EPP
+#            replica on the previous chart's defaults and moves to two active
+#            replicas with p2p sync, then repeats the chart upgrade with
+#            --reuse-values.
 
 set -euo pipefail
 
@@ -31,7 +35,7 @@ set -euo pipefail
 
 mode="${MODE:-upgrade}"
 case "$mode" in
-upgrade)
+upgrade | active-active)
     : "${EPP_IMAGE:?Set EPP_IMAGE to a tagged image with a registry, e.g. localhost/epp:upgrade}"
     [[ "$EPP_IMAGE" == */*:* && "$EPP_IMAGE" != *@* ]]
     ;;
@@ -40,7 +44,7 @@ skew)
     # is never installed and is not required.
     ;;
 *)
-    echo "MODE must be upgrade or skew, got $mode" >&2
+    echo "MODE must be upgrade, skew or active-active, got $mode" >&2
     exit 1
     ;;
 esac
@@ -74,6 +78,19 @@ else
     target_image="$EPP_IMAGE"
     target_allows_probe_path=true
     target_marker=
+fi
+
+previous_posture=all-active
+target_posture=all-active
+previous_replicas=2
+previous_revision=1
+if [[ "$mode" == active-active ]]; then
+    previous_posture=single
+    target_posture=all-active-p2p
+    previous_replicas=1
+    # Revision 1 has the previous chart's Recreate strategy. Revision 2 replaces
+    # it, so the rollback targets revision 2.
+    previous_revision=2
 fi
 
 namespace="epp-helm-upgrade-${RANDOM}"
@@ -165,9 +182,39 @@ namespace_created=true
 # travel with the release it belongs to rather than be shared across both.
 # A non-empty fourth argument annotates the EPP pods, which the EPP itself
 # never reads and which only serves to make the pod template differ.
+# The fifth argument selects the EPP replica count and HA mode.
 install_release() {
-    local chart=$1 image=$2 allow_probe_path=${3:-false} marker=${4:-}
-    local repository=${2#*/} request_handler= pod_annotations= extra_routes=
+    local chart=$1 image=$2 allow_probe_path=${3:-false} marker=${4:-} posture=${5:-all-active}
+    local repository=${2#*/} request_handler= pod_annotations= extra_routes= ha
+    # haMode all-active leaves the EPP Deployment on the chart's RollingUpdate
+    # strategy with maxUnavailable 0 and maxSurge 1, so a replacement pod is Ready
+    # before any running pod leaves the Service. That is what the dropped count
+    # measures: overriding deploymentStrategy to Recreate takes every replica down
+    # at once and the same run drops roughly half its requests.
+    case "$posture" in
+    single)
+        ha="
+    replicas: 1"
+        ;;
+    single-rolling)
+        ha="
+    replicas: 1
+    deploymentStrategy:
+      type: RollingUpdate
+      rollingUpdate: {maxUnavailable: 0, maxSurge: 1}"
+        ;;
+    all-active)
+        ha="
+    replicas: 2
+    haMode: all-active"
+        ;;
+    all-active-p2p)
+        ha="
+    replicas: 2
+    haMode: all-active
+    crossReplica: {enabled: true, type: p2p}"
+        ;;
+    esac
     if [[ "$allow_probe_path" == true ]]; then
         request_handler="
       requestHandler:
@@ -198,14 +245,7 @@ router:
   modelServers:
     matchLabels:
       app: upgrade-backend
-  # haMode all-active leaves the EPP Deployment on the chart's RollingUpdate
-  # strategy with maxUnavailable 0 and maxSurge 1, so a replacement pod is Ready
-  # before any running pod leaves the Service. That is what the dropped count
-  # measures: overriding deploymentStrategy to Recreate takes every replica down
-  # at once and the same run drops roughly half its requests.
-  epp:
-    replicas: 2
-    haMode: all-active${pod_annotations}
+  epp:${ha}${pod_annotations}
     image:
       registry: ${image%%/*}
       repository: "${repository%:*}"
@@ -239,6 +279,28 @@ VALUES
     "${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
 }
 
+# upgrade_reusing_values upgrades to the checkout's chart and image and keeps
+# every other value the release has stored, the previous chart's defaults
+# included. The stored EPP config has no allowlist for $probe_path, which the
+# checkout's EPP requires, so the overlay adds it.
+upgrade_reusing_values() {
+    local repository=${target_image#*/}
+    helm upgrade "$release" "$current_chart" --reuse-values --kube-context "$K8S_CONTEXT" \
+        --namespace "$namespace" --wait --timeout "${timeout}s" -f - <<VALUES
+router:
+  epp:
+    image:
+      registry: ${target_image%%/*}
+      repository: "${repository%:*}"
+      tag: "${repository##*:}"
+    pluginsConfig:
+      requestHandler:
+        httpAllowedPaths:
+          - $probe_path
+VALUES
+    "${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
+}
+
 epp_config() {
     "${kubectl[@]}" get "configmap/$release-epp" \
         -o go-template='{{ with index .data "default-plugins.yaml" }}{{ . }}{{ end }}'
@@ -250,7 +312,7 @@ assert_config_rollback() {
         -o jsonpath='{.spec.template.spec.containers[?(@.name=="epp")].image}')"
     restored="$(epp_config)"
     if [[ "$image" != "$previous_image" || -z "$restored" || "$restored" != "$previous_config" ]]; then
-        echo "Rollback did not restore the EPP image and config from revision 1" >&2
+        echo "Rollback did not restore the EPP image and config from revision $previous_revision" >&2
         return 1
     fi
 
@@ -380,16 +442,17 @@ report_traffic() {
     fi
 }
 
-# assert_replaced fails unless both snapshots hold two EPP pods that never
-# restarted and share no pod UID. Comparing the snapshots as text passes when a
-# rollout replaced one replica of the two, and when a pod restarted in place
-# without being replaced at all.
+# assert_replaced fails unless the snapshots hold the expected number of EPP
+# pods, two by default, that never restarted and share no pod UID. Comparing the
+# snapshots as text passes when a rollout replaced one replica of the two, and
+# when a pod restarted in place without being replaced at all.
 assert_replaced() {
-    local phase=$1 before=$2 after=$3 snapshot count restarted shared
+    local phase=$1 before=$2 after=$3 want_before=${4:-2} want_after=${5:-2}
+    local want=$want_before snapshot count restarted shared
     for snapshot in "$before" "$after"; do
         count="$(awk 'NF { n++ } END { print n + 0 }' <<<"$snapshot")"
-        if [[ "$count" -ne 2 ]]; then
-            echo "$phase: expected 2 EPP pods, found $count" >&2
+        if [[ "$count" -ne "$want" ]]; then
+            echo "$phase: expected $want EPP pods, found $count" >&2
             echo "$snapshot" >&2
             return 1
         fi
@@ -398,6 +461,7 @@ assert_replaced() {
             echo "$phase: the EPP container restarted in place: $restarted" >&2
             return 1
         fi
+        want=$want_after
     done
     shared="$(awk 'NR == FNR { if (NF) uid[$2]; next } NF && $2 in uid { print $1 }' \
         <(printf '%s\n' "$before") <(printf '%s\n' "$after"))"
@@ -410,37 +474,63 @@ assert_replaced() {
 start_forward
 
 echo "== Installing the previous release $release_tag"
-install_release "$previous_chart" "$previous_image" false
+install_release "$previous_chart" "$previous_image" false "" "$previous_posture"
 previous_pods="$(pods)"
 previous_config="$(epp_config)"
 assert_serving blue
+
+if [[ "$mode" == active-active ]]; then
+    echo "== Replacing the previous release's Recreate strategy"
+    install_release "$previous_chart" "$previous_image" false "" single-rolling
+    if [[ "$(pods)" != "$previous_pods" ]]; then
+        echo "The strategy change replaced or restarted the EPP pod" >&2
+        exit 1
+    fi
+fi
 
 echo "== Upgrading to the checkout under traffic"
 : >"$work/traffic.log"
 : >"$work/traffic-failures.log"
 traffic &
 traffic_pid=$!
-install_release "$current_chart" "$target_image" "$target_allows_probe_path" "$target_marker"
+install_release "$current_chart" "$target_image" "$target_allows_probe_path" "$target_marker" "$target_posture"
 stop_traffic
 upgraded_pods="$(pods)"
 upgraded_config="$(epp_config)"
 report_traffic Upgrade
 assert_serving blue
-assert_replaced Upgrade "$previous_pods" "$upgraded_pods"
+assert_replaced Upgrade "$previous_pods" "$upgraded_pods" "$previous_replicas" 2
+if [[ "$mode" == active-active && "$upgraded_config" != *p2p-syncer* ]]; then
+    echo "The upgraded EPP config does not enable p2p-syncer" >&2
+    exit 1
+fi
 
 echo "== Rolling back to the previous release under traffic"
 : >"$work/traffic.log"
 : >"$work/traffic-failures.log"
 traffic &
 traffic_pid=$!
-helm rollback "$release" 1 --kube-context "$K8S_CONTEXT" --namespace "$namespace" \
+helm rollback "$release" "$previous_revision" --kube-context "$K8S_CONTEXT" --namespace "$namespace" \
     --wait --timeout "${timeout}s"
 "${kubectl[@]}" rollout status "deployment/$release-epp" --timeout="${timeout}s"
 stop_traffic
 rolled_back_pods="$(pods)"
 report_traffic Rollback
 assert_serving blue
-assert_replaced Rollback "$upgraded_pods" "$rolled_back_pods"
+assert_replaced Rollback "$upgraded_pods" "$rolled_back_pods" 2 "$previous_replicas"
 assert_config_rollback
+
+if [[ "$mode" == active-active ]]; then
+    echo "== Upgrading to the checkout with --reuse-values under traffic"
+    : >"$work/traffic.log"
+    : >"$work/traffic-failures.log"
+    traffic &
+    traffic_pid=$!
+    upgrade_reusing_values
+    stop_traffic
+    report_traffic "Reused values"
+    assert_serving blue
+    assert_replaced "Reused values" "$rolled_back_pods" "$(pods)" 1 1
+fi
 
 echo "== $release_tag upgraded to the checkout in $mode mode and rolled back, serving at each point"
