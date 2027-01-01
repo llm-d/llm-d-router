@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/common/sockopt"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	sourcehttp "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
 )
@@ -171,8 +172,8 @@ func loadConfig(path string) (*routerConfig, error) {
 	if v.InConfig("gateway") || coord.Gateway.Address != "" {
 		return nil, errors.New("gateway is not supported by cmd/router: the router dials the worker pods itself; configure backend instead")
 	}
-	if coord.Server.Loopback != (config.FrontendLoopbackConfig{}) {
-		return nil, errors.New("server.loopback is not supported by cmd/router: pipeline calls go to the worker pod the engine selects")
+	if e := coord.Server.Loopback.Engine; e != "" && e != config.LoopbackEngineVLLM {
+		return nil, fmt.Errorf("server.loopback.engine must be %q in cmd/router, got %q", config.LoopbackEngineVLLM, e)
 	}
 
 	def := engine.DefaultConfig()
@@ -340,6 +341,18 @@ func (s routerServerConfig) validate(certDir string) error {
 		return errors.New("server.metrics_cert_dir requires server.metrics_endpoint_auth: TLS without authentication serves the admin handlers to any client")
 	}
 	return nil
+}
+
+// frontendTransport builds the transport to server.loopback.frontend_addr: the
+// one cmd/coordinator uses, with the timeout and pool sizes of the backend
+// block. It reaches the frontend over 127.0.0.1, without the engine, the trust
+// token, or the TLS settings of the pods.
+func (b backendConfig) frontendTransport() http.RoundTripper {
+	return gateway.New(config.GatewayConfig{
+		Timeout:             b.Timeout,
+		MaxIdleConnsPerHost: b.MaxIdleConnsPerHost,
+		IdleConnTimeout:     b.IdleConnTimeout,
+	}).Transport()
 }
 
 // podTransport builds the transport that proxy.RoundTripper dials worker pods

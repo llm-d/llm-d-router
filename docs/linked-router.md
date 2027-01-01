@@ -28,7 +28,8 @@ In the disaggregated mode, the `EndpointPickerConfig` needs the `header-profile-
 - `log_level`, `tracing`, `server` and `pipeline` are the keys of the Coordinator. [config/coordinator/coordinator.yaml](../config/coordinator/coordinator.yaml) lists each of them.
 - `backend` configures the connections to the worker pods.
 - `epp` configures the engine. `epp.config_file` or `epp.config_text` holds the `EndpointPickerConfig`, with the same plugins as `cmd/epp`.
-- `gateway` and `server.loopback` are rejected.
+- `gateway` is rejected.
+- `server.loopback` connects a [vLLM frontend](coordinator_architecture.md#pod-local-vllm-frontend) in the router pod, as in the Coordinator. `engine: sglang` is rejected. The router reaches the frontend with `backend.timeout` and the connection pool sizes of `backend`.
 
 The engine reads these environment variables, as `cmd/epp` does:
 
@@ -75,4 +76,4 @@ See [Linked Mode](../config/charts/README.md#3-linked-mode-llm-d-router-linked) 
 
 - One engine schedules every role.
 - No leader election. A deployment that needs a leader-elected EPP needs `cmd/epp`.
-- No pod-local frontend (`server.loopback`).
+- The `llm-d-router-linked` chart deploys no pod-local frontend and rejects `server.loopback`.

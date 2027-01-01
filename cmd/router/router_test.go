@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -51,6 +52,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
+	fwknet "github.com/llm-d/llm-d-router/test/framework/net"
 )
 
 // workerCall is what the fake worker pod received.
@@ -504,6 +506,71 @@ epp:
 
 	_ = conn.Close()
 	require.NoError(t, stop())
+}
+
+// A text request goes to the frontend and not to a pod. The token request the
+// frontend sends to the callback listener goes through the pipeline and the
+// engine to the pod.
+func TestRunRouter_Loopback(t *testing.T) {
+	const chat = `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	port, err := fwknet.GetFreePort()
+	require.NoError(t, err)
+	callback := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	worker := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	client := vllmpb.NewInferenceClient(grpctest.Dial(t, callback))
+	calls := make(chan workerCall, 1)
+	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet { // readiness
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		calls <- workerCall{path: r.URL.Path, callerAuth: r.Header.Get(reqcommon.TrustedCallerAuthHeaderKey), body: string(body)}
+		resp, err := client.Generate(r.Context(), &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{11, 22}}},
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		_, _ = io.WriteString(w, "frontend: "+resp.GetOutputs().GetText())
+	}))
+	t.Cleanup(frontend.Close)
+
+	eppText := eppConfigText(writeEndpoints(t, worker.Addr()), "  - type: vllminference-parser\n") +
+		"requestHandler:\n  parsers:\n    - pluginRef: vllminference-parser\n"
+	cfg, err := loadConfig(writeConfig(t, `
+server:
+  secure_serving: false
+  metrics_port: 0
+  shutdown_timeout: 5s
+  loopback:
+    engine: vllm
+    frontend_addr: `+frontend.Listener.Addr().String()+`
+    callback_addr: `+callback+`
+pipeline:
+  kv_connector: kv-none
+  worker_protocol: grpc
+  steps:
+    - type: decode
+epp:
+  pool_name: pool
+  config_text: |
+`+indent(eppText)+"\n"))
+	require.NoError(t, err)
+	url, stop := startRouter(t, cfg)
+	resp, err := noKeepAlive.Post(url+reqcommon.PathChatCompletions, reqcommon.ContentTypeJSON, strings.NewReader(chat))
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	require.NoError(t, stop())
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "frontend: ok", string(body))
+	assert.Equal(t, workerCall{path: reqcommon.PathChatCompletions, body: chat}, <-calls)
+	require.Len(t, worker.Calls(), 1)
+	assert.Equal(t, []uint32{11, 22}, worker.Calls()[0].Request.GetTokenIds().GetIds())
 }
 
 func TestRunRouter_StartupErrors(t *testing.T) {

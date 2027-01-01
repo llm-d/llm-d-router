@@ -311,9 +311,9 @@ func TestLoadConfig_Errors(t *testing.T) {
 			want: "gateway is not supported",
 		},
 		{
-			name: "loopback_block",
-			body: "server:\n  loopback:\n    engine: vllm\n    frontend_addr: 127.0.0.1:8000\n    callback_addr: 127.0.0.1:8001\n" + eppBlock,
-			want: "server.loopback is not supported",
+			name: "loopback_sglang",
+			body: "server:\n  loopback:\n    engine: sglang\n    frontend_addr: 127.0.0.1:8000\n    callback_addr: 127.0.0.1:8001\n" + eppBlock,
+			want: "server.loopback.engine must be",
 		},
 		{
 			name: "server_limit_zero",
