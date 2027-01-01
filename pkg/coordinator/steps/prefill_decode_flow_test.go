@@ -394,6 +394,114 @@ func TestResponseHeaders_FlowFromPrefillToDecode(t *testing.T) {
 	}
 }
 
+// A decode request that recomputes the prompt reads nothing the prefill pod
+// wrote. Unless encode ran, it must not carry the prefill EPP's revision: a
+// rollout can remove that revision's last pods between the two requests.
+func TestRevisionDecision_FlowFromPrefillToDecode(t *testing.T) {
+	const prefillRevision = "revision-b"
+	for _, tc := range []struct {
+		name               string
+		prefillKVParams    map[string]any
+		encodeFanout       int
+		wantDecodeRevision string
+		wantRedecision     bool
+	}{
+		{
+			name:               "nixl_handoff",
+			prefillKVParams:    map[string]any{reqcommon.FieldRemoteBlockIDs: []any{float64(1)}},
+			wantDecodeRevision: prefillRevision,
+		},
+		{
+			name:           "nixl_no_handoff",
+			wantRedecision: true,
+		},
+		{
+			name:               "nixl_no_handoff_after_encode",
+			encodeFanout:       1,
+			wantDecodeRevision: prefillRevision,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var prefillHeaders, decodeHeaders http.Header
+
+			gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Header.Get(reqcommon.EPPProfileHeaderKey) {
+				case gateway.PhasePrefill:
+					prefillHeaders = r.Header.Clone()
+					w.Header().Set(reqcommon.DisaggregatedRevisionHeaderKey, prefillRevision)
+					w.Header().Set("X-Disagg-Slice", "nvl72-domain-2")
+					_ = json.NewEncoder(w).Encode(map[string]any{"kv_transfer_params": tc.prefillKVParams})
+
+				case gateway.PhaseDecode:
+					decodeHeaders = r.Header.Clone()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{
+							{"message": map[string]any{"role": "assistant", "content": "done"}},
+						},
+					})
+
+				default:
+					http.Error(w, "not found", http.StatusNotFound)
+				}
+			}))
+			defer gwServer.Close()
+
+			gwClient := gateway.New(config.GatewayConfig{Address: gwServer.URL})
+			prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+			if err != nil {
+				t.Fatalf("build prefill step: %v", err)
+			}
+			decodeStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: kv.NIXL})
+			if err != nil {
+				t.Fatalf("build decode step: %v", err)
+			}
+			p, err := pipeline.NewWithForwardResponseHeaders(
+				[]pipeline.Step{prefillStep, decodeStep},
+				[]string{reqcommon.DisaggregatedRevisionHeaderKey, "x-disagg-slice"},
+			)
+			if err != nil {
+				t.Fatalf("build pipeline: %v", err)
+			}
+
+			reqCtx := &pipeline.RequestContext{
+				RequestID:    "test-revision-decision-flow",
+				OriginalPath: reqcommon.PathChatCompletions,
+				EncodeFanout: tc.encodeFanout,
+				Body: map[string]any{
+					"model":    "llama-3",
+					"messages": []any{map[string]any{"role": "user", "content": "hello"}},
+				},
+				ResponseWriter: httptest.NewRecorder(),
+			}
+			if err := p.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("pipeline failed: %v", err)
+			}
+
+			if got := decodeHeaders.Get(reqcommon.DisaggregatedRevisionHeaderKey); got != tc.wantDecodeRevision {
+				t.Errorf("decode revision header = %q, want %q", got, tc.wantDecodeRevision)
+			}
+			if got := decodeHeaders.Get("X-Disagg-Slice"); got != "nvl72-domain-2" {
+				t.Errorf("decode slice header = %q, want %q", got, "nvl72-domain-2")
+			}
+			prefillID := prefillHeaders.Get(reqcommon.RevisionDecisionIDHeaderKey)
+			decodeID := decodeHeaders.Get(reqcommon.RevisionDecisionIDHeaderKey)
+			if prefillID == "" || decodeID != prefillID {
+				t.Errorf("revision decision IDs = %q (prefill), %q (decode), want one value", prefillID, decodeID)
+			}
+			if got := prefillHeaders.Get(reqcommon.RevisionRedecisionIDHeaderKey); got != "" {
+				t.Errorf("prefill revision redecision ID = %q, want none", got)
+			}
+			redecisionID := decodeHeaders.Get(reqcommon.RevisionRedecisionIDHeaderKey)
+			if got := redecisionID != ""; got != tc.wantRedecision {
+				t.Errorf("decode has a revision redecision ID = %t, want %t", got, tc.wantRedecision)
+			}
+			if tc.wantRedecision && redecisionID == decodeID {
+				t.Errorf("revision redecision ID equals the decision ID %q", decodeID)
+			}
+		})
+	}
+}
+
 // A decode worker that received KV blocks from prefill counts them as its own
 // prompt-cache hits, so the count the client must see is the prefill worker's.
 func TestCachedTokens_FlowFromPrefillToDecode(t *testing.T) {
@@ -792,24 +900,31 @@ func clientUsageCount(t *testing.T, body string, read func(any) (int, bool)) int
 }
 
 func TestResponseHeaders_FlowFromConditionalDecodeMiss(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		probeRevision string
-		forceStream   bool
-	}{
-		{name: "miss carries the revision", probeRevision: "revision-b"},
+	for _, tc := range []conditionalDecodeMissCase{
+		{name: "miss carries the revision", probeRevision: "revision-b", wantDecodeRevision: "revision-b"},
 		{name: "miss without the revision", probeRevision: ""},
-		{name: "forced miss carries the revision", probeRevision: "revision-b", forceStream: true},
+		{name: "forced miss carries the revision", probeRevision: "revision-b", wantDecodeRevision: "revision-b", forceStream: true},
+		{name: "miss_revision_is_released_without_a_nixl_handoff", probeRevision: "revision-b", kvConnector: kv.NIXL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forEachMissStatus(t, func(t *testing.T, status int) {
-				runConditionalDecodeMissHeaderFlow(t, status, tc.probeRevision, tc.forceStream)
+				runConditionalDecodeMissHeaderFlow(t, status, tc)
 			})
 		})
 	}
 }
 
-func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, probeRevision string, forceStream bool) {
+type conditionalDecodeMissCase struct {
+	name          string
+	probeRevision string
+	// kvConnector selects the prefill and decode connector; empty selects the
+	// default. The prefill reply carries an empty kv_transfer_params.
+	kvConnector        string
+	wantDecodeRevision string
+	forceStream        bool
+}
+
+func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, tc conditionalDecodeMissCase) {
 	t.Helper()
 	var prefillHeaders, decodeHeaders http.Header
 	var probeStream any
@@ -820,8 +935,8 @@ func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, probeRevis
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			probeStream = body["stream"]
-			if probeRevision != "" {
-				w.Header().Set("X-LLM-D-Disagg-Revision", probeRevision)
+			if tc.probeRevision != "" {
+				w.Header().Set("X-LLM-D-Disagg-Revision", tc.probeRevision)
 			}
 			w.WriteHeader(missStatus)
 
@@ -831,7 +946,7 @@ func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, probeRevis
 
 		case r.Header.Get(reqcommon.EPPProfileHeaderKey) == gateway.PhaseDecode:
 			decodeHeaders = r.Header.Clone()
-			if forceStream {
+			if tc.forceStream {
 				sseReply(condForcedFrames...)(w, r)
 				return
 			}
@@ -852,15 +967,15 @@ func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, probeRevis
 	if err != nil {
 		t.Fatalf("build conditional-decode step: %v", err)
 	}
-	prefillStep, err := NewPrefillStep(gwClient, map[string]any{})
+	prefillStep, err := NewPrefillStep(gwClient, map[string]any{ParamKVConnector: tc.kvConnector})
 	if err != nil {
 		t.Fatalf("build prefill step: %v", err)
 	}
-	decodeStep, err := NewDecodeStep(gwClient, map[string]any{})
+	decodeStep, err := NewDecodeStep(gwClient, map[string]any{ParamKVConnector: tc.kvConnector})
 	if err != nil {
 		t.Fatalf("build decode step: %v", err)
 	}
-	if forceStream {
+	if tc.forceStream {
 		if err := EnableForceStream([]pipeline.Step{conditionalDecodeStep, prefillStep, decodeStep}, "", "", ""); err != nil {
 			t.Fatalf("enable force-stream: %v", err)
 		}
@@ -886,14 +1001,14 @@ func runConditionalDecodeMissHeaderFlow(t *testing.T, missStatus int, probeRevis
 		t.Fatalf("pipeline failed: %v", err)
 	}
 
-	if forceStream && probeStream != true {
+	if tc.forceStream && probeStream != true {
 		t.Fatalf("probe stream = %v, want the forced probe", probeStream)
 	}
-	if got := prefillHeaders.Get("X-LLM-D-Disagg-Revision"); got != probeRevision {
-		t.Errorf("prefill revision header = %q, want %q", got, probeRevision)
+	if got := prefillHeaders.Get("X-LLM-D-Disagg-Revision"); got != tc.probeRevision {
+		t.Errorf("prefill revision header = %q, want %q", got, tc.probeRevision)
 	}
-	if got := decodeHeaders.Get("X-LLM-D-Disagg-Revision"); got != probeRevision {
-		t.Errorf("decode revision header = %q, want %q", got, probeRevision)
+	if got := decodeHeaders.Get("X-LLM-D-Disagg-Revision"); got != tc.wantDecodeRevision {
+		t.Errorf("decode revision header = %q, want %q", got, tc.wantDecodeRevision)
 	}
 }
 

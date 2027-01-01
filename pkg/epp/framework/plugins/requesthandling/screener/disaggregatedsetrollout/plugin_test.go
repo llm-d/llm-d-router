@@ -726,6 +726,35 @@ func TestScreenerUsesSharedRevisionDecisionID(t *testing.T) {
 	}
 }
 
+// Prefill stored v1, whose last decode Pod is gone while its prefill Pod
+// remains, so the Screener still coordinates.
+func TestScreenerRedecisionIDReplacesStoredRevision(t *testing.T) {
+	screener := newTestScreener(validConfig())
+	v1Decode := readyPod("v1-decode", "v1", "decode")
+	seedPods(t, screener, readyPod("v1-prefill", "v1", "prefill"), v1Decode)
+	seedPods(t, screener, readyPod("v2-prefill", "v2", "prefill"), readyPod("v2-decode", "v2", "decode"))
+
+	headers := map[string]string{reqcommon.RevisionDecisionIDHeaderKey: "decision-id"}
+	request := &fwksched.InferenceRequest{Headers: headers}
+	if got := screenCandidates(t, screener, request, candidatePool(1, 0)); len(got) != 1 {
+		t.Fatalf("prefill screening returned %v", got)
+	}
+
+	handler := &podNotificationHandler{screener: screener}
+	if err := handler.Extract(t.Context(), podEvent(t, v1Decode, fwkdl.EventDelete)); err != nil {
+		t.Fatal(err)
+	}
+	if got := screenCandidates(t, screener, request, candidatePool(0, 1)); len(got) != 0 {
+		t.Fatalf("the decision ID must keep the stored revision, got %v", got)
+	}
+
+	headers[reqcommon.RevisionRedecisionIDHeaderKey] = "redecision-id"
+	got := screenCandidates(t, screener, request, candidatePool(0, 1))
+	if len(got) != 1 || got[0].GetMetadata().Labels[testRevLabel] != "v2" {
+		t.Fatalf("redecision did not choose revision v2: %v", got)
+	}
+}
+
 func TestScreenerUsesRequestIDWithoutRevisionDecisionID(t *testing.T) {
 	screener := newTestScreener(validConfig())
 	seedCounts(t, screener, map[string]map[string]int{
