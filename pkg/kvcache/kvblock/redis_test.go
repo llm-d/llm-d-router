@@ -27,6 +27,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	miniredisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/go-logr/logr/funcr"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -155,6 +156,146 @@ func TestRedisClear_KeepsEngineMappingsOfOtherPods(t *testing.T) {
 	got, err := index.GetRequestKey(ctx, 11)
 	require.NoError(t, err)
 	require.Equal(t, BlockHash(22), got)
+}
+
+// roundTripCounter counts one round trip per command or pipeline sent.
+type roundTripCounter struct{ trips atomic.Int64 }
+
+func (c *roundTripCounter) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (c *roundTripCounter) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		c.trips.Add(1)
+		return next(ctx, cmd)
+	}
+}
+
+func (c *roundTripCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		c.trips.Add(1)
+		return next(ctx, cmds)
+	}
+}
+
+func TestRedisClear_PipelinesRoundTrips(t *testing.T) {
+	const numKeys = 1000
+	tests := []struct {
+		name        string
+		targetEvery int
+	}{
+		{name: "target_holds_every_key", targetEvery: 1},
+		{name: "target_holds_some_keys", targetEvery: 7},
+		{name: "target_holds_no_key", targetEvery: numKeys + 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			index := createRedisIndexForTesting(t)
+			keeper := PodEntry{PodIdentifier: "keeper", DeviceTier: "gpu"}
+			keys := make([]BlockHash, numKeys)
+			for i := range keys {
+				keys[i] = BlockHash(i + 1)
+				entries := []PodEntry{keeper}
+				if (i+1)%tt.targetEvery == 0 {
+					// A tier per key exposes an HDEL sent to the wrong key.
+					entries = append(entries, PodEntry{PodIdentifier: "target", DeviceTier: keys[i].String()})
+				}
+				require.NoError(t, index.Add(ctx, nil, keys[i:i+1], entries))
+			}
+
+			counter := &roundTripCounter{}
+			index.(*RedisIndex).RedisClient.AddHook(counter)
+			require.NoError(t, index.Clear(ctx, "target"))
+			trips := counter.trips.Load()
+			t.Logf("Clear took %d round trips for %d keys", trips, numKeys)
+
+			got, err := index.Lookup(ctx, keys, nil)
+			require.NoError(t, err)
+			for _, key := range keys {
+				require.Equal(t, []PodEntry{keeper}, got[key], "key %s", key)
+			}
+			require.Less(t, trips, int64(50))
+		})
+	}
+}
+
+func TestRedisClear_ReturnsCommandErrorAndCanBeRepeated(t *testing.T) {
+	for _, failing := range []string{"HKEYS", "HDEL"} {
+		t.Run(strings.ToLower(failing), func(t *testing.T) {
+			server := miniredis.RunT(t)
+			index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+			require.NoError(t, err)
+			require.NoError(t, index.Add(t.Context(), nil, []BlockHash{1, 2, 3}, []PodEntry{{PodIdentifier: "target"}}))
+
+			var calls atomic.Int64
+			failedKey := make(chan string, 1)
+			server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, args ...string) bool {
+				if command != failing || calls.Add(1) != 2 {
+					return false
+				}
+				failedKey <- args[0]
+				peer.WriteError("ERR injected")
+				return true
+			})
+
+			err = index.Clear(t.Context(), "target")
+			require.Len(t, failedKey, 1, "expected the second %s to fail", failing)
+			key := <-failedKey
+			require.ErrorContains(t, err, "failed for "+key+": ERR injected")
+			require.NoError(t, index.Clear(t.Context(), "target"))
+			require.Empty(t, server.Keys())
+		})
+	}
+}
+
+func TestRedisClear_ReturnsContextCanceled(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	require.NoError(t, index.Add(t.Context(), nil, []BlockHash{1}, []PodEntry{{PodIdentifier: "target"}}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		if command == "HKEYS" {
+			cancel()
+		}
+		return false
+	})
+
+	require.ErrorIs(t, index.Clear(ctx, "target"), context.Canceled)
+	require.True(t, server.Exists("1"))
+}
+
+func TestRedisClear_KeepsFieldsAddedAfterRead(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+	keys := []BlockHash{1}
+	require.NoError(t, index.Add(t.Context(), nil, keys, []PodEntry{{PodIdentifier: "target"}}))
+
+	added := []PodEntry{{PodIdentifier: "keeper"}, {PodIdentifier: "target", DeviceTier: "cpu"}}
+	addErr := make(chan error, 1)
+	var firstRead sync.Once
+	var read atomic.Bool
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, _ ...string) bool {
+		// Adding on the first command after HKEYS exposes a second read.
+		if read.Swap(false) {
+			addErr <- index.Add(t.Context(), nil, keys, added)
+		}
+		if command == "HKEYS" {
+			firstRead.Do(func() { read.Store(true) })
+		}
+		return false
+	})
+
+	require.NoError(t, index.Clear(t.Context(), "target"))
+	require.Len(t, addErr, 1, "expected Add to run after HKEYS")
+	require.NoError(t, <-addErr)
+	got, err := index.Lookup(t.Context(), keys, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, added, got[1])
 }
 
 // TestRedisIndexEvictLookupFailure verifies that a lookup failure (e.g. lost

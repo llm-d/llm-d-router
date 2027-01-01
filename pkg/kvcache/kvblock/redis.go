@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -515,19 +516,38 @@ func redisEngineKey(engineKey BlockHash) string {
 	return redisEngineKeyPrefix + engineKey.String()
 }
 
+// execClearPipeline sends the queued commands and names the key of the first
+// one that failed.
+func execClearPipeline(ctx context.Context, pipe redis.Pipeliner, op string) error {
+	cmds, err := pipe.Exec(ctx)
+	if err == nil {
+		return nil
+	}
+	for _, cmd := range cmds {
+		if cmd.Err() != nil {
+			return fmt.Errorf("clear %s failed for %v: %w", op, cmd.Args()[1], err)
+		}
+	}
+	// A Redis error during connection setup is not set on any command.
+	return fmt.Errorf("clear %s failed: %w", op, err)
+}
+
 // Clear removes every hash field for the pod on deviceTiers, or on every device
 // tier when none is given, across all request-key hashes. Each field is a
 // JSON-encoded PodEntry, so matching decodes the field, whatever its group or
-// variant. It pages the keyspace with SCAN (skipping non-hash keys) and HDELs
-// the pod's fields, then prunes the engine key mappings whose request keys are
-// all empty: no BlockRemoved follows for the cleared blocks, so Evict would
-// never prune them. O(keyspace), but Clear is rare and
-// off the Lookup/Add hot path. Because it deletes from the shared store, it is
-// correct for multi-replica deployments with no cross-process coordination.
+// variant. It pages the keyspace with SCAN (skipping non-hash keys) and pipelines
+// the HKEYS and HDELs in groups of keys, then prunes the engine key mappings
+// whose request keys are all empty: no BlockRemoved follows for the cleared
+// blocks, so Evict would never prune them. O(keyspace), but Clear is rare and
+// off the Lookup/Add hot path. It deletes from the shared store, so one call
+// covers every replica, but it is not atomic: a field that a concurrent Add
+// writes before the HDEL of its key can be lost.
 func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
 	logger := log.FromContext(ctx).WithName("kvblock.RedisIndex.Clear").WithValues("deviceTiers", deviceTiers)
 
 	const scanBatch int64 = 1024
+	// Bounds the replies held in memory and the gap between HKEYS and HDEL.
+	const clearPipelineKeys = 128
 	removed := 0
 	var cursor uint64
 	for {
@@ -535,26 +555,34 @@ func (r *RedisIndex) Clear(ctx context.Context, podIdentifier string, deviceTier
 		if err != nil {
 			return fmt.Errorf("clear scan failed: %w", err)
 		}
-		for _, key := range keys {
-			fields, err := r.RedisClient.HKeys(ctx, key).Result()
-			if err != nil {
-				return fmt.Errorf("clear hkeys failed for %s: %w", key, err)
+		for group := range slices.Chunk(keys, clearPipelineKeys) {
+			pipe := r.RedisClient.Pipeline()
+			reads := make([]*redis.StringSliceCmd, len(group))
+			for i, key := range group {
+				reads[i] = pipe.HKeys(ctx, key)
+			}
+			if err := execClearPipeline(ctx, pipe, "hkeys"); err != nil {
+				return err
 			}
 
-			var stale []string
-			for _, field := range fields {
-				if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier && entry.onTiers(deviceTiers) {
-					stale = append(stale, field)
+			matched := 0
+			for i, key := range group {
+				var stale []string
+				for _, field := range reads[i].Val() {
+					if entry, ok := decodeRedisPodField(field); ok && entry.PodIdentifier == podIdentifier && entry.onTiers(deviceTiers) {
+						stale = append(stale, field)
+					}
+				}
+				if len(stale) > 0 {
+					pipe.HDel(ctx, key, stale...)
+					matched += len(stale)
 				}
 			}
-			if len(stale) == 0 {
-				continue
+			// Exec sends nothing when no key in the group holds the pod.
+			if err := execClearPipeline(ctx, pipe, "hdel"); err != nil {
+				return err
 			}
-
-			if err := r.RedisClient.HDel(ctx, key, stale...).Err(); err != nil {
-				return fmt.Errorf("clear hdel failed for %s: %w", key, err)
-			}
-			removed += len(stale)
+			removed += matched
 		}
 
 		if cursor = next; cursor == 0 {
