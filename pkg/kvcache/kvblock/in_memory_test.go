@@ -132,6 +132,24 @@ func TestInMemoryIndexTailEvictionKeepsEngineMappings(t *testing.T) {
 	assert.Empty(t, podsPerKey)
 }
 
+// Two engine keys of one canonical block with different histories both keep their
+// mapping when the table holds more engine keys than Size.
+func TestInMemoryIndexOverflowKeepsSiblingEngineKey(t *testing.T) {
+	ctx := t.Context()
+	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 4})
+	require.NoError(t, err)
+	podB := []PodEntry{{PodIdentifier: "b", DeviceTier: "gpu"}}
+
+	require.NoError(t, index.Add(ctx, []BlockHash{1, 2}, []BlockHash{10}, []PodEntry{{PodIdentifier: "a", DeviceTier: "gpu"}}))
+	require.NoError(t, index.Add(ctx, []BlockHash{1, 3}, []BlockHash{20}, podB))
+	require.NoError(t, index.Add(ctx, []BlockHash{4, 5}, []BlockHash{30}, []PodEntry{{PodIdentifier: "c", DeviceTier: "gpu"}}))
+	require.NoError(t, index.Evict(ctx, EngineKey, []BlockHash{3}, podB))
+
+	hits, err := index.Lookup(ctx, []BlockHash{20}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, hits[20])
+}
+
 func TestInMemoryIndexAddKeepsResidentPrefixEntries(t *testing.T) {
 	ctx := logging.NewTestLoggerIntoContext(t.Context())
 	index, err := NewInMemoryIndex(&InMemoryIndexConfig{Size: 2, PodCacheSize: 2})

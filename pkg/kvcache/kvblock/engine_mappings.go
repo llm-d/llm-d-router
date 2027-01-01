@@ -37,9 +37,20 @@ type engineMapping struct {
 // engineKeyRef is the table entry of an engine key.
 type engineKeyRef struct {
 	mapping *engineMapping
+	// own holds the request keys of an engine key whose history differs from that of
+	// the mapping it shares. It is nil otherwise.
+	own *[]BlockHash
 	// interior is set when the engine block ends inside a canonical block, so that no
 	// child can be chained on it.
 	interior bool
+}
+
+// requestKeys returns the request keys of the engine key. The mapping is not nil.
+func (r engineKeyRef) requestKeys() []BlockHash {
+	if r.own != nil {
+		return *r.own
+	}
+	return r.mapping.requestKeys
 }
 
 // engineMappings resolves the engine keys that KV events name.
@@ -87,8 +98,9 @@ func (t *engineMappings) resolve(engineKey BlockHash) engineKeyRef {
 
 // storeLocked maps engineKey, a slice of one key, to request keys. The table keeps
 // both slices. shared is the mapping that another engine key of the same canonical
-// block got in this write, or nil. The caller also holds mu, and calls settle after
-// it has stored the pod entries.
+// block got in this write, or nil. The engine key joins it even when their histories
+// differ, so that the pod entries holding it keep every engine key of the block. The
+// caller also holds mu, and calls settle after it has stored the pod entries.
 func (t *engineMappings) storeLocked(engineKey, requestKeys []BlockHash, interior bool, shared *engineMapping) *engineMapping {
 	old, m := t.byEngineKey[engineKey[0]].mapping, shared
 	if m == nil && old != nil && slices.Equal(old.requestKeys, requestKeys) {
@@ -103,7 +115,12 @@ func (t *engineMappings) storeLocked(engineKey, requestKeys []BlockHash, interio
 	} else if m != old {
 		m.engineKeys = append(m.engineKeys, engineKey[0])
 	}
-	t.byEngineKey[engineKey[0]] = engineKeyRef{mapping: m, interior: interior}
+	ref := engineKeyRef{mapping: m, interior: interior}
+	if !slices.Equal(m.requestKeys, requestKeys) {
+		own := requestKeys
+		ref.own = &own
+	}
+	t.byEngineKey[engineKey[0]] = ref
 	return m
 }
 

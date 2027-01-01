@@ -615,7 +615,12 @@ func (m *InMemoryIndex) setEngineMappings(out []*engineMapping, engineKeys, requ
 				hi = lo + 1
 			}
 		}
-		mapping := m.engineMappings.storeLocked(engineKeys[pe:pe+1:pe+1], requestKeys[lo:hi:hi], interior, out[lo])
+		var old []BlockHash
+		if prior := m.engineMappings.byEngineKey[engineKeys[pe]]; prior.mapping != nil {
+			old = prior.requestKeys()
+		}
+		rks := mergeRequestKeys(old, requestKeys[lo:hi:hi])
+		mapping := m.engineMappings.storeLocked(engineKeys[pe:pe+1:pe+1], rks, interior, out[lo])
 		for i := lo; i < hi; i++ {
 			out[i] = mapping
 		}
@@ -642,14 +647,14 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		// emptied request key.
 		var released []*engineMapping
 		for _, key := range keys {
-			mapping := m.engineMappings.resolve(key).mapping
-			if mapping == nil {
+			ref := m.engineMappings.resolve(key)
+			if ref.mapping == nil {
 				if traceLogger.Enabled() {
 					traceLogger.Info("engineKey not found in mapping, nothing to evict", "engineKey", key)
 				}
 				continue
 			}
-			for _, rk := range mapping.requestKeys {
+			for _, rk := range ref.requestKeys() {
 				m.evictPodsFromRequestKey(rk, key, entries, &released, traceLogger)
 			}
 		}
@@ -661,8 +666,8 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 			m.engineMappings.release(mapping)
 		}
 		for _, key := range keys {
-			mapping := m.engineMappings.resolve(key).mapping
-			if mapping != nil && mapping.entries == 0 && !m.anyResidentLocked(mapping.requestKeys) {
+			ref := m.engineMappings.resolve(key)
+			if ref.mapping != nil && ref.mapping.entries == 0 && !m.anyResidentLocked(ref.requestKeys()) {
 				m.engineMappings.delete(key)
 			}
 		}
@@ -838,7 +843,8 @@ func (m *InMemoryIndex) GetRequestKey(ctx context.Context, engineKey BlockHash) 
 	if ref.interior {
 		return EmptyBlockHash, fmt.Errorf("%w: engine key %s ends inside a canonical block", ErrNoRequestKey, engineKey.String())
 	}
-	return ref.mapping.requestKeys[len(ref.mapping.requestKeys)-1], nil
+	requestKeys := ref.requestKeys()
+	return requestKeys[len(requestKeys)-1], nil
 }
 
 // GetRequestKeys resolves each engine key on its own and does not take mu, so
@@ -849,8 +855,8 @@ func (m *InMemoryIndex) GetRequestKeys(ctx context.Context, engineKeys []BlockHa
 	}
 	groups := make([][]BlockHash, len(engineKeys))
 	for i, engineKey := range engineKeys {
-		if mapping := m.engineMappings.resolve(engineKey).mapping; mapping != nil {
-			groups[i] = mapping.requestKeys
+		if ref := m.engineMappings.resolve(engineKey); ref.mapping != nil {
+			groups[i] = latestStoreKeys(ref.requestKeys())
 		}
 	}
 	return groups, nil
