@@ -1378,6 +1378,8 @@ type ContentBlock struct {
 	AudioURL   AudioURLBlock `json:"audio_url"`
 	InputAudio AudioBlock    `json:"input_audio"`
 	VideoURL   VideoBlock    `json:"video_url"`
+	Refusal    string        `json:"refusal,omitempty"`
+	Thinking   string        `json:"thinking,omitempty"`
 }
 
 type ImageBlock struct {

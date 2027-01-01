@@ -502,6 +502,21 @@ func (s *chatScanner) scanContentBlocks(message int) ([]request.ContentBlock, bo
 	}
 }
 
+func (s *chatScanner) scanContentString(dst *string) bool {
+	if s.consumeNull() {
+		*dst = ""
+		return true
+	}
+
+	value, ok := s.scanCopiedString()
+	if !ok {
+		return false
+	}
+
+	*dst = value
+	return true
+}
+
 func (s *chatScanner) scanContentBlock(block *request.ContentBlock, message, index int) bool {
 	body := s.data
 	done, ok := s.openContainer('}')
@@ -534,6 +549,16 @@ func (s *chatScanner) scanContentBlock(block *request.ContentBlock, message, ind
 			case s.consumeNull():
 				block.Text = ""
 			default:
+				return false
+			}
+
+		case reqcommon.PartTypeRefusal:
+			if !s.scanContentString(&block.Refusal) {
+				return false
+			}
+
+		case "thinking":
+			if !s.scanContentString(&block.Thinking) {
 				return false
 			}
 
