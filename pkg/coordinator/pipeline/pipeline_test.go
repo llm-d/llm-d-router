@@ -624,6 +624,37 @@ func TestExecute_ExecutionPathTable(t *testing.T) {
 	}
 }
 
+func TestExecute_ExecutionPathWithoutPrefillRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		prefillStep  bool
+		encodeFanout int
+		wantPath     string
+	}{
+		{"skipped_prefill", true, 0, metricsutil.DisaggPathDecodeOnly},
+		{"skipped_prefill_with_encode_requests", true, 2, metricsutil.DisaggPathEncodeDecode},
+		{"no_prefill_step", false, 0, metricsutil.DisaggPathDecodeOnly},
+		{"no_prefill_step_with_encode_requests", false, 2, metricsutil.DisaggPathEncodeDecode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newMetricsRegistry(t)
+			steps := []Step{&mockStep{name: "encode", fn: func(_ context.Context, rc *RequestContext) error {
+				rc.EncodeFanout = tc.encodeFanout
+				return nil
+			}}}
+			if tc.prefillStep {
+				steps = append(steps, &mockStep{name: "prefill", fn: func(_ context.Context, rc *RequestContext) error {
+					rc.PrefillSkipped = true
+					return nil
+				}})
+			}
+			steps = append(steps, &mockStep{name: "decode", fn: func(_ context.Context, _ *RequestContext) error { return nil }})
+			require.NoError(t, New(steps).Execute(t.Context(), &RequestContext{Model: "m"}))
+			require.InDelta(t, 1.0, pathCount(t, reg, tc.wantPath), 1e-9)
+		})
+	}
+}
+
 func TestExecute_ExecutionPathRecordedOnDecodeFailure(t *testing.T) {
 	// Regular decode fails after running: path totals must still record the
 	// request as prefill-decode.
