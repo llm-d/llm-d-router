@@ -722,10 +722,7 @@ coordinator:
     startupProbe: {}
     livenessProbe: {}
     securityContext: {}
-    resources:
-      requests:
-        cpu: "4"
-        memory: 8Gi
+    resources: {}
     env: []
     volumeMounts: []
     volumes: []

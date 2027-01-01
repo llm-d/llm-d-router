@@ -143,9 +143,9 @@ verify_coordinator_frontend() {
     coordinator-loopback|coordinator-loopback-empty-resources)
       expected_summary='["Always",null,null,null,{"requests":{"cpu":"4","memory":"8Gi"}}]' ;;
     coordinator-loopback-limits-only)
-      expected_summary='["Always",null,null,null,{"limits":{"memory":"16Gi"},"requests":{"cpu":"4","memory":"8Gi"}}]' ;;
+      expected_summary='["Always",null,null,null,{"limits":{"cpu":"1","memory":"2Gi"}}]' ;;
     coordinator-loopback-sparse-requests)
-      expected_summary='["Always",null,null,null,{"requests":{"cpu":"4","memory":"2Gi"}}]' ;;
+      expected_summary='["Always",null,null,null,{"requests":{"memory":"2Gi"}}]' ;;
     coordinator-loopback-null-resources)
       expected_summary='["Always",null,null,null,null]' ;;
     coordinator-loopback-sglang)
@@ -554,7 +554,7 @@ test_cases_llm_d_router_standalone["coordinator-per-role-pool"]="${coordinator_b
 test_cases_llm_d_router_standalone["coordinator-render-service"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.renderService.enabled=true --set router.coordinator.config.pipeline.steps[0].type=render --set router.coordinator.config.pipeline.steps[1].type=prefill --set router.coordinator.config.pipeline.steps[2].type=decode"
 test_cases_llm_d_router_standalone["coordinator-loopback"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
 test_cases_llm_d_router_standalone["coordinator-loopback-empty-resources"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set-json router.coordinator.frontend.resources={}"
-test_cases_llm_d_router_standalone["coordinator-loopback-limits-only"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set router.coordinator.frontend.resources.limits.memory=16Gi"
+test_cases_llm_d_router_standalone["coordinator-loopback-limits-only"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set-string router.coordinator.frontend.resources.limits.cpu=1 --set router.coordinator.frontend.resources.limits.memory=2Gi"
 test_cases_llm_d_router_standalone["coordinator-loopback-sparse-requests"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set router.coordinator.frontend.resources.requests.memory=2Gi"
 test_cases_llm_d_router_standalone["coordinator-loopback-null-resources"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set router.coordinator.frontend.resources=null"
 test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.config.pipeline.kv_connector=kv-sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.maxInflight=16 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
