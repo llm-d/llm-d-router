@@ -100,6 +100,9 @@ func registerDNSMetrics() {
 // disabled. The --metrics-port flag (Config.MetricsPort) takes precedence; the
 // MORIIO_METRICS_ADDR env var is a backward-compatible fallback.
 func (s *Server) metricsAddr() string {
+	if s.config.metricsDisabled {
+		return ""
+	}
 	if s.config.MetricsPort > 0 {
 		return fmt.Sprintf(":%d", s.config.MetricsPort)
 	}

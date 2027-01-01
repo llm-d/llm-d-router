@@ -81,9 +81,13 @@ This registry is separate from the router pod's EPP registry and contains the
 [tool-calling request-field](#sidecar-tool-calling-request-fields), and
 [MoRI-IO DNS re-resolution](#mori-io-dns-re-resolution) metrics.
 
-The endpoint is disabled by default. Pass `--metrics-port` (e.g. `--metrics-port=9090`) to the
-sidecar to enable it; `0` (the default) disables it. The `MORIIO_METRICS_ADDR` env var
-(e.g. `:9090`) is a backward-compatible fallback, consulted only when `--metrics-port` is unset.
+Pass a positive port such as `--metrics-port=9090` to serve metrics on that port.
+Pass `--metrics-port=0` or a negative value to disable the endpoint even if YAML sets a
+positive port or `MORIIO_METRICS_ADDR` is set.
+
+If you omit the flag, the sidecar uses a positive `metrics-port` from YAML. If the YAML
+value is missing, zero, or negative, the sidecar uses `MORIIO_METRICS_ADDR` (for example,
+`:9090`). Without an address, the endpoint stays disabled.
 
 The endpoint serves plain HTTP by default. Pass `--metrics-cert-dir` with a directory containing
 `tls.crt` and `tls.key` to serve it over TLS instead. Missing or invalid files stop the sidecar; the

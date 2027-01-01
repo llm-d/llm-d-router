@@ -179,6 +179,78 @@ func TestServeMetrics_ListenError(t *testing.T) {
 	require.ErrorIs(t, s.serveMetrics(ctx), syscall.EADDRINUSE)
 }
 
+// startMetricsWithFlags parses args as the sidecar command line does and starts
+// the metrics server. Every address a test configures is already held, so the
+// returned bind error names the address the server chose. A nil error means it
+// never tried to bind.
+func startMetricsWithFlags(t *testing.T, args ...string) error {
+	t.Helper()
+	opts, fs := newTestOptions(t)
+	require.NoError(t, fs.Parse(args))
+	require.NoError(t, opts.Complete())
+	require.NoError(t, opts.Validate())
+
+	timeoutCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	grp, ctx := errgroup.WithContext(timeoutCtx)
+	NewProxy(opts.Config).maybeStartMetrics(ctx, grp)
+	err := grp.Wait()
+	require.NoError(t, timeoutCtx.Err(), "metrics server ran on an address the test does not hold")
+	return err
+}
+
+// holdPort keeps a wildcard port bound for the test and returns it as ":port".
+func holdPort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	return ":" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+}
+
+func TestMetricsPortFlagDisablesEnvFallback(t *testing.T) {
+	t.Setenv(envMoRIIOMetricsAddr, holdPort(t))
+	yamlPort := holdPort(t)[1:]
+
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "zero", args: []string{"--metrics-port=0"}},
+		{name: "negative", args: []string{"--metrics-port=-1"}},
+		{name: "zero_over_positive_yaml", args: []string{"--metrics-port=0", "--configuration={metrics-port: " + yamlPort + "}"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, startMetricsWithFlags(t, tt.args...))
+		})
+	}
+}
+
+func TestMetricsListenAddress(t *testing.T) {
+	envAddr, portAddr := holdPort(t), holdPort(t)
+	t.Setenv(envMoRIIOMetricsAddr, envAddr)
+
+	tests := []struct {
+		name     string
+		args     []string
+		wantAddr string
+	}{
+		{name: "flag_omitted", wantAddr: envAddr},
+		{name: "flag_positive", args: []string{"--metrics-port=" + portAddr[1:]}, wantAddr: portAddr},
+		{name: "yaml_zero", args: []string{"--configuration={metrics-port: 0}"}, wantAddr: envAddr},
+		{name: "yaml_negative", args: []string{"--configuration={metrics-port: -1}"}, wantAddr: envAddr},
+		{name: "yaml_positive", args: []string{"--configuration={metrics-port: " + portAddr[1:] + "}"}, wantAddr: portAddr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := startMetricsWithFlags(t, tt.args...)
+			require.ErrorIs(t, err, syscall.EADDRINUSE)
+			require.ErrorContains(t, err, "listen tcp "+tt.wantAddr+":")
+		})
+	}
+}
+
 func TestServeMetrics_TLS(t *testing.T) {
 	certDir := testCertDir(t)
 

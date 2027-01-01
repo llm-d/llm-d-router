@@ -124,14 +124,14 @@ type Config struct {
 	// TLSCipherSuites are the TLS 1.2 and below cipher suites accepted by the sidecar server.
 	TLSCipherSuites []uint16
 
-	// MetricsPort is the port for the Prometheus /metrics endpoint. 0 (the
-	// default) disables it; when > 0 the sidecar serves the shared metrics
-	// registry (carrying the moriio_dns_* and llm_d_disagg_sidecar_* counters)
-	// at /metrics on that port, on a separate address from the data-plane
-	// proxy port so the model server's own /metrics path stays reachable
-	// through the proxy. Takes precedence over the MORIIO_METRICS_ADDR env
-	// var (kept for backward compatibility).
+	// MetricsPort selects a separate port for the sidecar's Prometheus /metrics
+	// endpoint so the model server's /metrics path stays reachable through
+	// the proxy. A zero or negative value falls back to MORIIO_METRICS_ADDR
+	// unless the command line explicitly disables metrics.
 	MetricsPort int
+	// metricsDisabled is set when --metrics-port is given without a positive
+	// port, which rules out the MORIIO_METRICS_ADDR fallback.
+	metricsDisabled bool
 	// MetricsCertDir is the directory holding tls.crt and tls.key for the
 	// metrics endpoint. Empty (the default) serves metrics over plain HTTP.
 	// Independent of SecureServing/CertPath, which apply to the data-plane
