@@ -34,6 +34,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	attrrestorecost "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/restorecost"
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	preciseproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
@@ -207,6 +208,26 @@ func TestSelectiveKVPluginFactoryRejectsInvalidConfig(t *testing.T) {
 				"waitingQueueStalenessThreshold":"0s"
 			}`,
 			wantError: "waitingQueueStalenessThreshold must be positive",
+		},
+		{
+			name:       "cost_without_cost_model",
+			parameters: `{"loadPolicy":"cost","minExternalReusableTokens":1}`,
+			wantError:  "cost loadPolicy and costModel require each other",
+		},
+		{
+			name:       "cost_model_without_cost_policy",
+			parameters: `{"loadPolicy":"threshold","minExternalReusableTokens":1,"costModel":{"prefillMicrosecondsPerToken":1}}`,
+			wantError:  "cost loadPolicy and costModel require each other",
+		},
+		{
+			name:       "cost_without_token_threshold",
+			parameters: `{"loadPolicy":"cost","costModel":{"prefillMicrosecondsPerToken":1}}`,
+			wantError:  "minExternalReusableTokens must be greater than zero for cost policy",
+		},
+		{
+			name:       "cost_model_without_prefill_cost",
+			parameters: `{"loadPolicy":"cost","minExternalReusableTokens":1,"costModel":{"shards":2}}`,
+			wantError:  "costModel requires prefillMicrosecondsPerToken > 0",
 		},
 	}
 
@@ -434,6 +455,106 @@ func TestSelectiveKVThresholdPolicy(t *testing.T) {
 				assert.False(t, hasParams)
 			}
 			assert.Equal(t, test.wantBodyDirty, body.Mutated)
+		})
+	}
+}
+
+func TestSelectiveKVCostPolicy(t *testing.T) {
+	// A tier that moved tokens of 128 KiB at perToken, last measured age ago.
+	tier := func(perToken, age time.Duration, tokens float64) attrrestorecost.TierTransfer {
+		return attrrestorecost.TierTransfer{
+			UpdatedAt:       time.Now().Add(-age),
+			WeightedBytes:   tokens * (128 << 10),
+			WeightedSeconds: tokens * perToken.Seconds(),
+		}
+	}
+	const us = time.Microsecond
+	fastCPU := tier(12*us, 0, 1e4)
+	tests := []struct {
+		name      string
+		costModel CostModelConfig
+		blocks    map[string]int // of 64 tokens; the token threshold is 16 blocks
+		tiers     map[string]attrrestorecost.TierTransfer
+		waiting   int
+		want      loadAction
+	}{
+		{
+			name:   "short_cpu_prefix_loads_below_the_token_threshold",
+			blocks: map[string]int{"cpu": 2},
+			tiers:  map[string]attrrestorecost.TierTransfer{"cpu": fastCPU},
+			want:   loadEnable,
+		},
+		{
+			// Prefill takes 12.8 ms, the restore 8 ms fixed and 7.7 ms by length.
+			name:      "fixed_cost_and_transfer_together_outweigh_a_short_prefix",
+			costModel: CostModelConfig{TransferFixedMs: 8},
+			blocks:    map[string]int{"cpu": 2},
+			tiers:     map[string]attrrestorecost.TierTransfer{"cpu": tier(60*us, 0, 1e4)},
+			want:      loadDisable,
+		},
+		{
+			name:   "slowest_secondary_tier_prices_the_blocks_outside_cpu_memory",
+			blocks: map[string]int{"cpu": 4, "storage": 400},
+			tiers:  map[string]attrrestorecost.TierTransfer{"cpu": fastCPU, "1:fs": tier(20*us, 0, 1e4), "2:obj": tier(95*us, 0, 1e4)},
+			want:   loadDisable,
+		},
+		{
+			name:      "workers_share_the_load_of_blocks_outside_gpu_memory",
+			costModel: CostModelConfig{Shards: 4},
+			blocks:    map[string]int{"gpu": 40, "cpu": 4, "storage": 60},
+			tiers:     map[string]attrrestorecost.TierTransfer{"cpu": tier(100*us, 0, 1e4), "1:fs": tier(50*us, 0, 1e4)},
+			want:      loadEnable,
+		},
+		{
+			name:    "waiting_queue_still_stops_loading",
+			blocks:  map[string]int{"cpu": 40},
+			tiers:   map[string]attrrestorecost.TierTransfer{"cpu": fastCPU},
+			waiting: 8,
+			want:    loadDisable,
+		},
+		{
+			name:   "old_measurement_leaves_the_token_threshold",
+			blocks: map[string]int{"cpu": 40},
+			tiers:  map[string]attrrestorecost.TierTransfer{"cpu": tier(300*us, 2*restoreCostMaxAge, 1e4)},
+			want:   loadEnable,
+		},
+		{
+			name:   "little_data_leaves_the_token_threshold",
+			blocks: map[string]int{"cpu": 2},
+			tiers:  map[string]attrrestorecost.TierTransfer{"cpu": tier(12*us, 0, 10)},
+			want:   loadDisable,
+		},
+		{
+			name:   "unmeasured_secondary_tier_leaves_the_token_threshold",
+			blocks: map[string]int{"storage": 4},
+			tiers:  map[string]attrrestorecost.TierTransfer{"cpu": fastCPU},
+			want:   loadDisable,
+		},
+		{
+			name:   "no_restore_cost_leaves_the_token_threshold",
+			blocks: map[string]int{"cpu": 40},
+			want:   loadEnable,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.costModel.PrefillMicrosecondsPerToken = 100
+			p, err := New("test", Config{
+				LoadPolicy:                PolicyCost,
+				OffloadPolicy:             PolicyPreserve,
+				MinExternalReusableTokens: 1024,
+				MaxWaitingRequests:        8,
+				CostModel:                 &tt.costModel,
+			})
+			require.NoError(t, err)
+			require.Contains(t, p.Consumes().Required, attrrestorecost.RestoreCostDataKey)
+			result := thresholdResultWithQueue(p, tt.blocks, tt.waiting, time.Now())
+			if tt.tiers != nil {
+				selectedEndpoint(result).Put(attrrestorecost.RestoreCostDataKey,
+					&attrrestorecost.RestoreCost{BytesPerToken: 128 << 10, Tiers: tt.tiers})
+			}
+
+			assert.Equal(t, tt.want, p.decideLoad(t.Context(), result))
 		})
 	}
 }

@@ -2,7 +2,7 @@
 
 **Type:** `selective-kv-policy`
 
-The plugin controls KV loading and offloading independently immediately before EPP dispatches an inference request to the selected endpoint. The loading policy can preserve the request, disable external KV loading, or compare the reusable prefix outside GPU memory with a static deployment-specific threshold. The offloading policy can preserve the request or disable offloading.
+The plugin controls KV loading and offloading independently immediately before EPP dispatches an inference request to the selected endpoint. The loading policy can preserve the request, disable external KV loading, compare the reusable prefix outside GPU memory with a static deployment-specific threshold, or compare its measured restore time with the time to recompute it. The offloading policy can preserve the request or disable offloading.
 
 ## Status and vLLM requirement
 
@@ -12,7 +12,7 @@ The load control depends on [vLLM PR #55885](https://github.com/vllm-project/vll
 
 The minimum vLLM release that honors `max_load_tokens` is v0.31.0. v0.30.0 and earlier releases do not include the change.
 
-Engines older than v0.31.0 accept the request and ignore `max_load_tokens` without an error or a warning, so external loading stays uncapped. The `disable` load policy and the `threshold` load policy have no effect on those engines, while the EPP logs still report the load as disabled. The offload policy does not depend on this change: vLLM v0.29.0 and v0.30.0 honor `max_offload_tokens`.
+Engines older than v0.31.0 accept the request and ignore `max_load_tokens` without an error or a warning, so external loading stays uncapped. The `disable`, `threshold` and `cost` load policies have no effect on those engines, while the EPP logs still report the load as disabled. The offload policy does not depend on this change: vLLM v0.29.0 and v0.30.0 honor `max_offload_tokens`.
 
 ## Configuration
 
@@ -54,6 +54,7 @@ The load policy accepts:
 - `preserve` or omitted: leave `max_load_tokens` unchanged.
 - `disable`: always set `max_load_tokens: 0`.
 - `threshold`: load when the selected endpoint's external reusable tokens meet `minExternalReusableTokens` and its optional waiting-queue gate is open; otherwise set `max_load_tokens: 0`.
+- `cost`: load when restoring the external prefix takes less time than recomputing it, see [Cost policy](#cost-policy).
 
 The offload policy accepts:
 
@@ -75,6 +76,27 @@ Loading and offloading decisions are independent. For example, explicitly disabl
 
 The plugin does not modify `kv_load_tiers`. That field continues to filter secondary tiers, while CPU remains available as a direct source and as the required staging tier for secondary-to-GPU promotion. `max_load_tokens: 0` disables loading regardless of the tier filter.
 
+## Cost policy
+
+The `cost` policy reads the restore time that [`kv-restore-cost-extractor`](../../datalayer/extractor/restorecost/README.md) measures on the selected endpoint. It loads the external prefix when `transferFixedMs` plus the restore time of its tokens is below `prefillMicrosecondsPerToken` times the same tokens. Tokens in CPU memory and tokens only in a secondary tier have separate restore times. The prefix index does not say which secondary tier holds a block, so the slowest measured one prices them.
+
+```yaml
+- type: selective-kv-policy
+  parameters:
+    loadPolicy: cost
+    minExternalReusableTokens: 1024
+    costModel:
+      prefillMicrosecondsPerToken: 340
+      transferFixedMs: 8
+      shards: 2
+```
+
+- `prefillMicrosecondsPerToken` (float, required): prefill time per token, measured as in [Calibrating the static threshold](#calibrating-the-static-threshold-wip).
+- `transferFixedMs` (float, optional, default `0`): the part of a restore that does not grow with its length.
+- `shards` (int, optional, default `1`): the number of GPU workers, as the extractor's README defines it.
+
+The token threshold decides while a tier that holds part of the prefix has less than 64 MiB of measured transfers, or none in the last minute. A tier that the policy stops loading from is therefore measured again when a prefix above `minExternalReusableTokens` arrives. `maxWaitingRequests` and the [limitations](#request-handling-limitations) of threshold mode apply to both decisions.
+
 ## Calibrating the static threshold (WIP)
 
 Calibrate the threshold on the same model, accelerator and CPU topology, tensor parallelism, KV dtype, cache block and offload chunk sizes, connector configuration, and concurrency range used by the deployment. A threshold measured for another deployment is not portable because both recomputation cost and KV restoration cost change with those parameters.
@@ -91,7 +113,7 @@ L_crossover ~= external restore latency at the target percentile / measured pref
 
 This estimate treats restore latency as representative and is only a starting point. The more accurate decision compares the measured curves: loading is beneficial when lookup time, queueing, promotion, and CPU-to-GPU transfer together cost less than recomputing the reusable tokens. Choose `minExternalReusableTokens` as the smallest tested prefix length for which loading consistently improves the target TTFT percentile, then add a safety margin if measurements near the crossing are noisy.
 
-Calibrate CPU-resident and secondary-resident cases separately when both matter. A secondary hit includes secondary-to-CPU promotion before CPU-to-GPU transfer, while a CPU-resident hit does not. The current policy receives a reusable-token count without source-specific restore cost, so one static threshold must be conservative enough for the sources it is allowed to load.
+Calibrate CPU-resident and secondary-resident cases separately when both matter. A secondary hit includes secondary-to-CPU promotion before CPU-to-GPU transfer, while a CPU-resident hit does not. The `threshold` policy receives a reusable-token count without source-specific restore cost, so one static threshold must be conservative enough for the sources it is allowed to load.
 
 Recalibrate after changes to the model, hardware topology, parallelism, KV representation, offload chunking, storage backend, transfer implementation, or expected concurrency. Keep the calibration script and its raw results with the deployment configuration so the threshold can be reproduced.
 
@@ -102,9 +124,7 @@ The token threshold and waiting-queue gate do not measure load-specific transfer
 Possible follow-up policies include:
 
 - Consume pending load bytes and completed transfer throughput, then adjust the crossover estimate using load-specific transfer conditions.
-- Estimate recomputation cost from model-specific prefill time per token and compare it directly with predicted lookup, promotion, queueing, and CPU-to-GPU transfer time.
-- Require enough load-specific samples before allowing transfer telemetry to affect decisions.
-- Track separate restore models for CPU-resident and secondary-resident prefixes once vLLM and the EPP data path expose reliable source provenance and source-specific cost.
+- Measure the prefill cost per token on the endpoint, and add lookup and queueing time to the predicted restore time.
 - Include endpoint health and load in the decision so the gate does not restore KV through a saturated CPU or transfer queue merely because the prefix exceeds the static threshold.
 - Periodically recalibrate from production observations with bounded defaults and fail-open behavior when measurements are missing or stale.
 

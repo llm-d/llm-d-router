@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	attrrestorecost "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/restorecost"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 	preciseproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
@@ -67,6 +68,7 @@ const (
 	PolicyPreserve  Policy = "preserve"
 	PolicyDisable   Policy = "disable"
 	PolicyThreshold Policy = "threshold"
+	PolicyCost      Policy = "cost"
 )
 
 // Config configures per-request KV transfer policy.
@@ -79,6 +81,8 @@ type Config struct {
 	// WaitingQueueStalenessThreshold is the maximum age of the waiting-queue
 	// sample the queue gate acts on. Defaults to 2s if unset.
 	WaitingQueueStalenessThreshold *metav1.Duration `json:"waitingQueueStalenessThreshold,omitempty"`
+	// CostModel holds the constants of the cost policy.
+	CostModel *CostModelConfig `json:"costModel,omitempty"`
 }
 
 // DefaultConfig preserves both transfer directions. Threshold mode uses the
@@ -115,6 +119,7 @@ type Plugin struct {
 	prefixMatchInfoDataKey    plugin.DataKey
 	waitingQueueMu            sync.Mutex
 	waitingQueueByEndpoint    map[string]waitingQueueState
+	costModel                 *CostModelConfig
 }
 
 type waitingQueueState struct {
@@ -137,10 +142,10 @@ func PluginFactory(name string, rawParameters *json.Decoder, _ plugin.Handle) (p
 
 // New constructs a selective KV policy plugin from validated configuration.
 func New(name string, cfg Config) (*Plugin, error) {
-	if cfg.LoadPolicy != PolicyPreserve && cfg.LoadPolicy != PolicyDisable &&
-		cfg.LoadPolicy != PolicyThreshold {
-		return nil, fmt.Errorf("%s: loadPolicy must be %q, %q, or %q, got %q",
-			PluginType, PolicyPreserve, PolicyDisable, PolicyThreshold,
+	usesThreshold := cfg.LoadPolicy == PolicyThreshold || cfg.LoadPolicy == PolicyCost
+	if cfg.LoadPolicy != PolicyPreserve && cfg.LoadPolicy != PolicyDisable && !usesThreshold {
+		return nil, fmt.Errorf("%s: loadPolicy must be %q, %q, %q, or %q, got %q",
+			PluginType, PolicyPreserve, PolicyDisable, PolicyThreshold, PolicyCost,
 			cfg.LoadPolicy)
 	}
 	if cfg.OffloadPolicy != PolicyPreserve && cfg.OffloadPolicy != PolicyDisable {
@@ -152,15 +157,23 @@ func New(name string, cfg Config) (*Plugin, error) {
 			"%s: at least one of loadPolicy or offloadPolicy must be active",
 			PluginType)
 	}
-	if cfg.LoadPolicy == PolicyThreshold && cfg.MinExternalReusableTokens <= 0 {
-		return nil, fmt.Errorf("%s: minExternalReusableTokens must be greater than zero for threshold policy", PluginType)
+	if usesThreshold && cfg.MinExternalReusableTokens <= 0 {
+		return nil, fmt.Errorf("%s: minExternalReusableTokens must be greater than zero for %s policy", PluginType, cfg.LoadPolicy)
+	}
+	if (cfg.LoadPolicy == PolicyCost) != (cfg.CostModel != nil) {
+		return nil, fmt.Errorf("%s: cost loadPolicy and costModel require each other", PluginType)
+	}
+	if cfg.CostModel != nil {
+		if err := cfg.CostModel.validate(); err != nil {
+			return nil, fmt.Errorf("%s: %w", PluginType, err)
+		}
 	}
 	if cfg.MaxWaitingRequests < 0 {
 		return nil, fmt.Errorf("%s: maxWaitingRequests must not be negative", PluginType)
 	}
-	if cfg.MaxWaitingRequests > 0 && cfg.LoadPolicy != PolicyThreshold {
+	if cfg.MaxWaitingRequests > 0 && !usesThreshold {
 		return nil, fmt.Errorf(
-			"%s: maxWaitingRequests requires threshold loadPolicy", PluginType)
+			"%s: maxWaitingRequests requires threshold loadPolicy or cost loadPolicy", PluginType)
 	}
 	waitingQueueStalenessThreshold := defaultWaitingQueueStalenessThreshold
 	if cfg.WaitingQueueStalenessThreshold != nil {
@@ -181,6 +194,7 @@ func New(name string, cfg Config) (*Plugin, error) {
 		prefixMatchInfoDataKey: attrprefix.PrefixCacheMatchInfoDataKey.
 			WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
 		waitingQueueByEndpoint: make(map[string]waitingQueueState),
+		costModel:              cfg.CostModel,
 	}, nil
 }
 
@@ -189,9 +203,9 @@ func (p *Plugin) TypedName() plugin.TypedName {
 	return p.typedName
 }
 
-// Consumes declares the endpoint data used by threshold loading.
+// Consumes declares the endpoint data used by threshold and cost loading.
 func (p *Plugin) Consumes() plugin.DataDependencies {
-	if p.loadPolicy != PolicyThreshold {
+	if p.loadPolicy != PolicyThreshold && p.loadPolicy != PolicyCost {
 		return plugin.DataDependencies{}
 	}
 	required := map[plugin.DataKey]any{
@@ -199,6 +213,9 @@ func (p *Plugin) Consumes() plugin.DataDependencies {
 	}
 	if p.maxWaitingRequests > 0 {
 		required[attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize)] = fwkdl.ScalarSample{}
+	}
+	if p.costModel != nil {
+		required[attrrestorecost.RestoreCostDataKey] = attrrestorecost.RestoreCost{}
 	}
 	return plugin.DataDependencies{Required: required}
 }
@@ -324,23 +341,30 @@ func (p *Plugin) decideLoad(ctx context.Context,
 	switch p.loadPolicy {
 	case PolicyDisable:
 		return loadDisable
-	case PolicyThreshold:
+	case PolicyThreshold, PolicyCost:
 		logger := log.FromContext(ctx).WithName(p.typedName.String()).V(logging.DEBUG)
 		endpoint := selectedEndpoint(result)
 		if endpoint == nil {
 			logger.Info("no target endpoint; preserving KV load")
 			return loadPreserve
 		}
-		tokens, ok := p.externalReusableTokens(endpoint)
+		external, ok := p.externalPrefix(endpoint)
 		if !ok {
 			logger.Info("no tier evidence; preserving KV load")
 			return loadPreserve
 		}
-		action := loadEnable
-		if tokens < p.minExternalReusableTokens {
-			action = loadDisable
-		} else if p.waitingQueueVeto(endpoint) {
-			action = loadDisable
+		tokens := external.cpuTokens + external.secondaryTokens
+		load := tokens >= p.minExternalReusableTokens
+		if p.costModel != nil {
+			if restore, ok := p.costModel.restore(endpoint, external); ok {
+				prefill := time.Duration(float64(tokens) * p.costModel.PrefillMicrosecondsPerToken * float64(time.Microsecond))
+				load = restore < prefill
+				logger.Info("predicted KV restore and prefill time", "restore", restore, "prefill", prefill)
+			}
+		}
+		action := loadDisable
+		if load && !p.waitingQueueVeto(endpoint) {
+			action = loadEnable
 		}
 		logger.Info("evaluated selective KV load policy",
 			"externalReusableTokens", tokens,
@@ -408,26 +432,37 @@ func selectedEndpoint(result *scheduling.SchedulingResult) scheduling.Endpoint {
 	return profile.TargetEndpoints[0]
 }
 
-func (p *Plugin) externalReusableTokens(endpoint scheduling.Endpoint) (int, bool) {
+// externalPrefix is the reusable prefix of a request beyond the blocks in GPU
+// memory, split by where the engine reads it from.
+type externalPrefix struct {
+	cpuTokens       int
+	secondaryTokens int
+}
+
+func (p *Plugin) externalPrefix(endpoint scheduling.Endpoint) (externalPrefix, bool) {
 	raw, ok := attrprefix.PeekAttribute(endpoint, p.prefixMatchInfoDataKey)
 	if !ok {
-		return 0, false
+		return externalPrefix{}, false
 	}
 	info, ok := raw.(*attrprefix.PrefixCacheMatchInfo)
 	if !ok || info == nil || info.BlockSizeTokens() <= 0 {
-		return 0, false
+		return externalPrefix{}, false
 	}
 	if !info.HasTierData() {
-		return 0, false
+		return externalPrefix{}, false
 	}
 
 	gpuBlocks, _ := info.CachedBlocksForTier(kvcache.GPUTier)
-	maxExternalBlocks := 0
+	cpuBlocks, _ := info.CachedBlocksForTier(kvcache.CPUTier)
+	cpuBlocks = max(gpuBlocks, cpuBlocks)
+	externalBlocks := cpuBlocks
 	info.RangeCachedBlocksByTier(func(tier string, blocks int) {
-		if tier == kvcache.GPUTier || tier == attrprefix.SpeculativeTierKey {
-			return
+		if tier != attrprefix.SpeculativeTierKey {
+			externalBlocks = max(externalBlocks, blocks)
 		}
-		maxExternalBlocks = max(maxExternalBlocks, blocks)
 	})
-	return max(0, maxExternalBlocks-gpuBlocks) * info.BlockSizeTokens(), true
+	return externalPrefix{
+		cpuTokens:       (cpuBlocks - gpuBlocks) * info.BlockSizeTokens(),
+		secondaryTokens: (externalBlocks - cpuBlocks) * info.BlockSizeTokens(),
+	}, true
 }

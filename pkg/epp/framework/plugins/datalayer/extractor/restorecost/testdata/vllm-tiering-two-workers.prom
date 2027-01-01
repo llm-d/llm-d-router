@@ -1,0 +1,16 @@
+# HELP vllm:kv_offload_tiering_read_bytes_total Total bytes read from secondary tiers into the primary tier, labeled by tier.
+# TYPE vllm:kv_offload_tiering_read_bytes_total counter
+vllm:kv_offload_tiering_read_bytes_total{engine="0",model_name="m",tier="1:fs"} 1.073741824e+09
+# HELP vllm:kv_offload_tiering_read_time_total Total time spent reading from secondary tiers into the primary tier, in seconds, labeled by tier. Tiers that do not report per-job transfer time have no series here. Use vllm:kv_offload_tiering_promotion_latency_seconds for tier-independent promotion timing.
+# TYPE vllm:kv_offload_tiering_read_time_total counter
+vllm:kv_offload_tiering_read_time_total{engine="0",model_name="m",tier="1:fs"} 0.2147483648
+# HELP vllm:kv_offload_load_bytes_total Total bytes loaded from offload storage to GPU.
+# TYPE vllm:kv_offload_load_bytes_total counter
+vllm:kv_offload_load_bytes_total{engine="0",model_name="m"} 1.073741824e+09
+# HELP vllm:kv_offload_load_time_total Total load time from offload storage to GPU, in seconds.
+# TYPE vllm:kv_offload_load_time_total counter
+vllm:kv_offload_load_time_total{engine="0",model_name="m"} 0.0536870912
+# HELP vllm:kv_offload_config_info Static configuration of the KV offload managers of this engine instance. The configured offloading spec declares the label names, and each manager fills the values, so a series appears from the first scheduler step of its engine. A manager reports one series for each configuration it holds, and a label of its own tells the series apart. Each engine reports its own configuration, not the instance total.
+# TYPE vllm:kv_offload_config_info gauge
+vllm:kv_offload_config_info{cpu_blocks_per_chunk="1",cpu_kv_cache_size_bytes="8589934592",cpu_kv_cache_size_tokens="65536",cpu_num_chunks="4096",engine="0",model_name="m",tier="0:primary"} 1.0
+vllm:kv_offload_config_info{cpu_blocks_per_chunk="",cpu_kv_cache_size_bytes="",cpu_kv_cache_size_tokens="",cpu_num_chunks="",engine="0",model_name="m",tier="1:fs"} 1.0
