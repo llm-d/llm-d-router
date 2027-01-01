@@ -70,15 +70,15 @@ func (ms *modelRewriteStore) set(infModelRewrite *v1alpha2.InferenceModelRewrite
 		}
 	}
 
-	// Sort all rule lists by timestamp to maintain precedence. The sort is stable
+	// Sort all rule lists to maintain precedence. The sort is stable
 	// so that rules of one rewrite keep their list order.
 	sort.SliceStable(ms.genericRules, func(i, j int) bool {
-		return ms.genericRules[i].createTimestamp.Before(ms.genericRules[j].createTimestamp)
+		return ms.genericRules[i].precedes(ms.genericRules[j])
 	})
 
 	for model := range ms.rulesByExactModelMatch {
 		sort.SliceStable(ms.rulesByExactModelMatch[model], func(i, j int) bool {
-			return ms.rulesByExactModelMatch[model][i].createTimestamp.Before(ms.rulesByExactModelMatch[model][j].createTimestamp)
+			return ms.rulesByExactModelMatch[model][i].precedes(ms.rulesByExactModelMatch[model][j])
 		})
 	}
 }
@@ -189,4 +189,14 @@ func (rr rewriteRuleWithMetadata) exactModels() sets.Set[string] {
 
 func (rr rewriteRuleWithMetadata) parentName() string {
 	return rr.parentRewriteName
+}
+
+// precedes reports whether rr's rewrite takes precedence over other's: the older
+// one does, and equal creation timestamps, which have one-second resolution, are
+// ordered by name so that the result does not depend on event order.
+func (rr rewriteRuleWithMetadata) precedes(other *rewriteRuleWithMetadata) bool {
+	if !rr.createTimestamp.Equal(other.createTimestamp) {
+		return rr.createTimestamp.Before(other.createTimestamp)
+	}
+	return rr.parentRewriteName < other.parentRewriteName
 }
