@@ -385,3 +385,51 @@ func TestSessionIDSourceOnSessionIDProducerValidates(t *testing.T) {
 		t.Errorf("order mismatch (-want +got):\n%s", diff)
 	}
 }
+
+// recordingRegistrar records the registrations a plugin makes.
+type recordingRegistrar struct {
+	registrations []fwkdl.PendingRegistration
+}
+
+func (r *recordingRegistrar) Register(registration fwkdl.PendingRegistration) error {
+	r.registrations = append(r.registrations, registration)
+	return nil
+}
+
+// Only the session_id strategy keeps bindings, so only it registers them for
+// sharing across EPP replicas.
+func TestSessionAffinity_RegisterDependencies(t *testing.T) {
+	tests := []struct {
+		name              string
+		params            string
+		wantRegistrations int
+	}{
+		{name: "session_id_shares_bindings", params: `{"strategy":"session_id"}`, wantRegistrations: 1},
+		{name: "encoded_endpoint_header_registers_nothing", params: `{"strategy":"encoded_endpoint_header"}`, wantRegistrations: 0},
+	}
+
+	handle := utils.NewTestHandle(utils.NewTestContext(t))
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p, err := sessionaffinity.Factory("test", plugin.StrictDecoder(json.RawMessage(test.params)), handle)
+			if err != nil {
+				t.Fatalf("Factory: %v", err)
+			}
+			registrar := &recordingRegistrar{}
+			if err := p.(fwkdl.Registrant).RegisterDependencies(registrar); err != nil {
+				t.Fatalf("RegisterDependencies: %v", err)
+			}
+
+			if got := len(registrar.registrations); got != test.wantRegistrations {
+				t.Fatalf("registrations = %d, want %d", got, test.wantRegistrations)
+			}
+			for _, registration := range registrar.registrations {
+				_, contributes := registration.Extractor.(fwkdl.CrossReplicaContributor)
+				_, imports := registration.Extractor.(fwkdl.CrossReplicaImporter)
+				if !contributes || !imports {
+					t.Errorf("extractor %s: contributes = %v, imports = %v, want both", registration.Extractor.TypedName(), contributes, imports)
+				}
+			}
+		})
+	}
+}

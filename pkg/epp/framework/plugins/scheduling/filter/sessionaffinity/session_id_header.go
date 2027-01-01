@@ -33,10 +33,10 @@ type sessionIDHeaderStrategy struct {
 	*sessionutil.SessionIDHeader
 }
 
-func newSessionIDHeaderStrategy(params parameters, handle plugin.Handle) (strategy, error) {
+func newSessionIDHeaderStrategy(params parameters, name string, handle plugin.Handle) (strategy, error) {
 	s, err := sessionutil.NewSessionIDHeader(
 		params.SessionIDConfig, params.ProfileName,
-		plugin.StateKey(SessionAffinityType), handle,
+		plugin.TypedName{Type: SessionAffinityType, Name: name}, handle,
 	)
 	if err != nil {
 		return nil, err
