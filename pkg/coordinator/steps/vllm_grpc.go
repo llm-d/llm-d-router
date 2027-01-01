@@ -766,7 +766,7 @@ func forwardVLLMAsHTTPUnaryGenerate(
 			if err := rerunOnUnavailable(step, reqCtx, st); err != nil {
 				return out, err
 			}
-			return out, &pipeline.UpstreamError{Step: step, StatusCode: grpcStatusToHTTPStatus(st.status)}
+			return out, translatedGRPCError(step, st)
 		}
 		return out, fmt.Errorf("%s: %w: upstream unary Generate returned no message", step, &pipeline.UpstreamError{Step: step})
 	}
@@ -802,7 +802,7 @@ func forwardVLLMAsHTTPUnaryGenerate(
 	out.Status = st
 	out.HasStatus = true
 	if st.status != grpcframe.StatusOK {
-		return out, &pipeline.UpstreamError{Step: step, StatusCode: grpcStatusToHTTPStatus(st.status)}
+		return out, translatedGRPCError(step, st)
 	}
 
 	if pi := genResp.GetPromptInfo(); pi != nil {
@@ -980,14 +980,13 @@ func forwardVLLMAsHTTPStreamGenerate(
 		return out, nil
 	}
 	if st.status != grpcframe.StatusOK {
-		httpStatus := grpcStatusToHTTPStatus(st.status)
 		if !out.Committed {
 			if err := rerunOnUnavailable(step, reqCtx, st); err != nil {
 				return out, err
 			}
-			return out, &pipeline.UpstreamError{Step: step, StatusCode: httpStatus}
+			return out, translatedGRPCError(step, st)
 		}
-		return out, &pipeline.UpstreamStreamedError{Step: step, StatusCode: httpStatus}
+		return out, &pipeline.UpstreamStreamedError{Step: step, StatusCode: grpcStatusToHTTPStatus(st.status)}
 	}
 
 	commitHeaders()

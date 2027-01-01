@@ -437,6 +437,12 @@ func TestEncodeStatusMessage(t *testing.T) {
 	require.Equal(t, "50%25\x20bad%0Aline2%0D%00%C3%A9", EncodeStatusMessage("50% bad\nline2\r\x00é"))
 }
 
+func TestDecodeStatusMessage(t *testing.T) {
+	const msg = "50% bad+\nline2\r\x00\u00e9"
+	require.Equal(t, msg, DecodeStatusMessage(EncodeStatusMessage(msg)))
+	require.Equal(t, "50% of %C3%A9", DecodeStatusMessage("50% of %C3%A9"), "an invalid escape keeps the raw value")
+}
+
 func TestMarshalProtoAllocatesOnce(t *testing.T) {
 	req := &sglangapiv1.GenerateRequest{
 		Text: &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello sglang"}},
