@@ -56,6 +56,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -292,6 +293,125 @@ type agentIdentityDirector struct {
 func (d *agentIdentityDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
 	tracing.SetRequestAttribution(ctx, "agent-7", tracing.AttributionSourceAgentIdentity)
 	return reqCtx, d.err
+}
+
+// conversationDirector builds a SchedulingRequest from the inbound headers so
+// ResolveConversationID can run after HandleRequest, as the real director does.
+type conversationDirector struct {
+	mockDirector
+	fairnessID     string
+	fairnessSource string
+}
+
+func (d *conversationDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, _ *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	headers := map[string]string{}
+	if reqCtx.Request != nil {
+		for k, v := range reqCtx.Request.Headers {
+			headers[k] = v
+		}
+	}
+	fairnessID := d.fairnessID
+	source := d.fairnessSource
+	if fairnessID == "" {
+		fairnessID, _ = metadata.GetLowerCaseHeaderValue(headers, metadata.FlowFairnessIDKey)
+		source = tracing.AttributionSourceHeader
+	}
+	if fairnessID != "" {
+		if source == "" {
+			source = tracing.AttributionSourceHeader
+		}
+		tracing.SetRequestAttribution(ctx, fairnessID, source)
+	}
+	reqCtx.SchedulingRequest = &fwksched.InferenceRequest{
+		Headers:    headers,
+		FairnessID: fairnessID,
+	}
+	return reqCtx, nil
+}
+
+// gen_ai.conversation.id is independent of fairness: a tenant fairness ID with
+// an x-session-id header stamps the session on the request span only, and a
+// fairness ID alone leaves the attribute unset.
+func TestProcessAttributesConversationIDOnRequestSpan(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		headers        map[string]string
+		fairnessID     string
+		fairnessSource string
+		wantExact      string
+		wantAbsent     bool
+	}{
+		{
+			name: "tenant fairness with x-session-id",
+			headers: map[string]string{
+				":path":                    reqcommon.PathChatCompletions,
+				metadata.FlowFairnessIDKey: "tenant-a",
+				"x-session-id":             "session-a",
+			},
+			fairnessID:     "tenant-a",
+			fairnessSource: tracing.AttributionSourceTenantKey,
+			wantExact:      "session-a",
+		},
+		{
+			name: "fairness id alone",
+			headers: map[string]string{
+				":path":                    reqcommon.PathChatCompletions,
+				metadata.FlowFairnessIDKey: "tenant-a",
+			},
+			fairnessID:     "tenant-a",
+			fairnessSource: tracing.AttributionSourceHeader,
+			wantAbsent:     true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			useTracerProvider(t, sdktrace.NewTracerProvider(
+				sdktrace.WithSpanProcessor(tracing.NewRequestAttributionProcessor()),
+				sdktrace.WithSpanProcessor(recorder),
+			))
+
+			srv := &scriptedProcessServer{
+				ctx: context.Background(),
+				reqs: []*extProcPb.ProcessingRequest{
+					newRequestHeaders(tt.headers),
+					{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
+						Body:        []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`),
+						EndOfStream: true,
+					}}},
+				},
+			}
+			registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+			_ = newTestStreamingServer(engine.Dependencies{
+				Director: &conversationDirector{
+					fairnessID:     tt.fairnessID,
+					fairnessSource: tt.fairnessSource,
+				},
+				ParserRegistry: registry,
+			}).Process(srv)
+
+			var requestSpans, otherWithConversation int
+			for _, span := range recorder.Ended() {
+				attrs := attribute.NewSet(span.Attributes()...)
+				_, hasConversation := attrs.Value(semconv.GenAIConversationIDKey)
+				if span.Name() == "request" {
+					requestSpans++
+					if tt.wantAbsent {
+						require.False(t, hasConversation, "fairness alone must not set gen_ai.conversation.id")
+						continue
+					}
+					got, ok := attrs.Value(semconv.GenAIConversationIDKey)
+					require.True(t, ok, "request span must carry gen_ai.conversation.id")
+					require.Equal(t, tt.wantExact, got.AsString())
+					continue
+				}
+				if hasConversation {
+					otherWithConversation++
+				}
+			}
+			require.Equal(t, 1, requestSpans)
+			require.Zero(t, otherWithConversation, "gen_ai.conversation.id must be on the request span only")
+		})
+	}
 }
 
 // The request span opens before the Director resolves the fairness identity, so

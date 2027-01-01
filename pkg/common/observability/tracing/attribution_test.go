@@ -80,6 +80,75 @@ func endedAttribution(t *testing.T, recorder *tracetest.SpanRecorder, name strin
 	return "", "", false
 }
 
+func TestAttributeConversationID(t *testing.T) {
+	recorder := installAttributionRecorder(t)
+	tracer := Tracer("attribution-test")
+
+	_, span := tracer.Start(context.Background(), "request")
+	AttributeConversationID(span, "session-a")
+	span.End()
+
+	for _, ended := range recorder.Ended() {
+		if ended.Name() != "request" {
+			continue
+		}
+		for _, attr := range ended.Attributes() {
+			if attr.Key == semconv.GenAIConversationIDKey {
+				if got := attr.Value.AsString(); got != "session-a" {
+					t.Errorf("gen_ai.conversation.id = %q, want session-a", got)
+				}
+				return
+			}
+		}
+		t.Fatal("gen_ai.conversation.id missing on request span")
+	}
+	t.Fatal("request span not recorded")
+}
+
+func TestAttributeConversationIDOmitsEmpty(t *testing.T) {
+	recorder := installAttributionRecorder(t)
+	tracer := Tracer("attribution-test")
+
+	_, span := tracer.Start(context.Background(), "request")
+	AttributeConversationID(span, "")
+	span.End()
+
+	for _, ended := range recorder.Ended() {
+		if ended.Name() != "request" {
+			continue
+		}
+		for _, attr := range ended.Attributes() {
+			if attr.Key == semconv.GenAIConversationIDKey {
+				t.Fatalf("gen_ai.conversation.id = %q, want omitted", attr.Value.AsString())
+			}
+		}
+		return
+	}
+	t.Fatal("request span not recorded")
+}
+
+func TestSpanProcessorDoesNotCopyFairnessIntoConversationID(t *testing.T) {
+	recorder := installAttributionRecorder(t)
+	tracer := Tracer("attribution-test")
+
+	ctx := BeginRequestAttribution(context.Background(), "session-a")
+	ctx, span := tracer.Start(ctx, "request")
+	span.End()
+
+	for _, ended := range recorder.Ended() {
+		if ended.Name() != "request" {
+			continue
+		}
+		for _, attr := range ended.Attributes() {
+			if attr.Key == semconv.GenAIConversationIDKey {
+				t.Fatalf("gen_ai.conversation.id = %q from fairness attribution; want omitted", attr.Value.AsString())
+			}
+		}
+		return
+	}
+	t.Fatal("request span not recorded")
+}
+
 func TestRequestAttributionResolution(t *testing.T) {
 	tests := []struct {
 		name       string

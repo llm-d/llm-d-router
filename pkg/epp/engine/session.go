@@ -742,6 +742,10 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 		s.SkipResponseProcessing = true
 		updated, directorErr := s.deps.Director.HandleRequest(ctx, &s.RequestContext, body)
 		s.apply(updated)
+		tracing.AttributeRequest(ctx, s.span)
+		if s.SchedulingRequest != nil {
+			tracing.AttributeConversationID(s.span, requestcontrol.ResolveConversationID(ctx, s.SchedulingRequest))
+		}
 		if directorErr != nil {
 			return HeaderAction{}, directorErr
 		}
@@ -941,6 +945,12 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	updated, err := s.deps.Director.HandleRequest(directorCtx, &s.RequestContext, parseResult.Body)
 	s.apply(updated)
 	tracing.AttributeRequest(ctx, s.span)
+	// gen_ai.conversation.id is independent of fairness: resolve it from
+	// session sources (derived-root, agent-identity, session-id-producer,
+	// x-session-id) and stamp it on the request span only.
+	if s.SchedulingRequest != nil {
+		tracing.AttributeConversationID(s.span, requestcontrol.ResolveConversationID(ctx, s.SchedulingRequest))
+	}
 	if err != nil {
 		if hasInboundToolSnapshot && s.span != nil {
 			s.span.SetAttributes(inboundToolSnapshot.SpanAttributes(nil)...)
