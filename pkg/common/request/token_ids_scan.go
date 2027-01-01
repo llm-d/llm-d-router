@@ -126,7 +126,9 @@ func ParseCanonicalTokenIDs(data []byte) ([]uint32, bool) {
 // input it would otherwise have refused, and it must keep using
 // ParseCanonicalTokenIDs.
 //
-// ok and err have the same meaning as in ParseTokenIDArrays.
+// ok is false unless data is a non-empty flat array of token IDs. err is
+// non-nil only when an element is not a token ID: it is an
+// InvalidTokenIDsError that wraps the error ParseTokenIDs returns for it.
 func ParseTokenIDList(data []byte) ([]uint32, bool, error) {
 	return parseCanonicalTokenIDs(data, true)
 }
