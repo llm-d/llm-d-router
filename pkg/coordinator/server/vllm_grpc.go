@@ -414,7 +414,7 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 		case string:
 			pbReq.Prompt = &vllmpb.GenerateRequest_Text{Text: p}
 			return -1, nil
-		case []any:
+		case []any, []uint32:
 			ids, err := parseUint32Array(p, "prompt", false)
 			if err != nil {
 				return 0, err
@@ -1514,6 +1514,9 @@ func partTypeToProtoModality(partType string) (vllmpb.Modality, bool, error) {
 }
 
 func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, error) {
+	if ids, ok := raw.([]uint32); ok && (allowEmpty || len(ids) > 0) {
+		return ids, nil
+	}
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil, fmt.Errorf("%s must be an array", fieldName)

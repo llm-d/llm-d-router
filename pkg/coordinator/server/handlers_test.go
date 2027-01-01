@@ -660,7 +660,7 @@ func TestDecodeRequestBody(t *testing.T) {
 		"model":           "m",
 		"stream":          true,
 		"prompt":          "hi",
-		"token_ids":       []any{1.0},
+		"token_ids":       []uint32{1},
 		"sampling_params": map[string]any{"max_tokens": 5.0},
 		"features":        map[string]any{},
 		"tools":           json.RawMessage(tools),
