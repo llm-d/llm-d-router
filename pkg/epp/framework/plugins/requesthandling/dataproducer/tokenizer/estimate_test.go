@@ -2413,6 +2413,52 @@ func TestEstimateBackend_MessagesDeterministic(t *testing.T) {
 	assert.NotEqual(t, hashTokens(a.Prompts[0].TokenIDs), hashTokens(c.Prompts[0].TokenIDs), "different system prompts produced identical tokens")
 }
 
+// vLLM drops the billing line from system text and keeps it elsewhere, so the
+// estimated prompt does the same.
+func TestEstimateBackend_BillingLine(t *testing.T) {
+	const line = "x-anthropic-billing-header: cch=1;"
+	chat := func(role string, content fwkrequest.Content) *fwkrequest.InferenceRequestBody {
+		return &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{
+			{Role: role, Content: content}, {Role: "user", Content: fwkrequest.Content{Raw: "hi"}},
+		})}
+	}
+	messages := func(system fwkrequest.AnthropicContent, inline string) *fwkrequest.InferenceRequestBody {
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithSystem(system).WithMessages([]fwkrequest.AnthropicMessage{
+			{Role: "system", Content: fwkrequest.AnthropicContent{Raw: inline}}, {Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}},
+		})}
+	}
+	responses := func(instructions any, role string, content any) *fwkrequest.InferenceRequestBody {
+		return &fwkrequest.InferenceRequestBody{Responses: (&fwkrequest.ResponsesRequest{}).WithInstructions(instructions).WithInput([]any{
+			map[string]any{"role": role, "content": content}, map[string]any{"role": "user", "content": "hi"},
+		})}
+	}
+	for _, tt := range []struct {
+		name string
+		body *fwkrequest.InferenceRequestBody
+		want string
+	}{
+		{"chat_string", chat("system", fwkrequest.Content{Raw: line + "\nsys"}), "systemsysuserhi"},
+		{"chat_line_part", chat("system", fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: "text", Text: line}, {Type: "text", Text: "sys"}}}), "systemsysuserhi"},
+		{"chat_line_and_text_part", chat("system", fwkrequest.Content{Structured: []fwkrequest.ContentBlock{{Type: "text", Text: line + "\nsys"}}}), "systemsysuserhi"},
+		{"chat_line_only", chat("system", fwkrequest.Content{Raw: line}), "systemuserhi"},
+		{"chat_user_keeps_line", chat("user", fwkrequest.Content{Raw: line}), "user" + line + "userhi"},
+		{"messages_string", messages(fwkrequest.AnthropicContent{Raw: line + "\nsys"}, "more"), "syssystemmoreuserhi"},
+		{"messages_line_block", messages(fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{{Type: "text", Text: line}, {Type: "text", Text: "sys"}}}, "more"), "syssystemmoreuserhi"},
+		{"messages_line_and_text_block", messages(fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{{Type: "text", Text: line + "\nsys"}}}, "more"), "syssystemmoreuserhi"},
+		{"messages_inline_system", messages(fwkrequest.AnthropicContent{Raw: "sys"}, line+"\nmore"), "syssystemmoreuserhi"},
+		{"responses_instructions", responses(line+"\nsys", "user", "hey"), "sysuserheyuserhi"},
+		{"responses_string", responses(nil, "system", line+"\nsys"), "systemsysuserhi"},
+		{"responses_part", responses(nil, "system", []any{map[string]any{"type": "input_text", "text": line + "\nsys"}}), "systemsysuserhi"},
+		{"responses_developer_keeps_line", responses(nil, "developer", line), "developer" + line + "userhi"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tp, err := estimateBackend{}.produce(context.Background(), tt.body)
+			require.NoError(t, err)
+			assert.Equal(t, PackString(tt.want), tp.Prompts[0].TokenIDs)
+		})
+	}
+}
+
 // TestEstimateBackend_ChatToolsBeforeSystem asserts the tools list is emitted
 // before the system message, so requests sharing tools but differing in system
 // share their leading tokens.

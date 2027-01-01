@@ -16,7 +16,25 @@ limitations under the License.
 
 package request
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+// AnthropicBillingHeaderPrefix starts the line that Claude Code puts at the
+// start of its system prompt. The line can hold a hash that changes on every
+// request, so vLLM drops it before rendering.
+const AnthropicBillingHeaderPrefix = "x-anthropic-billing-header"
+
+// StripAnthropicBillingLine returns a system text without a leading billing
+// line.
+func StripAnthropicBillingLine(text string) string {
+	if !strings.HasPrefix(text, AnthropicBillingHeaderPrefix) {
+		return text
+	}
+	_, rest, _ := strings.Cut(text, "\n")
+	return rest
+}
 
 // NormalizeChatPart infers an absent or null type in vLLM's media-field order
 // and wraps bare media URLs in objects. It mutates part in place and returns
@@ -43,6 +61,15 @@ func NormalizeChatPart(part map[string]any) string {
 		return mediaType
 	}
 	return partType
+}
+
+// StripSystemBillingLine returns a message text without its billing line. Like
+// vLLM, it only changes messages with the system role.
+func StripSystemBillingLine(role, text string) string {
+	if role != RoleSystem {
+		return text
+	}
+	return StripAnthropicBillingLine(text)
 }
 
 // MediaPartURLRef returns the URL a media content part references and a setter

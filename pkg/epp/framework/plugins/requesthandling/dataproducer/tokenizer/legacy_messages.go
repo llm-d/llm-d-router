@@ -252,6 +252,22 @@ func legacyMessagesPayload(msg *fwkrequest.MessagesRequest) fwkrequest.PayloadMa
 	return pm
 }
 
+// anthropicSystemText joins the text blocks of a system prompt. Like the engines
+// without a Messages render route, it drops a whole block that starts with the
+// billing line and keeps the line of a string prompt.
+func anthropicSystemText(ac fwkrequest.AnthropicContent) string {
+	if ac.Raw != "" {
+		return ac.Raw
+	}
+	var sb strings.Builder
+	for _, block := range ac.Structured {
+		if block.Type == reqcommon.PartTypeText && !strings.HasPrefix(block.Text, reqcommon.AnthropicBillingHeaderPrefix) {
+			sb.WriteString(block.Text)
+		}
+	}
+	return sb.String()
+}
+
 func messagesToRenderChatRequest(msg *fwkrequest.MessagesRequest) *tokenizerTypes.RenderChatRequest {
 	conversation := make([]tokenizerTypes.Conversation, 0, 1+len(msg.Messages()))
 

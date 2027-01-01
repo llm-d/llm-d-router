@@ -45,19 +45,9 @@ const (
 	blockTypeToolUse  = "tool_use"
 )
 
-const (
-	// Per-request billing hashes must not defeat prefix caching.
-	anthropicBillingHeaderPrefix = "x-anthropic-billing-header"
-)
-
-func anthropicSystemText(ac fwkrequest.AnthropicContent) string {
-	text, _ := anthropicSystemTextChecked(ac)
-	return text
-}
-
 func anthropicSystemTextChecked(ac fwkrequest.AnthropicContent) (string, bool) {
 	if ac.Raw != "" {
-		return ac.Raw, true
+		return reqcommon.StripAnthropicBillingLine(ac.Raw), true
 	}
 	var sb strings.Builder
 	textOnly := true
@@ -66,9 +56,7 @@ func anthropicSystemTextChecked(ac fwkrequest.AnthropicContent) (string, bool) {
 			textOnly = false
 			continue
 		}
-		if block.Text != "" && !strings.HasPrefix(block.Text, anthropicBillingHeaderPrefix) {
-			sb.WriteString(block.Text)
-		}
+		sb.WriteString(reqcommon.StripAnthropicBillingLine(block.Text))
 	}
 	return sb.String(), textOnly
 }
@@ -596,11 +584,11 @@ func chatTextBytes(msgs []fwkrequest.Message) int {
 	for _, msg := range msgs {
 		n += len(msg.Role)
 		if msg.Content.Raw != "" {
-			n += len(msg.Content.Raw)
+			n += len(reqcommon.StripSystemBillingLine(msg.Role, msg.Content.Raw))
 		} else {
 			for _, block := range msg.Content.Structured {
 				if block.Type == reqcommon.PartTypeText {
-					n += len(block.Text)
+					n += len(reqcommon.StripSystemBillingLine(msg.Role, block.Text))
 				}
 			}
 		}
@@ -648,14 +636,14 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 		p.WriteString(msg.Role)
 	}
 	if msg.Content.Raw != "" {
-		p.WriteString(msg.Content.Raw)
+		p.WriteString(reqcommon.StripSystemBillingLine(msg.Role, msg.Content.Raw))
 		appendChatToolCalls(p, msg.ToolCalls)
 		return features
 	}
 	for _, block := range msg.Content.Structured {
 		switch block.Type {
 		case reqcommon.PartTypeText:
-			p.WriteString(block.Text)
+			p.WriteString(reqcommon.StripSystemBillingLine(msg.Role, block.Text))
 		case "image_url":
 			features = appendMMAsset(p, features, reqcommon.ModalityImage, block.ImageURL.URL, b.img.placeholderCount(block.ImageURL.URL))
 		case "video_url":
@@ -791,13 +779,13 @@ func messagesTextBytes(msgs []fwkrequest.AnthropicMessage) int {
 	for _, msg := range msgs {
 		n += len(msg.Role)
 		if msg.Content.Raw != "" {
-			n += len(msg.Content.Raw)
+			n += len(reqcommon.StripSystemBillingLine(msg.Role, msg.Content.Raw))
 			continue
 		}
 		for _, block := range msg.Content.Structured {
 			switch block.Type {
 			case reqcommon.PartTypeText:
-				n += len(block.Text)
+				n += len(reqcommon.StripSystemBillingLine(msg.Role, block.Text))
 			case blockTypeThinking:
 				n += len(block.Thinking)
 			case blockTypeToolUse:
@@ -815,13 +803,13 @@ func (b estimateBackend) appendMessages(p *tokenPacker, features []fwkrequest.Mu
 			p.WriteString(msg.Role)
 		}
 		if msg.Content.Raw != "" {
-			p.WriteString(msg.Content.Raw)
+			p.WriteString(reqcommon.StripSystemBillingLine(msg.Role, msg.Content.Raw))
 			continue
 		}
 		for _, block := range msg.Content.Structured {
 			switch block.Type {
 			case reqcommon.PartTypeText:
-				p.WriteString(block.Text)
+				p.WriteString(reqcommon.StripSystemBillingLine(msg.Role, block.Text))
 			case reqcommon.BlockTypeImage:
 				p.nonCalibratable = true
 				if content, count := b.img.placeholderForAnthropicImage(block.ImageSource()); content != "" {
@@ -867,6 +855,7 @@ func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesReques
 	if instructions != nil && !hasSys {
 		p.nonCalibratable = true
 	}
+	sys = reqcommon.StripAnthropicBillingLine(sys)
 	input := r.Input()
 	grow := len(sys)
 	if hasTools {
@@ -924,10 +913,9 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 	}
 	switch t {
 	case "", reqcommon.ResponsesItemTypeMessage:
-		if role, ok := m["role"].(string); ok {
-			p.WriteString(role)
-		}
-		return b.appendResponsesContent(p, features, m["content"])
+		role, _ := m["role"].(string)
+		p.WriteString(role)
+		return b.appendResponsesContent(p, features, role, m["content"])
 	case responsesItemTypeFunctionCall:
 		if name, ok := m["name"].(string); ok {
 			p.WriteString(name)
@@ -984,7 +972,7 @@ func (b estimateBackend) appendResponsesOutput(p *tokenPacker, features []fwkreq
 			}
 			partType, typeOK := m["type"].(string)
 			if partType == reqcommon.PartTypeInputImage {
-				features = b.appendResponsesContentPart(p, features, m)
+				features = b.appendResponsesContentPart(p, features, "", m)
 				continue
 			}
 			text, textOK := m["text"].(string)
@@ -1033,14 +1021,14 @@ func appendResponsesSummaryText(p *tokenPacker, summary any) {
 
 // appendResponsesContent flattens an Input item's "content" field: a plain
 // string, or an array of content parts.
-func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkrequest.MultiModalFeature, content any) []fwkrequest.MultiModalFeature {
+func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkrequest.MultiModalFeature, role string, content any) []fwkrequest.MultiModalFeature {
 	switch v := content.(type) {
 	case nil:
 	case string:
-		p.WriteString(v)
+		p.WriteString(reqcommon.StripSystemBillingLine(role, v))
 	case []any:
 		for _, part := range v {
-			features = b.appendResponsesContentPart(p, features, part)
+			features = b.appendResponsesContentPart(p, features, role, part)
 		}
 	default:
 		p.nonCalibratable = true
@@ -1053,7 +1041,7 @@ func (b estimateBackend) appendResponsesContent(p *tokenPacker, features []fwkre
 // {"image_url": {"url": ...}} shape. An input_audio part contributes
 // nothing: the Responses input content union does not define it, so the
 // model server refuses a request carrying one.
-func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []fwkrequest.MultiModalFeature, part any) []fwkrequest.MultiModalFeature {
+func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []fwkrequest.MultiModalFeature, role string, part any) []fwkrequest.MultiModalFeature {
 	m, ok := part.(map[string]any)
 	if !ok {
 		p.nonCalibratable = true
@@ -1062,7 +1050,7 @@ func (b estimateBackend) appendResponsesContentPart(p *tokenPacker, features []f
 	switch m["type"] {
 	case reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText:
 		if text, ok := m["text"].(string); ok {
-			p.WriteString(text)
+			p.WriteString(reqcommon.StripSystemBillingLine(role, text))
 		} else {
 			p.nonCalibratable = true
 		}

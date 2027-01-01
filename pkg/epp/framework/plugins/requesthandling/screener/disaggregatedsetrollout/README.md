@@ -566,7 +566,8 @@ sets for the whole rollout.
   order, then the text conversation up to and including its first user message
   (plus `cache_salt`) for OpenAI chat completions, Anthropic messages, and
   OpenAI Responses. A Responses string `instructions` precedes the input, and a
-  string `input` counts as one user message. An `attribute: agent-identity`
+  string `input` counts as one user message. The `x-anthropic-billing-header`
+  line that Claude Code puts at the start of its system prompt is left out. An `attribute: agent-identity`
   source reads the identifier resolved by the
   [`agent-identity`](../../requestheader/agentidentity/README.md) plugin, which
   keeps an agent session on one revision across context compaction. Later turns

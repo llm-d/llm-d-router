@@ -33,8 +33,9 @@ var prefixFieldSeparator = []byte{0}
 
 // WriteConversationPrefix writes the cache salt and the text conversation up to
 // and including its first user message. Every later turn of a session repeats
-// that prefix, while sessions that share only a system prompt differ. It
-// returns false when the request type has no turn boundary, when no text user
+// that prefix, while sessions that share only a system prompt differ. The
+// billing line of system text is left out because it can change on every turn.
+// It returns false when the request type has no turn boundary, when no text user
 // message is present, or when the prefix contains non-text content; w then
 // holds partial output and must be discarded.
 //
@@ -70,7 +71,7 @@ func (r *ChatCompletionsRequest) WriteConversationPrefix(w PrefixWriter) bool {
 			return false
 		}
 		writePrefixField(w, message.Role)
-		hasText, ok := writeChatPrefixContent(w, message.Content)
+		hasText, ok := writeChatPrefixContent(w, message.Role, message.Content)
 		if !ok {
 			return false
 		}
@@ -85,12 +86,12 @@ func (r *ChatCompletionsRequest) WriteConversationPrefix(w PrefixWriter) bool {
 // for Anthropic messages. The top-level system prompt precedes the messages.
 func (r *MessagesRequest) WriteConversationPrefix(w PrefixWriter) bool {
 	writePrefixField(w, r.CacheSalt)
-	if _, ok := writeAnthropicPrefixContent(w, r.System()); !ok {
+	if _, ok := writeAnthropicPrefixContent(w, reqcommon.RoleSystem, r.System()); !ok {
 		return false
 	}
 	for _, message := range r.Messages() {
 		writePrefixField(w, message.Role)
-		hasText, ok := writeAnthropicPrefixContent(w, message.Content)
+		hasText, ok := writeAnthropicPrefixContent(w, message.Role, message.Content)
 		if !ok {
 			return false
 		}
@@ -115,7 +116,7 @@ func (r *ResponsesRequest) WriteConversationPrefix(w PrefixWriter) bool {
 	case nil:
 		writePrefixField(w, "")
 	case string:
-		writePrefixField(w, instructions)
+		writePrefixField(w, reqcommon.StripAnthropicBillingLine(instructions))
 	default:
 		return false
 	}
@@ -138,7 +139,7 @@ func (r *ResponsesRequest) WriteConversationPrefix(w PrefixWriter) bool {
 				return false
 			}
 			writePrefixField(w, role)
-			hasText, ok := writeResponsesPrefixContent(w, fields[reqcommon.FieldContent])
+			hasText, ok := writeResponsesPrefixContent(w, role, fields[reqcommon.FieldContent])
 			if !ok {
 				return false
 			}
@@ -157,38 +158,38 @@ func writePrefixField(w PrefixWriter, s string) {
 	_, _ = w.Write(prefixFieldSeparator)
 }
 
-func writeChatPrefixContent(w PrefixWriter, content Content) (hasText, ok bool) {
+func writeChatPrefixContent(w PrefixWriter, role string, content Content) (hasText, ok bool) {
 	hasText = content.Raw != ""
-	_, _ = w.WriteString(content.Raw)
+	_, _ = w.WriteString(reqcommon.StripSystemBillingLine(role, content.Raw))
 	for _, block := range content.Structured {
 		if block.Type != reqcommon.PartTypeText {
 			return false, false
 		}
-		_, _ = w.WriteString(block.Text)
+		_, _ = w.WriteString(reqcommon.StripSystemBillingLine(role, block.Text))
 		hasText = hasText || block.Text != ""
 	}
 	_, _ = w.Write(prefixFieldSeparator)
 	return hasText, true
 }
 
-func writeAnthropicPrefixContent(w PrefixWriter, content AnthropicContent) (hasText, ok bool) {
+func writeAnthropicPrefixContent(w PrefixWriter, role string, content AnthropicContent) (hasText, ok bool) {
 	hasText = content.Raw != ""
-	_, _ = w.WriteString(content.Raw)
+	_, _ = w.WriteString(reqcommon.StripSystemBillingLine(role, content.Raw))
 	for _, block := range content.Structured {
 		if block.Type != reqcommon.PartTypeText {
 			return false, false
 		}
-		_, _ = w.WriteString(block.Text)
+		_, _ = w.WriteString(reqcommon.StripSystemBillingLine(role, block.Text))
 		hasText = hasText || block.Text != ""
 	}
 	_, _ = w.Write(prefixFieldSeparator)
 	return hasText, true
 }
 
-func writeResponsesPrefixContent(w PrefixWriter, content any) (hasText, ok bool) {
+func writeResponsesPrefixContent(w PrefixWriter, role string, content any) (hasText, ok bool) {
 	switch content := content.(type) {
 	case string:
-		writePrefixField(w, content)
+		writePrefixField(w, reqcommon.StripSystemBillingLine(role, content))
 		return content != "", true
 	case []any:
 		for _, part := range content {
@@ -205,7 +206,7 @@ func writeResponsesPrefixContent(w PrefixWriter, content any) (hasText, ok bool)
 			if !ok {
 				return false, false
 			}
-			_, _ = w.WriteString(text)
+			_, _ = w.WriteString(reqcommon.StripSystemBillingLine(role, text))
 			hasText = hasText || text != ""
 		}
 		_, _ = w.Write(prefixFieldSeparator)
