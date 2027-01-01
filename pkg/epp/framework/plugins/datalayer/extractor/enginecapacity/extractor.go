@@ -48,6 +48,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 var (
@@ -79,10 +80,8 @@ const (
 	// queue of one data-parallel rank. Each rank serves on a port of its own.
 	maxWaitingQueueLengthFlag = "--max-waiting-queue-length"
 
-	// portFlag is the port that an engine or the llm-d sidecar listens on, and
-	// modelServerPortFlag the port of the engine behind the sidecar.
-	portFlag            = "--port"
-	modelServerPortFlag = "--model-server-port"
+	// portFlag is the port that a container listens on.
+	portFlag = "--port"
 
 	// rustServerEnv switches SGLang to its Rust server, where each data-parallel
 	// rank listens on a port of its own.
@@ -112,8 +111,9 @@ var (
 type podEngines struct {
 	// engines are the containers whose command line sets a limit.
 	engines []engineContainer
-	// sidecars maps the port of an llm-d sidecar to the port of its engine.
-	sidecars map[string]string
+	// sidecars maps the port of an llm-d sidecar to the ports of the engine
+	// behind it. The one of the data-parallel rank comes first.
+	sidecars map[string][]string
 	// otherPorts are the ports of the containers that set no limit.
 	otherPorts []string
 }
@@ -128,10 +128,16 @@ type engineContainer struct {
 // onPort returns the index of the engine that listens on the port or has an
 // llm-d sidecar there, or -1.
 func (p podEngines) onPort(port string) int {
-	if target, ok := p.sidecars[port]; ok {
-		port = target
+	targets, ok := p.sidecars[port]
+	if !ok {
+		targets = []string{port}
 	}
-	return slices.IndexFunc(p.engines, func(e engineContainer) bool { return slices.Contains(e.ports, port) })
+	for _, target := range targets {
+		if i := slices.IndexFunc(p.engines, func(e engineContainer) bool { return slices.Contains(e.ports, target) }); i >= 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 // assign returns the index of the engine behind each port, or -1 when the pod
@@ -417,16 +423,42 @@ func parsePodEngines(obj *unstructured.Unstructured) podEngines {
 			continue
 		}
 		pod.otherPorts = append(pod.otherPorts, ports...)
-		if target := lastValue(tokens, modelServerPortFlag); target != "" {
+		if target := lastValue(tokens, "--"+constants.ModelServerPortFlag); target != "" {
 			if pod.sidecars == nil {
-				pod.sidecars = make(map[string]string, len(ports))
+				pod.sidecars = make(map[string][]string, len(ports))
 			}
 			for _, port := range ports {
-				pod.sidecars[port] = target
+				pod.sidecars[port] = []string{target}
 			}
+			addSidecarRanks(pod.sidecars, tokens, target)
 		}
 	}
 	return pod
+}
+
+// addSidecarRanks adds the ports of a data-parallel sidecar. It listens on one
+// port for each rank, counted up from --port, and forwards to the same rank
+// counted up from --model-server-port.
+func addSidecarRanks(sidecars map[string][]string, tokens []string, target string) {
+	size := lastPositiveInt(tokens, "--"+constants.DataParallelSizeFlag)
+	if size == nil {
+		return
+	}
+	listen := lastValue(tokens, "--"+constants.PortFlag)
+	if listen == "" {
+		listen = constants.DefaultPort
+	}
+	first, err := strconv.Atoi(listen)
+	if err != nil {
+		return
+	}
+	engine, err := strconv.Atoi(target)
+	if err != nil {
+		return
+	}
+	for rank := range int(min(*size, fwkdl.MaxDataParallelSizeLocal)) {
+		sidecars[strconv.Itoa(first+rank)] = []string{strconv.Itoa(engine + rank), target}
+	}
 }
 
 // commandLine returns the tokens of a container's command and args.

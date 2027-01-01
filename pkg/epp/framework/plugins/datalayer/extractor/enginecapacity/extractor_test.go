@@ -290,6 +290,8 @@ func TestEngineBehindPort(t *testing.T) {
 		{name: "one_engine_with_a_port_for_each_rank", containers: []map[string]any{portedContainer(decode, 8000)}, want: map[string]int64{"8000": 256, "8001": 256}},
 		{name: "llm_d_sidecar", containers: []map[string]any{container(nil, sidecar), portedContainer(decode, 8200), portedContainer(prefill, 8100)}, want: map[string]int64{"8000": 256, "8100": 16}},
 		{name: "llm_d_sidecar_as_init_container", containers: []map[string]any{portedContainer(prefill, 8100), portedContainer(decode, 8200)}, init: []map[string]any{native}, want: map[string]int64{"8000": 256, "8100": 16}},
+		{name: "data_parallel_sidecar_with_a_container_for_each_rank", containers: []map[string]any{container(nil, append([]string{"--data-parallel-size=2"}, sidecar...)), portedContainer(prefill, 8200), portedContainer(decode, 8201)}, want: map[string]int64{"8000": 16, "8001": 256}},
+		{name: "data_parallel_sidecar_with_ranks_in_one_container", containers: []map[string]any{container(nil, []string{"--model-server-port=8200", "--data-parallel-size=2"}), portedContainer(decode, 8200), portedContainer(prefill, 8100)}, want: map[string]int64{"8000": 256, "8001": 256, "8100": 16}},
 		{name: "other_proxy", containers: []map[string]any{portedContainer(nil, 8443), portedContainer(decode, 8000)}, want: map[string]int64{"8443": 256}},
 		{name: "second_engine_without_limits", containers: []map[string]any{portedContainer(prefill, 8000), portedContainer(nil, 8001)}, want: map[string]int64{"8000": 16, "8001": unknown}},
 		{name: "finished_init_container", containers: []map[string]any{portedContainer(decode, 8000)}, init: []map[string]any{portedContainer(prefill, 8000)}, want: map[string]int64{"8000": 256}},
