@@ -23,6 +23,9 @@ needed. During scheduling, it attaches `EncoderCacheMatchInfo` to each endpoint
 so scorers can prefer pods that are likely to have already processed the same
 image, video, or audio input.
 
+In disaggregated serving, a request's items are recorded for the encode pod, or
+for the prefill pod when no encode stage ran.
+
 Repeated references to the same multimodal hash within one request count once.
 
 ## Item Weights
