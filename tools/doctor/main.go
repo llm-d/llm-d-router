@@ -14,9 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command doctor analyzes router profiler captures offline.
+// Command doctor takes scheduling captures and analyzes them offline.
 //
+//	doctor capture --replicas HOST:PORT[,HOST:PORT ...] [--token-file FILE] [--out DIR] [--duration 5m]
 //	doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
+//
+// capture runs one capture on every router replica at the same time and writes
+// the records of each to a file.
 //
 // analyze merges the captures of all router replicas in time order and prints
 // the prefix-cache hit-rate ladder: the reuse the workload allows, what the
@@ -30,19 +34,24 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
-const usage = "usage: doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]"
+const usage = `usage:
+  doctor capture --replicas HOST:PORT[,HOST:PORT ...] [--token-file FILE] [--out DIR] [--duration 5m]
+                 [--sample-rate R] [--max-bytes N] [--block-size N] [--prefix-producer NAME]
+  doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]`
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -52,14 +61,26 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] != "analyze" {
-		return errors.New(usage)
+	if len(args) > 0 {
+		switch args[0] {
+		case "capture":
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer cancel()
+			context.AfterFunc(ctx, cancel) // A second interrupt ends the process.
+			return captureReplicas(ctx, args[1:], out)
+		case "analyze":
+			return analyze(args[1:], out)
+		}
 	}
+	return errors.New(usage)
+}
+
+func analyze(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fleetBlocks := fs.Int("fleet-kv-blocks", 0, "KV-cache blocks across the profile's endpoints, in the capture's block size")
 	profile := fs.String("profile", "", "scheduling profile to replay; required when the captures hold more than one")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w\n%s", err, usage)
 	}
 	if fs.NArg() == 0 || *fleetBlocks < 1 {
