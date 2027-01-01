@@ -1436,10 +1436,9 @@ func TestDetector_Filter_QueueLimitExact(t *testing.T) {
 	}
 }
 
-// queueCapDetector returns a detector with a queue limit of 5 * (1 + headroom), and a function that
-// returns its warnings so far as "<endpoint> <engine queue cap> <limit>". It reads the caps of the
-// extractor named, or of the default one.
-func queueCapDetector(headroom float64, extractorName string) (*Detector, func() []string) {
+// newQueueCapLogger returns a logger, and a function that returns the queue cap warnings logged to it
+// so far as "<endpoint> <engine queue cap> <limit>".
+func newQueueCapLogger() (logr.Logger, func() []string) {
 	var warnings []string
 	logger := funcr.NewJSON(func(obj string) {
 		var line struct {
@@ -1451,14 +1450,20 @@ func queueCapDetector(headroom float64, extractorName string) (*Detector, func()
 			warnings = append(warnings, fmt.Sprintf("%s %d %v", line.Endpoint, *line.EngineQueueCap, line.QueueDepthLimit))
 		}
 	}, funcr.Options{})
+	return logger, func() []string { return warnings }
+}
+
+// queueCapDetector returns a detector with a queue limit of 5 * (1 + headroom), and a function that
+// returns its warnings so far as "<endpoint> <engine queue cap> <limit>".
+func queueCapDetector(headroom float64) (*Detector, func() []string) {
+	logger, warnings := newQueueCapLogger()
 	detector := NewDetector("test-detector", Config{
-		QueueDepthThreshold:         5,
-		KVCacheUtilThreshold:        0.8,
-		MetricsStalenessThreshold:   time.Hour,
-		Headroom:                    headroom,
-		EngineCapacityExtractorName: extractorName,
+		QueueDepthThreshold:       5,
+		KVCacheUtilThreshold:      0.8,
+		MetricsStalenessThreshold: time.Hour,
+		Headroom:                  headroom,
 	}, logger)
-	return detector, func() []string { return warnings }
+	return detector, warnings
 }
 
 // makeQueueCapEndpoint returns an idle endpoint whose engine caps its queue at queueCap, or has no
@@ -1495,7 +1500,7 @@ func TestDetector_Filter_WarnsOnQueueCapBelowLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			detector, warnings := queueCapDetector(tc.headroom, "")
+			detector, warnings := queueCapDetector(tc.headroom)
 			endpoints := make([]fwksched.Endpoint, 0, len(tc.caps))
 			for i, queueCap := range tc.caps {
 				endpoints = append(endpoints, makeQueueCapEndpoint(fmt.Sprintf("ep-%d", i), queueCap))
@@ -1509,10 +1514,18 @@ func TestDetector_Filter_WarnsOnQueueCapBelowLimit(t *testing.T) {
 // TestDetector_Filter_QueueCapOfNamedExtractor reads the cap of an extractor with a name of its own.
 func TestDetector_Filter_QueueCapOfNamedExtractor(t *testing.T) {
 	t.Parallel()
-	detector, warnings := queueCapDetector(0, "capacity")
+
+	logger, warnings := newQueueCapLogger()
+	handle := fwkplugin.NewEppHandle(log.IntoContext(t.Context(), logger), func() []types.NamespacedName { return nil })
+	plugin, err := UtilizationDetectorFactory("test-detector", fwkplugin.StrictDecoder(
+		[]byte(`{"engineCapacityExtractorName": "capacity", "metricsStalenessThreshold": "1h"}`)), handle)
+	require.NoError(t, err)
+	detector := plugin.(*Detector)
+	key := attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName("capacity")
+	require.Contains(t, detector.Consumes().Optional, key)
+
 	endpoint := makeSchedulingEndpoint("ep-0", 0, 0.1, time.Now())
-	endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName("capacity"),
-		&attrenginecapacity.EngineCapacity{MaxQueuedRequests: ptr.To[int64](4)})
+	endpoint.Put(key, &attrenginecapacity.EngineCapacity{MaxQueuedRequests: ptr.To[int64](4)})
 	detector.Filter(t.Context(), nil, []fwksched.Endpoint{endpoint, makeQueueCapEndpoint("default-name", ptr.To[int64](3))})
 	require.Equal(t, []string{"ns1/ep-0 4 5"}, warnings())
 }
@@ -1520,7 +1533,7 @@ func TestDetector_Filter_QueueCapOfNamedExtractor(t *testing.T) {
 func TestDetector_Filter_QueueCapOfEndpointWithoutMetadata(t *testing.T) {
 	t.Parallel()
 
-	detector, warnings := queueCapDetector(0, "")
+	detector, warnings := queueCapDetector(0)
 	endpoint := fwksched.NewEndpoint(nil, nil, nil)
 	endpoint.Put(attrenginecapacity.EngineCapacityAttributeKey,
 		&attrenginecapacity.EngineCapacity{MaxQueuedRequests: ptr.To[int64](4)})
@@ -1534,7 +1547,7 @@ func TestDetector_Filter_QueueCapCheckInterval(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		detector, warnings := queueCapDetector(0, "")
+		detector, warnings := queueCapDetector(0)
 		filterRequest := func(decodeCap, prefillCap int64) {
 			detector.Filter(t.Context(), nil, []fwksched.Endpoint{makeQueueCapEndpoint("decode", &decodeCap)})
 			time.Sleep(time.Millisecond)

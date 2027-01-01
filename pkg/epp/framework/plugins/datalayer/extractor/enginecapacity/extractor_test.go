@@ -347,15 +347,28 @@ func TestQueueOfEachContainer(t *testing.T) {
 			t.Fatalf("epH.Extract: %v", err)
 		}
 	}
-	for i, want := range []int64{10, 20} {
-		got, ok := readCapacity(endpoints[i])
-		if !ok || got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != want {
-			t.Errorf("endpoint %d: capacity %+v, want a queue cap of %d", i, got, want)
+	checkQueues := func(when string, want ...int64) {
+		t.Helper()
+		for i, want := range want {
+			got, ok := readCapacity(endpoints[i])
+			if !ok || got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != want {
+				t.Errorf("%s: endpoint %d: capacity %+v, want a queue cap of %d", when, i, got, want)
+			}
 		}
 	}
-}
+	checkQueues("one endpoint each", 10, 20)
 
-// --- pod event then endpoint event (normal production order) ---
+	rank := newRankEndpoint("pod", 2)
+	rank.GetMetadata().Port, rank.GetMetadata().RankByHeader = "8000", true
+	if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, rank)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	checkQueues("second rank of the first container", 5, 20)
+	if err := epH.Extract(t.Context(), epEvent(fwkdl.EventDelete, rank)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	checkQueues("without the second rank", 10, 20)
+}
 
 // TestQueueOfRustServerRank checks that a port of SGLang's Rust server has the queue of one rank, also
 // when the pool lists one port only and after an update of the pod.
@@ -396,6 +409,8 @@ func TestQueueOfRustServerRank(t *testing.T) {
 		})
 	}
 }
+
+// --- pod event then endpoint event (normal production order) ---
 
 func TestPodFirst_SingleEndpoint(t *testing.T) {
 	_, epH, podH := getHandlers(t)
@@ -766,33 +781,46 @@ func TestPodUpdate_RestampsEndpoints(t *testing.T) {
 	}
 }
 
-// TestEndpointDelete_RestampsTheLastEndpoint checks that an SGLang pod whose ranks end up behind one
-// endpoint gets the queues of all of them.
+// TestEndpointDelete_RestampsTheLastEndpoint checks the queue cap of the endpoint that an SGLang pod with
+// two ranks keeps. Behind one port it gets the queues of both ranks, and with a port for each rank it
+// keeps the queue of its own.
 func TestEndpointDelete_RestampsTheLastEndpoint(t *testing.T) {
-	_, epH, podH := getHandlers(t)
-	ep0, ep1 := newRankEndpoint("worker-sglang", 0), newRankEndpoint("worker-sglang", 1)
-	pod := makePod("worker-sglang", true, container(nil, []string{"--max-queued-requests", "5", "--dp-size", "2"}))
-	if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
-		t.Fatalf("podH.Extract: %v", err)
-	}
-	for _, step := range []struct {
-		event fwkdl.EndpointEvent
-		want  int64
+	for _, tc := range []struct {
+		name         string
+		rankByHeader bool
+		want         int64
 	}{
-		{event: epEvent(fwkdl.EventAddOrUpdate, ep0), want: 10},
-		{event: epEvent(fwkdl.EventAddOrUpdate, ep1), want: 5},
-		{event: epEvent(fwkdl.EventDelete, ep1), want: 10},
+		{name: "ranks_behind_one_port", rankByHeader: true, want: 10},
+		{name: "a_port_for_each_rank", want: 5},
 	} {
-		if err := epH.Extract(t.Context(), step.event); err != nil {
-			t.Fatalf("epH.Extract: %v", err)
-		}
-		got, ok := readCapacity(ep0)
-		if !ok {
-			t.Fatal("expected EngineCapacity attribute")
-		}
-		if got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != step.want {
-			t.Errorf("after %v: MaxQueuedRequests = %v, want %d", step.event.Type, ptrStr(got.MaxQueuedRequests), step.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			_, epH, podH := getHandlers(t)
+			ep0, ep1 := newRankEndpoint("worker-sglang", 0), newRankEndpoint("worker-sglang", 1)
+			ep1.GetMetadata().RankByHeader = tc.rankByHeader
+			pod := makePod("worker-sglang", true, container(nil, []string{"--max-queued-requests", "5", "--dp-size", "2"}))
+			if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+				t.Fatalf("podH.Extract: %v", err)
+			}
+			for _, step := range []struct {
+				event fwkdl.EndpointEvent
+				want  int64
+			}{
+				{event: epEvent(fwkdl.EventAddOrUpdate, ep0), want: 10},
+				{event: epEvent(fwkdl.EventAddOrUpdate, ep1), want: 5},
+				{event: epEvent(fwkdl.EventDelete, ep1), want: tc.want},
+			} {
+				if err := epH.Extract(t.Context(), step.event); err != nil {
+					t.Fatalf("epH.Extract: %v", err)
+				}
+				got, ok := readCapacity(ep0)
+				if !ok {
+					t.Fatal("expected EngineCapacity attribute")
+				}
+				if got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != step.want {
+					t.Errorf("after %v: MaxQueuedRequests = %v, want %d", step.event.Type, ptrStr(got.MaxQueuedRequests), step.want)
+				}
+			}
+		})
 	}
 }
 

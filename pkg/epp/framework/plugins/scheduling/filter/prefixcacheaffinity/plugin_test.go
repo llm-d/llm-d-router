@@ -905,8 +905,6 @@ func TestFilter_QueueCap(t *testing.T) {
 	}
 }
 
-// An empty ttftSource is rejected rather than silently defaulted: the default is
-// supplied by DefaultConfig, so an explicit empty value is a configuration error.
 // TestFilter_QueueCapOfNamedExtractor reads the cap of an extractor with a name of its own.
 func TestFilter_QueueCapOfNamedExtractor(t *testing.T) {
 	key := attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName("capacity")
@@ -928,6 +926,8 @@ func TestFilter_QueueCapOfNamedExtractor(t *testing.T) {
 	require.Contains(t, p.(*Plugin).Consumes().Optional, key)
 }
 
+// An empty ttftSource is rejected rather than silently defaulted: the default is
+// supplied by DefaultConfig, so an explicit empty value is a configuration error.
 func TestFactory_EmptyTTFTSourceRejected(t *testing.T) {
 	_, err := Factory("test", fwkplugin.StrictDecoder([]byte(`{"ttftSource": ""}`)), nil)
 	assert.Error(t, err)
