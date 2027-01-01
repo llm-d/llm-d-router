@@ -952,7 +952,7 @@ func conversationsInput(data []byte) (EmbeddingsMessages, bool) {
 		return nil, false
 	}
 	var conversations EmbeddingsMessages
-	if err := json.Unmarshal(data, &conversations); err != nil || len(conversations) == 0 {
+	if err := conversations.UnmarshalJSON(data); err != nil || len(conversations) == 0 {
 		return nil, false
 	}
 	for _, conversation := range conversations {
