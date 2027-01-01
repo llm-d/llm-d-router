@@ -1468,16 +1468,18 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 		}
 	})
 
-	t.Run("strips_failed_stage", func(t *testing.T) {
+	t.Run("strips_sidecar_markers", func(t *testing.T) {
 		t.Parallel()
 		withMarker := NewSession(t.Context(), SessionDeps{})
 		withMarker.Response.Headers = map[string]string{
-			routing.FailedStageHeader: routing.StagePrefill,
-			"content-type":            "application/json",
+			routing.FailedStageHeader:  routing.StagePrefill,
+			routing.SidecarErrorHeader: "true",
+			"content-type":             "application/json",
 		}
 		mut := withMarker.buildResponseHeaderMutations(nil, nil, "")
-		require.Equal(t, []string{routing.FailedStageHeader}, mut.Remove)
+		require.ElementsMatch(t, []string{routing.FailedStageHeader, routing.SidecarErrorHeader}, mut.Remove)
 		assert.NotContains(t, mut.Set, routing.FailedStageHeader)
+		assert.NotContains(t, mut.Set, routing.SidecarErrorHeader)
 		assert.Equal(t, "application/json", mut.Set["content-type"])
 
 		withoutMarker := NewSession(t.Context(), SessionDeps{})

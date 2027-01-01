@@ -119,6 +119,16 @@ const (
 	// docs/disaggregation.md are the contract; other mentions point here.
 	FailedStageHeader = "x-llm-d-failed-stage"
 
+	// SidecarErrorHeader is the response header the sidecar sets to "true" on a
+	// gRPC UNAVAILABLE it writes itself, such as for a decoder or prefill
+	// endpoint it could not reach. Over HTTP the sidecar answers 502 there, which
+	// the EPP can tell from the 503 a model server returns when its queue is
+	// full. UNAVAILABLE stands for both, so without the header the EPP takes it
+	// for the model server's own and charges no endpoint. It does not replace
+	// FailedStageHeader, which names the stage whether or not its endpoint
+	// answered. The EPP strips the header before the response reaches the client.
+	SidecarErrorHeader = "x-llm-d-sidecar-error"
+
 	// Names of the disaggregated stages, used as the sidecar's stage labels and
 	// as the values carried on FailedStageHeader. StageNone and
 	// StageNonePrefilled are the values a response carries when no stage

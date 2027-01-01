@@ -791,14 +791,16 @@ func TestResponseEjection(t *testing.T) {
 // TestUnavailableCountsByOrigin covers which endpoint five failed responses
 // eject. Envoy's own 503 names an endpoint it could not reach. A 503 it received
 // from the endpoint, or that the P/D sidecar relays, is an engine that answered.
+// A gRPC UNAVAILABLE follows the same rule, and the sidecar marks its own.
 func TestUnavailableCountsByOrigin(t *testing.T) {
 	tests := []struct {
-		name        string
-		status      string
-		stage       string
-		contentType string
-		envoyHeader bool
-		want        []string
+		name         string
+		status       string
+		stage        string
+		contentType  string
+		envoyHeader  bool
+		sidecarError bool
+		want         []string
 	}{
 		{name: "envoy_503_or_gateway_without_header", status: "503", want: []string{"prefill"}},
 		{name: "engine_503", status: "503", envoyHeader: true, want: []string{"decode", "prefill"}},
@@ -808,7 +810,13 @@ func TestUnavailableCountsByOrigin(t *testing.T) {
 		{name: "decode_engine_503_without_header", status: "503", stage: routing.StageNonePrefilled, want: []string{"prefill"}},
 		{name: "sidecar_502_for_unreachable_prefill", status: "502", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode"}},
 		{name: "prefill_engine_503", status: "503", stage: routing.StagePrefill, envoyHeader: true, want: []string{"decode", "prefill"}},
-		{name: "grpc_unavailable", status: "200", contentType: grpcframe.MediaType, envoyHeader: true, want: []string{"prefill"}},
+		{name: "envoy_grpc_unavailable_or_gateway_without_header", status: "200", contentType: grpcframe.MediaType, want: []string{"prefill"}},
+		{name: "engine_grpc_unavailable", status: "200", contentType: grpcframe.MediaType, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "sidecar_grpc_unavailable_without_prefill", status: "200", contentType: grpcframe.MediaType, envoyHeader: true, sidecarError: true, want: []string{"prefill"}},
+		{name: "decode_engine_grpc_unavailable", status: "200", stage: routing.StageNonePrefilled, contentType: grpcframe.MediaType, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "sidecar_grpc_unavailable_for_refused_decoder", status: "200", stage: routing.StageNonePrefilled, contentType: grpcframe.MediaType, envoyHeader: true, sidecarError: true, want: []string{"prefill"}},
+		{name: "prefill_engine_grpc_unavailable", status: "200", stage: routing.StagePrefill, contentType: grpcframe.MediaType, envoyHeader: true, want: []string{"decode", "prefill"}},
+		{name: "sidecar_grpc_unavailable_for_unreachable_prefill", status: "200", stage: routing.StagePrefill, contentType: grpcframe.MediaType, envoyHeader: true, sidecarError: true, want: []string{"decode"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -823,6 +831,9 @@ func TestUnavailableCountsByOrigin(t *testing.T) {
 			}
 			if tt.envoyHeader {
 				headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = "3"
+			}
+			if tt.sidecarError {
+				headers[routing.SidecarErrorHeader] = "true"
 			}
 			if tt.contentType == grpcframe.MediaType {
 				headers[grpcframe.HeaderStatus] = "14"
