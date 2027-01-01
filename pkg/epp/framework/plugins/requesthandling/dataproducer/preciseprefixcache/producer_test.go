@@ -2333,3 +2333,158 @@ func TestPluginFactory_SpeculativeLifecycleReleaseResponseBodyProcessor(t *testi
 		})
 	}
 }
+
+func TestTrimPodMatch(t *testing.T) {
+	tests := []struct {
+		name string
+		in   kvcache.PodMatch
+		keep int
+		want kvcache.PodMatch
+	}{
+		{
+			name: "one_tier_the_score_follows_the_blocks_kept",
+			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
+			keep: 100,
+			want: kvcache.PodMatch{WeightedScore: 100, MatchedBlocks: 100, ConfirmedBlocks: 100, BlocksByTier: map[string]int{"gpu": 100}},
+		},
+		{
+			name: "tiers_of_different_weights_the_score_is_scaled_by_the_share_kept",
+			in:   kvcache.PodMatch{WeightedScore: 140, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 100}},
+			keep: 100,
+			want: kvcache.PodMatch{WeightedScore: 140.0 * 100 / 150, MatchedBlocks: 100, ConfirmedBlocks: 100, BlocksByTier: map[string]int{"gpu": 100}},
+		},
+		{
+			name: "chains_shorter_than_keep_stay_as_they_are",
+			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 60, BlocksByTier: map[string]int{"gpu": 60}},
+			keep: 100,
+			want: kvcache.PodMatch{WeightedScore: 100, MatchedBlocks: 100, ConfirmedBlocks: 60, BlocksByTier: map[string]int{"gpu": 60}},
+		},
+		{
+			name: "keep_at_the_match_length_changes_nothing",
+			in:   kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
+			keep: 150,
+			want: kvcache.PodMatch{WeightedScore: 150, MatchedBlocks: 150, ConfirmedBlocks: 150, BlocksByTier: map[string]int{"gpu": 150}},
+		},
+		{
+			name: "keep_zero_leaves_an_empty_match",
+			in:   kvcache.PodMatch{WeightedScore: 50, MatchedBlocks: 50, ConfirmedBlocks: 50, BlocksByTier: map[string]int{"gpu": 50}},
+			keep: 0,
+			want: kvcache.PodMatch{WeightedScore: 0, MatchedBlocks: 0, ConfirmedBlocks: 0, BlocksByTier: map[string]int{"gpu": 0}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := trimPodMatch(tt.in, tt.keep)
+			assert.InDelta(t, tt.want.WeightedScore, got.WeightedScore, 1e-9)
+			assert.Equal(t, tt.want.MatchedBlocks, got.MatchedBlocks)
+			assert.Equal(t, tt.want.ConfirmedBlocks, got.ConfirmedBlocks)
+			assert.Equal(t, tt.want.BlocksByTier, got.BlocksByTier)
+		})
+	}
+}
+
+// With eagleTrailingBlockDrop the producer cuts an endpoint's match by one
+// engine block, as vLLM up to 0.34 does on a prefix hit with EAGLE or MTP.
+func TestProduce_EagleTrailingBlockDrop(t *testing.T) {
+	const addr = "10.0.0.1:8080"
+	const engineBlock = 4 * testBlockSize // 4 keys per engine block
+
+	for _, tt := range []struct {
+		name        string
+		drop        bool
+		engineBlock int
+		matched     int
+		want        int
+	}{
+		{"option_off_keeps_the_whole_match", false, engineBlock, 8, 8},
+		{"two_engine_blocks_keep_one", true, engineBlock, 8, 4},
+		{"a_single_engine_block_is_dropped", true, engineBlock, 4, 0},
+		{"an_endpoint_without_a_block_size_is_left_alone", true, 0, 8, 8},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(_ context.Context, tokens []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return make([]kvblock.BlockHash, len(tokens)/testBlockSize), nil
+				},
+				matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						addr: {WeightedScore: float64(tt.matched), MatchedBlocks: tt.matched, ConfirmedBlocks: tt.matched, BlocksByTier: map[string]int{"gpu": tt.matched}},
+					}, nil
+				},
+			}
+			p := newProducerWithIndexer(ctx, idx)
+			p.eagleTrailingBlockDrop = tt.drop
+			endpoints := []scheduling.Endpoint{
+				endpointWithMetrics("pod-a", "10.0.0.1", &fwkdl.Metrics{CacheBlockSize: tt.engineBlock}),
+			}
+			request := &scheduling.InferenceRequest{
+				RequestID: "drop", TargetModel: "test-model",
+				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 12*testBlockSize+1)}},
+				}},
+			}
+
+			require.NoError(t, p.Produce(ctx, request, endpoints))
+
+			value, ok := endpoints[0].Get(p.dk)
+			require.True(t, ok)
+			info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, info.CachedBlockCount())
+			assert.Equal(t, tt.want, info.MatchBlocks())
+			assert.Equal(t, tt.want, info.ConfirmedCachedBlockCount())
+		})
+	}
+}
+
+// Without pod discovery the ranks behind one port share one index entry, so
+// the trailing engine block must come off it once, not once per rank.
+func TestProduce_EagleTrailingBlockDrop_SharedPodID(t *testing.T) {
+	const addr = "10.0.0.1:8080"
+	const engineBlock = 4 * testBlockSize // 4 keys per engine block
+
+	for _, tt := range []struct {
+		name             string
+		rankEngineBlocks []int
+	}{
+		{"both_ranks_report_a_block_size", []int{engineBlock, engineBlock}},
+		{"first_rank_reports_no_block_size", []int{0, engineBlock}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(_ context.Context, tokens []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return make([]kvblock.BlockHash, len(tokens)/testBlockSize), nil
+				},
+				matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						addr: {WeightedScore: 12, MatchedBlocks: 12, ConfirmedBlocks: 12, BlocksByTier: map[string]int{"gpu": 12}},
+					}, nil
+				},
+			}
+			p := newProducerWithIndexer(ctx, idx)
+			p.eagleTrailingBlockDrop = true
+			var endpoints []scheduling.Endpoint
+			for rank, size := range tt.rankEngineBlocks {
+				endpoints = append(endpoints, endpointWithMetrics(fmt.Sprintf("pod-a-rank-%d", rank), "10.0.0.1", &fwkdl.Metrics{CacheBlockSize: size}))
+			}
+			request := &scheduling.InferenceRequest{
+				RequestID: "drop-shared", TargetModel: "test-model",
+				Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{
+					Prompts: []fwkrequest.PromptTokens{{TokenIDs: make([]uint32, 12*testBlockSize+1)}},
+				}},
+			}
+
+			require.NoError(t, p.Produce(ctx, request, endpoints))
+
+			for _, endpoint := range endpoints {
+				value, ok := endpoint.Get(p.dk)
+				require.True(t, ok)
+				info, ok := value.(*attrprefix.PrefixCacheMatchInfo)
+				require.True(t, ok)
+				assert.Equal(t, 8, info.CachedBlockCount())
+			}
+		})
+	}
+}

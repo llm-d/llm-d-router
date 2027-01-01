@@ -84,6 +84,12 @@ type PluginConfig struct {
 	// lands, so a same-prefix request inside the TTL would see a full hit there
 	// and be sent decode-only.
 	SeedDecodeWhenDisaggregated bool `json:"seedDecodeWhenDisaggregated,omitempty"`
+	// EagleTrailingBlockDrop models the trailing block drop of vLLM up to
+	// 0.34 with EAGLE or MTP speculative decoding. On a prefix hit that engine
+	// recomputes the last matched engine block, so the match of an endpoint
+	// that reports its block size is cut by one engine block. Endpoints with
+	// bigram keys, such as vLLM with lookahead hashing, are left alone.
+	EagleTrailingBlockDrop bool `json:"eagleTrailingBlockDrop,omitempty"`
 }
 
 var (
@@ -137,6 +143,7 @@ type Producer struct {
 	speculative                 *kvcache.SpeculativeIndex
 	speculativeLifecycleRelease bool
 	seedDecode                  bool
+	eagleTrailingBlockDrop      bool
 
 	blockSizeTokens int
 
@@ -380,6 +387,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		speculative:                 speculative,
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
+		eagleTrailingBlockDrop:      config.EagleTrailingBlockDrop,
 		blockSizeTokens:             tokenProcessor.BlockSize(),
 		subscriberCtx:               ctx,
 	}
@@ -761,6 +769,9 @@ func (p *Producer) matchPrompts(ctx context.Context, span trace.Span,
 				return agg, fmt.Errorf("failed to match block keys: %w", err)
 			}
 		}
+		if p.eagleTrailingBlockDrop && !format.Bigram {
+			dropTrailingEngineBlock(promptMatches, endpoints, blockSizeTokens)
+		}
 		if mm := perPromptMMContent[i]; mm != nil {
 			agg.mmTracked = true
 			if agg.mmMatches == nil {
@@ -931,4 +942,49 @@ func (p *Producer) publishEndpointResults(ctx context.Context, results []endpoin
 		}
 	}
 	return nil
+}
+
+// trimPodMatch cuts a pod's match to its first keep blocks. Chain lengths are
+// capped at keep. The weighted score is scaled by the share of blocks kept:
+// exact when every block of the chain carries the same weight, an
+// approximation when the chain spans tiers of different weights.
+func trimPodMatch(m kvcache.PodMatch, keep int) kvcache.PodMatch {
+	if keep >= m.MatchedBlocks {
+		return m
+	}
+	byTier := make(map[string]int, len(m.BlocksByTier))
+	for tier, count := range m.BlocksByTier {
+		byTier[tier] = min(count, keep)
+	}
+	return kvcache.PodMatch{
+		WeightedScore:   m.WeightedScore * float64(keep) / float64(m.MatchedBlocks),
+		MatchedBlocks:   keep,
+		ConfirmedBlocks: min(m.ConfirmedBlocks, keep),
+		BlocksByTier:    byTier,
+	}
+}
+
+// dropTrailingEngineBlock cuts each pod's match by the engine block that vLLM
+// up to 0.34 drops on a prefix hit with EAGLE or MTP. Endpoints can share a
+// podID, so a match is cut once, by the first endpoint that reports a block
+// size. A pod left with no keys leaves the matches.
+func dropTrailingEngineBlock(matches map[string]kvcache.PodMatch, endpoints []endpointWithPodID, blockSize int) {
+	done := make(sets.Set[string], len(matches))
+	for _, ep := range endpoints {
+		m, ok := matches[ep.podID]
+		if !ok || done.Has(ep.podID) {
+			continue
+		}
+		metrics := ep.endpoint.GetMetrics()
+		if metrics == nil || metrics.CacheBlockSize <= 0 {
+			continue
+		}
+		done.Insert(ep.podID)
+		keep := keysAfterTrailingBlockDrop(m.MatchedBlocks, blockSize, metrics.CacheBlockSize)
+		if keep == 0 {
+			delete(matches, ep.podID)
+			continue
+		}
+		matches[ep.podID] = trimPodMatch(m, keep)
+	}
 }
