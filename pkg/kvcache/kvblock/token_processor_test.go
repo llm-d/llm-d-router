@@ -1171,16 +1171,24 @@ func TestTokensToKVBlockKeysAllocations(t *testing.T) {
 		numTokens = 10000
 	)
 
+	multimodal := make([]*kvblock.BlockExtraFeatures, numTokens/blockSize)
+	for i := range multimodal {
+		multimodal[i] = &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: "image-hash"}}}
+	}
 	// A nonempty parent skips the cbor-fnv model-name hash, which uses
 	// a CBOR buffer that sync.Pool randomly drops under -race.
 	for _, tc := range []struct {
+		name      string
 		algorithm string
 		parent    kvblock.BlockHash
+		features  []*kvblock.BlockExtraFeatures
 	}{
-		{kvblock.HashAlgorithmCBORFNV, kvblock.BlockHash(1)},
-		{kvblock.HashAlgorithmXXH64, kvblock.EmptyBlockHash},
+		{"cbor_fnv_text", kvblock.HashAlgorithmCBORFNV, kvblock.BlockHash(1), nil},
+		{"cbor_fnv_multimodal", kvblock.HashAlgorithmCBORFNV, kvblock.BlockHash(1), multimodal},
+		{"xxh64_text", kvblock.HashAlgorithmXXH64, kvblock.EmptyBlockHash, nil},
+		{"xxh64_multimodal", kvblock.HashAlgorithmXXH64, kvblock.EmptyBlockHash, multimodal},
 	} {
-		t.Run(tc.algorithm, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{
 				BlockSizeTokens: blockSize,
 				HashAlgorithm:   tc.algorithm,
@@ -1193,7 +1201,7 @@ func TestTokensToKVBlockKeysAllocations(t *testing.T) {
 			}
 
 			got := testing.AllocsPerRun(10, func() {
-				if _, err := processor.TokensToKVBlockKeys(tc.parent, tokens, "alloc-model", nil); err != nil {
+				if _, err := processor.TokensToKVBlockKeys(tc.parent, tokens, "alloc-model", tc.features); err != nil {
 					t.Fatal(err)
 				}
 			})
