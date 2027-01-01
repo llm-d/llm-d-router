@@ -65,7 +65,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"server.body_fields_sanitization_policy", cfg.Server.BodyFieldsSanitizationPolicy, request.BodyFieldsSanitizationPolicyStrip},
 		{"gateway.max_idle_conns_per_host", cfg.Gateway.MaxIdleConnsPerHost, 100},
 		{"gateway.idle_conn_timeout", cfg.Gateway.IdleConnTimeout, 90 * time.Second},
-		{"gateway.timeout", cfg.Gateway.Timeout, 60 * time.Second},
+		{"gateway.timeout", cfg.Gateway.Timeout, 300 * time.Second},
 		{"gateway.auth_secret_env", cfg.Gateway.AuthSecretEnv, ""},
 		{"gateway.auth_secret_file", cfg.Gateway.AuthSecretFile, ""},
 		{"pipeline.worker_protocol", cfg.Pipeline.WorkerProtocol, "http"},
