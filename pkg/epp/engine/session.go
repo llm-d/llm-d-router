@@ -311,7 +311,6 @@ type Session struct {
 	responseParserLatencyObserver prometheus.Observer
 
 	inboundReqHeaders    map[string]string
-	inboundReqDuplicates sets.Set[string]
 	synthesizedReqMethod string
 	synthesizedReqPath   string
 
@@ -613,7 +612,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 	s.TrustedCaller = in.TrustedCaller
 	s.omitRoutingTargets = in.OmitRoutingTargets
 	s.inboundReqHeaders = in.Headers
-	s.inboundReqDuplicates = in.Duplicates
+	s.RepeatedRequestHeaders = in.Duplicates
 	if in.Metadata != nil {
 		s.Request.Metadata = in.Metadata
 	}
@@ -1029,7 +1028,7 @@ func (s *Session) buildRoutingDecision(ctx context.Context, targetPod *fwkdl.End
 		Kind:                   DecisionRoute,
 		Targets:                targets,
 		EndpointScores:         endpointScores,
-		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.inboundReqDuplicates),
+		HeaderMutations:        s.buildRequestHeaderMutations(ctx, s.inboundReqHeaders, s.RepeatedRequestHeaders),
 		MutatedBody:            mutatedBody,
 		SkipResponseProcessing: skipResponse,
 		DynamicMetadata:        s.buildRequestDynamicMetadata(),
@@ -1067,7 +1066,7 @@ func (s *Session) routingTargets(targetPod *fwkdl.EndpointMetadata) []EndpointTa
 
 func (s *Session) clearInboundRequestHeaders() {
 	s.inboundReqHeaders = nil
-	s.inboundReqDuplicates = nil
+	s.RepeatedRequestHeaders = nil
 	s.synthesizedReqMethod = ""
 	s.synthesizedReqPath = ""
 }

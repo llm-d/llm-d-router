@@ -38,6 +38,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -134,6 +135,8 @@ type Processor struct {
 	// avoiding a per-cycle allocation. Only accessed from the Run goroutine, so it needs no
 	// synchronization.
 	ceilings []float64
+	// dispatchPriorities is scratch space for excluding an idle standby band.
+	dispatchPriorities []int
 
 	// order is the reusable output buffer handed to the BandSelectionPolicy each dispatch cycle, holding
 	// the sequence in which bands are offered a dispatch opportunity as indices into the priority slice.
@@ -447,6 +450,15 @@ func (p *Processor) enqueue(item *FlowItem) {
 		p.finalizeAndRecordDrop(item, fmt.Errorf("%w: %w", types.ErrRejected, finalErr))
 		return
 	}
+	if !ok && !p.regime.Load().empty && key.Priority > metadata.SheddableAdmissionPriority &&
+		!queueDimensionFits(stats.Global, req.ByteSize()) && queueDimensionFits(stats.Band, req.ByteSize()) &&
+		!flowAtLimit(stats, flowQueue, req.ByteSize()) && p.shedForHigherPriority(stats.Global, req.ByteSize()) {
+		ok, flowLimit, stats, err = p.hasCapacity(flowQueue, req.ByteSize())
+		if err != nil {
+			p.finalizeAndRecordDrop(item, fmt.Errorf("%w: capacity lookup failed after shedding: %v", types.ErrRejected, err))
+			return
+		}
+	}
 	if !ok {
 		// When the pool has no endpoints, the queue is acting as a scale-from-zero waiting room. A capacity rejection in
 		// that state reflects genuine unavailability (surfaced as 503), not backpressure against a contended pool (429).
@@ -524,6 +536,72 @@ func (p *Processor) hasCapacity(flowQueue flowcontrol.FlowQueueAccessor, itemByt
 	// and the reported reason must match this decision.
 	flowLimit = flowAtLimit(snapshot, flowQueue, itemByteSize)
 	return !flowLimit, flowLimit, snapshot, nil
+}
+
+func queueDimensionFits(d contracts.CapacityDimension, itemBytes uint64) bool {
+	return (d.CapacityRequests == 0 || d.Len < d.CapacityRequests) &&
+		(d.CapacityBytes == 0 || (d.ByteSize <= d.CapacityBytes && itemBytes <= d.CapacityBytes-d.ByteSize))
+}
+
+// shedForHigherPriority releases shared queue capacity held by explicitly
+// sheddable work still waiting for dispatch. Run is the sole writer of new
+// items. The concurrent expiry sweep can only make more capacity available.
+func (p *Processor) shedForHigherPriority(global contracts.CapacityDimension, itemBytes uint64) bool {
+	if global.CapacityBytes > 0 && itemBytes > global.CapacityBytes {
+		return false
+	}
+	band, err := p.registry.PriorityBandAccessor(metadata.SheddableAdmissionPriority)
+	if err != nil {
+		return false
+	}
+	released := false
+	dropErr := fmt.Errorf("%w: %w: higher-priority request needed the shared queue", types.ErrEvicted, types.ErrQueueAtCapacity)
+	band.IterateQueues(func(flow flowcontrol.FlowQueueAccessor) bool {
+		queue, err := p.registry.ManagedQueue(flow.FlowKey())
+		if err != nil {
+			return true
+		}
+		removed := queue.Cleanup(func(accessor flowcontrol.QueueItemAccessor) bool {
+			if queueDimensionFits(global, itemBytes) {
+				return false
+			}
+			item, ok := accessor.(*FlowItem)
+			if !ok || item == nil {
+				return false
+			}
+			req := item.OriginalRequest()
+			inference := req.InferenceRequest()
+			if item.FinalState() == nil {
+				if item.resumed || inference == nil || inference.PriorityClass != metadata.PriorityClassSheddable {
+					return false
+				}
+				item.FinalizeWithError(dropErr)
+			}
+			global.Len -= min(global.Len, 1)
+			global.ByteSize -= min(global.ByteSize, req.ByteSize())
+			return true
+		})
+		released = released || len(removed) > 0
+		for _, accessor := range removed {
+			item, ok := accessor.(*FlowItem)
+			if !ok || item == nil {
+				continue
+			}
+			item.ReleaseRequestBody()
+			if item.FinalState() == nil {
+				// Cleanup also removes items rejected by a panicking ordering policy.
+				item.FinalizeWithError(fmt.Errorf("%w: ordering policy panicked", types.ErrEvicted))
+			}
+			p.recordDrop(item.FinalState().Outcome)
+		}
+		snapshot, err := p.registry.CapacitySnapshot(metadata.SheddableAdmissionPriority)
+		if err != nil {
+			return false
+		}
+		global = snapshot.Global
+		return !queueDimensionFits(global, itemBytes)
+	})
+	return released
 }
 
 // flowAtLimit reports whether admitting an item of itemByteSize would exceed the flow's own per-flow request or byte
@@ -674,6 +752,25 @@ func (p *Processor) dispatchCycle(ctx context.Context) bool {
 	return p.dispatchStep(ctx, pool, start) == dispatchStepDispatched
 }
 
+func (p *Processor) priorityLevelsForDispatch() []int {
+	priorities := p.registry.AllOrderedPriorityLevels()
+	registry, ok := p.registry.(interface{ IdleStandbyPriorityBand() (int, bool) })
+	if !ok {
+		return priorities
+	}
+	standby, idle := registry.IdleStandbyPriorityBand()
+	if !idle {
+		return priorities
+	}
+	p.dispatchPriorities = p.dispatchPriorities[:0]
+	for _, priority := range priorities {
+		if priority != standby {
+			p.dispatchPriorities = append(p.dispatchPriorities, priority)
+		}
+	}
+	return p.dispatchPriorities
+}
+
 func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dispatchCycleStart time.Time) dispatchStepOutcome {
 	defer func() {
 		metrics.RecordFlowControlDispatchCycleDuration(p.clock.Since(dispatchCycleStart))
@@ -733,7 +830,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 	p.recordCapacityUtilization()
 
-	priorities := p.registry.AllOrderedPriorityLevels()
+	priorities := p.priorityLevelsForDispatch()
 	defer func() {
 		p.queued = p.drain.syncBusy(priorities, p.registry, p.regime.Load().empty, p.clock.Now())
 	}()

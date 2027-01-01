@@ -86,6 +86,8 @@ const (
 	LLMDEPPPickerTopEndpointsKey = attribute.Key("llm_d.epp.picker.top_endpoints")
 	// LLMDEPPPickerTopScoresKey: The top scored endpoint values.
 	LLMDEPPPickerTopScoresKey = attribute.Key("llm_d.epp.picker.top_scores")
+	// LLMDEPPPriorityClassKey: The resolved priority class, critical or sheddable.
+	LLMDEPPPriorityClassKey = attribute.Key("llm_d.epp.priority_class")
 	// LLMDEPPProducerCandidateEndpointsKey: Producer candidate endpoints count.
 	LLMDEPPProducerCandidateEndpointsKey = attribute.Key("llm_d.epp.producer.candidate_endpoints")
 	// LLMDEPPProducerMaxMatchBlocksKey: Max matched blocks in producer.
@@ -455,6 +457,11 @@ func LLMDEPPPickerTopEndpoints(value []string) attribute.KeyValue {
 // LLMDEPPPickerTopScores: The top scored endpoint values.
 func LLMDEPPPickerTopScores(value []float64) attribute.KeyValue {
 	return LLMDEPPPickerTopScoresKey.Float64Slice(value)
+}
+
+// LLMDEPPPriorityClass: The resolved priority class, critical or sheddable.
+func LLMDEPPPriorityClass(value string) attribute.KeyValue {
+	return LLMDEPPPriorityClassKey.String(value)
 }
 
 // LLMDEPPProducerCandidateEndpoints: Producer candidate endpoints count.

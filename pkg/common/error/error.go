@@ -35,6 +35,9 @@ import (
 // reason the EPP dropped a request.
 const RequestDroppedReasonHeaderKey = "x-llm-d-request-dropped-reason"
 
+// RequestDroppedPriorityClassHeaderKey identifies a saturation drop of explicitly sheddable traffic.
+const RequestDroppedPriorityClassHeaderKey = "x-llm-d-request-dropped-priority-class"
+
 // RetryAfterHeaderKey is the HTTP response header carrying the advisory retry delay on capacity
 // rejections, in RFC 9110 delta-seconds.
 const RetryAfterHeaderKey = "retry-after"

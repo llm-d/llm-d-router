@@ -33,6 +33,7 @@ import (
 	evictfiltering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/filtering"
 	evictordering "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/eviction/ordering"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
 )
 
@@ -77,7 +78,8 @@ func initAdmissionControl(
 			logger.Info("Flow control maxBytes is unset, using half of request-body-memory-limit", "maxBytes", maxBytes)
 		}
 	}
-	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logger)
+	registry := fcregistry.NewFlowRegistry(eppConfig.FlowControlConfig.Registry, logger,
+		fcregistry.WithStandbyPriorityBand(metadata.SheddableAdmissionPriority))
 
 	deps := fccontroller.Deps{
 		Registry:               registry,

@@ -63,6 +63,7 @@ func TestLLMDAttributeCompatibility(t *testing.T) {
 		{LLMDEPPPickerTargetEndpoints([]string{"a", "b"}), attribute.Key("llm_d.epp.picker.target_endpoints").StringSlice([]string{"a", "b"})},
 		{LLMDEPPPickerTopEndpoints([]string{"a", "b"}), attribute.Key("llm_d.epp.picker.top_endpoints").StringSlice([]string{"a", "b"})},
 		{LLMDEPPPickerTopScores([]float64{1.25, -2.5}), attribute.Key("llm_d.epp.picker.top_scores").Float64Slice([]float64{1.25, -2.5})},
+		{LLMDEPPPriorityClass("sheddable"), attribute.Key("llm_d.epp.priority_class").String("sheddable")},
 		{LLMDEPPScorerType(stringValue), attribute.Key("llm_d.epp.scorer.type").String("example")},
 		{LLMDEPPScorerName(stringValue), attribute.Key("llm_d.epp.scorer.name").String("example")},
 		{LLMDEPPScorerWeight(floatValue), attribute.Key("llm_d.epp.scorer.weight").Float64(1.25)},

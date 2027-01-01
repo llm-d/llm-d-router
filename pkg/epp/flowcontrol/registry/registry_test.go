@@ -1655,3 +1655,25 @@ func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 		require.Equal(t, defaultPriorityBandMaxRequests, snapshot.Band.CapacityRequests)
 	})
 }
+
+func TestStandbyPriorityBandWithObjective(t *testing.T) {
+	const priority = -1
+	cfg, err := NewConfig(newTestPriorityBandPolicyDefaults())
+	require.NoError(t, err)
+	fr := NewFlowRegistry(cfg, logr.Discard(), WithStandbyPriorityBand(priority))
+
+	idlePriority, idle := fr.IdleStandbyPriorityBand()
+	require.True(t, idle)
+	require.Equal(t, priority, idlePriority)
+
+	fr.ApplyDesiredPriorities(map[int]struct{}{priority: {}})
+	_, idle = fr.IdleStandbyPriorityBand()
+	require.False(t, idle, "an objective's priority participates even while idle")
+
+	fr.ApplyDesiredPriorities(nil)
+	fr.ExecuteGCCycle()
+	_, err = fr.CapacitySnapshot(priority)
+	require.NoError(t, err)
+	_, idle = fr.IdleStandbyPriorityBand()
+	require.True(t, idle, "removing the native objective returns the band to standby")
+}

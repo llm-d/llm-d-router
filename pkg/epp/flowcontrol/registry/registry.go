@@ -139,6 +139,13 @@ type FlowRegistry struct {
 
 	// priorityBandUpdateCh carries desired priority topology updates from the control plane to the processor loop.
 	priorityBandUpdateCh chan map[int]struct{}
+
+	// A standby band accepts hinted requests at startup without changing the
+	// dispatch policy's priority range while idle. A native objective at that
+	// priority makes the band participate even when empty.
+	standbyPriority            *int
+	standbyBand                *priorityBand
+	standbyBandUsedByObjective atomic.Bool
 }
 
 var (
@@ -147,6 +154,15 @@ var (
 	_ contracts.FlowRegistryBackground   = &FlowRegistry{}
 	_ contracts.DynamicCapacityReceiver  = &FlowRegistry{}
 )
+
+// IdleStandbyPriorityBand returns a provisioned band that can be omitted from
+// dispatch policy calculations because it has neither an objective nor queued work.
+func (fr *FlowRegistry) IdleStandbyPriorityBand() (int, bool) {
+	if fr.standbyBand == nil || fr.standbyBandUsedByObjective.Load() || fr.standbyBand.stats.len.Load() != 0 {
+		return 0, false
+	}
+	return fr.standbyBand.config.Priority, true
+}
 
 // SetLiveRequestCapacity implements contracts.DynamicCapacityReceiver: it publishes the pool's
 // live intake request capacity for the priority band request limits left unset in the configuration.
@@ -164,6 +180,13 @@ func withClock(clk clock.WithTickerAndDelayedExecution) RegistryOption {
 		if clk != nil {
 			fr.clock = clk
 		}
+	}
+}
+
+// WithStandbyPriorityBand keeps a band available for request-level priority hints.
+func WithStandbyPriorityBand(priority int) RegistryOption {
+	return func(fr *FlowRegistry) {
+		fr.standbyPriority = &priority
 	}
 }
 
@@ -189,6 +212,15 @@ func NewFlowRegistry(config *Config, logger logr.Logger, opts ...RegistryOption)
 	for prio, bandConfig := range cfg.PriorityBands {
 		fr.initialPriorities[prio] = struct{}{}
 		fr.initPriorityBand(bandConfig)
+	}
+
+	if fr.standbyPriority != nil {
+		priority := *fr.standbyPriority
+		if _, configured := fr.initialPriorities[priority]; !configured {
+			fr.provisionPriorityBandLocked(priority)
+			band, _ := fr.priorityBands.Load(priority)
+			fr.standbyBand = band.(*priorityBand)
+		}
 	}
 
 	fr.logger.V(logging.DEFAULT).Info("FlowRegistry initialized successfully",
@@ -259,6 +291,10 @@ func (fr *FlowRegistry) ApplyDesiredPriorities(desired map[int]struct{}) {
 		desiredCopy[priority] = struct{}{}
 	}
 	fr.desiredPriorities = desiredCopy
+	if fr.standbyBand != nil {
+		_, desiredByObjective := desiredCopy[fr.standbyBand.config.Priority]
+		fr.standbyBandUsedByObjective.Store(desiredByObjective)
+	}
 
 	for priority := range desiredCopy {
 		if _, ok := fr.config.PriorityBands[priority]; !ok {
@@ -421,6 +457,9 @@ func (fr *FlowRegistry) isPriorityBandIdle(priority int) bool {
 // desired by the control plane (desiredPriorities). Protected bands persist even while idle.
 // The caller must hold fr.mu.
 func (fr *FlowRegistry) isBandProtectedLocked(priority int) bool {
+	if fr.standbyBand != nil && fr.standbyBand.config.Priority == priority {
+		return true
+	}
 	if _, static := fr.initialPriorities[priority]; static {
 		return true
 	}

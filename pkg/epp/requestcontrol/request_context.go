@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -94,6 +95,9 @@ type RequestContext struct {
 	SkipResponseProcessing bool
 	batchPrefill           fwkrh.BatchPrefillProgress
 	Request                *Request
+	// RepeatedRequestHeaders holds the lowercase names of the inbound headers that
+	// appeared more than once. Request.Headers keeps only the last value of each.
+	RepeatedRequestHeaders sets.Set[string]
 	Response               *Response
 	Parser                 fwkrh.Parser
 	SchedulingRequest      *fwksched.InferenceRequest

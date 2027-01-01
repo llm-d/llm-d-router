@@ -207,6 +207,13 @@ groups:
         examples: [[1.0]]
         annotations:
           go.name: LLMDEPPPickerTopScores
+      - id: llm_d.epp.priority_class
+        type: string
+        brief: "The resolved priority class, critical or sheddable."
+        stability: development
+        examples: ["sheddable"]
+        annotations:
+          go.name: LLMDEPPPriorityClass
       - id: llm_d.epp.producer.candidate_endpoints
         type: int
         brief: "Producer candidate endpoints count."

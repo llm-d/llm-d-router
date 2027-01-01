@@ -923,7 +923,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesClientSGLangOverrideHeaders(t
 				require.True(t, action.NeedBody)
 				sess.TargetEndpoint = "10.0.0.1:8000"
 				sess.RequestSize = 128
-				mut = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+				mut = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.RepeatedRequestHeaders)
 			} else {
 				require.NotNil(t, action.Decision)
 				mut = action.Decision.HeaderMutations
@@ -1016,7 +1016,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesDeletedClientHeaders(t *testi
 			}
 			sess.TargetEndpoint = "1.2.3.4:8080"
 
-			mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+			mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.RepeatedRequestHeaders)
 			assert.NotContains(t, mut.Set, "x-keep")
 			assert.NotContains(t, mut.Remove, "x-keep")
 			assert.Equal(t, "1.2.3.4:8080", mut.Set[metadata.DestinationEndpointKey])
@@ -1526,7 +1526,7 @@ func TestSessionBuildRequestHeaderMutations_EmitsOnlyChangedHeaders(t *testing.T
 		sess.Request.Headers["x-added"] = "new-value"
 		delete(sess.Request.Headers, "x-deleted")
 
-		mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+		mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.RepeatedRequestHeaders)
 		assert.Equal(t, map[string]string{
 			metadata.DestinationEndpointKey: "10.0.0.1:8000",
 			"Content-Length":                "128",
@@ -1564,7 +1564,7 @@ func TestSessionBuildRequestHeaderMutations_EmitsOnlyChangedHeaders(t *testing.T
 		sess.Request.Headers[metadata.FlowFairnessIDKey] = "tenant-b"
 		delete(sess.Request.Headers, metadata.InferenceTTLHeaderKey)
 
-		mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+		mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.RepeatedRequestHeaders)
 		assert.Equal(t, map[string]string{
 			metadata.DestinationEndpointKey: "10.0.0.2:8000",
 			metadata.FlowFairnessIDKey:      "tenant-b",
@@ -1595,7 +1595,7 @@ func TestSessionBuildRequestHeaderMutations_EmitsOnlyChangedHeaders(t *testing.T
 		sess.TargetEndpoint = "10.0.0.3:8000"
 		sess.Request.Headers[routing.DataParallelRankHeader] = "1"
 
-		mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+		mut := sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.RepeatedRequestHeaders)
 		assert.Equal(t, "1", mut.Set[routing.DataParallelRankHeader])
 		assert.NotContains(t, mut.Set, "x-unique")
 	})
@@ -1797,7 +1797,7 @@ func TestSessionBuildRequestHeaderMutations_ConstantAllocsForUnchangedHeaders(t 
 		sess.TargetEndpoint = "10.0.0.1:8000"
 		sess.RequestSize = 512
 		return testing.AllocsPerRun(50, func() {
-			_ = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+			_ = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.RepeatedRequestHeaders)
 		})
 	}
 
@@ -2276,7 +2276,7 @@ func BenchmarkSessionBuildRequestHeaderMutations(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				_ = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.inboundReqDuplicates)
+				_ = sess.buildRequestHeaderMutations(ctx, sess.inboundReqHeaders, sess.RepeatedRequestHeaders)
 			}
 		})
 	}
