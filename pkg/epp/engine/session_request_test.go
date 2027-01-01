@@ -1334,6 +1334,7 @@ func TestSessionOnRequestHeaders_Allowlists(t *testing.T) {
 			{name: "http_models_with_te_trailers", path: "/v1/models", te: "trailers"},
 			{name: "prefixed_http_models_with_te_trailers", path: "/openai/v1/models", te: "trailers"},
 			{name: "http_model_id_with_dot_and_te_trailers", path: "/v1/models/gpt-4.1", te: "trailers"},
+			{name: "http_model_id_with_slash_and_te_trailers", path: "/v1/models/Qwen/Qwen3-0.6B", te: "trailers"},
 			{name: "http_embeddings_with_te_trailers", path: "/v1/embeddings", contentType: "application/json", te: "trailers"},
 			{name: "http_request_without_a_content_type", path: "/health", contentType: ""},
 		}

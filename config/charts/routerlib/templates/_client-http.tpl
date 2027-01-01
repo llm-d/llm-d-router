@@ -92,7 +92,8 @@ resource shape on both routes and escape every literal, including extensions.
 {{- end -}}
 {{- $id := "[A-Za-z0-9_~-][A-Za-z0-9._~-]*" -}}
 {{- $resources := list
-    (printf "/v1/(models|requests)/%s" $id)
+    (printf "/v1/models/%s(/%s)*" $id $id)
+    (printf "/v1/requests/%s" $id)
     (printf "/v1/(files|videos)/%s(/content)?" $id)
     (printf "/v1/responses/%s(/(input_items|cancel))?" $id)
     (printf "/v1/conversations/%s(/items(/%s)?)?" $id $id)
