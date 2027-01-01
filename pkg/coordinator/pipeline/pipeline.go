@@ -48,10 +48,8 @@ var ErrPipelineDone = errors.New("pipeline done")
 var ErrBadRequest = errors.New("bad request")
 
 // ErrServiceUnavailable marks a step failure as caused by an upstream service
-// that cannot serve the request now: no connection could reach it, it answered
-// an HTTP prefill with 503, or it aborted that prefill. Steps wrap it together
-// with an UpstreamError naming the step, and the server answers 503 naming that
-// step's service.
+// that no connection could reach. Steps wrap it together with an UpstreamError
+// naming the step, and the server answers 503 naming that step's service.
 var ErrServiceUnavailable = errors.New("service unavailable")
 
 // UpstreamError carries the HTTP status a step received from an upstream
@@ -306,7 +304,7 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 				}
 				coordmetrics.IncStepRerunTotal(failedStep)
 				logger.V(logutil.DEFAULT).Info("re-running steps after a retryable upstream failure",
-					"step", failedStep, "from", p.steps[restart].Name(), "rerunsLeft", reqCtx.stepRerunsLeft)
+					"step", failedStep, "from", p.steps[restart].Name(), "rerunsLeft", reqCtx.stepRerunsLeft, "error", rerun.Cause)
 				// The loop increment moves idx to restart.
 				idx = restart - 1
 				continue

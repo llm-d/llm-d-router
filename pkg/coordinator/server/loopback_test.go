@@ -144,6 +144,13 @@ func TestNew_RejectsInvalidLoopback(t *testing.T) {
 	}
 }
 
+func TestNew_RejectsNegativeLoopbackMaxInflight(t *testing.T) {
+	cfg := loopbackConfig("127.0.0.1:8000")
+	cfg.Loopback.MaxInflight = -1
+	_, err := New(cfg, pipeline.New(nil), gateway.NewWithTransport(nil, stubGatewayURL), WithWorkerProtocol(config.WorkerProtocolGRPC))
+	require.ErrorContains(t, err, "max_inflight")
+}
+
 func TestNew_LoopbackPublicListener(t *testing.T) {
 	gw := gateway.NewWithTransport(nil, stubGatewayURL)
 	for _, tc := range []struct {
@@ -534,15 +541,14 @@ func TestLoopbackCancelBeforeHeaders(t *testing.T) {
 	require.Zero(t, seriesCount(t, reg, "llm_d_coordinator_request_error_total"))
 }
 
-func waitLoopback(ctx context.Context, t *testing.T, done <-chan error) error {
+func waitLoopback[T any](ctx context.Context, t *testing.T, done <-chan T) (value T) {
 	t.Helper()
 	select {
-	case err := <-done:
-		return err
+	case value = <-done:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
-		return nil
 	}
+	return value
 }
 
 func TestLoopbackListenerFailure(t *testing.T) {

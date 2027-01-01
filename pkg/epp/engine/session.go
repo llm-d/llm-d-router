@@ -50,6 +50,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/sglangwire"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -279,7 +280,6 @@ type Session struct {
 	xRequestID string
 	lastErr    error
 
-	apiSurface                 reqcommon.APISurface
 	lastChunkReceivedTimestamp time.Time
 	responseStatusCode         string
 	requestDroppedReason       errcommon.RequestDroppedReason
@@ -315,7 +315,8 @@ type Session struct {
 	synthesizedReqMethod string
 	synthesizedReqPath   string
 
-	// Pack 1-byte fields together to keep Session compact.
+	// Pack fields smaller than a word together to keep Session compact.
+	apiSurface                     reqcommon.APISurface
 	headersReceived                bool
 	omitRoutingTargets             bool
 	bodyReceived                   bool
@@ -329,6 +330,7 @@ type Session struct {
 	closed                         bool
 	evictionBound                  bool
 	sseLineDiscarding              bool
+	sseOpening                     reqcommon.SSEOpening
 	grpcStreamCorrupted            bool
 	toolCallingRequest             bool
 	toolCallingResponseEventStream bool
@@ -1472,6 +1474,14 @@ func (s *Session) handleResponseBody(ctx context.Context, responseBytes []byte, 
 	s.handleResponseBodyAt(ctx, responseBytes, endOfStream, time.Now())
 }
 
+// isPrefillProgress reports whether chunk holds only prefill progress frames, which vLLM sends
+// before the first output. A frame split across two chunks counts as content.
+func (s *Session) isPrefillProgress(contentType string, chunk []byte) bool {
+	return s.FirstTokenTimestamp.IsZero() &&
+		s.apiSurface == reqcommon.APITypeVLLMGenerate.Surface() &&
+		grpcframe.IsContentType(contentType) && vllmwire.OnlyPrefillProgress(chunk)
+}
+
 func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte, endOfStream bool, now time.Time) {
 	if s.apiSurface == reqcommon.APISurfaceUnknown && !s.headersReceived && s.Request != nil {
 		if path := s.Request.Headers[":path"]; path != "" {
@@ -1484,11 +1494,16 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 	}
 
 	s.ResponseSize += len(responseBytes)
-	if s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
+	contentType := s.Response.Headers[reqcommon.HeaderContentType]
+	// beforeContent reports a chunk that a stream opens with while prefill runs, such as the keepalives of the P/D
+	// sidecar. It carries no response content, so it is not the first response byte.
+	beforeContent := reqcommon.IsEventStream(contentType) && s.sseOpening.OnlyComments(responseBytes) ||
+		s.isPrefillProgress(contentType, responseBytes)
+	if !beforeContent && s.FirstTokenTimestamp.IsZero() && len(responseBytes) > 0 {
 		s.FirstTokenTimestamp = now
 	}
 
-	if s.ModelServerStreaming && len(responseBytes) > 0 {
+	if !beforeContent && s.ModelServerStreaming && len(responseBytes) > 0 {
 		if !s.lastChunkReceivedTimestamp.IsZero() {
 			itl := now.Sub(s.lastChunkReceivedTimestamp).Seconds()
 			if itl >= 0 && s.itlObserver == nil {
@@ -1506,7 +1521,6 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		parser, err := s.getOrResolveParser()
 		var parsedResp *fwkrh.ParsedResponse
 		parseBytes := responseBytes
-		contentType := s.Response.Headers[reqcommon.HeaderContentType]
 		if reqcommon.IsEventStream(contentType) {
 			parseBytes = completeSSELines(ctx, s, responseBytes, endOfStream)
 			if len(parseBytes) > 0 && !endOfStream {
@@ -1593,7 +1607,9 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		metrics.RecordRequestTPOT(ctx, s.IncomingModelName, s.TargetModelName, s.apiSurface, fairnessID, priority, s.ModelServerStreaming, s.RequestReceivedTimestamp, s.FirstTokenTimestamp, s.ResponseCompleteTimestamp, s.Usage.CompletionTokens)
 		recordUsageOnSpan(trace.SpanFromContext(ctx), s, ttftRecorded)
 	}
-	if !endOfStream && len(responseBytes) == 0 {
+	// Plugins treat their first body call as the first response byte, so a chunk
+	// before the content reaches them only when it ends the stream.
+	if !endOfStream && (len(responseBytes) == 0 || beforeContent) {
 		return
 	}
 	s.apply(s.deps.Director.HandleResponseBody(ctx, &s.RequestContext, endOfStream))

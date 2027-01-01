@@ -108,6 +108,12 @@ func TestDecodeRequestBody(t *testing.T) {
 			},
 		},
 		{
+			name:      "inspected_strings_decoded",
+			raw:       "{\"model\":\"a\\u00e9\\n\",\"user\":\"\xff\"}",
+			inspected: map[string]struct{}{"model": {}, "user": {}},
+			want:      map[string]any{"model": "aé\n", "user": "\ufffd"},
+		},
+		{
 			name:      "duplicate_inspected_overflow_then_valid",
 			raw:       `{"model":1e1000,"model":"ok"}`,
 			inspected: map[string]struct{}{"model": {}},

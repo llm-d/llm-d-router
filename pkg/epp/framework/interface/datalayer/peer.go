@@ -62,6 +62,10 @@ type PeerSource interface {
 	// zero value when the peer discovery does not report it. Peers never
 	// includes a non-zero SelfID.
 	SelfID() types.NamespacedName
+	// Ready returns the channel of PeerDiscovery.Ready, or nil when the source
+	// has no peer discovery. An empty Peers means that this replica is alone
+	// only once the channel is closed.
+	Ready() <-chan struct{}
 }
 
 // SelfIdentifier is optionally implemented by a PeerDiscovery that knows the

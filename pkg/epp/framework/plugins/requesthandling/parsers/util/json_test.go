@@ -144,17 +144,12 @@ func FuzzJSONMapAcceptance(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var fields map[string]json.RawMessage
 		wantErr := Unmarshal(data, &fields)
-		for _, decode := range []func([]byte) (map[string]any, error){
-			func(data []byte) (map[string]any, error) { return UnmarshalEnvelope(data, "prompt") },
-			func(data []byte) (map[string]any, error) { return UnmarshalMapWithRawField(data, "prompt") },
-		} {
-			_, err := decode(data)
-			if (err == nil) != (wantErr == nil) {
-				t.Fatalf("acceptance differs: map decoder = %v, raw-field decoder = %v", wantErr, err)
-			}
-			if errors.Is(wantErr, ErrTrailingData) && !errors.Is(err, ErrTrailingData) {
-				t.Fatalf("error = %v, want trailing-data classification", err)
-			}
+		_, err := UnmarshalEnvelope(data, "prompt")
+		if (err == nil) != (wantErr == nil) {
+			t.Fatalf("acceptance differs: map decoder = %v, envelope decoder = %v", wantErr, err)
+		}
+		if errors.Is(wantErr, ErrTrailingData) && !errors.Is(err, ErrTrailingData) {
+			t.Fatalf("error = %v, want trailing-data classification", err)
 		}
 	})
 }
@@ -196,6 +191,31 @@ func TestUnmarshalEnvelopeStringAllocations(t *testing.T) {
 	small, large := allocations(1024), allocations(240*1024)
 	if large > small+2 {
 		t.Fatalf("string decoding allocations grow with input size: 1 KiB = %.0f, 240 KiB = %.0f", small, large)
+	}
+}
+
+func TestUnmarshalStrictEnvelopeKeyAllocations(t *testing.T) {
+	// The values are booleans and the maps have the same size, so only the keys
+	// can make a difference.
+	allocations := func(keys ...string) float64 {
+		data := []byte(`{"` + strings.Join(keys, `":true,"`) + `":true}`)
+		return testing.AllocsPerRun(100, func() {
+			if result, ok := UnmarshalStrictEnvelope(data); !ok || len(result) != len(keys) {
+				t.Fatalf("UnmarshalStrictEnvelope(%s) = (%v, %v)", data, result, ok)
+			}
+		})
+	}
+	known := allocations("model", "messages", "tools", "stream", "seed", "stop", "user", "n")
+	for api, keys := range map[string][]string{
+		"chat": {"cache_salt", "chat_template_kwargs", "continue_final_message", "add_generation_prompt",
+			"chat_template", "return_assistant_tokens_mask", "modalities", "documents"},
+		"responses": {"input", "instructions", "max_output_tokens", "previous_response_id", "conversation", "background", "reasoning", "truncation"},
+		"messages":  {"messages", "system", "thinking", "top_k", "stop_sequences", "metadata", "output_config", "max_tokens"},
+		"generate":  {"token_ids", "features", "sampling_params", "input_ids", "text", "priority", "kv_transfer_params", "stream"},
+	} {
+		if got := allocations(keys...); got != known {
+			t.Errorf("%s request fields allocate %.0f times, other known fields %.0f times", api, got, known)
+		}
 	}
 }
 
@@ -245,75 +265,6 @@ func TestUnmarshalRejectsTrailingData(t *testing.T) {
 			}
 			if err.Error() != tt.wantError {
 				t.Errorf("Unmarshal() error = %q, want %q", err, tt.wantError)
-			}
-		})
-	}
-}
-
-func TestUnmarshalMapWithRawField(t *testing.T) {
-	const (
-		input    = `{"model":"test","token_ids":[[1.0, 2e0], [3,4]],"seed":9007199254740993,"nested":{"value":1.5}}`
-		rawField = "token_ids"
-		wantRaw  = `[[1.0, 2e0], [3,4]]`
-	)
-
-	var want map[string]any
-	if err := Unmarshal([]byte(input), &want); err != nil {
-		t.Fatalf("full decode error = %v", err)
-	}
-
-	got, err := UnmarshalMapWithRawField([]byte(input), rawField)
-	if err != nil {
-		t.Fatalf("UnmarshalMapWithRawField() error = %v", err)
-	}
-
-	raw, ok := got[rawField].(json.RawMessage)
-	if !ok {
-		t.Fatalf("%s type = %T, want json.RawMessage", rawField, got[rawField])
-	}
-	if string(raw) != wantRaw {
-		t.Fatalf("%s = %s, want %s", rawField, raw, wantRaw)
-	}
-
-	var decoded any
-	if err := Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("raw field decode error = %v", err)
-	}
-	got[rawField] = decoded
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("UnmarshalMapWithRawField() mismatch (-want +got):\n%s", diff)
-	}
-}
-
-func TestUnmarshalMapWithRawFieldRejectsInvalidJSON(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		wantErr error
-	}{
-		{
-			name:  "malformed raw field",
-			input: `{"token_ids":[1,2,]}`,
-		},
-		{
-			name:    "trailing value",
-			input:   `{"token_ids":[1,2]} true`,
-			wantErr: ErrTrailingData,
-		},
-		{
-			name:  "non-object",
-			input: `[1,2]`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := UnmarshalMapWithRawField([]byte(tt.input), "token_ids")
-			if err == nil {
-				t.Fatal("UnmarshalMapWithRawField() unexpectedly succeeded")
-			}
-			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
-				t.Fatalf("UnmarshalMapWithRawField() error = %v, want %v", err, tt.wantErr)
 			}
 		})
 	}

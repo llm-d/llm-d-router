@@ -196,3 +196,9 @@ var dataParallelConfig string
 //
 //go:embed testdata/configs/stall-burst.yaml
 var stallBurstConfig string
+
+// pdEndpointHealthConfig runs prefill for every request and puts
+// endpoint-health-filter into the decode profile.
+//
+//go:embed testdata/configs/pd-endpoint-health.yaml
+var pdEndpointHealthConfig string

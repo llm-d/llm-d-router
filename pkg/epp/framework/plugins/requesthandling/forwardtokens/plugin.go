@@ -253,9 +253,9 @@ func hasField(payload fwkrequest.PayloadMap, field string) bool {
 // background mode the forwarded IDs cannot carry. previous_response_id and
 // conversation come from the parser-decoded typed body; background is a
 // top-level parameter checked from the payload (hasField treats null and
-// false as absent); file references use the shared ReferencesFile walk on
-// the parser-decoded input, which type-gates on hydration objects and
-// treats a null file_id as absent.
+// false as absent); file references use the shared InputReferencesFile on the
+// payload's input, which type-gates on hydration objects, treats a null file_id
+// as absent, and decodes only an input that may hold a file_id.
 func rejectStatefulResponses(responses *fwkrequest.ResponsesRequest, payload fwkrequest.PayloadMap) bool {
 	if responses.PreviousResponseID != "" || responses.Conversation != nil {
 		return true
@@ -263,7 +263,12 @@ func rejectStatefulResponses(responses *fwkrequest.ResponsesRequest, payload fwk
 	if hasField(payload, commonrequest.FieldBackground) {
 		return true
 	}
-	return commonrequest.ReferencesFile(responses.Input())
+	input, ok := payload[commonrequest.FieldInput]
+	if !ok {
+		input = responses.Input()
+	}
+	hasFile, readable := commonrequest.InputReferencesFile(input)
+	return hasFile || !readable
 }
 
 // isChatShaped reports whether vLLM renders the request through its chat path, the only path

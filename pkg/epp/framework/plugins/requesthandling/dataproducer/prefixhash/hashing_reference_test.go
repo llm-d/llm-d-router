@@ -23,6 +23,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -61,7 +62,7 @@ func referenceBlockHashes(model, salt string, prompts []fwkrequest.PromptTokens,
 	seed := referenceSeed(model, salt)
 	for _, p := range prompts {
 		prompt := p.TokenIDs
-		if len(prompt) == 0 || blockSize <= 0 {
+		if len(prompt) == 0 || blockSize <= 0 || maxBlocks <= 0 {
 			continue
 		}
 		var chain []BlockHash
@@ -142,7 +143,7 @@ func TestGetBlockHashesMatchesReference(t *testing.T) {
 			}
 		}
 		blockSize := rng.IntN(18) - 1
-		maxBlocks := 1 + rng.IntN(20)
+		maxBlocks := rng.IntN(21)
 		salt := ""
 		if rng.IntN(2) == 0 {
 			salt = fmt.Sprintf("salt-%d", rng.IntN(3))
@@ -156,6 +157,50 @@ func TestGetBlockHashesMatchesReference(t *testing.T) {
 		wantHashes, wantTokens := referenceBlockHashes(model, salt, prompts, blockSize, maxBlocks)
 		assert.Equal(t, wantHashes, gotHashes, "iter %d: block size %d, cap %d", iter, blockSize, maxBlocks)
 		assert.Equal(t, wantTokens, gotTokens, "iter %d", iter)
+	}
+}
+
+func TestGetBlockHashesRequestSeedMatchesReference(t *testing.T) {
+	prompts := []fwkrequest.PromptTokens{
+		{TokenIDs: []uint32{1, 2, 3, 4, 5}},
+		{},
+		{
+			TokenIDs: []uint32{1, 2, 3, 4, 6},
+			MultiModalFeatures: []fwkrequest.MultiModalFeature{
+				{Hash: "out-of-range", Offset: 5, Length: 1},
+				{Offset: 0, Length: 1},
+				{Hash: "image", Offset: 1, Length: 3},
+			},
+		},
+		{TokenIDs: []uint32{1, 2, 3}},
+	}
+	const model = "model"
+	longSalt := strings.Repeat("salt\x00", 1024)
+	for _, tt := range []struct {
+		name      string
+		salt      string
+		prompts   []fwkrequest.PromptTokens
+		blockSize int
+		maxBlocks int
+	}{
+		{"long_salt", longSalt, prompts, 2, 3},
+		{"empty_salt", "", prompts, 2, 3},
+		{"capped", longSalt, prompts, 2, 1},
+		{"empty_prompts", longSalt, []fwkrequest.PromptTokens{{}, {}}, 2, 3},
+		{"zero_block_size", longSalt, prompts, 0, 3},
+		{"negative_block_size", longSalt, prompts, -1, 3},
+		{"zero_max_blocks", longSalt, prompts, 2, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := &fwksched.InferenceRequest{TargetModel: model, Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{CacheSalt: tt.salt, Prompts: tt.prompts},
+			}}
+			wantHashes, wantTokens := referenceBlockHashes(model, tt.salt, tt.prompts, tt.blockSize, tt.maxBlocks)
+			gotHashes, gotTokens := GetBlockHashesWithPromptTokens(t.Context(), req, tt.blockSize, tt.maxBlocks)
+			assert.Equal(t, wantHashes, gotHashes)
+			assert.Equal(t, wantTokens, gotTokens)
+		})
 	}
 }
 
@@ -308,5 +353,33 @@ func BenchmarkGetBlockHashes(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		GetBlockHashesWithPromptTokens(ctx, req, 64, 2048)
+	}
+}
+
+func BenchmarkGetBlockHashesRequestSeed(b *testing.B) {
+	for _, tt := range []struct {
+		name        string
+		promptCount int
+		saltBytes   int
+	}{
+		{"single_empty_salt", 1, 0},
+		{"single_long_salt", 1, 16 * 1024},
+		{"many_empty_salt", 64, 0},
+		{"many_long_salt", 64, 16 * 1024},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			prompts := make([]fwkrequest.PromptTokens, tt.promptCount)
+			for i := range prompts {
+				prompts[i].TokenIDs = make([]uint32, 64)
+			}
+			req := &fwksched.InferenceRequest{TargetModel: "bench-model", Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{CacheSalt: strings.Repeat("s", tt.saltBytes), Prompts: prompts},
+			}}
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				GetBlockHashesWithPromptTokens(ctx, req, 64, 2048)
+			}
+		})
 	}
 }
