@@ -168,7 +168,7 @@ func (s *ConditionalDecodeStep) Execute(ctx context.Context, reqCtx *pipeline.Re
 		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
 	}
 	var sseObs *usage.SSEResponseObserver
-	if s.gwClient.IsInProcess() && willScanSSEStream(reqCtx, parity) {
+	if s.gwClient.IsInProcess() && reqCtx.Stream {
 		sseObs = usage.NewSSEResponseObserver()
 		sendCtx = usage.WithSSEResponseObserver(sendCtx, sseObs)
 	}
