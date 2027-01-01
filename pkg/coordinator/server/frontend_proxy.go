@@ -68,6 +68,8 @@ func newFrontendProxy(frontendAddr string, transport http.RoundTripper) *httputi
 			pr.Out.Header.Set(reqcommon.RequestIDHeaderKey, requestIDsOf(pr.In).frontend)
 			// The body is already read.
 			pr.Out.Header.Del("Expect")
+			// The body may be rewritten; ContentLength carries its length.
+			pr.Out.Header.Del("Content-Length")
 			if pr.Out.Header.Get("Accept-Encoding") == "" {
 				pr.Out.Header.Set("Accept-Encoding", "identity")
 			}
@@ -86,14 +88,15 @@ func newFrontendProxy(frontendAddr string, transport http.RoundTripper) *httputi
 	}
 }
 
-// forwardToFrontend proxies req to the frontend, which receives
-// frontendRequestID in x-request-id.
-func (s *Server) forwardToFrontend(ctx context.Context, r *http.Request, req *pipeline.RequestContext, frontendRequestID string) {
+// forwardToFrontend proxies req to the frontend with the body segments, which
+// are the client's body or, for a request with media, the body with its media
+// inlined. The frontend receives frontendRequestID in x-request-id.
+func (s *Server) forwardToFrontend(ctx context.Context, r *http.Request, req *pipeline.RequestContext, frontendRequestID string, body [][]byte) {
 	out := r.WithContext(context.WithValue(ctx, proxiedRequestIDsKey{},
 		proxiedRequestIDs{frontend: frontendRequestID, client: req.RequestID}))
 	// Callbacks read these headers concurrently, so only the proxy's copy may change.
 	out.Header = req.OriginalHeaders
-	reqcommon.SetSegmentedBody(out, [][]byte{req.OriginalBody})
+	reqcommon.SetSegmentedBody(out, body)
 	out.TransferEncoding = nil
 	out.Trailer = nil
 	start := time.Now()

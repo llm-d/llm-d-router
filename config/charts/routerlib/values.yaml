@@ -691,7 +691,7 @@ coordinator:
   # sidecar (init container with restartPolicy: Always, Kubernetes 1.29+), so
   # the kubelet starts it before the Coordinator and stops it after the
   # Coordinator exits. The chart sets server.loopback in the Coordinator config
-  # from engine, port, callbackPort and maxInflight.
+  # from engine, port, callbackPort, maxInflight and forwardMedia.
   frontend:
     enabled: false
     # vllm requires config.pipeline.worker_protocol: grpc. sglang requires http,
@@ -706,6 +706,11 @@ coordinator:
     # more with 503. 0 sets no limit. With engine: vllm, a request counts until
     # its generation ends.
     maxInflight: 0
+    # Media modalities whose requests also go through the frontend, set as
+    # server.loopback.forward_media. Only [image], with engine vllm and a
+    # replace-media-urls step in config.pipeline.steps. Empty keeps media
+    # requests on the Coordinator pipeline.
+    forwardMedia: []
     # registry, repository and tag (or digest) are required.
     image:
       registry: ""
