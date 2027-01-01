@@ -57,7 +57,12 @@ func dialSnapshot(ctx context.Context, sock zmq4.Socket, endpoint string) error 
 	if addr, ok := strings.CutPrefix(endpoint, "tcp://"); ok {
 		endpoint = ctxTCPScheme + "://" + addr
 	}
-	err := sock.Dial(endpoint)
+	return withCtxErr(ctx, sock.Dial(endpoint))
+}
+
+// withCtxErr adds the error of ctx, if it ended, to err. The error of a read on
+// a connection that ctxTransport closed says only that the connection is closed.
+func withCtxErr(ctx context.Context, err error) error {
 	if err != nil && ctx.Err() != nil {
 		return fmt.Errorf("%w: %w", ctx.Err(), err)
 	}

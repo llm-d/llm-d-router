@@ -936,7 +936,7 @@ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]b
 	}
 	msg, err := req.Recv()
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, withCtxErr(ctx, err)
 	}
 	if len(msg.Frames) < 2 || len(msg.Frames[0]) != 8 || len(msg.Frames[1]) != publisherIDSize {
 		return 0, nil, nil, fmt.Errorf("malformed snapshot reply with %d frames", len(msg.Frames))

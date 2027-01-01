@@ -91,6 +91,23 @@ func TestFetchSnapshot_StalledHandshakeTimesOut(t *testing.T) {
 	}
 }
 
+func TestFetchSnapshot_UnansweredRequestTimesOut(t *testing.T) {
+	rep := zmq4.NewRep(t.Context())
+	require.NoError(t, rep.Listen("tcp://127.0.0.1:0"))
+	t.Cleanup(func() { _ = rep.Close() })
+	p, err := NewPool(DefaultConfig(), nil, nil, nil)
+	require.NoError(t, err)
+	p.snapshotTimeout = 500 * time.Millisecond
+	z := newZMQSubscriber(p, "pod", "", "", "tcp://"+rep.Addr().String(), "", true)
+
+	result := make(chan error, 1)
+	go func() {
+		_, _, _, err := z.fetchSnapshot(t.Context())
+		result <- err
+	}()
+	requireDeadlineExceeded(t, result)
+}
+
 func TestFetchCursor_StalledHandshakeTimesOut(t *testing.T) {
 	endpoint, _ := stalledEndpoint(t)
 	z := newZMQSubscriber(nil, "pod", "", "", endpoint, "", true)
