@@ -93,7 +93,9 @@ owns one field in that hash, identified by its hostname and a process-specific
 UUID. `Set` refreshes the field TTL, reads the hash in the same transaction,
 and caches the prepared peer aggregate locally until the next successful `Set`
 replaces it. A replica that stops publishing loses its field `stateTTL` after
-its last write, and the next refresh drops it from the aggregate. `Get` reads
+its last write, or after the longer TTL that a contributor such as
+`approx-prefix-cache-producer` sets with `crossReplicaStateTTL`, and the next
+refresh drops it from the aggregate. `Get` reads
 the cache without accessing Redis and combines it with the contributor's live
 local value. If no peer value is available, `Get` returns the local value.
 
@@ -102,7 +104,9 @@ removes its own field from the hash and only reads the others.
 
 The syncer also reports the number of live replicas, this one included, as the
 largest live-field count among the hashes it read within `stateTTL`, except
-those of `OwnershipSingleOwner` keys, where one replica has a field. A peer that
+those of `OwnershipSingleOwner` keys, where one replica has a field. A hash with
+such a longer TTL still holds the field of a crashed replica, so it is used only
+while no hash with the plain `stateTTL` was read within `stateTTL`. A peer that
 has published a `draining:` marker is not counted: on SIGTERM the runner calls
 `StartDrain` on plugins that implement `Drainer`, and the syncer then writes that
 marker on each publication while continuing to publish its value fields so peers

@@ -223,7 +223,7 @@ func (s *RedisSyncer) set(ctx context.Context, key fwkdl.StateKey, endpointID st
 	if err != nil {
 		return fmt.Errorf("redis-syncer: hgetall: %w", err)
 	}
-	s.observeReplicas(hashKey, raw)
+	s.observeReplicas(hashKey, raw, ttl)
 	peerCount := s.cachePeerAggregate(ctx, hashKey, value, raw, aggregate)
 
 	if v := logger.V(logutil.DEBUG); v.Enabled() {
@@ -457,7 +457,7 @@ func (s *RedisSyncer) setBatchChunk(ctx context.Context, spec fwkdl.CrossReplica
 		}
 		// One field per hash says nothing about how many replicas are live.
 		if !singleOwner {
-			s.observeReplicas(hashKey, publication.result.Val())
+			s.observeReplicas(hashKey, publication.result.Val(), ttl)
 		}
 		peerCount := s.cachePeerAggregate(ctx, hashKey, publication.value, publication.result.Val(), spec.Aggregate)
 		if v := logger.V(logutil.DEBUG); v.Enabled() {
