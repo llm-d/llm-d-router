@@ -720,6 +720,11 @@ func TestAnthropicParser_ParseResponse(t *testing.T) {
 			},
 		},
 		{
+			name: "null usage",
+			body: []byte(`{"id": "msg_123", "usage": null}`),
+			want: &fwkrh.ParsedResponse{},
+		},
+		{
 			name:    "invalid JSON",
 			body:    []byte(`{malformed`),
 			wantErr: true,
