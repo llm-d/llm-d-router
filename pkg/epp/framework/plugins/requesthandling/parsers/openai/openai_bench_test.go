@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -143,11 +144,17 @@ func benchWireBytes(result *fwkrh.ParseResult) ([]byte, error) {
 	}
 }
 
-var benchmarkWireBytes []byte
+var (
+	benchmarkWireBytes      []byte
+	benchmarkResponsesInput any
+	benchmarkChatMessages   []fwkrequest.Message
+)
 
 // BenchmarkOpenAIParser_Responses measures /v1/responses parsing on the text and
 // agentic workloads of BenchmarkOpenAIParser_ChatCompletions, converted to input
-// items. Wire adds producing the bytes the tokenizer renders and the director forwards.
+// items. ParseRequestAndReadInput adds the first read of the input, as the
+// estimate tokenizer does. Wire adds producing the bytes the tokenizer renders
+// and the director forwards.
 func BenchmarkOpenAIParser_Responses(b *testing.B) {
 	workloads := []struct {
 		name string
@@ -158,6 +165,10 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 		{name: "Text/ISL32K-32turns", body: benchResponsesBody(b, benchResponsesInput(openaibench.Conversation(32*1024, 32)), nil)},
 		{name: "Agentic/ISL32K-20tools-8calls", body: benchResponsesBody(b, benchResponsesInput(openaibench.AgenticConversation(32*1024, 8)),
 			map[string]any{"tools": benchResponsesTools(20)})},
+		{name: "EscapedToolCall/128KiB", body: benchResponsesBody(b, []any{map[string]any{
+			"type": "function_call", "call_id": "call_0", "name": "write_file",
+			"arguments": strings.Repeat(`{"a":1}`+"\n", 128*1024/11),
+		}}, nil)},
 	}
 
 	parser := NewOpenAIParser()
@@ -171,6 +182,14 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 			result, err := parser.ParseRequest(ctx, body, headers)
 			benchmarkChatParseResult = result
 			return err
+		}},
+		{name: "ParseRequestAndReadInput", run: func(body []byte) error {
+			result, err := parser.ParseRequest(ctx, body, headers)
+			if err != nil {
+				return err
+			}
+			benchmarkResponsesInput = result.Body.Responses.Input()
+			return nil
 		}},
 		{name: "Wire", run: func(body []byte) error {
 			result, err := parser.ParseRequest(ctx, body, headers)
@@ -200,6 +219,44 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 	}
 }
 
+// BenchmarkOpenAIParser_PromptAndInput measures /v1/completions and /v1/embeddings
+// parsing of 32K tokens as one text, as token IDs, and as a batch of texts.
+func BenchmarkOpenAIParser_PromptAndInput(b *testing.B) {
+	const tokens = 32 * 1024
+	const sentence = "The quick brown fox jumps over the lazy dog. "
+	text := strings.Repeat(sentence, tokens*openaibench.BytesPerToken/len(sentence))
+	ids := make([]int, tokens)
+	for i := range ids {
+		ids[i] = 1000 + 3*i
+	}
+	parser := NewOpenAIParser()
+	for _, wl := range []struct {
+		name, path, field string
+		value             any
+	}{
+		{"Completions/Text", "/v1/completions", "prompt", text},
+		{"Completions/TokenIDs", "/v1/completions", "prompt", ids},
+		{"Embeddings/Text", "/v1/embeddings", "input", text},
+		{"Embeddings/TokenIDs", "/v1/embeddings", "input", ids},
+		{"Embeddings/Batch64", "/v1/embeddings", "input", slices.Repeat([]string{text[:len(text)/64]}, 64)},
+	} {
+		b.Run(wl.name, func(b *testing.B) {
+			body, err := json.Marshal(map[string]any{"model": "m", wl.field: wl.value})
+			if err != nil {
+				b.Fatal(err)
+			}
+			headers := map[string]string{":path": wl.path}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				if benchmarkChatParseResult, err = parser.ParseRequest(b.Context(), body, headers); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // benchUserText returns one user message that repeats unit to at least n bytes.
 func benchUserText(unit string, n int) []any {
 	return []any{map[string]any{"role": "user", "content": strings.Repeat(unit, n/len(unit)+1)}}
@@ -207,8 +264,9 @@ func benchUserText(unit string, n int) []any {
 
 // BenchmarkOpenAIParser_ChatCompletions measures /v1/chat/completions parsing across
 // text-only, multi-turn, agentic, and multimodal workloads. Each workload reports the
-// full ParseRequest and, as references, the two decoders ParseRequest falls back to:
-// the typed body (UnmarshalExactCase) and the routing envelope (UnmarshalEnvelope).
+// full ParseRequest, ParseRequest with the first read of the messages, and, as
+// references, the two decoders ParseRequest falls back to: the typed
+// body (UnmarshalExactCase) and the routing envelope (UnmarshalEnvelope).
 //
 // Run:
 //
@@ -256,13 +314,21 @@ func BenchmarkOpenAIParser_ChatCompletions(b *testing.B) {
 			benchmarkChatParseResult = result
 			return err
 		}},
+		{name: "ParseRequestAndReadMessages", run: func(body []byte) error {
+			result, err := parser.ParseRequest(ctx, body, headers)
+			if err != nil {
+				return err
+			}
+			benchmarkChatMessages = result.Body.ChatCompletions.Messages()
+			return nil
+		}},
 		{name: "TypedBody", run: func(body []byte) error {
 			var chat fwkrequest.ChatCompletionsRequest
 			if err := fwkrequest.UnmarshalExactCase(body, &chat); err != nil {
 				return err
 			}
 			benchmarkChatBody = &fwkrequest.InferenceRequestBody{ChatCompletions: &chat}
-			return validateChatCompletionsMessages(chat.Messages)
+			return validateChatCompletionsMessages(chat.Messages())
 		}},
 		{name: "Envelope", run: func(body []byte) error {
 			result, err := parserutil.UnmarshalEnvelope(body, commonrequest.FieldPrompt)

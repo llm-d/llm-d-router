@@ -29,6 +29,7 @@ import (
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
@@ -67,6 +68,10 @@ func NewDecodeStep(gwClient *gateway.Client, params map[string]any) (pipeline.St
 	if err := rejectForceStreamParams(DecodeStepName, params); err != nil {
 		return nil, err
 	}
+	if err := rejectUnknownParams(DecodeStepName, params, ParamPromptTokenParity, ParamForwardPromptTokenIDs,
+		ParamKVConnector, ParamKVConnectorParams, ParamECConnector); err != nil {
+		return nil, err
+	}
 	kvConn, err := buildKVConnector(params)
 	if err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
@@ -91,6 +96,9 @@ func (s *DecodeStep) Name() string { return DecodeStepName }
 // KVConnectorName returns the resolved KV connector name.
 func (s *DecodeStep) KVConnectorName() string { return s.kv.Name() }
 
+// ECConnectorName returns the resolved EC connector name.
+func (s *DecodeStep) ECConnectorName() string { return s.ec.Name() }
+
 func (s *DecodeStep) enableForceStream(budget *forceStreamBudget, delivery forceStreamDelivery) {
 	s.budget, s.delivery = budget, delivery
 }
@@ -104,6 +112,15 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	}
 	requestCtx := ctx
 	ps := reqCtx.SGLangHTTPPrefillStream
+	// The concurrent SGLang pair does not run again.
+	canRerun := ps == nil && canRerunCall(s.gwClient, reqCtx)
+	if canRerun {
+		// A re-run builds its bodies from reqCtx.Body again, so this attempt
+		// edits a copy.
+		body := reqCtx.Body
+		reqCtx.Body = maps.Clone(body)
+		defer func() { reqCtx.Body = body }()
+	}
 	decodeSucceeded := false
 	if ps != nil {
 		decodeCtx, cancelDecode := context.WithCancelCause(ctx)
@@ -190,6 +207,11 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 	if reqCtx.Stream && ps == nil {
 		sendCtx = withDecodeHeaderTimeout(callCtx, s.headerTimeout)
 	}
+	var sseObs *usage.SSEResponseObserver
+	if s.gwClient.IsInProcess() && willScanSSEStream(reqCtx, parity) {
+		sseObs = usage.NewSSEResponseObserver()
+		sendCtx = usage.WithSSEResponseObserver(sendCtx, sseObs)
+	}
 	proxyReq, err := newDecodeProxyRequest(sendCtx, logger, DecodeStepName, reqCtx, s.gwClient, reqCtx.Body, nil)
 	if err != nil {
 		return err
@@ -205,8 +227,12 @@ func (s *DecodeStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 		}
 	}
 
-	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage)
-	out := serveDecode(logger, s.gwClient.Transport(), writer, proxyReq, coordmetrics.UpstreamDecode, onResponse)
+	transport := s.gwClient.Transport()
+	if canRerun {
+		transport = &rerunTransport{gwClient: s.gwClient, reqCtx: reqCtx}
+	}
+	writer, finalize := parityResponseWriter(reqCtx, parity, injectedUsage, sseObs)
+	out := serveDecode(logger, transport, writer, proxyReq, coordmetrics.UpstreamDecode, onResponse)
 	if err := finalize(); err != nil {
 		// The buffered tail could not be forwarded, so the client holds a
 		// truncated response. Nothing can be written to say so: the status and
@@ -237,6 +263,8 @@ func kvHandoffReplaySafe(conn kv.Connector) bool {
 // would also be insufficient, since injectUUIDs mutates nested values that a shallow
 // maps.Clone would still share. This is sound only while the pipeline runs steps
 // sequentially; if it ever goes concurrent, decode must copy like the others.
+// A re-run does read the body again, so while the call can run again, Execute
+// swaps in a copy and injectUUIDs copies the nested values.
 func (s *DecodeStep) prepareDecodeBody(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	logger := log.FromContext(ctx).WithName(DecodeStepName)
 	format := reqcommon.DetectAPIType(reqCtx.OriginalPath)
@@ -304,6 +332,9 @@ func (s *DecodeStep) injectUUIDs(reqCtx *pipeline.RequestContext, logger logr.Lo
 		return
 	}
 	if items, ok := promptItems(reqCtx.Body, apiType); ok {
+		if canRerunCall(s.gwClient, reqCtx) {
+			items = cloneItems(items)
+		}
 		injectMediaPartUUIDs(items, apiType, reqCtx.MultimodalEntries, logger)
 		setPromptItems(reqCtx.Body, apiType, items)
 	}

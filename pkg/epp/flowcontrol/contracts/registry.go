@@ -65,10 +65,10 @@ type FlowRegistryBackground interface {
 
 // DynamicCapacityReceiver is an optional interface on the FlowRegistry that receives the pool's
 // live intake request capacity from the Processor at startup and on each dispatch tick.
-// Registry capacity limits left unset follow this value.
+// Priority band request limits left unset follow this value.
 type DynamicCapacityReceiver interface {
 	// SetLiveRequestCapacity publishes the latest sample. Zero clears the published capacity,
-	// so unset limits fall back to their static defaults.
+	// so unset band limits fall back to their static default.
 	SetLiveRequestCapacity(capacity uint64)
 }
 

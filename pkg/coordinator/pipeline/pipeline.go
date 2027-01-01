@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"time"
 
@@ -47,16 +48,14 @@ var ErrPipelineDone = errors.New("pipeline done")
 var ErrBadRequest = errors.New("bad request")
 
 // ErrServiceUnavailable marks a step failure as caused by an upstream service
-// that cannot serve the request now: no connection could reach it, it answered
-// an HTTP prefill with 503, or it aborted that prefill. Steps wrap it together
-// with an UpstreamError naming the step, and the server answers 503 naming that
-// step's service.
+// that no connection could reach. Steps wrap it together with an UpstreamError
+// naming the step, and the server answers 503 naming that step's service.
 var ErrServiceUnavailable = errors.New("service unavailable")
 
 // UpstreamError carries the HTTP status a step received from an upstream
 // service (render, gateway). The server forwards a 4xx status to the client
-// (the request was the root cause) and treats 5xx as a 502 gateway fault, unless
-// the step also wraps ErrServiceUnavailable.
+// (the request was the root cause) and a 503 (the service cannot serve the
+// request now), and treats any other 5xx as a 502 gateway fault.
 // Body holds the upstream response and stays out of Error() (which may be
 // logged), since it can carry prompt or user data. For a 4xx the client gets
 // only the message of a JSON error envelope in Body.
@@ -231,6 +230,10 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 	defer reqCtx.RunDeferred()
 
 	timings := make([]stepTiming, len(p.steps))
+	var headersBeforeStep []map[string]string
+	if p.maxStepReruns > 0 {
+		headersBeforeStep = make([]map[string]string, len(p.steps))
+	}
 	started := map[string]bool{}
 	executed := map[string]bool{}
 	cancelledIn := ""
@@ -274,6 +277,11 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			span.SetStatus(codes.Error, cancelled.Error())
 			return cancelled
 		}
+		if headersBeforeStep != nil {
+			// Clone on every entry so a rewind sees the latest run of earlier steps
+			// and mutations during the step cannot alter the restored snapshot.
+			headersBeforeStep[idx] = maps.Clone(reqCtx.downstreamHeaders)
+		}
 		name := step.Name()
 		started[name] = true
 		logger.V(logutil.TRACE).Info("step starting", "step", name)
@@ -289,13 +297,16 @@ func (p *Pipeline) Execute(ctx context.Context, reqCtx *RequestContext) error {
 			if errors.As(err, &rerun) && reqCtx.stepRerunsLeft > 0 && ctx.Err() == nil {
 				reqCtx.stepRerunsLeft--
 				restart := p.rerunStart(idx, rerun.From)
+				if headersBeforeStep != nil {
+					reqCtx.downstreamHeaders = headersBeforeStep[restart]
+				}
 				failedStep := rerun.Step
 				if failedStep == "" {
 					failedStep = name
 				}
 				coordmetrics.IncStepRerunTotal(failedStep)
 				logger.V(logutil.DEFAULT).Info("re-running steps after a retryable upstream failure",
-					"step", failedStep, "from", p.steps[restart].Name(), "rerunsLeft", reqCtx.stepRerunsLeft)
+					"step", failedStep, "from", p.steps[restart].Name(), "rerunsLeft", reqCtx.stepRerunsLeft, "error", rerun.Cause)
 				// The loop increment moves idx to restart.
 				idx = restart - 1
 				continue

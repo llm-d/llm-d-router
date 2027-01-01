@@ -42,6 +42,7 @@ type forwardedRequest struct {
 	ctx       context.Context
 	requestID string
 	headers   http.Header
+	slot      *renderSlot
 }
 
 const forwardedShardCount = 64
@@ -66,7 +67,7 @@ func (f *forwardedRequests) shard(id uuid.UUID) *forwardedShard {
 // add registers req under a new correlation ID until release is called.
 // Client request IDs can repeat across concurrent requests, so they cannot key
 // the join. release also cancels the callbacks that joined req.
-func (f *forwardedRequests) add(ctx context.Context, req *pipeline.RequestContext) (correlationID string, release func()) {
+func (f *forwardedRequests) add(ctx context.Context, req *pipeline.RequestContext, slot *renderSlot) (correlationID string, release func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	id := uuid.New()
 	shard := f.shard(id)
@@ -79,6 +80,7 @@ func (f *forwardedRequests) add(ctx context.Context, req *pipeline.RequestContex
 		ctx:       ctx,
 		requestID: req.RequestID,
 		headers:   req.OriginalHeaders,
+		slot:      slot,
 	}
 	return id.String(), func() {
 		shard.mu.Lock()
@@ -148,6 +150,7 @@ func (s *Server) joinCallback(next http.Handler) http.Handler {
 			http.Error(w, "callback matches no open client request", http.StatusForbidden)
 			return
 		}
+		client.slot.release()
 
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()

@@ -27,6 +27,16 @@ limitations under the License.
 // endpoint, or to the scorers and the picker. It replays one
 // scheduling profile, since each profile picks from its own endpoints; a
 // capture with several profiles, such as prefill and decode, needs --profile.
+//
+//	doctor compare A.ndjson B.ndjson
+//
+// compare checks that two routers made the same decisions, for example the
+// Coordinator with Envoy and an EPP against cmd/router. Send both the same
+// requests, one at a time, in front of the same endpoints. It pairs the
+// decisions of each profile in order and compares the prompt blocks, the
+// candidates, the picked endpoint and the predicted cached tokens. It exits
+// with an error when a pair differs or has no prompt blocks. Pickers break ties
+// at random, so use a configuration whose scores do not tie.
 package main
 
 import (
@@ -44,7 +54,8 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
-const usage = "usage: doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]"
+const usage = `usage: doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
+       doctor compare A.ndjson B.ndjson`
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -54,6 +65,9 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "compare" {
+		return compare(args[1:], out)
+	}
 	if len(args) == 0 || args[0] != "analyze" {
 		return errors.New(usage)
 	}
@@ -121,7 +135,7 @@ func profileRecords(records []capture.Record, profile string) ([]capture.Record,
 
 // readCapture reads one NDJSON capture. Blank lines are skipped.
 func readCapture(path string) ([]capture.Record, error) {
-	f, err := os.Open(filepath.Clean(path))
+	f, err := os.Open(filepath.Clean(path)) //#nosec G703 -- the user names the captures on the command line
 	if err != nil {
 		return nil, err
 	}

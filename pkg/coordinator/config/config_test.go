@@ -313,6 +313,46 @@ func TestLoadDeprecatedWriteTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadUnknownKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{name: "top_level", body: "pipelines:\n  steps: []\n", wantErr: "unknown config keys: pipelines"},
+		{name: "every_section", body: "server:\n  listen: :8080\n  loopback:\n    frontend: vllm\ngateway:\n  addr: a\npipeline:\n  decode_headers_timeout: 30s\n  steps:\n    - type: decode\n      param: {}\n",
+			wantErr: "unknown config keys: gateway.addr, pipeline.decode_headers_timeout, pipeline.steps[0].param, server.listen, server.loopback.frontend"},
+		{name: "bare", body: "gateways:\npipeline:\n  decode_headers_timeout:\n", wantErr: "unknown config keys: gateways, pipeline.decode_headers_timeout"},
+		{name: "null", body: "gateways: null\npipeline:\n  steps:\n    - type: decode\n      param: null\n", wantErr: "unknown config keys: gateways, pipeline.steps[0].param"},
+		{name: "empty_map", body: "gateways: {}\nserver:\n  loopbacks: {}\n", wantErr: "unknown config keys: gateways, server.loopbacks"},
+		{name: "next_to_the_callers", body: "backend:\n  scheme: https\nbackends:\n  scheme: https\n", wantErr: "unknown config keys: backends"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tc.body), "backend", "server.enable_pprof")
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("Load() error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadKnownKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "of_the_caller", body: "backend:\n  scheme: https\nserver:\n  enable_pprof: true\n"},
+		{name: "of_the_caller_in_upper_case", body: "Backend:\n  scheme: https\nServer:\n  Enable_Pprof: true\n"},
+		{name: "without_a_value", body: "gateway:\nbackend: {}\nserver:\n  loopback: {}\n  enable_pprof:\npipeline:\n  decode_header_timeout: null\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, tc.body), "backend", "server.enable_pprof"); err != nil {
+				t.Fatalf("Load() = %v", err)
+			}
+		})
+	}
+}
+
 func TestLoadEnvOverride(t *testing.T) {
 	const body = "log_level: 2\npipeline:\n  worker_format: passthrough\n"
 
@@ -689,6 +729,7 @@ func TestLoadMissingFile(t *testing.T) {
 
 func TestLoadLoopback(t *testing.T) {
 	t.Setenv("COORDINATOR_SERVER_LOOPBACK_CALLBACK_ADDR", "127.0.0.1:8081")
+	t.Setenv("COORDINATOR_SERVER_LOOPBACK_MAX_INFLIGHT", "16")
 	cfg, err := Load(writeConfig(t, `server:
   loopback:
     engine: vllm
@@ -699,7 +740,7 @@ pipeline:
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := FrontendLoopbackConfig{Engine: "vllm", FrontendAddr: "127.0.0.1:8000", CallbackAddr: "127.0.0.1:8081"}
+	want := FrontendLoopbackConfig{Engine: "vllm", FrontendAddr: "127.0.0.1:8000", CallbackAddr: "127.0.0.1:8081", MaxInflight: 16}
 	if cfg.Server.Loopback != want {
 		t.Errorf("loopback = %+v, want %+v", cfg.Server.Loopback, want)
 	}

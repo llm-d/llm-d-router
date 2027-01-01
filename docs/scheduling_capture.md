@@ -36,6 +36,14 @@ go run ./tools/doctor analyze --fleet-kv-blocks 20000 capture.ndjson
 
 `records` returns when the capture stops. With several router replicas, capture each and pass all files to `doctor analyze`, which merges them by time. `--fleet-kv-blocks` counts KV-cache blocks of the capture's block size.
 
+`doctor compare` takes two captures of the same requests, for example of two router versions:
+
+```console
+go run ./tools/doctor compare before.ndjson after.ndjson
+```
+
+It pairs the decisions of each profile in order, lists where the prompt blocks, the candidates, the endpoint or the predicted cached tokens differ, and fails if any do. It also fails on [records without block hashes](#what-a-record-holds), because nothing shows that both captures saw the same prompt.
+
 ## Where cache hits are lost
 
 Below the ladder, `doctor analyze` prints the cached prefixes that the router's picks gave up, in the caches it replays for `Routed`:

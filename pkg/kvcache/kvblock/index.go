@@ -18,6 +18,7 @@ package kvblock
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -98,6 +99,10 @@ func NewIndex(ctx context.Context, cfg *IndexConfig) (Index, error) {
 	return idx, nil
 }
 
+// ErrNoRequestKey is the error of GetRequestKey for an engine key that names no
+// request key.
+var ErrNoRequestKey = errors.New("no request key")
+
 // Index defines the interface for a backend that manages KV-block
 // indexing.
 //
@@ -133,6 +138,8 @@ type Index interface {
 	//   many:1 (engine=16, canonical=64) -> 16 eng, 4 req -> E0..E3->R0, E4..E7->R1, ...
 	//   1:many (engine=128, canonical=64) -> 2 eng, 4 req -> E0->[R0,R1], E1->[R2,R3]
 	//
+	// Equal lengths pair the keys up, so E0,E0,E1,E1 is the same as E0,E1 in the last case.
+	//
 	// In the many:1 case only an engine key that ends a canonical block names one.
 	// The others end inside it, so their mapping holds the request key followed by
 	// EmptyBlockHash and GetRequestKey rejects them: a child chained on such a key
@@ -148,8 +155,9 @@ type Index interface {
 	// The interface does not define whether a failed call leaves the index untouched
 	// or partially evicted; each implementation documents its own failure semantics.
 	Evict(ctx context.Context, keyType KeyType, keys []BlockHash, entries []PodEntry) error
-	// GetRequestKey returns the requestKey associated with the given engineKey. An
-	// engineKey that ends inside a canonical block names none and returns an error.
+	// GetRequestKey returns the requestKey associated with the given engineKey. The
+	// error wraps ErrNoRequestKey when there is none: the index does not map the
+	// engineKey, or it ends inside a canonical block. Any other error is a failed read.
 	GetRequestKey(ctx context.Context, engineKey BlockHash) (BlockHash, error)
 	// GetRequestKeys returns the requestKeys mapped to each engineKey, aligned
 	// with engineKeys, in one backend operation. An engineKey with no mapping
