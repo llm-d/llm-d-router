@@ -40,6 +40,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/metrics/metricstest"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
@@ -110,6 +111,78 @@ func TestReplaceMediaURLsStep_DownloadsAndInlines(t *testing.T) {
 	url := imgPart["url"].(string)
 	if !strings.HasPrefix(url, "data:image/jpeg;base64,") {
 		t.Fatalf("expected data URI, got %s", url)
+	}
+}
+
+// segmentCaptureTransport keeps the body segments of each in-process worker call.
+type segmentCaptureTransport struct {
+	calls [][][]byte
+}
+
+func (c *segmentCaptureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	segments, ok := reqcommon.SegmentedBody(req)
+	if !ok {
+		return nil, errors.New("the worker call has no body segments")
+	}
+	c.calls = append(c.calls, segments)
+	return jsonHTTPResponse(http.StatusOK, `{}`), nil
+}
+
+// TestReplaceMediaURLs_WorkerCallsDoNotCopyMedia sends an inline and a
+// downloaded image through replace-media-urls and two decode calls of
+// cmd/router. Each call must forward the images as segments of their own, which
+// share their memory.
+func TestReplaceMediaURLs_WorkerCallsDoNotCopyMedia(t *testing.T) {
+	image := bytes.Repeat([]byte("jpeg"), 4<<10)
+	imageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", testImageJPEGContentType)
+		_, _ = w.Write(image)
+	}))
+	defer imageServer.Close()
+	dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(image)
+	raw := json.RawMessage(`[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + dataURL +
+		`"}},{"type":"image_url","image_url":{"url":"` + imageServer.URL + `/photo.jpg"}}]}]`)
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath: reqcommon.PathChatCompletions,
+		Body:         map[string]any{"model": "m", "messages": raw},
+	}
+	if err := newLoopbackStep(t, nil).Execute(t.Context(), reqCtx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range reqCtx.MultimodalEntries {
+		reqCtx.MultimodalEntries[i].Hash = "h"
+	}
+
+	worker := &segmentCaptureTransport{}
+	decode, err := NewDecodeStep(gateway.NewWithRoundTripper(worker, "http://epp.local"), map[string]any{ParamKVConnector: "kv-none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		reqCtx.ResponseWriter = httptest.NewRecorder()
+		if err := decode.Execute(t.Context(), reqCtx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	want := `{"kv_transfer_params":{"do_remote_decode":false,"do_remote_prefill":false},"messages":[{"content":[{"image_url":{"url":"` +
+		dataURL + `"},"type":"image_url","uuid":"h"},{"image_url":{"url":"` + dataURL + `"},"type":"image_url","uuid":"h"}],"role":"user"}],"model":"m"}`
+	for i, segments := range worker.calls {
+		if len(segments) != 5 || string(segments[1]) != dataURL || string(segments[3]) != dataURL {
+			t.Fatalf("call %d has %d segments, want both images between three others", i, len(segments))
+		}
+		if got := string(reqcommon.JoinSegments(segments)); got != want {
+			t.Errorf("call %d: body = %.300s, want %.300s", i, got, want)
+		}
+	}
+	if len(worker.calls) != 2 {
+		t.Fatalf("got %d worker calls, want 2", len(worker.calls))
+	}
+	if &worker.calls[0][1][0] != &raw[bytes.Index(raw, []byte(dataURL))] {
+		t.Error("the inline image was copied out of the request body")
+	}
+	if &worker.calls[0][3][0] != &worker.calls[1][3][0] {
+		t.Error("the second call copied the downloaded image")
 	}
 }
 
