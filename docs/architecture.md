@@ -328,6 +328,7 @@ The fields in a schedulingProfile entry are:
 - **plugins**: references plugins that implement `Filter`, `Scorer`, or `Picker` to run when this scheduling profile is chosen for a request.
 - **pluginRef**: reference to the name of the plugin instance to be used
 - **weight**: weight to be used if the referenced plugin is a scorer.
+- **injectSaturationFilter**: set to `false` to keep the saturation detector out of the profile's filters. The default is `true`. See [Default plugins](#default-plugins).
 
 Exactly one profile handler chooses which scheduling profiles run for each request. The EPP fails
 to start when the configuration lists more than one profile handler, or defines more than one
@@ -441,6 +442,12 @@ FlowControl:
   removes endpoints whose metrics are missing or older than 200ms, whose waiting queue, less the
   requests whose KV transfer is in progress, is 5 or more, or whose KV cache utilization is 0.95 or
   more. When that would remove every endpoint, it keeps them all.
+- A profile with `injectSaturationFilter: false` does not get that filter. Use it when the profile
+  filters overloaded endpoints itself, for example with a
+  [`utilization-filter`](../pkg/epp/framework/plugins/scheduling/filter/utilization/README.md) in
+  front of `prefix-cache-affinity-filter`. The profile then also loses the detector's check for old
+  metrics, unless its `utilization-filter` sets `metricsStalenessThreshold`. Flow control keeps using
+  the detector.
 
 DataLayer:
 - `metrics-data-source` and `core-metrics-extractor` are injected and wired together. Skipped when

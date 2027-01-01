@@ -141,6 +141,17 @@ type SchedulingProfile struct {
 	// Plugins is the list of plugins for this SchedulingProfile. They are assigned
 	// to the appropriate "slots" based on their type.
 	Plugins []SchedulingPlugin `json:"plugins"`
+
+	// +optional
+	// InjectSaturationFilter controls whether a flow-control saturation detector
+	// that implements the scheduling filter interface is appended to this profile
+	// when Plugins does not list it. Set it to false in a profile that filters
+	// overloaded endpoints itself, for example with a utilization-filter placed
+	// before its prefix-cache-affinity-filter. A detector that Plugins lists stays
+	// in the profile, and flow control uses the detector either way.
+	//
+	// Defaults to true if unset.
+	InjectSaturationFilter *bool `json:"injectSaturationFilter,omitempty"`
 }
 
 func (sp SchedulingProfile) String() string {
@@ -148,6 +159,9 @@ func (sp SchedulingProfile) String() string {
 	parts = append(parts, "Name: "+sp.Name)
 	if len(sp.Plugins) > 0 {
 		parts = append(parts, fmt.Sprintf("Plugins: %v", sp.Plugins))
+	}
+	if sp.InjectSaturationFilter != nil {
+		parts = append(parts, fmt.Sprintf("InjectSaturationFilter: %t", *sp.InjectSaturationFilter))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
