@@ -1514,7 +1514,7 @@ func partTypeToProtoModality(partType string) (vllmpb.Modality, bool, error) {
 }
 
 func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, error) {
-	if ids, ok := raw.([]uint32); ok {
+	if ids, ok := raw.([]uint32); ok && (allowEmpty || len(ids) > 0) {
 		return ids, nil
 	}
 	arr, ok := raw.([]any)
