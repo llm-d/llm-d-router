@@ -28,13 +28,19 @@ The EPP acts as the routing intelligence engine. Its resource usage scales prima
 - **Inflight Requests Impact**: Memory usage increases with the number of concurrent inflight requests and the output (decode) token length.
 - **Flow Control Queues**: With flow control enabled, requests that cannot dispatch
   under saturation are buffered in EPP memory, including their request bodies. The buffered volume
-  is bounded per priority band by `priorityBands[].maxRequests` and `maxBytes` (default 1G). An
-  unset `maxRequests` follows the pool's live intake request capacity (scale with replicas and
+  is bounded per priority band by `priorityBands[].maxRequests` and `maxBytes`. An unset band
+  `maxBytes` is an equal share of the global `flowControl.maxBytes`: the global limit divided by the
+  current number of priority bands, including bands with a `maxBytes` of their own. The share changes
+  when InferenceObjectives add or remove a band, and it applies even while the other bands are empty.
+  It does not refuse a request while the band itself is empty; the global and per-flow limits still
+  apply. Set `maxBytes` for a band that needs more room. Without a global byte limit, an unset band
+  `maxBytes` is 1G. An unset `maxRequests` follows the pool's live intake request capacity (scale with replicas and
   per-pod engine limits), falling back to 5000 when no capacity is reported, and an explicit value
   is authoritative. `defaultPriorityBand` sets both as a template for bands you do not list; budget
-  for the sum of the per-band `maxBytes` limits of the priority levels your traffic actually uses,
-  on top of the inflight-request sizing above. The global `flowControl.maxRequests` defaults to
-  unlimited. The global `flowControl.maxBytes`
+  for the global `flowControl.maxBytes`, which caps the queued bytes of all bands together (without a
+  global byte limit, for the sum of the per-band `maxBytes` limits of the priority levels your traffic
+  actually uses), on top of the inflight-request sizing above. The global `flowControl.maxRequests`
+  defaults to unlimited. The global `flowControl.maxBytes`
   defaults to half of `--request-body-memory-limit`, the budget that queued request bodies stay
   charged to, so flow control rejects at that limit, with a `Retry-After` hint, before the budget
   turns new requests away at intake. Lower

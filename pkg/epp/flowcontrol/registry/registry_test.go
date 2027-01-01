@@ -538,7 +538,7 @@ func TestFlowRegistry_DynamicProvisioning(t *testing.T) {
 		band, exists := h.fr.config.PriorityBands[negativePrio]
 		h.fr.mu.RUnlock()
 		require.True(t, exists, "Negative priority band should still be provisioned")
-		assert.Equal(t, defaultPriorityBandMaxBytes, band.MaxBytes,
+		assert.Zero(t, band.MaxBytes,
 			"Without negative template, should fall back to default band's MaxBytes")
 	})
 
@@ -569,7 +569,7 @@ func TestFlowRegistry_DynamicProvisioning(t *testing.T) {
 		band, exists := h.fr.config.PriorityBands[positivePrio]
 		h.fr.mu.RUnlock()
 		require.True(t, exists, "Positive priority band should be provisioned")
-		assert.Equal(t, defaultPriorityBandMaxBytes, band.MaxBytes,
+		assert.Zero(t, band.MaxBytes,
 			"Positive priorities should use DefaultPriorityBand, not the negative template")
 	})
 }
@@ -1653,5 +1653,69 @@ func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, snapshot.Global.CapacityRequests)
 		require.Equal(t, defaultPriorityBandMaxRequests, snapshot.Band.CapacityRequests)
+	})
+}
+
+func TestFlowRegistry_BandByteShare(t *testing.T) {
+	t.Parallel()
+
+	const globalMaxBytes = 120
+
+	newRegistry := func(t *testing.T, opts ...ConfigOption) *registryTestHarness {
+		t.Helper()
+		cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(), opts...)
+		require.NoError(t, err)
+		return newRegistryTestHarness(t, harnessOptions{config: cfg})
+	}
+	requireBytes := func(t *testing.T, h *registryTestHarness, priority int, want uint64, wantShare bool) {
+		t.Helper()
+		snapshot, err := h.fr.CapacitySnapshot(priority)
+		require.NoError(t, err)
+		require.Equal(t, want, snapshot.Band.CapacityBytes)
+		require.Equal(t, wantShare, snapshot.Band.CapacityBytesIsShare)
+		require.Equal(t, snapshot.Band, h.fr.Stats().PerPriorityBand[priority])
+	}
+
+	t.Run("single_band_keeps_the_global_limit", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(globalMaxBytes))
+		requireBytes(t, h, 0, globalMaxBytes, true)
+	})
+
+	t.Run("share_follows_bands_added_and_removed_at_runtime", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(globalMaxBytes))
+		h.fr.ApplyDesiredPriorities(map[int]struct{}{100: {}, -10: {}})
+		for _, priority := range []int{100, 0, -10} {
+			requireBytes(t, h, priority, 40, true)
+		}
+		h.fr.ApplyDesiredPriorities(map[int]struct{}{100: {}, 50: {}, -10: {}})
+		for _, priority := range []int{100, 50, 0, -10} {
+			requireBytes(t, h, priority, 30, true)
+		}
+		h.fr.ApplyDesiredPriorities(map[int]struct{}{100: {}})
+		for _, priority := range []int{100, 0} {
+			requireBytes(t, h, priority, 60, true)
+		}
+	})
+
+	t.Run("configured_band_limit_is_kept", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(globalMaxBytes),
+			WithPriorityBand(&PriorityBandConfig{Priority: highPriority, MaxBytes: 100}))
+		requireBytes(t, h, highPriority, 100, false)
+		requireBytes(t, h, 0, 60, true)
+	})
+
+	t.Run("share_is_never_zero", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(1), WithPriorityBand(&PriorityBandConfig{Priority: highPriority}))
+		requireBytes(t, h, highPriority, 1, true)
+	})
+
+	t.Run("without_a_global_limit_the_static_default_applies", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t)
+		requireBytes(t, h, 0, defaultPriorityBandMaxBytes, false)
 	})
 }

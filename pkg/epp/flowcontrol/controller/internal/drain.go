@@ -104,8 +104,10 @@ func (s *scopeDrain) recordContendedDispatch(now time.Time) {
 }
 
 func (s *scopeDrain) projection(dim contracts.CapacityDimension, itemByteSize uint64, now time.Time) (waitSec float64, feasible bool) {
-	// An item larger than the scope's total byte capacity can never fit regardless of drain rate.
-	if dim.CapacityBytes > 0 && itemByteSize > dim.CapacityBytes {
+	oversized := dim.CapacityBytes > 0 && itemByteSize > dim.CapacityBytes
+	// An item larger than a configured byte capacity can never fit regardless of drain rate. One larger than a
+	// band's share fits once the band is empty.
+	if oversized && !dim.CapacityBytesIsShare {
 		return 0, false
 	}
 
@@ -115,7 +117,9 @@ func (s *scopeDrain) projection(dim contracts.CapacityDimension, itemByteSize ui
 	}
 
 	var byteDispatches float64
-	if dim.CapacityBytes > 0 {
+	if oversized {
+		byteDispatches = float64(dim.Len)
+	} else if dim.CapacityBytes > 0 {
 		freeBytes := dim.CapacityBytes - itemByteSize
 		if dim.ByteSize > freeBytes {
 			byteDeficit := dim.ByteSize - freeBytes
