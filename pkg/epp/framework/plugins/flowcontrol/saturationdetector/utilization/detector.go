@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -315,8 +316,8 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // scored from metrics.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
-// from the average under the ignore policy. Under the hold policy, a pod is scored with its last
-// metrics for a bounded time and then excluded.
+// from the average under the ignore policy. Under the hold policy they are excluded too, except that
+// while no pod has fresh metrics, each is scored with its last ones for a bounded time.
 //
 // # Scrape-lag compensation
 //
@@ -385,10 +386,14 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	// excludes for a KV term above their queue ratio.
 	var routableQueueDepth, blockedQueueDepth, blockedKVScore, blockedProjectedScore float64
 	var hasRoutableEndpoint bool
+	// Next to fresh endpoints, the last scores of pods that stopped answering would show room that
+	// the live pods do not have, and hold the gate open.
+	hold := d.config.StalenessPolicy == StalenessHold &&
+		!slices.ContainsFunc(candidates, func(e datalayer.Endpoint) bool { return d.fresh(e.GetMetrics()) })
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
-		stale := podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold
+		stale := !d.fresh(podMetrics)
 		if stale {
 			staleCount++
 			if d.config.StalenessPolicy != StalenessIgnore && d.config.StalenessPolicy != StalenessHold {
@@ -401,7 +406,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 				staleScore += 1.0
 				continue
 			}
-			if !d.held(podMetrics) {
+			if !hold || !d.held(podMetrics) {
 				excluded++
 				continue
 			}
@@ -435,8 +440,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			atProjectedCapacity++
 		}
 		if pending > 0 {
-			// Filter drops a held endpoint, so pending requests join its queue only when Filter
-			// returns every endpoint.
+			// Endpoints are held only when none is fresh, and Filter then returns every endpoint.
 			routable := !stale &&
 				withinRoutingLimits(depth, podMetrics.KVCacheUsagePercent, projected, qLimit, kvLimit)
 			hasRoutableEndpoint = hasRoutableEndpoint || routable
@@ -503,11 +507,16 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	return saturation
 }
 
-// held reports whether the hold policy still scores an endpoint with these stale metrics. The
+// fresh reports whether an endpoint has metrics within the staleness threshold.
+func (d *Detector) fresh(podMetrics *datalayer.Metrics) bool {
+	return podMetrics != nil && time.Since(podMetrics.UpdateTime) <= d.config.MetricsStalenessThreshold
+}
+
+// held reports whether stale metrics are recent enough for the hold policy to score them. The
 // in-flight credit goes on counting the requests that were dispatched since the last scrape, so the
 // queue term follows new load during a hold.
 func (d *Detector) held(podMetrics *datalayer.Metrics) bool {
-	return d.config.StalenessPolicy == StalenessHold && podMetrics != nil && !podMetrics.UpdateTime.IsZero() &&
+	return podMetrics != nil && !podMetrics.UpdateTime.IsZero() &&
 		time.Since(podMetrics.UpdateTime) <= d.config.MetricsStalenessThreshold+d.config.StalenessHoldDuration
 }
 

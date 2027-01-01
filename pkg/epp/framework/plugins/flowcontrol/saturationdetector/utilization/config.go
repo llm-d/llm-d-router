@@ -56,9 +56,9 @@ const (
 	// availability cost of a metrics collection outage outweighs the risk of driving stale,
 	// possibly overloaded endpoints.
 	StalenessIgnore StalenessPolicy = "ignore"
-	// StalenessHold scores an endpoint with its last metrics for a bounded time after they went
-	// stale, and then excludes it as StalenessIgnore does. An endpoint that never had metrics is
-	// excluded from the start.
+	// StalenessHold excludes an endpoint as StalenessIgnore does, except while no endpoint has fresh
+	// metrics: then each is scored with its last metrics for a bounded time after they went stale. An
+	// endpoint that never had metrics is excluded from the start.
 	StalenessHold StalenessPolicy = "hold"
 )
 
@@ -102,8 +102,8 @@ type apiConfig struct {
 
 	// StalenessPolicy selects how endpoints with missing or stale metrics contribute to pool
 	// saturation: "saturated" scores them as fully saturated, "ignore" excludes them from
-	// the saturation average, and "hold" scores them with their last metrics for
-	// StalenessHoldDuration and then excludes them.
+	// the saturation average, and "hold" excludes them too, except that while no endpoint has fresh
+	// metrics it scores each with its last ones for StalenessHoldDuration.
 	//
 	// Defaults to "saturated" if unset.
 	StalenessPolicy *StalenessPolicy `json:"stalenessPolicy,omitempty"`
