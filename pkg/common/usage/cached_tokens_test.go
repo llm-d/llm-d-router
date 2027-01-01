@@ -403,6 +403,9 @@ func TestReadFromDiscardsPartialJSONOnError(t *testing.T) {
 	if n, err := w.(io.ReaderFrom).ReadFrom(src); n != int64(len(partial)) || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("ReadFrom = %d, %v, want %d, unexpected EOF", n, err, len(partial))
 	}
+	if dst.body.Len() != 0 {
+		t.Fatalf("body forwarded before flush: %q", dst.body.String())
+	}
 	if err := flush(); err != nil {
 		t.Fatal(err)
 	}
