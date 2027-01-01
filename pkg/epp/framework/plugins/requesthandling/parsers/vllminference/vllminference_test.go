@@ -27,6 +27,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -1181,4 +1183,54 @@ func BenchmarkVllmInferenceParser_ParseRequest8KTokens1MBMedia(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// expandedImage is an image whose two placeholder tokens start at offset 1.
+func expandedImage(mmHash string) *vllmpb.MediaItem {
+	expanded := &vllmpb.ExpandedMedia{
+		Source: &vllmpb.ExpandedMedia_RawBytes{RawBytes: []byte("png")},
+		Offset: 1,
+		Length: 2,
+	}
+	if mmHash != "" {
+		expanded.MmHash = &mmHash
+	}
+	return &vllmpb.MediaItem{
+		Modality: vllmpb.Modality_MODALITY_IMAGE,
+		Source:   &vllmpb.MediaItem_Expanded{Expanded: expanded},
+	}
+}
+
+// Two images with the same number of placeholder tokens must not get the same
+// block keys, so each request carries the hash and range of its image.
+func TestVllmInferenceParser_ExpandedMedia(t *testing.T) {
+	features := func(mmHash string) *tokenization.MultiModalFeatures {
+		body := grpctest.Frame(t, &vllmpb.GenerateRequest{
+			Model:  "m",
+			Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 9, 9, 2}}},
+			Media:  []*vllmpb.MediaItem{expandedImage(mmHash)},
+		})
+		res, err := NewVllmInferenceParser().ParseRequest(t.Context(), body, map[string]string{":path": vllmpb.Inference_Generate_FullMethodName})
+		require.NoError(t, err)
+		return res.Body.Generate.Features
+	}
+	for _, mmHash := range []string{"content:a", "content:b"} {
+		require.Equal(t, &tokenization.MultiModalFeatures{
+			MMHashes:       map[string][]string{"image": {mmHash}},
+			MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 1, Length: 2}}},
+		}, features(mmHash))
+	}
+
+	before := promtestutil.ToFloat64(expandedMediaWithoutHash)
+	require.Nil(t, features(""))
+	require.Equal(t, before+1, promtestutil.ToFloat64(expandedMediaWithoutHash))
+}
+
+func TestVllmInferenceParserPluginFactory_RegistersMetric(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	_, err := VllmInferenceParserPluginFactory("vllm", nil, fwkplugin.NewEppHandle(t.Context(), nil, fwkplugin.WithMetricsRecorder(registry)))
+	require.NoError(t, err)
+	count, err := promtestutil.GatherAndCount(registry, "llm_d_epp_vllm_expanded_media_without_hash_total")
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
 }

@@ -1169,6 +1169,48 @@ func TestEncoderSubFrameAllocations(t *testing.T) {
 	}), 1.0, "only the output frame")
 }
 
+func TestMediaItemsExpanded(t *testing.T) {
+	request := func(item []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType), item)
+	}
+	expanded := mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_Expanded{Expanded: &vllmpb.ExpandedMedia{
+		Source: &vllmpb.ExpandedMedia_RawBytes{RawBytes: []byte("png")},
+		Offset: 4,
+		Length: 2,
+		MmHash: proto.String("content:abc"),
+	}}})
+	raw := mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_RawBytes{RawBytes: []byte("png")}})
+	features := mustMarshal(t, &vllmpb.MediaItem{Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{
+		Identifier: "id", Offset: 7, Length: 1,
+	}}})
+
+	scanned, err := ScanGenerateRequest(request(expanded))
+	require.NoError(t, err)
+	items, err := scanned.MediaItems()
+	require.NoError(t, err)
+	require.Equal(t, []MediaItem{{HasExpanded: true, HasMMHash: true, MMHash: []byte("content:abc"), Offset: 4, Length: 2, Body: expanded}}, items)
+
+	// The last source of the oneof wins.
+	for _, tc := range []struct {
+		last []byte
+		want MediaItem
+	}{
+		{last: raw},
+		{last: features, want: MediaItem{HasFeatures: true, Identifier: []byte("id"), Offset: 7, Length: 1}},
+	} {
+		tc.want.Body = slices.Concat(expanded, tc.last)
+		scanned, err = ScanGenerateRequest(request(tc.want.Body))
+		require.NoError(t, err)
+		items, err = scanned.MediaItems()
+		require.NoError(t, err)
+		require.Equal(t, []MediaItem{tc.want}, items)
+	}
+
+	truncated := protowire.AppendTag(nil, expandedOffset, protowire.VarintType)
+	_, err = ScanGenerateRequest(request(protowire.AppendBytes(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType), truncated)))
+	require.ErrorIs(t, err, ErrMalformed)
+}
+
 func TestMediaItems(t *testing.T) {
 	orig := sampleGenerateRequest(t)
 	payload := mustMarshal(t, orig)
@@ -1228,6 +1270,13 @@ func TestMediaItems(t *testing.T) {
 			protowire.AppendString(protowire.AppendTag(nil, featOffset, protowire.BytesType), "x")),
 		"mm_hash varint": protowire.AppendBytes(protowire.AppendTag(nil, mediaFeatures, protowire.BytesType),
 			protowire.AppendVarint(protowire.AppendTag(nil, featMMHash, protowire.VarintType), 1)),
+		"expanded varint": protowire.AppendVarint(protowire.AppendTag(nil, mediaExpanded, protowire.VarintType), 1),
+		"expanded offset bytes": protowire.AppendBytes(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType),
+			protowire.AppendString(protowire.AppendTag(nil, expandedOffset, protowire.BytesType), "x")),
+		"expanded length bytes": protowire.AppendBytes(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType),
+			protowire.AppendString(protowire.AppendTag(nil, expandedLength, protowire.BytesType), "x")),
+		"expanded mm_hash varint": protowire.AppendBytes(protowire.AppendTag(nil, mediaExpanded, protowire.BytesType),
+			protowire.AppendVarint(protowire.AppendTag(nil, expandedMMHash, protowire.VarintType), 1)),
 	} {
 		badReq, err := ScanGenerateRequest(protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType), bad))
 		require.NoError(t, err, name)
