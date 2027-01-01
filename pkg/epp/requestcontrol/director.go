@@ -1515,6 +1515,7 @@ func (d *Director) HandleResponseBody(ctx context.Context, reqCtx *RequestContex
 	}
 
 	if endOfStream && reqCtx.Capture != nil {
+		reqCtx.Capture.SetFirstToken(streamedFirstToken(reqCtx))
 		reqCtx.Capture.Finish(engineCachedTokens(reqCtx.Usage))
 		reqCtx.Capture = nil
 	}

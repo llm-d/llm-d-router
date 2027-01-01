@@ -23,10 +23,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
@@ -48,14 +51,15 @@ func (d *Director) captureDecision(ctx context.Context, request *fwksched.Infere
 	}
 	matchKey := attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(session.PrefixProducer())
 	records := decisionRecords(ctx, request, result, session.BlockSize(), matchKey, time.Now())
-	return session.Hold(records, cachedTokensProfile(result))
+	return session.Hold(records, measuredProfile(result))
 }
 
-// cachedTokensProfile names the profile whose pick the response's cached
-// tokens describe. When the request ran prefill, that is the prefill profile:
-// decode's own count would include the blocks it received, so the response
-// carries prefill's. Otherwise it is the primary profile.
-func cachedTokensProfile(result *fwksched.SchedulingResult) string {
+// measuredProfile names the profile whose pick the response's cached tokens
+// and TTFT describe. When the request ran prefill, that is the prefill
+// profile: its endpoint computes the first token, and decode's own cached
+// tokens would include the blocks it received, so the response carries
+// prefill's. Otherwise it is the primary profile.
+func measuredProfile(result *fwksched.SchedulingResult) string {
 	if result.PrefillProfile().FirstEndpoint() != nil {
 		return result.PrefillProfileName
 	}
@@ -85,6 +89,7 @@ func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, re
 			if picked := run.FirstEndpoint(); picked != nil {
 				record.Endpoint = endpointID(picked)
 				record.PredictedCachedTokens = predictedCachedTokens(picked, matchKey, promptTokens)
+				record.TTFTEstimatesMs = ttftEstimates(picked)
 			}
 		}
 		records = append(records, record)
@@ -124,6 +129,31 @@ func predictedCachedTokens(endpoint fwksched.Endpoint, matchKey fwkplugin.DataKe
 	return &tokens
 }
 
+// ttftEstimates returns the TTFTs, in milliseconds, that the latency producers
+// predicted for endpoint, by producer name, or nil when none did.
+func ttftEstimates(endpoint fwksched.Endpoint) map[string]float64 {
+	var estimates map[string]float64
+	for _, key := range endpoint.Keys() {
+		producer := key.ProducerName()
+		if key != attrlatency.LatencyPredictionInfoDataKey.WithNonEmptyProducerName(producer) {
+			continue // reading another attribute would clone it
+		}
+		info, ok := fwkdl.ReadAttribute[*attrlatency.LatencyPredictionInfo](endpoint, key)
+		if !ok || info == nil {
+			continue
+		}
+		ttft := info.TTFT()
+		if math.IsNaN(ttft) || math.IsInf(ttft, 0) {
+			continue // not a JSON number: it would cost the whole record
+		}
+		if estimates == nil {
+			estimates = map[string]float64{}
+		}
+		estimates[producer] = ttft
+	}
+	return estimates
+}
+
 // candidateIDs returns the IDs of the endpoints the picker chose from, sorted.
 func candidateIDs(scored []fwksched.ScoredEndpoint) []string {
 	ids := make([]string, 0, len(scored))
@@ -154,4 +184,17 @@ func engineCachedTokens(usage fwkrequest.Usage) *int {
 	}
 	tokens := usage.PromptTokenDetails.CachedTokens
 	return &tokens
+}
+
+// streamedFirstToken returns when the first bytes of a streamed response
+// arrived, or the zero time when the response has no first token to time: an
+// error, or a response sent whole when generation ended.
+func streamedFirstToken(reqCtx *RequestContext) time.Time {
+	failed := reqCtx.ResponseStreamErrorStatus != 0 ||
+		(reqCtx.ResponseGRPCStatus != "" && reqCtx.ResponseGRPCStatus != grpcframe.StatusOK) ||
+		(&fwkrh.Response{Headers: reqCtx.Response.Headers}).IsErrorResponse()
+	if failed || !reqCtx.ModelServerStreaming {
+		return time.Time{}
+	}
+	return reqCtx.FirstTokenTimestamp
 }
