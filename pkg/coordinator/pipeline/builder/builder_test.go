@@ -232,6 +232,40 @@ func TestValidatePipeline(t *testing.T) {
 			}},
 			wantErr: false,
 		},
+		{
+			name:    "pipeline_worker_format_tokens_with_prefill_before_render_is_rejected",
+			cfg:     config.PipelineConfig{WorkerFormat: config.WorkerFormatTokens, Steps: []config.StepConfig{{Type: steps.PrefillStepName}, render, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "step_worker_format_tokens_before_render_is_rejected",
+			cfg:     config.PipelineConfig{Steps: []config.StepConfig{tokensPrefill, render, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "deprecated_step_use_openai_format_false_before_render_is_rejected",
+			cfg:     config.PipelineConfig{Steps: []config.StepConfig{legacyTokensEncode, render, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "forward_prompt_token_ids_on_conditional_decode_before_render_is_rejected",
+			cfg:     config.PipelineConfig{Steps: []config.StepConfig{forwardCondDecode, render, decode}},
+			wantErr: true,
+		},
+		{
+			name:    "forward_prompt_token_ids_on_prefill_before_render_is_rejected",
+			cfg:     config.PipelineConfig{Steps: []config.StepConfig{forwardPrefill, render, decode}},
+			wantErr: true,
+		},
+		{
+			name: "passthrough_prefill_override_before_render_with_tokens_pipeline_default_is_accepted",
+			cfg: config.PipelineConfig{WorkerFormat: config.WorkerFormatTokens, Steps: []config.StepConfig{
+				{Type: steps.PrefillStepName, Params: map[string]any{config.ParamWorkerFormat: config.WorkerFormatPassthrough}},
+				render,
+				decode,
+			}},
+			wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {

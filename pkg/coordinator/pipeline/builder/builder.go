@@ -37,8 +37,8 @@ import (
 // touches them (queued bodies are stored verbatim, and passthrough stamping
 // must precede routing), so it is only valid in first position. The tokens-in
 // format (worker_format=tokens) and forward_prompt_token_ids send token IDs
-// that only the render step produces, so both require a render step in the
-// pipeline. With a prefill step, a prefill or decode step under kv-none would
+// that only the render step produces, so both require a preceding render step
+// in the pipeline. With a prefill step, a prefill or decode step under kv-none would
 // leave prefill's KV unread while decode still reports prefill's cache counts,
 // so that pairing is rejected.
 func validatePipeline(p config.PipelineConfig) error {
@@ -87,26 +87,33 @@ func validatePipeline(p config.PipelineConfig) error {
 		return fmt.Errorf("the %q step cannot use %s=%s in a pipeline with a %q step: no KV moves from prefill to decode",
 			kvNoneStep, steps.ParamKVConnector, kv.None, steps.PrefillStepName)
 	}
-	if hasRender {
-		return nil
-	}
-	if workerFormat == config.WorkerFormatTokens {
+	if !hasRender && workerFormat == config.WorkerFormatTokens {
 		return fmt.Errorf("pipeline.%s=%s requires a %q step (the tokens-in format sends token IDs that render produces)",
 			config.ParamWorkerFormat, config.WorkerFormatTokens, steps.RenderStepName)
 	}
 	for _, s := range p.Steps {
+		if s.Type == steps.RenderStepName {
+			break
+		}
 		if usesWorkerFormatParam(s.Type) {
 			if f, _ := s.Params[config.ParamWorkerFormat].(string); f == config.WorkerFormatTokens {
-				return fmt.Errorf("%s=%s on the %q step requires a %q step (the tokens-in format sends token IDs that render produces)",
+				return fmt.Errorf("%s=%s on the %q step requires a preceding %q step (the tokens-in format sends token IDs that render produces)",
 					config.ParamWorkerFormat, config.WorkerFormatTokens, s.Type, steps.RenderStepName)
 			}
 			if legacy, ok := s.Params[config.ParamUseOpenAIFormat].(bool); ok && !legacy {
-				return fmt.Errorf("%s=false on the %q step requires a %q step (the tokens-in format sends token IDs that render produces)",
+				return fmt.Errorf("%s=false on the %q step requires a preceding %q step (the tokens-in format sends token IDs that render produces)",
 					config.ParamUseOpenAIFormat, s.Type, steps.RenderStepName)
+			}
+			_, hasFormat := s.Params[config.ParamWorkerFormat]
+			_, hasLegacy := s.Params[config.ParamUseOpenAIFormat]
+			if !hasFormat && !hasLegacy && workerFormat == config.WorkerFormatTokens {
+				return fmt.Errorf("pipeline.%s=%s requires a %q step before %q (the tokens-in format sends token IDs that render produces)",
+					config.ParamWorkerFormat, config.WorkerFormatTokens, steps.RenderStepName, s.Type)
 			}
 		}
 		if forward, _ := s.Params[steps.ParamForwardPromptTokenIDs].(bool); forward {
-			return fmt.Errorf("%s on the %q step requires a %q step (it sends token IDs that render produces)", steps.ParamForwardPromptTokenIDs, s.Type, steps.RenderStepName)
+			return fmt.Errorf("%s on the %q step requires a preceding %q step (it sends token IDs that render produces)",
+				steps.ParamForwardPromptTokenIDs, s.Type, steps.RenderStepName)
 		}
 	}
 	return nil
