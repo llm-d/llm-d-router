@@ -17,6 +17,7 @@ limitations under the License.
 package qoscontract
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -787,14 +788,16 @@ func TestResponseBody_UsageAboveReservationIsCharged(t *testing.T) {
 // end. Each request reserves 100 + 2*100 = 300 weighted tokens.
 func TestSettlementByTerminationCause(t *testing.T) {
 	cases := []struct {
-		name     string
-		status   string // response status; empty sends no response headers
-		cause    fwkrh.TerminationCause
-		prompt   int
-		output   int
-		events   int
-		want     float64
-		wantNote string
+		name   string
+		status string // response status; empty sends no response headers
+		// endStatus is the status at end of stream when an error event replaced the response status.
+		endStatus string
+		cause     fwkrh.TerminationCause
+		prompt    int
+		output    int
+		events    int
+		want      float64
+		wantNote  string
 	}{
 		{name: "natural with usage", status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 100, output: 20, want: 140, wantNote: "the reported usage"},
 		{name: "natural without usage", status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
@@ -802,6 +805,8 @@ func TestSettlementByTerminationCause(t *testing.T) {
 		{name: "natural with prompt-only usage", status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 80, events: 20, want: 120, wantNote: "the reported prompt plus the streamed events"},
 		{name: "upstream error status", status: "503", cause: fwkrh.TerminationCauseNatural, want: 0, wantNote: "nothing for an error that reports no usage"},
 		{name: "upstream error status with usage", status: "400", cause: fwkrh.TerminationCauseNatural, prompt: 100, want: 100, wantNote: "the reported usage"},
+		{name: "streamed_error_event", status: "200", endStatus: "500", cause: fwkrh.TerminationCauseNatural, events: 6, want: 0, wantNote: "nothing for an error that reports no usage"},
+		{name: "streamed_error_event_with_usage", status: "200", endStatus: "500", cause: fwkrh.TerminationCauseNatural, prompt: 100, output: 5, events: 6, want: 110, wantNote: "the reported usage"},
 		{name: "client disconnect mid-stream", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, events: 10, want: 120, wantNote: "the prompt plus the streamed events"},
 		{name: "client disconnect before output", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, want: 0, wantNote: "nothing when nothing was streamed"},
 		{name: "client disconnect with usage", status: "200", cause: fwkrh.TerminationCauseClientDisconnect, prompt: 100, output: 90, events: 10, want: 280, wantNote: "the reported usage"},
@@ -821,10 +826,11 @@ func TestSettlementByTerminationCause(t *testing.T) {
 			p, _ := newTestPlugin(t, nil)
 			req := newRequest("team-d", 100, 100)
 			require.NoError(t, p.RequestHeader(t.Context(), req))
+			resp := &fwkrh.Response{EndOfStream: true, TerminationCause: tc.cause, StreamedEvents: tc.events}
 			if tc.status != "" {
 				p.ResponseHeader(t.Context(), req, &fwkrh.Response{Headers: map[string]string{":status": tc.status}}, nil)
+				resp.Headers = map[string]string{":status": cmp.Or(tc.endStatus, tc.status)}
 			}
-			resp := &fwkrh.Response{EndOfStream: true, TerminationCause: tc.cause, StreamedEvents: tc.events}
 			resp.Usage.PromptTokens = tc.prompt
 			resp.Usage.CompletionTokens = tc.output
 			p.ResponseBody(t.Context(), req, resp, nil)
@@ -838,17 +844,18 @@ func TestSettlementByTerminationCause(t *testing.T) {
 
 func TestSettlementByStreamInterval(t *testing.T) {
 	cases := []struct {
-		name     string
-		stream   bool
-		generate bool
-		payload  fwkrequest.RequestPayload
-		status   string
-		cause    fwkrh.TerminationCause
-		prompt   int
-		output   int
-		events   int
-		want     float64
-		wantNote string
+		name      string
+		stream    bool
+		generate  bool
+		payload   fwkrequest.RequestPayload
+		status    string
+		endStatus string
+		cause     fwkrh.TerminationCause
+		prompt    int
+		output    int
+		events    int
+		want      float64
+		wantNote  string
 	}{
 		{name: "interval_absent_charges_events", stream: true, payload: fwkrequest.PayloadMap{}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
 		{name: "interval_zero_charges_events", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(0)}, status: "200", cause: fwkrh.TerminationCauseNatural, events: 50, want: 200, wantNote: "the prompt plus the streamed events"},
@@ -859,6 +866,7 @@ func TestSettlementByStreamInterval(t *testing.T) {
 		{name: "interval_with_usage_charges_usage", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 100, output: 96, events: 3, want: 292, wantNote: "the reported usage"},
 		{name: "interval_prompt_only_usage_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, prompt: 100, events: 3, want: 300, wantNote: "the reservation"},
 		{name: "interval_error_status_charges_nothing", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "503", cause: fwkrh.TerminationCauseNatural, events: 3, want: 0, wantNote: "nothing for an error that reports no usage"},
+		{name: "interval_streamed_error_event_charges_nothing", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", endStatus: "500", cause: fwkrh.TerminationCauseNatural, events: 3, want: 0, wantNote: "nothing for an error that reports no usage"},
 		{name: "interval_disconnect_with_events_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseClientDisconnect, events: 3, want: 300, wantNote: "the reservation"},
 		{name: "interval_disconnect_without_events_charges_nothing", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseClientDisconnect, want: 0, wantNote: "nothing when nothing was streamed"},
 		{name: "interval_natural_without_events_charges_reservation", stream: true, payload: fwkrequest.PayloadMap{streamIntervalField: float64(4)}, status: "200", cause: fwkrh.TerminationCauseNatural, want: 300, wantNote: "the reservation"},
@@ -890,10 +898,11 @@ func TestSettlementByStreamInterval(t *testing.T) {
 			}
 			req.Body.Payload = tc.payload
 			require.NoError(t, p.RequestHeader(t.Context(), req))
+			resp := &fwkrh.Response{EndOfStream: true, TerminationCause: tc.cause, StreamedEvents: tc.events}
 			if tc.status != "" {
 				p.ResponseHeader(t.Context(), req, &fwkrh.Response{Headers: map[string]string{":status": tc.status}}, nil)
+				resp.Headers = map[string]string{":status": cmp.Or(tc.endStatus, tc.status)}
 			}
-			resp := &fwkrh.Response{EndOfStream: true, TerminationCause: tc.cause, StreamedEvents: tc.events}
 			resp.Usage.PromptTokens = tc.prompt
 			resp.Usage.CompletionTokens = tc.output
 			p.ResponseBody(t.Context(), req, resp, nil)
