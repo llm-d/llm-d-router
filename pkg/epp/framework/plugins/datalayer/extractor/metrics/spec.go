@@ -302,6 +302,17 @@ func (spec *Spec) aggregateMetric(families sourcemetrics.PrometheusMetricMap, ag
 	return spec.aggregateSeries(families, agg, rank, "")
 }
 
+// countSeries returns the number of series matching Spec, whatever their rank.
+func (spec *Spec) countSeries(families sourcemetrics.PrometheusMetricMap) int {
+	count := 0
+	for _, metric := range families[spec.Name].GetMetric() {
+		if spec.labelsMatch(metric.GetLabel()) {
+			count++
+		}
+	}
+	return count
+}
+
 // aggregateSeries folds matching series like aggregateMetric. When agg is
 // aggregateSum and dedupShardLabel is non-empty, intra-shard parallelism
 // replicas (pp_rank, tp_rank, moe_ep_rank) that share every other label

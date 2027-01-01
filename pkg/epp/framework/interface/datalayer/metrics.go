@@ -36,6 +36,10 @@ type Metrics struct {
 	RunningRequestsSize int
 	WaitingQueueSize    int
 	KVCacheUsagePercent float64
+	// KVCacheUsageSeries is the number of KV-cache usage series on the scraped
+	// port, of all ranks. vLLM exposes one for each engine behind the port. It is
+	// 0 until the model server has reported the usage.
+	KVCacheUsageSeries int
 	// KvCacheMaxTokenCapacity is the KV cache capacity in tokens that the model
 	// server reports for its offload-extended cache, for example SGLang's
 	// HiCache host pool or vLLM's CPU offload tier. It is 0 until the model
@@ -97,6 +101,7 @@ func (m *Metrics) Clone() *Metrics {
 		RunningRequestsSize:     m.RunningRequestsSize,
 		WaitingQueueSize:        m.WaitingQueueSize,
 		KVCacheUsagePercent:     m.KVCacheUsagePercent,
+		KVCacheUsageSeries:      m.KVCacheUsageSeries,
 		KvCacheMaxTokenCapacity: m.KvCacheMaxTokenCapacity,
 		KvCacheOffloadDetected:  m.KvCacheOffloadDetected,
 		CacheBlockSize:          m.CacheBlockSize,

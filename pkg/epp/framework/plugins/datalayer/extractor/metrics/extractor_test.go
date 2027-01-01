@@ -426,6 +426,7 @@ func TestExtractorReadsEveryEngineOfDataParallelPod(t *testing.T) {
 		wantWaiting int
 		wantRunning int
 		wantKV      float64
+		wantSeries  int
 	}{
 		{
 			name:        "four engines",
@@ -433,6 +434,7 @@ func TestExtractorReadsEveryEngineOfDataParallelPod(t *testing.T) {
 			wantWaiting: 34,
 			wantRunning: 156,
 			wantKV:      0.91,
+			wantSeries:  4,
 		},
 		{
 			name: "single engine",
@@ -444,6 +446,7 @@ func TestExtractorReadsEveryEngineOfDataParallelPod(t *testing.T) {
 			wantWaiting: 6,
 			wantRunning: 40,
 			wantKV:      0.52,
+			wantSeries:  1,
 		},
 		{
 			name:     "non-finite engine keeps the previous value",
@@ -457,6 +460,7 @@ func TestExtractorReadsEveryEngineOfDataParallelPod(t *testing.T) {
 			wantWaiting: 34,
 			wantRunning: 100,
 			wantKV:      0.4,
+			wantSeries:  4,
 		},
 	}
 
@@ -481,6 +485,9 @@ func TestExtractorReadsEveryEngineOfDataParallelPod(t *testing.T) {
 			}
 			if got.KVCacheUsagePercent != tt.wantKV {
 				t.Errorf("KVCacheUsagePercent: want %v, got %v", tt.wantKV, got.KVCacheUsagePercent)
+			}
+			if got.KVCacheUsageSeries != tt.wantSeries {
+				t.Errorf("KVCacheUsageSeries: want %d, got %d", tt.wantSeries, got.KVCacheUsageSeries)
 			}
 			assertScalarMetric(t, ep, WaitingQueueSizeKey, float64(tt.wantWaiting))
 			assertScalarMetric(t, ep, RunningRequestsSizeKey, float64(tt.wantRunning))
@@ -577,6 +584,9 @@ func TestExtractorReadsOwnEngineOfRankEndpoint(t *testing.T) {
 			}
 			if got.KVCacheUsagePercent != tt.wantKV {
 				t.Errorf("KVCacheUsagePercent: want %v, got %v", tt.wantKV, got.KVCacheUsagePercent)
+			}
+			if got.KVCacheUsageSeries != 2 {
+				t.Errorf("KVCacheUsageSeries: want 2, got %d", got.KVCacheUsageSeries)
 			}
 			if tt.wantBlocks != 0 && got.CacheNumBlocks != tt.wantBlocks {
 				t.Errorf("CacheNumBlocks: want %d, got %d", tt.wantBlocks, got.CacheNumBlocks)

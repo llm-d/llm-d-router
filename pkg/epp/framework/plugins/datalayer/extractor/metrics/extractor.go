@@ -293,9 +293,11 @@ func (ext *Extractor) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 			errs = append(errs, err)
 		} else {
 			clone.KVCacheUsagePercent = value
+			clone.KVCacheUsageSeries = spec.countSeries(families)
 			ext.putBuiltinScalarAttribute(ep, mapping, KVCacheUsagePercentKey, value)
 			samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, value)
 			observe(kvCacheUsage, value)
+			observe(kvCacheUsageSeries, float64(clone.KVCacheUsageSeries))
 			updated = true
 		}
 	}
