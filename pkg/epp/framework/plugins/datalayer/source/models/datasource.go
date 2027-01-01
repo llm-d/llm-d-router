@@ -42,6 +42,10 @@ type modelsDatasourceParams struct {
 	Scheme string `json:"scheme"`
 	// Path defines the URL path used in models retrieval (e.g., "/v1/models").
 	Path string `json:"path"`
+	// Port, when set, overrides the endpoint's inference port for models retrieval.
+	// Use when the model server serves /v1/models on a port other than the InferencePool target port.
+	// The override applies to every endpoint of the source.
+	Port *int `json:"port,omitempty"`
 	// InsecureSkipVerify defines whether model server certificate should be verified or not.
 	InsecureSkipVerify bool `json:"insecureSkipVerify"`
 	// CACertPath is an optional PEM CA bundle to verify the scrape target cert.
@@ -85,6 +89,9 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 	if cfg.Scheme != "http" && cfg.Scheme != "https" {
 		return nil, fmt.Errorf("unsupported scheme: %s", cfg.Scheme)
 	}
+	if cfg.Port != nil && (*cfg.Port < 1 || *cfg.Port > 65535) {
+		return nil, fmt.Errorf("invalid port %d: must be between 1 and 65535", *cfg.Port)
+	}
 
 	intervalOpt, err := http.ParseIntervalOption(cfg.Interval)
 	if err != nil {
@@ -96,8 +103,15 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 		return nil, err
 	}
 
-	// Query the model server's inference address, not MetricsHost, which some
+	// Query the model server's inference host, not MetricsHost, which some
 	// discovery modes point at a separate metrics listener.
+	opts := []http.Option{
+		http.WithUseInferenceEndpoint(), intervalOpt, sharedOpt,
+		http.WithAuthorization(reqcommon.VLLMAPIKeyAuthorization()),
+	}
+	if cfg.Port != nil {
+		opts = append(opts, http.WithPortOverride(*cfg.Port))
+	}
 	ds, err := http.NewHTTPDataSource(cfg.Scheme, cfg.Path,
 		http.TLSOptions{
 			SkipVerify:     cfg.InsecureSkipVerify,
@@ -105,8 +119,7 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 			ClientCertPath: cfg.ClientCertPath,
 			ClientKeyPath:  cfg.ClientKeyPath,
 		},
-		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(), intervalOpt, sharedOpt,
-		http.WithAuthorization(reqcommon.VLLMAPIKeyAuthorization()))
+		ModelsDataSourceType, name, parseModels, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP data source: %w", err)
 	}
