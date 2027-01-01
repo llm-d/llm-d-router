@@ -230,6 +230,29 @@ func TestNoHitLRUScorer(t *testing.T) {
 			description: "Cache hits should return neutral scores",
 		},
 		{
+			name:   "lower_tier_cache_hit_neutral_scores",
+			scorer: nohitlru.NewNoHitLRU(utils.NewTestContext(t), nohitlru.NoHitLRUType, nil),
+			req: &scheduling.InferenceRequest{
+				TargetModel: "test-model",
+			},
+			input: func() []scheduling.Endpoint {
+				// One block cached in cpu_pinned (weight 0.8): the precise producer
+				// floors the weighted match to 0 and sets one unweighted cached block.
+				warm := newCold("pod-a")
+				warm.Put(attrprefix.PrefixCacheMatchInfoDataKey,
+					attrprefix.NewPrefixCacheMatchInfo(0, 10, 1).WithCachedBlockCount(1))
+				return []scheduling.Endpoint{warm, newCold("pod-b"), newCold("pod-c")}
+			},
+			wantScores: func(eps []scheduling.Endpoint) map[scheduling.Endpoint]float64 {
+				return map[scheduling.Endpoint]float64{
+					eps[0]: 0.5,
+					eps[1]: 0.5,
+					eps[2]: 0.5,
+				}
+			},
+			description: "A hit held only in a lower-weight tier should return neutral scores",
+		},
+		{
 			name:   "single endpoint - max score",
 			scorer: nohitlru.NewNoHitLRU(utils.NewTestContext(t), nohitlru.NoHitLRUType, nil),
 			req: &scheduling.InferenceRequest{
