@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	cloud.google.com/go/aiplatform v1.124.0
+	github.com/DataDog/sketches-go v1.4.8
 	github.com/alicebob/miniredis/v2 v2.39.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/dgraph-io/ristretto/v2 v2.4.2

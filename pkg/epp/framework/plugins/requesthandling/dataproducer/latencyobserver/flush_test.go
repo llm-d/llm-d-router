@@ -18,47 +18,62 @@ package latencyobserver
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 )
 
 // testEndpointID is the namespaced name of the endpoint the tests observe.
 const testEndpointID = "default/a"
 
-// flushConfig is tuned for tests: a short bucket so the floor path runs, and a
-// low minRequests so a handful of observations is enough to be trusted.
+// flushConfig is tuned for tests: a short half-life and low thresholds, so a
+// handful of observations is enough to publish and decay is observable.
 func flushConfig() Config {
 	cfg := DefaultConfig
-	cfg.WindowSize, cfg.MaxRequests, cfg.MinRequests = 64, 16, 4
-	cfg.BucketDuration, cfg.BucketHistorySize = "1s", 4
+	cfg.DecayHalfLife = "2s"
+	cfg.MinObservations = 4
+	cfg.MinBucketObservations = 2
 	return cfg
 }
 
-// flushAt recomputes the endpoint's snapshot at a controlled time. Dispatch
-// reads time.Now(), so tests drive publish directly to steer the bucket clock.
-func flushAt(p *Observer, now time.Time) {
+// flushAt recomputes and publishes the endpoint's snapshot.
+func flushAt(p *Observer) {
+	p.publish(context.Background(), testEndpointID, p.stateFor(testEndpointID), time.Now())
+}
+
+// flushAtTime publishes at a controlled instant, so elapsed-time decay can be
+// asserted exactly.
+func flushAtTime(p *Observer, now time.Time) {
 	p.publish(context.Background(), testEndpointID, p.stateFor(testEndpointID), now)
 }
 
 func TestResolveConfig(t *testing.T) {
 	resolved, err := DefaultConfig.resolve()
 	require.NoError(t, err)
+
 	assert.Equal(t, time.Second, resolved.interval)
-	assert.Equal(t, 100, resolved.maxRequests)
-	assert.InDelta(t, 0.25, resolved.lowPercentile, 1e-9, "percentiles resolve to fractions")
+	assert.Len(t, resolved.requestEdges, 8, "0,1,2,4,8,16,32,64")
+	assert.Len(t, resolved.tokenEdges, 8, "0,1k,...,64k")
+	assert.InDelta(t, 0.01, resolved.relativeAccuracy, 1e-9)
+	assert.Equal(t, 2*time.Minute, resolved.halfLife)
 
 	invalid := map[string]func(*Config){
-		"zero window":              func(c *Config) { c.WindowSize = 0 },
-		"maxRequests above window": func(c *Config) { c.MaxRequests = c.WindowSize + 1 },
-		"zero minRequests":         func(c *Config) { c.MinRequests = 0 },
-		"minRequests above max":    func(c *Config) { c.MinRequests = c.MaxRequests + 1 },
-		"bucket history below two": func(c *Config) { c.BucketHistorySize = 1 },
-		"percentiles inverted":     func(c *Config) { c.LowPercentile, c.TypicalPercentile = 50, 25 },
-		"unparsable duration":      func(c *Config) { c.IntervalDuration = "soon" },
-		"non-positive duration":    func(c *Config) { c.BucketDuration = "-1m" },
+		"zero_interval":                     func(c *Config) { c.IntervalDuration = "0s" },
+		"unparsable_half_life":              func(c *Config) { c.DecayHalfLife = "soon" },
+		"zero_token_ceiling":                func(c *Config) { c.TokensInFlightCeiling = 0 },
+		"token_ceiling_below_step":          func(c *Config) { c.TokensInFlightCeiling = 512 },
+		"request_ceiling_below_step":        func(c *Config) { c.RequestsInFlightCeiling = 0 },
+		"zero_min_observations":             func(c *Config) { c.MinObservations = 0 },
+		"zero_min_bucket_mass":              func(c *Config) { c.MinBucketObservations = 0 },
+		"bucket_mass_below_the_prune_floor": func(c *Config) { c.MinBucketObservations = 0.1 },
+		"bucket_mass_above_overall":         func(c *Config) { c.MinBucketObservations = c.MinObservations + 1 },
+		"accuracy_above_one":                func(c *Config) { c.RelativeAccuracy = 1.5 },
+		"accuracy_zero":                     func(c *Config) { c.RelativeAccuracy = 0 },
 	}
 	for name, mutate := range invalid {
 		t.Run(name, func(t *testing.T) {
@@ -70,76 +85,117 @@ func TestResolveConfig(t *testing.T) {
 	}
 }
 
-func TestFlush(t *testing.T) {
-	now := time.Now()
+func TestPublish(t *testing.T) {
+	load := loadAtDispatch{tokens: 2048, requests: 3}
 
-	t.Run("publishes the load anchors from the short window", func(t *testing.T) {
+	t.Run("publishes_both_axes_from_the_same_observations", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
-		p.stateFor(testEndpointID)
-		// TTFT rises with the in-flight count it was dispatched at, which is the
-		// relationship the scorer's curve captures.
+		state := p.stateFor(testEndpointID)
 		for i := range 10 {
-			p.record(testEndpointID, 0.1+float64(i)*0.1, int64(i), now.Add(time.Duration(i)*time.Millisecond))
+			p.record(context.Background(), testEndpointID, 0.1+float64(i)*0.01, load)
 		}
 
-		flushAt(p, now.Add(time.Second))
+		flushAt(p)
 
-		s := p.stateFor(testEndpointID).published.Load()
-		require.NotNil(t, s)
-		assert.Equal(t, 10, s.RecentRequestCount)
-		assert.Equal(t, 4, s.CalibrationThreshold)
-		assert.Less(t, s.LowLoadTTFT, s.TypicalLoadTTFT, "P25 must sit below P50")
-		assert.Less(t, s.InflightAtLowLoad, s.InflightAtTypicalLoad, "the faster band must be less loaded")
+		byRequests := state.publishedByRequests.Load()
+		byTokens := state.publishedByTokens.Load()
+		require.NotNil(t, byRequests)
+		require.NotNil(t, byTokens)
+		assert.Equal(t, attrlatency.LoadAxisRequests, byRequests.Axis)
+		assert.Equal(t, attrlatency.LoadAxisTokens, byTokens.Axis)
+		assert.Equal(t, int64(10), byRequests.TotalRequests)
+		assert.Equal(t, int64(10), byTokens.TotalRequests)
+		// Same observations, different coordinate: request load 3 lands in the
+		// 2-4 bucket, token load 2048 in the 2k-4k bucket.
+		require.Len(t, byRequests.Buckets, 1)
+		require.Len(t, byTokens.Buckets, 1)
+		assert.Equal(t, int64(2), byRequests.Buckets[0].LoadMin)
+		assert.Equal(t, int64(2048), byTokens.Buckets[0].LoadMin)
+		assert.InDelta(t, 3, byRequests.Buckets[0].MeanLoad, 1e-9)
+		assert.InDelta(t, 2048, byTokens.Buckets[0].MeanLoad, 1e-9)
 	})
 
-	t.Run("the floor arrives only once a bucket closes", func(t *testing.T) {
+	t.Run("percentiles_are_ordered_and_the_floor_is_set", func(t *testing.T) {
 		p := newObserverWithConfig(t, flushConfig())
 		p.stateFor(testEndpointID)
-		for i := range 10 {
-			ttft := 1.0
-			if i < 2 {
-				ttft = 0.1 // a fast tail the floor must follow
-			}
-			p.record(testEndpointID, ttft, 1, now.Add(time.Duration(i)*time.Millisecond))
+		for i := range 20 {
+			p.record(context.Background(), testEndpointID, 0.10+float64(i)*0.05, load)
 		}
+		flushAt(p)
 
-		flushAt(p, now) // starts the bucket clock
-		assert.Zero(t, p.stateFor(testEndpointID).published.Load().FloorTTFT)
-
-		// One bucket later exactly: the bucket window looks back bucketDuration,
-		// so flushing further out would close an empty bucket.
-		flushAt(p, now.Add(time.Second))
-		s := p.stateFor(testEndpointID).published.Load()
-		assert.Greater(t, s.FloorTTFT, 0.0)
-		assert.Less(t, s.FloorTTFT, 1.0, "tracks the fast requests, not the bulk")
+		snapshot := p.stateFor(testEndpointID).publishedByRequests.Load()
+		require.NotNil(t, snapshot)
+		require.NotEmpty(t, snapshot.Buckets)
+		bucket := snapshot.Buckets[0]
+		assert.LessOrEqual(t, bucket.P10, bucket.P50)
+		assert.LessOrEqual(t, bucket.P50, bucket.P90)
+		assert.LessOrEqual(t, bucket.P90, bucket.P95)
+		assert.LessOrEqual(t, bucket.P95, bucket.P99)
+		assert.Greater(t, snapshot.Floor, 0.0)
 	})
 
-	t.Run("Floor withholds the value below minRequests", func(t *testing.T) {
-		p := newObserverWithConfig(t, flushConfig()) // minRequests 4
+	t.Run("a_cold_endpoint_publishes_no_curve_and_no_floor", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig())
 		p.stateFor(testEndpointID)
-		for i := range 2 {
-			p.record(testEndpointID, 0.1, 1, now.Add(time.Duration(i)*time.Millisecond))
-		}
-		flushAt(p, now)
-		flushAt(p, now.Add(time.Second))
+		p.record(context.Background(), testEndpointID, 0.4, load) // below both thresholds
 
-		s := p.stateFor(testEndpointID).published.Load()
-		assert.Greater(t, s.FloorTTFT, 0.0, "the raw floor is computed")
-		assert.Zero(t, s.Floor(), "but Floor() withholds it")
+		flushAt(p)
+
+		snapshot := p.stateFor(testEndpointID).publishedByRequests.Load()
+		require.NotNil(t, snapshot)
+		assert.Empty(t, snapshot.Buckets)
+		assert.Zero(t, snapshot.Overall.Requests)
+		assert.Zero(t, snapshot.Floor)
+	})
+
+	t.Run("decay_follows_elapsed_time_not_the_flush_count", func(t *testing.T) {
+		p := newObserverWithConfig(t, flushConfig()) // half-life 2s
+		state := p.stateFor(testEndpointID)
+		for range 100 {
+			p.record(context.Background(), testEndpointID, 0.4, load)
+		}
+
+		start := time.Now()
+		flushAtTime(p, start) // first flush starts the clock
+		first := state.publishedByRequests.Load().Overall.Requests
+		flushAtTime(p, start.Add(p.cfg.halfLife))
+		half := state.publishedByRequests.Load().Overall.Requests
+		flushAtTime(p, start.Add(p.cfg.halfLife+time.Second))
+		later := state.publishedByRequests.Load().Overall.Requests
+
+		// One half-life halves the mass regardless of how many flushes happened
+		// in between; a second more only removes a further half-life's worth.
+		require.InDelta(t, first*0.5, half, first*1e-6)
+		require.InDelta(t, half*math.Pow(0.5, 0.5), later, half*1e-6)
 	})
 }
 
-// The datalayer drives the recompute: one Dispatch per endpoint publishes that
-// endpoint's snapshot, and the plugin accepts no extractors.
-func TestDispatch(t *testing.T) {
-	ctx := context.Background()
+// record and publish contend for the same endpoint's lock: requests append while
+// the datalayer recomputes. Run under -race; the assertion is that no observation
+// is lost.
+func TestConcurrentRecordAndPublish(t *testing.T) {
 	p := newObserverWithConfig(t, flushConfig())
 	p.stateFor(testEndpointID)
-	p.record(testEndpointID, 0.3, 1, time.Now())
+	const observations = 500
 
-	require.NoError(t, p.Dispatch(ctx, newDataEndpoint()))
-	assert.NotNil(t, p.stateFor(testEndpointID).published.Load())
-	assert.Equal(t, time.Second, p.Interval(), "the configured interval is the dispatch cadence")
-	require.NoError(t, p.Dispatch(ctx, nil), "a nil endpoint is a no-op")
-	assert.Error(t, p.AppendExtractor(p), "this dispatcher sources nothing")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range observations {
+			p.record(context.Background(), testEndpointID, 0.4, loadAtDispatch{requests: 3})
+		}
+	}()
+
+	for {
+		select {
+		case <-done:
+			flushAt(p)
+			snapshot := p.stateFor(testEndpointID).publishedByRequests.Load()
+			require.NotNil(t, snapshot)
+			assert.Equal(t, int64(observations), snapshot.TotalRequests)
+			return
+		default:
+			flushAt(p)
+		}
+	}
 }

@@ -41,12 +41,12 @@ func newDataEndpoint() fwkdl.Endpoint {
 	}, nil)
 }
 
-func newObserver(t *testing.T) *Observer {
+func newObserver(t testing.TB) *Observer {
 	t.Helper()
 	return newObserverWithConfig(t, DefaultConfig)
 }
 
-func newObserverWithConfig(t *testing.T, cfg Config) *Observer {
+func newObserverWithConfig(t testing.TB, cfg Config) *Observer {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -77,25 +77,32 @@ func TestLatencyObserverFactory(t *testing.T) {
 		assert.Equal(t, LatencyObserverProducerType, p.TypedName().Type)
 		assert.Equal(t, "observer", p.TypedName().Name)
 		assert.NotNil(t, p.PluginState)
-		// The published key carries this instance's name, so two observers do
-		// not collide on the same endpoint.
-		assert.Contains(t, p.percentilesDataKey.String(), "observer")
+		// Both published keys carry this instance's name, so two observers do not
+		// collide on the same endpoint.
+		assert.Contains(t, p.percentilesByRequestsDataKey.String(), "observer")
+		assert.Contains(t, p.percentilesByTokensDataKey.String(), "observer")
 	})
 
-	t.Run("selects a named in-flight producer", func(t *testing.T) {
+	t.Run("selects_a_named_in_flight_producer", func(t *testing.T) {
 		params := json.NewDecoder(strings.NewReader(`{"inFlightLoadProducerName":"load-b"}`))
 		plugin, err := LatencyObserverFactory("observer", params, handle)
 		require.NoError(t, err)
 		assert.Contains(t, plugin.(*Observer).inFlightLoadDataKey.String(), "load-b")
 	})
 
-	t.Run("rejects malformed parameters", func(t *testing.T) {
+	t.Run("rejects_malformed_parameters", func(t *testing.T) {
 		params := json.NewDecoder(strings.NewReader(`{"inFlightLoadProducerName":5}`))
 		_, err := LatencyObserverFactory("observer", params, handle)
 		require.Error(t, err)
 	})
 
-	t.Run("requires a handle", func(t *testing.T) {
+	t.Run("rejects_an_invalid_window_configuration", func(t *testing.T) {
+		params := json.NewDecoder(strings.NewReader(`{"relativeAccuracy":2}`))
+		_, err := LatencyObserverFactory("observer", params, handle)
+		require.Error(t, err)
+	})
+
+	t.Run("requires_a_handle", func(t *testing.T) {
 		_, err := LatencyObserverFactory("observer", nil, nil)
 		require.Error(t, err)
 	})
@@ -115,10 +122,19 @@ func TestRegisterDependencies(t *testing.T) {
 	assert.NotNil(t, reg.DefaultSource, "the source must be auto-created when absent")
 }
 
+func TestProduces(t *testing.T) {
+	p := newObserver(t)
+
+	produced := p.Produces()
+	assert.Contains(t, produced, p.percentilesByRequestsDataKey)
+	assert.Contains(t, produced, p.percentilesByTokensDataKey)
+	assert.IsType(t, attrlatency.LoadBuckets{}, produced[p.percentilesByRequestsDataKey])
+}
+
 func TestExtractEndpointLifecycle(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("add attaches an attribute that reads cold until a snapshot exists", func(t *testing.T) {
+	t.Run("add_attaches_both_attributes_each_reading_cold_until_a_snapshot_exists", func(t *testing.T) {
 		p := newObserver(t)
 		endpoint := newDataEndpoint()
 
@@ -126,47 +142,40 @@ func TestExtractEndpointLifecycle(t *testing.T) {
 			Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint,
 		}))
 
-		// The attribute is present, but resolves to nothing: no snapshot yet.
-		_, ok := endpoint.GetAttributes().Get(p.percentilesDataKey)
+		_, ok := endpoint.GetAttributes().Get(p.percentilesByRequestsDataKey)
+		assert.False(t, ok, "an endpoint with no snapshot must read as cold")
+		_, ok = endpoint.GetAttributes().Get(p.percentilesByTokensDataKey)
 		assert.False(t, ok, "an endpoint with no snapshot must read as cold")
 
-		// Publishing makes the same closure resolve, with no further write to
-		// the attribute map.
-		p.stateFor("default/a").published.Store(&attrlatency.TTFTPercentiles{FloorTTFT: 0.2, Observations: 50, CalibrationThreshold: 10})
-
-		raw, ok := endpoint.GetAttributes().Get(p.percentilesDataKey)
-		require.True(t, ok)
-		snapshot, ok := raw.(*attrlatency.TTFTPercentiles)
-		require.True(t, ok)
-		assert.InDelta(t, 0.2, snapshot.Floor(), 1e-9)
-	})
-
-	t.Run("the attribute tracks later snapshots", func(t *testing.T) {
-		p := newObserver(t)
-		endpoint := newDataEndpoint()
-		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
-
+		// Publishing makes both closures resolve, with no further write to the
+		// attribute map.
 		state := p.stateFor("default/a")
-		state.published.Store(&attrlatency.TTFTPercentiles{FloorTTFT: 0.2, Observations: 50, CalibrationThreshold: 10})
-		state.published.Store(&attrlatency.TTFTPercentiles{FloorTTFT: 0.4, Observations: 50, CalibrationThreshold: 10})
+		state.publishedByRequests.Store(&attrlatency.LoadBuckets{Axis: attrlatency.LoadAxisRequests, TotalRequests: 50})
+		state.publishedByTokens.Store(&attrlatency.LoadBuckets{Axis: attrlatency.LoadAxisTokens, TotalRequests: 50})
 
-		raw, ok := endpoint.GetAttributes().Get(p.percentilesDataKey)
+		raw, ok := endpoint.GetAttributes().Get(p.percentilesByRequestsDataKey)
 		require.True(t, ok)
-		assert.InDelta(t, 0.4, raw.(*attrlatency.TTFTPercentiles).Floor(), 1e-9)
+		require.NotNil(t, raw)
+		assert.Equal(t, attrlatency.LoadAxisRequests, raw.(*attrlatency.LoadBuckets).Axis)
+
+		raw, ok = endpoint.GetAttributes().Get(p.percentilesByTokensDataKey)
+		require.True(t, ok)
+		require.NotNil(t, raw)
+		assert.Equal(t, attrlatency.LoadAxisTokens, raw.(*attrlatency.LoadBuckets).Axis)
 	})
 
-	t.Run("delete drops the endpoint's state", func(t *testing.T) {
+	t.Run("delete_drops_the_endpoint_s_state", func(t *testing.T) {
 		p := newObserver(t)
 		endpoint := newDataEndpoint()
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
-		p.record("default/a", 0.5, 3, time.Now())
+		p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3})
 		require.Len(t, p.snapshotDebugState().Endpoints, 1)
 
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: endpoint}))
 		assert.Empty(t, p.snapshotDebugState().Endpoints)
 	})
 
-	t.Run("tolerates events without an endpoint", func(t *testing.T) {
+	t.Run("tolerates_events_without_an_endpoint", func(t *testing.T) {
 		p := newObserver(t)
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate}))
 		require.NoError(t, p.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventDelete}))
@@ -187,7 +196,7 @@ func TestConcurrentRecording(t *testing.T) {
 			defer wg.Done()
 			seen[i] = p.stateFor("default/a")
 			for range perGoroutine {
-				p.record("default/a", 0.5, 3, time.Now())
+				p.record(context.Background(), "default/a", 0.5, loadAtDispatch{requests: 3, tokens: 100})
 			}
 		}()
 	}
@@ -200,46 +209,21 @@ func TestConcurrentRecording(t *testing.T) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	assert.Equal(t, int64(goroutines*perGoroutine), state.observations)
-}
-
-// record and publish contend for the same endpoint's lock: requests append while
-// the datalayer recomputes. Run under -race; the assertion is that no
-// observation is lost and the last published snapshot sees all of them.
-func TestConcurrentRecordAndPublish(t *testing.T) {
-	p := newObserver(t)
-	p.stateFor("default/a")
-	ctx := context.Background()
-	const observations = 500
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for range observations {
-			p.record("default/a", 0.5, 3, time.Now())
-		}
-	}()
-
-	for {
-		select {
-		case <-done:
-			p.publish(ctx, "default/a", p.stateFor("default/a"), time.Now())
-			snapshot := p.stateFor("default/a").published.Load()
-			require.NotNil(t, snapshot)
-			assert.Equal(t, int64(observations), snapshot.Observations)
-			return
-		default:
-			p.publish(ctx, "default/a", p.stateFor("default/a"), time.Now())
-		}
-	}
+	// One observation enters both windows.
+	assert.InDelta(t, float64(goroutines*perGoroutine), state.byRequests.mass(), 1e-6)
+	assert.InDelta(t, float64(goroutines*perGoroutine), state.byTokens.mass(), 1e-6)
 }
 
 func TestDumpState(t *testing.T) {
-	p := newObserver(t)
+	p := newObserverWithConfig(t, flushConfig())
 	p.stateFor("default/busy")
 	p.stateFor("default/quiet")
-	p.record("default/busy", 0.5, 3, time.Now())
-	p.record("default/busy", 0.6, 4, time.Now())
-	p.record("default/quiet", 0.2, 0, time.Now())
+	for range 6 {
+		p.record(context.Background(), "default/busy", 0.5, loadAtDispatch{requests: 3, tokens: 2048})
+	}
+	p.record(context.Background(), "default/busy", 0.6, loadAtDispatch{requests: 3, tokens: 2048})
+	p.record(context.Background(), "default/quiet", 0.2, loadAtDispatch{requests: 0})
+	p.publish(context.Background(), "default/busy", p.stateFor("default/busy"), time.Now())
 
 	raw, err := p.DumpState()
 	require.NoError(t, err)
@@ -253,10 +237,50 @@ func TestDumpState(t *testing.T) {
 
 	// Sorted by observation count, busiest first.
 	assert.Equal(t, "default/busy", dump.Endpoints[0].Endpoint)
-	assert.Equal(t, int64(2), dump.Endpoints[0].Observations)
+	assert.Equal(t, int64(7), dump.Endpoints[0].Observations)
 	assert.InDelta(t, 0.6, dump.Endpoints[0].LastTTFTSeconds, 1e-9)
-	assert.Equal(t, int64(4), dump.Endpoints[0].LastInflightAtDispatch)
+	assert.Equal(t, int64(3), dump.Endpoints[0].LastInflightRequests)
+	assert.Equal(t, int64(2048), dump.Endpoints[0].LastInflightTokens)
+	assert.Equal(t, 1, dump.Endpoints[0].RequestBuckets)
+	assert.Equal(t, 1, dump.Endpoints[0].TokenBuckets)
 
 	assert.Equal(t, "default/quiet", dump.Endpoints[1].Endpoint)
 	assert.Equal(t, int64(1), dump.Endpoints[1].Observations)
+}
+
+// BenchmarkRecord measures the per-request observer cost: one TTFT observation
+// into both load windows.
+func BenchmarkRecord(b *testing.B) {
+	ctx := context.Background()
+	p := newObserver(b)
+	p.stateFor("default/a")
+	load := loadAtDispatch{requests: 3, tokens: 2048}
+	b.ResetTimer()
+	for b.Loop() {
+		p.record(ctx, "default/a", 0.25, load)
+	}
+}
+
+// TestConcurrentRecordAndDump runs the two paths that touch an endpoint's
+// buckets from different goroutines: the observation write and the debug dump.
+// Run under -race; the earlier version read the window mass after releasing the
+// endpoint lock.
+func TestConcurrentRecordAndDump(t *testing.T) {
+	p := newObserver(t)
+	p.stateFor("default/a")
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				p.record(context.Background(), "default/a", 0.4, loadAtDispatch{requests: 1, tokens: 100})
+				if _, err := p.DumpState(); err != nil {
+					t.Errorf("DumpState: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

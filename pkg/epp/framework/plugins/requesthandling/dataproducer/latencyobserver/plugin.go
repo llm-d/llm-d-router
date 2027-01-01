@@ -73,53 +73,58 @@ type Config struct {
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 
 	IntervalDuration string `json:"intervalDuration,omitempty"`
-	// Ring-buffer capacity, allocated up front. It bounds retention by count,
-	// so at high request rates this, rather than MaxObservationAge, is what
-	// limits how far back the window actually reaches.
-	WindowSize        int    `json:"windowSize,omitempty"`
-	MaxObservationAge string `json:"maxObservationAge,omitempty"`
-	// Caps the short window to the newest N observations. Must be <= WindowSize.
-	MaxRequests int `json:"maxRequests,omitempty"`
-	// Evidence threshold below which the scorer treats an endpoint as
-	// uncalibrated. Published in the snapshot so consumers need no own copy.
-	MinRequests int `json:"minRequests,omitempty"`
-	// The two load anchors. Must satisfy 0 < low < typical < 100.
-	LowPercentile     int `json:"lowPercentile,omitempty"`
-	TypicalPercentile int `json:"typicalPercentile,omitempty"`
-	// Window for each floor-history entry's P10. Keep <= MaxObservationAge so a
-	// full bucket is retained.
-	BucketDuration string `json:"bucketDuration,omitempty"`
-	// Per-bucket P10s kept for the floor. Evicted by value rather than age, so
-	// this bounds memory and smooths the floor rather than setting a time
-	// horizon. Must be >= 2.
-	BucketHistorySize int `json:"bucketHistorySize,omitempty"`
+
+	// DecayHalfLife sets how long an observation takes to lose half its weight,
+	// so the curve follows current behaviour instead of all history. It must come
+	// from the measured per-endpoint request rate: a percentile needs observations,
+	// and too short a half-life leaves every bucket below MinObservations.
+	DecayHalfLife string `json:"decayHalfLife,omitempty"`
+
+	// The load ceilings the bucket edges are generated from, by doubling from
+	// zero. They bound the axis, not the traffic: tokensInFlightCeiling of 65536
+	// yields the edges 0, 1k, 2k, ... 64k, and requestsInFlightCeiling of 64 the
+	// edges 0, 1, 2, ... 64.
+	TokensInFlightCeiling   int64 `json:"tokensInFlightCeiling,omitempty"`
+	RequestsInFlightCeiling int64 `json:"requestsInFlightCeiling,omitempty"`
+
+	// Decayed observation mass the merged view needs before it is published, so a
+	// percentile over a handful of samples is withheld rather than reported.
+	MinObservations float64 `json:"minObservations,omitempty"`
+
+	// Decayed mass one load bucket needs. Buckets divide the same traffic, so a
+	// window that calibrates as a whole can still leave every bucket too sparse:
+	// this is lower than MinObservations because a bucket makes a narrower claim.
+	MinBucketObservations float64 `json:"minBucketObservations,omitempty"`
+
+	// Relative error bound of the published percentiles. Lower is more accurate
+	// and costs more bins per bucket; must satisfy 0 < accuracy < 1.
+	RelativeAccuracy float64 `json:"relativeAccuracy,omitempty"`
 }
 
 // DefaultConfig is decoded over by the factory.
+//
+// Up to about 0.55 requests/s per endpoint, a 2m half-life holds about as much as
+// the last three minutes of traffic; faster than that, it holds more than 100
+// observations.
 var DefaultConfig = Config{
-	IntervalDuration:  "1s",
-	WindowSize:        5000,
-	MaxObservationAge: "3m",
-	MaxRequests:       100,
-	MinRequests:       10,
-	LowPercentile:     25,
-	TypicalPercentile: 50,
-	BucketDuration:    "1m",
-	BucketHistorySize: 1000,
+	IntervalDuration:        "1s",
+	DecayHalfLife:           "2m",
+	TokensInFlightCeiling:   65536,
+	RequestsInFlightCeiling: 64,
+	MinObservations:         10,
+	MinBucketObservations:   5,
+	RelativeAccuracy:        defaultRelativeAccuracy,
 }
 
-// resolvedConfig is Config after parsing and validation. Percentiles are
-// fractions here, e.g. 0.25.
+// resolvedConfig is Config after parsing and validation.
 type resolvedConfig struct {
-	interval          time.Duration
-	maxObservationAge time.Duration
-	bucketDuration    time.Duration
-	windowSize        int
-	maxRequests       int
-	minRequests       int
-	bucketHistorySize int
-	lowPercentile     float64
-	typicalPercentile float64
+	interval              time.Duration
+	halfLife              time.Duration
+	tokenEdges            []int64
+	requestEdges          []int64
+	minObservations       float64
+	minBucketObservations float64
+	relativeAccuracy      float64
 }
 
 func (c Config) resolve() (resolvedConfig, error) {
@@ -129,35 +134,39 @@ func (c Config) resolve() (resolvedConfig, error) {
 	if out.interval, err = positiveDuration("intervalDuration", c.IntervalDuration); err != nil {
 		return out, err
 	}
-	if out.maxObservationAge, err = positiveDuration("maxObservationAge", c.MaxObservationAge); err != nil {
+	halfLife, err := positiveDuration("decayHalfLife", c.DecayHalfLife)
+	if err != nil {
 		return out, err
 	}
-	if out.bucketDuration, err = positiveDuration("bucketDuration", c.BucketDuration); err != nil {
-		return out, err
-	}
+	out.halfLife = halfLife
 
 	switch {
-	case c.WindowSize <= 0:
-		return out, fmt.Errorf("windowSize must be > 0, got %d", c.WindowSize)
-	case c.MaxRequests <= 0:
-		return out, fmt.Errorf("maxRequests must be > 0, got %d", c.MaxRequests)
-	case c.MaxRequests > c.WindowSize:
-		return out, fmt.Errorf("maxRequests (%d) must be <= windowSize (%d)", c.MaxRequests, c.WindowSize)
-	case c.MinRequests <= 0:
-		return out, fmt.Errorf("minRequests must be > 0, got %d", c.MinRequests)
-	case c.MinRequests > c.MaxRequests:
-		return out, fmt.Errorf("minRequests (%d) must be <= maxRequests (%d)", c.MinRequests, c.MaxRequests)
-	case c.BucketHistorySize < 2:
-		return out, fmt.Errorf("bucketHistorySize must be >= 2, got %d", c.BucketHistorySize)
-	case c.LowPercentile <= 0 || c.TypicalPercentile >= 100 || c.LowPercentile >= c.TypicalPercentile:
-		return out, fmt.Errorf("percentiles must satisfy 0 < lowPercentile (%d) < typicalPercentile (%d) < 100",
-			c.LowPercentile, c.TypicalPercentile)
+	// A ceiling below the first edge collapses the axis to a single bucket, which
+	// publishes no curve at all: reject it rather than degrade silently.
+	case c.TokensInFlightCeiling < tokenEdgeStep:
+		return out, fmt.Errorf("tokensInFlightCeiling must be >= %d, got %d", tokenEdgeStep, c.TokensInFlightCeiling)
+	case c.RequestsInFlightCeiling < requestEdgeStep:
+		return out, fmt.Errorf("requestsInFlightCeiling must be >= %d, got %d", requestEdgeStep, c.RequestsInFlightCeiling)
+	case c.MinObservations <= 0:
+		return out, fmt.Errorf("minObservations must be > 0, got %v", c.MinObservations)
+	case c.MinBucketObservations <= 0:
+		return out, fmt.Errorf("minBucketObservations must be > 0, got %v", c.MinBucketObservations)
+	// A bucket pruned before it could be published would never contribute, so its
+	// threshold has to clear the prune floor.
+	case c.MinBucketObservations < pruneBelow:
+		return out, fmt.Errorf("minBucketObservations must be >= %v, got %v", pruneBelow, c.MinBucketObservations)
+	case c.MinBucketObservations > c.MinObservations:
+		return out, fmt.Errorf("minBucketObservations (%v) must be <= minObservations (%v)",
+			c.MinBucketObservations, c.MinObservations)
+	case c.RelativeAccuracy <= 0 || c.RelativeAccuracy >= 1:
+		return out, fmt.Errorf("relativeAccuracy must satisfy 0 < accuracy < 1, got %v", c.RelativeAccuracy)
 	}
 
-	out.windowSize, out.maxRequests, out.minRequests = c.WindowSize, c.MaxRequests, c.MinRequests
-	out.bucketHistorySize = c.BucketHistorySize
-	out.lowPercentile = float64(c.LowPercentile) / 100
-	out.typicalPercentile = float64(c.TypicalPercentile) / 100
+	out.tokenEdges = geometricEdges(tokenEdgeStep, c.TokensInFlightCeiling)
+	out.requestEdges = geometricEdges(requestEdgeStep, c.RequestsInFlightCeiling)
+	out.minObservations = c.MinObservations
+	out.minBucketObservations = c.MinBucketObservations
+	out.relativeAccuracy = c.RelativeAccuracy
 	return out, nil
 }
 
@@ -179,8 +188,10 @@ type Observer struct {
 	PluginState *fwkplugin.PluginState
 	cfg         resolvedConfig
 
-	percentilesDataKey  fwkplugin.DataKey // what this producer publishes
-	inFlightLoadDataKey fwkplugin.DataKey // the live in-flight signal it reads
+	// One published key per load axis, both carrying the same observations.
+	percentilesByRequestsDataKey fwkplugin.DataKey
+	percentilesByTokensDataKey   fwkplugin.DataKey
+	inFlightLoadDataKey          fwkplugin.DataKey // the live in-flight signal it reads
 
 	// mu guards the map itself. Per-endpoint mutation takes that endpoint's own
 	// lock, so a slow update never blocks another endpoint. Lock order is always
@@ -189,24 +200,25 @@ type Observer struct {
 	state map[string]*endpointState
 }
 
-// endpointState is one endpoint's observation state.
+// endpointState is one endpoint's observation state: the same time-to-first-token
+// observations summarised along both load axes.
 type endpointState struct {
-	mu      sync.Mutex
-	tracker *slidingWindowTracker
+	mu sync.Mutex
 
-	// The floor: once per bucketDuration the bucket's P10 joins the history,
-	// and floor is a low percentile of that history.
-	bucketStart time.Time
-	bucketP10s  []float64
-	floor       float64
+	byRequests *loadWindow
+	byTokens   *loadWindow
 
 	observations           int64
 	lastTTFT               float64
-	lastInflightAtDispatch int64
+	lastInflightAtDispatch loadAtDispatch
+	// lastDecay is when the windows last aged, so the decay factor follows the
+	// time elapsed rather than the number of flushes.
+	lastDecay time.Time
 
 	// Read by the scorer through the DynamicAttribute closure. Nil until the
 	// first flush, which reads as cold.
-	published atomic.Pointer[attrlatency.TTFTPercentiles]
+	publishedByRequests atomic.Pointer[attrlatency.LoadBuckets]
+	publishedByTokens   atomic.Pointer[attrlatency.LoadBuckets]
 }
 
 // LatencyObserverFactory builds an Observer. The recompute is driven by the
@@ -241,12 +253,13 @@ func NewObserver(ctx context.Context, name string, cfg Config) (*Observer, error
 		return nil, err
 	}
 	return &Observer{
-		typedName:           fwkplugin.TypedName{Type: LatencyObserverProducerType, Name: name},
-		PluginState:         fwkplugin.NewPluginState(ctx),
-		cfg:                 resolved,
-		percentilesDataKey:  attrlatency.TTFTPercentilesDataKey.WithNonEmptyProducerName(name),
-		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
-		state:               map[string]*endpointState{},
+		typedName:                    fwkplugin.TypedName{Type: LatencyObserverProducerType, Name: name},
+		PluginState:                  fwkplugin.NewPluginState(ctx),
+		cfg:                          resolved,
+		percentilesByRequestsDataKey: attrlatency.TTFTPercentilesByRequestsDataKey.WithNonEmptyProducerName(name),
+		percentilesByTokensDataKey:   attrlatency.TTFTPercentilesByTokensDataKey.WithNonEmptyProducerName(name),
+		inFlightLoadDataKey:          attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		state:                        map[string]*endpointState{},
 	}, nil
 }
 
@@ -291,18 +304,29 @@ func (p *Observer) Extract(ctx context.Context, event fwkdl.EndpointEvent) error
 
 	case fwkdl.EventAddOrUpdate:
 		state := p.stateFor(id)
-		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.percentilesDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
-			Get: func() fwkdl.Cloneable {
-				if snapshot := state.published.Load(); snapshot != nil {
-					return snapshot
-				}
-				// Absent, not an empty struct, so the endpoint reads as cold.
-				return nil
-			},
+		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.percentilesByRequestsDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
+			Get: func() fwkdl.Cloneable { return cloneableOrNil(state.publishedByRequests.Load()) },
 		})
-		logger.Info("Attached TTFT percentiles attribute", "key", p.percentilesDataKey.String(), "endpoint", id)
+		fwkdl.NewSlot[*fwkdl.DynamicAttribute](p.percentilesByTokensDataKey).Put(event.Endpoint.GetAttributes(), &fwkdl.DynamicAttribute{
+			Get: func() fwkdl.Cloneable { return cloneableOrNil(state.publishedByTokens.Load()) },
+		})
+		logger.Info("Attached TTFT percentiles attributes", "endpoints", id,
+			"byRequests", p.percentilesByRequestsDataKey.String(),
+			"byTokens", p.percentilesByTokensDataKey.String())
 	}
 	return nil
+}
+
+// cloneableOrNil keeps an absent snapshot absent, so an endpoint with no snapshot
+// reads as cold. Returning a nil *LoadBuckets as a Cloneable would give a
+// non-nil interface holding a nil pointer, which reads as present to every
+// caller that checks the boolean.
+func cloneableOrNil(snapshot *attrlatency.LoadBuckets) fwkdl.Cloneable {
+	var out fwkdl.Cloneable
+	if snapshot != nil {
+		out = snapshot
+	}
+	return out
 }
 
 // stateFor returns the endpoint's state, creating it if absent.
@@ -319,7 +343,10 @@ func (p *Observer) stateFor(endpointID string) *endpointState {
 	if state, ok = p.state[endpointID]; ok {
 		return state
 	}
-	state = &endpointState{tracker: newSlidingWindowTracker(p.cfg.windowSize)}
+	state = &endpointState{
+		byRequests: newLoadWindow(p.cfg.requestEdges, p.cfg.relativeAccuracy),
+		byTokens:   newLoadWindow(p.cfg.tokenEdges, p.cfg.relativeAccuracy),
+	}
 	p.state[endpointID] = state
 	return state
 }
@@ -336,18 +363,23 @@ func (p *Observer) lookup(endpointID string) (*endpointState, bool) {
 }
 
 // record stores one TTFT observation for an endpoint and reports whether the
-// endpoint is still tracked. at is the observation's timestamp; see
-// slidingWindowTracker.window for the ordering it assumes.
-func (p *Observer) record(endpointID string, ttftSeconds float64, inflightAtDispatch int64, at time.Time) bool {
+// endpoint is still tracked. The value enters both load windows: they summarise
+// the same observation along different axes.
+func (p *Observer) record(ctx context.Context, endpointID string, ttftSeconds float64, load loadAtDispatch) bool {
 	state, ok := p.lookup(endpointID)
 	if !ok {
 		return false
 	}
 	state.mu.Lock()
-	state.tracker.add(ttftSeconds, inflightAtDispatch, at)
-	state.lastTTFT, state.lastInflightAtDispatch = ttftSeconds, inflightAtDispatch
+	defer state.mu.Unlock()
+	if err := state.byRequests.add(load.requests, ttftSeconds); err != nil {
+		log.FromContext(ctx).Error(err, "Recording TTFT observation", "endpoint", endpointID, "axis", attrlatency.LoadAxisRequests)
+	}
+	if err := state.byTokens.add(load.tokens, ttftSeconds); err != nil {
+		log.FromContext(ctx).Error(err, "Recording TTFT observation", "endpoint", endpointID, "axis", attrlatency.LoadAxisTokens)
+	}
+	state.lastTTFT, state.lastInflightAtDispatch = ttftSeconds, load
 	state.observations++
-	state.mu.Unlock()
 	return true
 }
 
@@ -359,16 +391,15 @@ type observerDebugState struct {
 }
 
 type endpointDebugState struct {
-	Endpoint               string  `json:"endpoint"`
-	LastTTFTSeconds        float64 `json:"lastTtftSeconds"`
-	LastInflightAtDispatch int64   `json:"lastInflightAtDispatch"`
-	Observations           int64   `json:"observations"`
-	FloorSeconds           float64 `json:"floorSeconds"`
-	RecentRequestCount     int     `json:"recentN"`
-	LowLoadTTFTSeconds     float64 `json:"lowTtftSeconds"`
-	TypicalLoadTTFTSeconds float64 `json:"highTtftSeconds"`
-	InflightAtLowLoad      float64 `json:"inflightAtLow"`
-	InflightAtTypicalLoad  float64 `json:"inflightAtHigh"`
+	Endpoint             string  `json:"endpoint"`
+	LastTTFTSeconds      float64 `json:"lastTtftSeconds"`
+	LastInflightRequests int64   `json:"lastInflightRequests"`
+	LastInflightTokens   int64   `json:"lastInflightTokens"`
+	Observations         int64   `json:"observations"`
+	RequestBuckets       int     `json:"requestBuckets"`
+	TokenBuckets         int     `json:"tokenBuckets"`
+	RequestMass          float64 `json:"requestMass"`
+	TokenMass            float64 `json:"tokenMass"`
 }
 
 // DumpState implements [fwkplugin.StateDumper] for /debug/plugins/state.
@@ -388,20 +419,22 @@ func (p *Observer) snapshotDebugState() observerDebugState {
 	for id, state := range p.state {
 		state.mu.Lock()
 		entry := endpointDebugState{
-			Endpoint:               id,
-			LastTTFTSeconds:        state.lastTTFT,
-			LastInflightAtDispatch: state.lastInflightAtDispatch,
-			Observations:           state.observations,
+			Endpoint:             id,
+			LastTTFTSeconds:      state.lastTTFT,
+			LastInflightRequests: state.lastInflightAtDispatch.requests,
+			LastInflightTokens:   state.lastInflightAtDispatch.tokens,
+			Observations:         state.observations,
+			// Mass is read under the lock: the buckets it sums mutate on every
+			// record and decay.
+			RequestMass: state.byRequests.mass(),
+			TokenMass:   state.byTokens.mass(),
 		}
 		state.mu.Unlock()
-
-		if snapshot := state.published.Load(); snapshot != nil {
-			entry.FloorSeconds = snapshot.Floor()
-			entry.RecentRequestCount = snapshot.RecentRequestCount
-			entry.LowLoadTTFTSeconds = snapshot.LowLoadTTFT
-			entry.TypicalLoadTTFTSeconds = snapshot.TypicalLoadTTFT
-			entry.InflightAtLowLoad = snapshot.InflightAtLowLoad
-			entry.InflightAtTypicalLoad = snapshot.InflightAtTypicalLoad
+		if snapshot := state.publishedByRequests.Load(); snapshot != nil {
+			entry.RequestBuckets = len(snapshot.Buckets)
+		}
+		if snapshot := state.publishedByTokens.Load(); snapshot != nil {
+			entry.TokenBuckets = len(snapshot.Buckets)
 		}
 		dump.Endpoints = append(dump.Endpoints, entry)
 	}

@@ -36,16 +36,18 @@ const testProfile = "default"
 
 // newSchedEndpoint builds a scheduling endpoint named id, optionally carrying a
 // live in-flight load attribute.
-func newSchedEndpoint(id string, inflight *int64) fwksched.Endpoint {
+func newSchedEndpoint(id string, load *attrconcurrency.InFlightLoad) fwksched.Endpoint {
 	attr := fwkdl.NewAttributes()
-	if inflight != nil {
-		attr.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: *inflight})
+	if load != nil {
+		attr.Put(attrconcurrency.InFlightLoadDataKey, load)
 	}
 	meta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: id, Namespace: "default"}}
 	return fwksched.NewEndpoint(meta, nil, attr)
 }
 
-func inflightPtr(v int64) *int64 { return &v }
+func loadPtr(requests, tokens int64) *attrconcurrency.InFlightLoad {
+	return &attrconcurrency.InFlightLoad{Requests: requests, Tokens: tokens}
+}
 
 func newRequest() *fwksched.InferenceRequest {
 	return &fwksched.InferenceRequest{RequestID: "req-1"}
@@ -63,44 +65,50 @@ func resultFor(endpoint fwksched.Endpoint) *fwksched.SchedulingResult {
 func TestProduce(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("captures every candidate's live in-flight load", func(t *testing.T) {
+	t.Run("captures_every_candidate_s_live_load_on_both_axes", func(t *testing.T) {
 		p := newObserver(t)
-		endpoints := []fwksched.Endpoint{newSchedEndpoint("a", inflightPtr(7)), newSchedEndpoint("b", nil)}
+		endpoints := []fwksched.Endpoint{
+			newSchedEndpoint("a", loadPtr(7, 4096)),
+			newSchedEndpoint("b", nil),
+		}
 
 		require.NoError(t, p.Produce(ctx, newRequest(), endpoints))
 
-		assert.Equal(t, int64(7), p.pinnedInflight("req-1", "default/a"))
-		assert.Zero(t, p.pinnedInflight("req-1", "default/b"), "a missing attribute reads as zero")
+		assert.Equal(t, loadAtDispatch{requests: 7, tokens: 4096}, p.pinnedLoad("req-1", "default/a"))
+		assert.Equal(t, loadAtDispatch{}, p.pinnedLoad("req-1", "default/b"), "a missing attribute reads as zero")
 	})
 
 	// The reading rides in PluginState, not on the endpoint, so it survives a
-	// profile handler that rebuilds endpoints with empty attribute maps -- which
+	// profile handler that rebuilds endpoints with empty attribute maps - which
 	// data-parallel and disaggregated both do.
-	t.Run("the pin survives a rebuilt endpoint", func(t *testing.T) {
+	t.Run("the_pin_survives_a_rebuilt_endpoint", func(t *testing.T) {
 		p := newObserver(t)
-		require.NoError(t, p.Produce(ctx, newRequest(), []fwksched.Endpoint{newSchedEndpoint("a", inflightPtr(5))}))
+		require.NoError(t, p.Produce(ctx, newRequest(), []fwksched.Endpoint{
+			newSchedEndpoint("a", loadPtr(5, 1000)),
+		}))
 
 		rebuilt := newSchedEndpoint("a", nil) // same ID, no attributes
 		require.NoError(t, p.PreRequest(ctx, newRequest(), resultFor(rebuilt)))
 
 		dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, "req-1", dispatchStateKey)
 		require.NoError(t, err)
-		assert.Equal(t, int64(5), dispatch.inflight)
+		assert.Equal(t, loadAtDispatch{requests: 5, tokens: 1000}, dispatch.load)
 	})
 
-	t.Run("tolerates nil endpoints and requests", func(t *testing.T) {
+	t.Run("tolerates_nil_endpoints_and_requests", func(t *testing.T) {
 		p := newObserver(t)
 		require.NoError(t, p.Produce(ctx, newRequest(), []fwksched.Endpoint{nil}))
-		require.NoError(t, p.Produce(ctx, nil, []fwksched.Endpoint{newSchedEndpoint("a", inflightPtr(1))}))
+		require.NoError(t, p.Produce(ctx, nil, []fwksched.Endpoint{newSchedEndpoint("a", loadPtr(1, 10))}))
 	})
 }
 
 func TestPreRequest(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("records only the winning endpoint", func(t *testing.T) {
+	t.Run("records_only_the_winning_endpoint", func(t *testing.T) {
 		p := newObserver(t)
-		winner, loser := newSchedEndpoint("winner", inflightPtr(4)), newSchedEndpoint("loser", inflightPtr(11))
+		winner := newSchedEndpoint("winner", loadPtr(4, 800))
+		loser := newSchedEndpoint("loser", loadPtr(11, 9000))
 
 		require.NoError(t, p.Produce(ctx, newRequest(), []fwksched.Endpoint{winner, loser}))
 		require.NoError(t, p.PreRequest(ctx, newRequest(), resultFor(winner)))
@@ -108,14 +116,14 @@ func TestPreRequest(t *testing.T) {
 		dispatch, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, "req-1", dispatchStateKey)
 		require.NoError(t, err)
 		assert.Equal(t, "default/winner", dispatch.endpointID)
-		assert.Equal(t, int64(4), dispatch.inflight)
+		assert.Equal(t, loadAtDispatch{requests: 4, tokens: 800}, dispatch.load)
 		assert.False(t, dispatch.dispatchedAt.IsZero())
 	})
 
-	t.Run("writes nothing when there is no usable dispatch", func(t *testing.T) {
+	t.Run("writes_nothing_when_there_is_no_usable_dispatch", func(t *testing.T) {
 		tests := map[string]*fwksched.SchedulingResult{
-			"nil result":                 nil,
-			"primary picked no endpoint": {PrimaryProfileName: testProfile, ProfileResults: map[string]*fwksched.ProfileRunResult{testProfile: {}}},
+			"nil_result":                 nil,
+			"primary_picked_no_endpoint": {PrimaryProfileName: testProfile, ProfileResults: map[string]*fwksched.ProfileRunResult{testProfile: {}}},
 		}
 		for name, result := range tests {
 			t.Run(name, func(t *testing.T) {
@@ -141,15 +149,15 @@ func TestRequestAbandoned(t *testing.T) {
 		name    string
 		produce bool
 	}{
-		{name: "releases the pin written by Produce", produce: true},
-		{name: "is safe when Produce never ran", produce: false},
+		{name: "releases_the_pin_written_by_produce", produce: true},
+		{name: "is_safe_when_produce_never_ran", produce: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newObserver(t)
 			req := newRequest()
 			if tt.produce {
-				endpoints := []fwksched.Endpoint{newSchedEndpoint("a", inflightPtr(3)), newSchedEndpoint("b", inflightPtr(5))}
+				endpoints := []fwksched.Endpoint{newSchedEndpoint("a", loadPtr(3, 300)), newSchedEndpoint("b", loadPtr(5, 500))}
 				require.NoError(t, p.Produce(ctx, req, endpoints))
 			}
 
@@ -165,7 +173,7 @@ func TestRequestAbandoned(t *testing.T) {
 		})
 	}
 
-	t.Run("tolerates a nil request", func(t *testing.T) {
+	t.Run("tolerates_a_nil_request", func(t *testing.T) {
 		var plugin any = newObserver(t)
 		abandoner, ok := plugin.(fwkrh.RequestAbandoned)
 		require.True(t, ok)
@@ -181,11 +189,11 @@ func TestResponseBody(t *testing.T) {
 	dispatch := func(p *Observer, at time.Time) {
 		p.stateFor(testEndpointID)
 		p.PluginState.Write("req-1", dispatchStateKey, &dispatchInfo{
-			endpointID: testEndpointID, inflight: 6, dispatchedAt: at,
+			endpointID: testEndpointID, load: loadAtDispatch{requests: 6, tokens: 2048}, dispatchedAt: at,
 		})
 	}
 
-	t.Run("the first chunk of a stream becomes a TTFT observation", func(t *testing.T) {
+	t.Run("the_first_chunk_of_a_stream_becomes_a_ttft_observation_on_both_axes", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now().Add(-250*time.Millisecond))
 
@@ -195,14 +203,19 @@ func TestResponseBody(t *testing.T) {
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		assert.Equal(t, int64(1), state.observations)
-		assert.Equal(t, int64(6), state.lastInflightAtDispatch)
+		assert.Equal(t, loadAtDispatch{requests: 6, tokens: 2048}, state.lastInflightAtDispatch)
 		assert.InDelta(t, 0.25, state.lastTTFT, 0.15)
+		assert.InDelta(t, 1.0, state.byRequests.mass(), 1e-9)
+		assert.InDelta(t, 1.0, state.byTokens.mass(), 1e-9)
+		// The request-count axis put it in bucket [4,8); the token axis in [2k,4k).
+		assert.Equal(t, int64(4), state.byRequests.edges[state.byRequests.indexOf(6)])
+		assert.Equal(t, int64(2048), state.byTokens.edges[state.byTokens.indexOf(2048)])
 	})
 
 	// StartOfStream and EndOfStream together: the whole body arrived at once, so
-	// its latency is end-to-end, not a TTFT. Recording it would push both the
-	// floor and the load anchors far above the truth.
-	t.Run("a single-chunk response is discarded", func(t *testing.T) {
+	// its latency is end-to-end, not a TTFT. Recording it would corrupt the floor
+	// and every bucket it landed in.
+	t.Run("a_single_chunk_response_is_discarded", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now().Add(-2*time.Second))
 
@@ -216,7 +229,7 @@ func TestResponseBody(t *testing.T) {
 
 	// The endpoint is deleted while the request is in flight: its first chunk
 	// must not bring the endpoint's state back.
-	t.Run("a first chunk after the endpoint was deleted is dropped", func(t *testing.T) {
+	t.Run("a_first_chunk_after_the_endpoint_was_deleted_is_dropped", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now().Add(-250*time.Millisecond))
 		endpoint := newDataEndpoint()
@@ -228,7 +241,7 @@ func TestResponseBody(t *testing.T) {
 		assert.Empty(t, p.snapshotDebugState().Endpoints, "the deleted endpoint must stay gone")
 	})
 
-	t.Run("middle chunks are ignored and end of stream releases the record", func(t *testing.T) {
+	t.Run("middle_chunks_are_ignored_and_end_of_stream_releases_the_record", func(t *testing.T) {
 		p := newObserver(t)
 		dispatch(p, time.Now())
 
