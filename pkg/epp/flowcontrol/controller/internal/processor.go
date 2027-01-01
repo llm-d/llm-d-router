@@ -598,9 +598,8 @@ func (p *Processor) recordCapacityUtilization() {
 		}
 	}
 
-	// All-bands rollup, only when a global capacity applies. A limit that goes away (for
-	// example the live intake capacity when the pool scales to zero) must drop its series,
-	// or Prometheus keeps the previous sample indefinitely.
+	// All-bands rollup, only when a global capacity applies. A limit that goes away must drop
+	// its series, or Prometheus keeps the previous sample indefinitely.
 	if global.CapacityRequests > 0 {
 		metrics.RecordFlowControlGlobalCapacityUtilizationRequests(p.poolName,
 			float64(global.Len)/float64(global.CapacityRequests))
@@ -1026,13 +1025,9 @@ func (p *Processor) sweepFinalizedItems() {
 			for _, itemAcc := range removedItems {
 				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
 					fi.ReleaseRequestBody()
-					if fi.FinalState() == nil {
-						// The predicate finalizes every item it chooses. The queue removed this one because its
-						// ordering policy panicked on it.
-						fi.FinalizeWithError(fmt.Errorf("%w: OrderingPolicy plugin %s panicked", types.ErrEvicted,
-							managedQ.FlowQueueAccessor().OrderingPolicy().TypedName()))
+					if fi.FinalState() != nil {
+						p.recordDrop(fi.FinalState().Outcome)
 					}
-					p.recordDrop(fi.FinalState().Outcome)
 				}
 			}
 			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.",

@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -49,6 +50,7 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -161,6 +163,11 @@ func (r *replica) link(peer string) *peerLink {
 	return r.syncer.links[types.NamespacedName{Namespace: testNamespace, Name: peer}]
 }
 
+// linkProtocol is the protocol version that r speaks to peer, which is v1 after a fallback.
+func (r *replica) linkProtocol(peer string) string {
+	return protocolLabels[r.link(peer).protocol()]
+}
+
 func peerOf(name, address string) fwkdl.PeerMetadata {
 	host, port, _ := net.SplitHostPort(address)
 	return fwkdl.PeerMetadata{ID: types.NamespacedName{Namespace: testNamespace, Name: name}, Address: host, Port: port}
@@ -173,8 +180,17 @@ func newReplica(t testing.TB, name string, stateTTL, refreshInterval time.Durati
 
 func newReplicaAt(t testing.TB, name, listenAddress string, stateTTL, refreshInterval time.Duration) *replica {
 	t.Helper()
+	return newReplicaWithProtocol(t, name, protocolVersionV1, listenAddress, stateTTL, refreshInterval)
+}
+
+// protocolVersions are the outbound protocols of the tests that run over each of them.
+var protocolVersions = []string{protocolVersionV1, protocolVersionV2}
+
+func newReplicaWithProtocol(t testing.TB, name, protocolVersion, listenAddress string, stateTTL, refreshInterval time.Duration) *replica {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	syncer := newP2PSyncer(ctx, "p2p", name, listenAddress, "", stateTTL, refreshInterval)
+	syncer.protocolVersion = protocolVersion
 	require.NoError(t, syncer.Start(ctx))
 	r := &replica{name: name, syncer: syncer, loads: newLoads(), peers: &staticPeers{ready: make(chan struct{})}, cancel: cancel}
 	syncer.SetPeerSource(r.peers)
@@ -2183,8 +2199,26 @@ func TestRestartedPeerOnSameAddressGetsStateBeforeRefresh(t *testing.T) {
 }
 
 func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
-	a := newReplica(t, "a", 30*time.Second, 10*time.Second)
-	b := newReplica(t, "b", 30*time.Second, 10*time.Second)
+	for _, protocolVersion := range protocolVersions {
+		t.Run(protocolVersion, func(t *testing.T) { testPeerSetChurn(t, protocolVersion) })
+	}
+}
+
+func testPeerSetChurn(t *testing.T, protocolVersion string) {
+	_, before := goroutineStacks()
+	a := newReplicaWithProtocol(t, "a", protocolVersion, "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	b := newReplicaWithProtocol(t, "b", protocolVersion, "127.0.0.1:0", 30*time.Second, 10*time.Second)
+	// Goroutines that are still ending would raise the baseline of the next subtest.
+	t.Cleanup(func() {
+		a.cancel()
+		a.syncer.close()
+		b.cancel()
+		b.syncer.close()
+		assert.Eventually(t, func() bool {
+			_, total := goroutineStacks()
+			return total <= before+2
+		}, eventually, 10*time.Millisecond)
+	})
 	mesh(a, b)
 	// A value delivered in each direction shows that both links are connected
 	// and served, so the baseline includes the goroutines of the link that the
@@ -2192,6 +2226,7 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 	a.loads.set(testEndpointID, 2)
 	b.loads.set(testEndpointID, 1)
 	publishUntil(t, func() bool { return a.requests(testEndpointID) == 3 && b.requests(testEndpointID) == 3 }, a, b)
+	require.Equal(t, protocolVersion, a.linkProtocol("b"))
 	baseline, baselineTotal := goroutineStacks()
 
 	for range 20 {
@@ -2214,6 +2249,65 @@ func TestPeerSetChurnLeaksNoGoroutines(t *testing.T) {
 		}
 		t.Fatalf("goroutines after 20 link closes: %d, baseline %d\n%s", total, baselineTotal, added.String())
 	}
+}
+
+// stuckConn accepts no data once stuck is closed, as the connection to an
+// unreachable peer does when its send buffer is full.
+type stuckConn struct {
+	net.Conn
+	stuck, closed chan struct{}
+	closeOnce     sync.Once
+}
+
+func (c *stuckConn) Write(b []byte) (int, error) {
+	select {
+	case <-c.stuck:
+		<-c.closed
+		return 0, net.ErrClosed
+	default:
+		return c.Conn.Write(b)
+	}
+}
+
+func (c *stuckConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// The maintenance loop also expires state and dials new peers. It must not wait
+// while gRPC tries to send a last message to a peer that it removes.
+func TestRemovingUnreachablePeerDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listener := bufconn.Listen(1 << 10)
+		server := grpc.NewServer()
+		go func() { _ = server.Serve(listener) }()
+		stuck := make(chan struct{})
+		conn, err := grpc.NewClient("passthrough:///b",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				c, err := listener.DialContext(ctx)
+				return &stuckConn{Conn: c, stuck: stuck, closed: make(chan struct{})}, err
+			}))
+		require.NoError(t, err)
+		conn.Connect()
+		synctest.Wait()
+		require.Equal(t, connectivity.Ready, conn.GetState())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		s := newP2PSyncer(ctx, "p2p", "a", "", "", time.Second, 100*time.Millisecond)
+		s.links[types.NamespacedName{Name: "b"}] = &peerLink{conn: conn, cancel: func() {}}
+		s.SetPeerSource(&staticPeers{})
+		close(stuck)
+		start := time.Now()
+		s.reconcileLinks(start)
+		assert.Zero(t, time.Since(start))
+		assert.Empty(t, s.links)
+
+		cancel()
+		server.Stop()
+		time.Sleep(time.Minute) // gRPC gives up on the connection
+		assert.Equal(t, connectivity.Shutdown, conn.GetState())
+	})
 }
 
 // goroutineStacks returns the number of live goroutines by stack, and their

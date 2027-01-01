@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -289,7 +290,7 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 		features := b.messages(&p, body.Messages)
 		tokens := p.Finish()
 		log.FromContext(ctx).V(logutil.DEBUG).Info("Anthropic messages prefix-cache estimation",
-			"messageCount", len(body.Messages.Messages),
+			"messageCount", len(body.Messages.Messages()),
 			"tokenCount", len(tokens),
 			"mmFeatureCount", len(features),
 			"mmFeatures", features,
@@ -325,13 +326,20 @@ func (b estimateBackend) estimate(ctx context.Context, body *fwkrequest.Inferenc
 	}
 
 	// Conversations is a JSON structure rather than one prompt string, so it is
-	// serialized and packed as bytes. It is the only such body.
+	// packed as JSON. It is the only such body.
 	if body.Conversations != nil {
-		raw, err := json.Marshal(body.Conversations.Items)
-		if err != nil {
-			return nil, err
+		p := b.newPacker()
+		payload, _ := body.Payload.(fwkrequest.PayloadMap)
+		raw, _ := payload["items"].(json.RawMessage)
+		p.Grow(len(raw))
+		if !p.writeCompactJSONObjects(raw, "type", "role", "content") {
+			items, err := json.Marshal(body.Conversations.Items)
+			if err != nil {
+				return nil, err
+			}
+			p.WriteBytes(items)
 		}
-		return promptTokens(PackBytes(raw), nil), nil
+		return promptTokens(p.Finish(), nil), nil
 	}
 
 	if text, ok := estimateText(body); ok {
@@ -671,8 +679,10 @@ func (b estimateBackend) appendChatMessage(p *tokenPacker, features []fwkrequest
 // accepted too and contributes its compacted JSON encoding in input key order.
 // A call whose function member is missing or not an object contributes nothing
 // and marks p non-calibratable. A non-string name is skipped without disabling
-// calibration. Arguments other than a string, object, or null (or an object
-// that fails to marshal) mark p non-calibratable after writing any name.
+// calibration. Arguments other than a string, object, or null mark p
+// non-calibratable after writing any name; an object streams through
+// writeCompactJSON, which like the raw Tools path keeps '<', '>', and '&'
+// literal instead of the HTML escapes json.Marshal applies.
 func appendChatToolCalls(p *tokenPacker, toolCalls []json.RawMessage) {
 	for _, call := range toolCalls {
 		nameRaw, argsRaw, ok := extractRawToolCallFunction(call)
@@ -688,9 +698,11 @@ func appendChatToolCalls(p *tokenPacker, toolCalls []json.RawMessage) {
 		case argsRaw[0] == '"':
 			writeValidJSONString(p, argsRaw)
 		case argsRaw[0] == '{':
-			if raw, err := json.Marshal(argsRaw); err == nil {
-				p.WriteBytes(raw)
-			} else {
+			// Streamed like the raw Tools path (#6153): compaction with no
+			// re-validation and no copy, and literal HTML characters instead of
+			// json.Marshal's \u003c-style escapes, so both tool paths write the
+			// same prefix bytes for the same wire content.
+			if !p.writeCompactJSON(argsRaw) {
 				p.nonCalibratable = true
 			}
 		default:
@@ -741,22 +753,32 @@ func writeValidJSONString(p *tokenPacker, quoted []byte) {
 // chatCompletions, it sums the text bytes first so a text-only stream is one
 // allocation.
 func (b estimateBackend) messages(p *tokenPacker, req *fwkrequest.MessagesRequest) []fwkrequest.MultiModalFeature {
-	var tools []byte
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
-			tools = raw
-		} else {
-			p.nonCalibratable = true
-		}
-	}
-	sys, sysTextOnly := anthropicSystemTextChecked(req.System)
+	sys, sysTextOnly := anthropicSystemTextChecked(req.System())
 	if !sysTextOnly {
 		p.nonCalibratable = true
 	}
-	p.Grow(len(tools) + len(sys) + messagesTextBytes(req.Messages))
-	p.WriteBytes(tools)
+	p.Grow(len(req.RawTools()) + len(sys) + messagesTextBytes(req.Messages()))
+	if !p.writeMessagesTools(req) {
+		p.nonCalibratable = true
+	}
 	p.WriteString(sys)
-	return b.appendMessages(p, nil, req.Messages)
+	return b.appendMessages(p, nil, req.Messages())
+}
+
+// writeMessagesTools writes the tool definitions with the fields of
+// AnthropicTool. The rest of a definition is no part of the prompt, such as a
+// cache_control breakpoint.
+func (p *tokenPacker) writeMessagesTools(req *fwkrequest.MessagesRequest) bool {
+	if raw := req.RawTools(); raw != nil &&
+		p.writeCompactJSONObjects(raw, "name", "description", "input_schema", "strict", "defer_loading") {
+		return true
+	}
+	if len(req.Tools()) == 0 {
+		return true
+	}
+	raw, err := json.Marshal(req.Tools())
+	p.WriteBytes(raw)
+	return err == nil
 }
 
 // messagesTextBytes sums the plain-text bytes appendMessages writes. Like
@@ -840,8 +862,9 @@ func (b estimateBackend) responses(p *tokenPacker, r *fwkrequest.ResponsesReques
 	}
 	trimmed := bytes.TrimSpace(r.Tools)
 	hasTools := len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
-	sys, hasSys := r.Instructions.(string)
-	if r.Instructions != nil && !hasSys {
+	instructions := r.Instructions()
+	sys, hasSys := instructions.(string)
+	if instructions != nil && !hasSys {
 		p.nonCalibratable = true
 	}
 	input := r.Input()
@@ -1253,6 +1276,59 @@ func (p *tokenPacker) writeCompactJSONArray(items []json.RawMessage) bool {
 		}
 	}
 	p.WriteString("]")
+	return true
+}
+
+var errNonObject = errors.New("non-object JSON element")
+
+// writeCompactJSONObjects writes the objects of a JSON array like
+// writeCompactJSON, each with the given fields only and in that order. It leaves
+// out a field that is null or an empty string, and writes nothing for an empty
+// array. When raw is anything but an array of objects, it restores the packer
+// state and returns false.
+func (p *tokenPacker) writeCompactJSONObjects(raw []byte, fields ...string) bool {
+	outLen, n, tail := len(p.out), p.n, p.tail
+	values := make([]json.RawMessage, len(fields))
+	count := 0
+	isArray, err := reqcommon.VisitJSONArrayElements(raw, func(object json.RawMessage) error {
+		clear(values)
+		isObject, _ := reqcommon.VisitJSONObjectBytes(object, func(key []byte, value json.RawMessage) error {
+			if i := slices.Index(fields, string(key)); i >= 0 {
+				values[i] = value
+			}
+			return nil
+		})
+		if !isObject {
+			return errNonObject
+		}
+
+		if count == 0 {
+			p.WriteString("[{")
+		} else {
+			p.WriteString(",{")
+		}
+		count++
+		separator := `"`
+		for i, value := range values {
+			if value == nil || string(value) == "null" || string(value) == `""` {
+				continue
+			}
+			p.WriteString(separator)
+			p.WriteString(fields[i])
+			p.WriteString(`":`)
+			p.appendCompactJSON(value)
+			separator = `,"`
+		}
+		p.WriteString("}")
+		return nil
+	})
+	if !isArray || err != nil {
+		p.restore(outLen, n, tail)
+		return false
+	}
+	if count > 0 {
+		p.WriteString("]")
+	}
 	return true
 }
 

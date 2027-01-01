@@ -376,10 +376,11 @@ draining.
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
-   - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
-     the render service, or an HTTP `prefill` leg got `503` or, with `kv-nixl`, finished as
-     `abort` without a KV handoff; see [Step re-runs](#step-re-runs)) returns
-     `503 Service Unavailable` with a message that names the step's service;
+   - an `UpstreamError` carrying `503` (a service or worker did not take the request, a
+     gRPC worker answered `UNAVAILABLE`, or an HTTP `prefill` leg with `kv-nixl` finished as
+     `abort` without a KV handoff; see [Step re-runs](#step-re-runs)), and a step error
+     wrapping `ErrServiceUnavailable` (the `render` step could not connect to the render
+     service), return `503 Service Unavailable` with a message that names the step's service;
    - any other error, including any other upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
@@ -681,8 +682,9 @@ decision is made by decider plugins (EPP-side configuration):
 | `always-disagg-pd-decider` | Prefill | Always disaggregate prefill from decode. |
 | `prefix-based-pd-decider` | Prefill | Disaggregate prefill when `(inputTokens - hitPrefixTokens) >= nonCachedTokens`. `nonCachedTokens = 0` disables it. |
 
-The decode-before-prefill ordering matters: the encode and prefill deciders inspect the
-chosen decode endpoint, so the decode pod is selected first.
+The order matters: the prefill deciders inspect the chosen decode endpoint, so the decode
+pod is selected first. The encode pod is selected last, when the pod that reads its
+output is known.
 
 ### Conditional decode handshake
 
@@ -782,8 +784,9 @@ match `--port`.
 
 On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
 host field, so the prefill EPP reports the prefill pod on the prefill response instead.
-Configure the prefill EPP with `header-profile-handler` and set `prefillProfile` to the
-prefill profile name. When that profile ran, the handler adds
+Configure the prefill EPP with `header-profile-handler` and set `reportPrefillEndpoint:
+true`, and `prefillProfileName` when the prefill profile is not named `prefill`. When
+that profile ran, the handler adds
 `x-llm-d-prefiller-host-port` to the response with the endpoint the proxy reports it
 served, or the picked endpoint when the proxy reports none. The EPP `ext_proc` filter
 needs `response_header_mode: SEND`. This needs no gateway route rule and works on any
@@ -795,7 +798,7 @@ configured profile it runs that profile for every request.
 plugins:
 - type: header-profile-handler
   parameters:
-    prefillProfile: prefill
+    reportPrefillEndpoint: true
 ```
 
 For multi-rank SGLang prefill pools (port-per-rank on `sglang-server`), set
@@ -923,9 +926,9 @@ worker**. No sidecar or coordination logic runs on the prefill or encode nodes. 
 
 1. A request reaches the Inference Gateway and the EPP runs its
    `disagg-profile-handler` plugin. In a **single scheduling cycle** it selects pods for
-   every phase the request needs, in a fixed order: decode (always), then encode (if
-   multimodal content is detected), then prefill (if the P/D decider judges it
-   beneficial).
+   every phase the request needs, in a fixed order: decode (always), then prefill (if
+   the P/D decider judges it beneficial), then encode (if multimodal content is
+   detected).
 2. The EPP communicates the selected pods to the decode sidecar as **request headers**:
    `x-llm-d-prefiller-host-port` (the selected prefill worker) and `x-llm-d-encoder-hosts-ports` (one
    or more encode workers). The gateway then forwards the request to the decode pod.
@@ -1362,10 +1365,18 @@ The pipeline runs a step again when no response byte reached the client and one 
 conditions is true:
 
 - A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
+- In `cmd/router`, a vLLM HTTP `prefill` or `decode` call fails before any response header,
+  such as on a refused connection. A header timeout does not count, since a second attempt
+  can wait as long again.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
 - With `kv-nixl`, a vLLM HTTP `prefill` leg returns `200` with a choice whose
   `finish_reason` is `abort` and no `kv_transfer_params.remote_block_ids`.
+
+`cmd/router` sends each call to the worker pod itself, so a failed HTTP call is a failure of
+the pod, and the re-run follows the `vllm.Inference` rows below. Behind a gateway, the
+coordinator cannot tell a failure of the pod from one of the gateway, so it does not run the
+step again.
 
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
@@ -1380,9 +1391,9 @@ A vLLM engine that drains for shutdown answers a new request `503`
 request still running at the deadline as `abort`, with HTTP `200` and no KV handoff.
 The coordinator does not re-run an HTTP leg on `503` or another `5xx`: a Gateway that
 sheds load answers `5xx` too, and the coordinator cannot tell that from a worker's `5xx`.
-An HTTP `prefill` leg that gets `503` answers the client `503`. SGLang's native `/generate`
-leg, which also carries `/v1/completions` with [loopback](#pod-local-sglang-frontend) and
-`kv-sglang`, keeps its own error handling: a `503` answers `502`, and it never runs again.
+The client gets the `503`. SGLang's native `/generate` leg, which also carries
+`/v1/completions` with [loopback](#pod-local-sglang-frontend) and `kv-sglang`, never runs
+again.
 
 The failed step cannot use the output of the step before it, so the re-run starts at
 that earlier step:
@@ -1405,11 +1416,18 @@ the re-runs.
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
 
+The EPP can send a re-run to the worker that just failed. In `cmd/router`,
+[`retry-avoidance-filter`](../pkg/epp/framework/plugins/scheduling/filter/retryavoidance/README.md)
+in the scheduling profile prevents that. Give it the header `x-request-id` as a source: all
+legs of a request carry the same value. A call that fails before the response headers counts
+as `503`, which is in the filter's default `failureCodes`.
+
 ### The built-in steps
 
 | `type` | Purpose | Key params |
 | :---- | :---- | :---- |
 | `async-broker` | Optional, first when enabled. Bridge to the [llm-d-async](https://github.com/llm-d/llm-d-async) broker: requests carrying the mode header are labeled and passed through (`passthrough`) or queued (`enqueue`, `wait`); requests without it are untouched. Also registers `GET/DELETE /v1/requests/{id}` on the listener. Full doc: [coordinator_async_broker.md](coordinator_async_broker.md). | `redis_url` (required), `routes`, `objectives`, `quota`, `wait_cap_seconds` |
+| `epp-split` | Optional, first (or right after `async-broker`). Picks the EPP version of a request, sticky per session, and sets `x-llm-d-epp-version` on every gateway hop so the gateway routes all phases to one EPP version. See [EPP rollout](#epp-rollout-epp-split). | `percent`, `routes`, `default`, `session_headers` |
 | `replace-media-urls` | Download `image_url`, `audio_url`, and `video_url` references (chat completions), `input_image` references (Responses), or `image` blocks (Anthropic Messages) and accept inline `input_audio`, inline each as a base64 `data:` URI, seed one `MultimodalEntries` item per part tagged with its modality. Required ahead of `render` when chat completions, Responses or Messages requests can carry media; `render` rejects such requests if media has not been registered by this step. | `download_timeout`, `max_concurrent_downloads`, `max_multimodal_entries`, `max_download_size`, `max_image_download_size`, `max_audio_download_size`, `max_video_download_size`, `allowed_image_content_types`, `allowed_audio_content_types`, `allowed_video_content_types`, `allow_private_networks`, `allowed_domains` |
 | `render` | Tokenize via the render service; populate `TokenIDs` and each entry's hash/placeholder/kwargs from the per-modality `mm_hashes` / `mm_placeholders` / `kwargs_data` maps. | `address` (required), `timeout`, `max_total_tokens`, `max_total_placeholder_tokens`, `mm_payload` |
 | `conditional-decode` | Optional fast path: attempt decode with `Prefer: if-available`; on a cache miss continue, otherwise stream the response and stop. With `pipeline.force_stream`, a non-streaming request's served probe is reassembled into one reply, as on `decode`. A served probe runs the same prompt-token parity check as `decode`. Optionally sends the rendered token IDs, as on `decode` (`forward_prompt_token_ids`). | `prompt_token_parity`, `forward_prompt_token_ids` |
@@ -1421,6 +1439,51 @@ adds load, so use a small value.
 Parameter semantics and defaults are documented inline in
 [config/coordinator/coordinator.yaml](../config/coordinator/coordinator.yaml). The wire formats each step
 produces are in [communication.md](communication.md).
+
+#### EPP rollout (`epp-split`)
+
+Sends a share of conversations to a canary EPP, to compare it with the current EPP on live traffic and roll it
+back. The step picks a version once per request and sets `x-llm-d-epp-version` on every gateway hop, so
+encode, prefill and decode reach the same EPP. It gives control over:
+
+- Which tenants go to the canary.
+- What percent of everyone else goes to it.
+
+Sessions keep their version while the split is unchanged, so one EPP keeps their prefix-affinity state.
+
+```yaml
+- type: epp-split                   # first step, or right after async-broker
+  params:
+    routes:
+    - to: canary                    # canary EPP version
+      header: x-llm-d-inference-fairness-id   # default
+      values: [team-a, team-b]      # these tenants go to the canary
+    percent:
+      canary: 5                     # optional: 5% of everyone else
+```
+
+- Version names are free text, lowercased. Everything not routed or covered by `percent` goes to `default`
+  (`stable`).
+- `routes`: a request whose `header` value is in `values` goes to `to`; the first match wins.
+- `percent`: a fixed share per version, summing to at most 100. No `percent`: everyone goes to `default`.
+- A session keeps its version by `session_headers` (default `x-session-id`), else by its conversation up to the
+  first user message. Requests with neither (gRPC, completions, generate) are drawn per request.
+- A caller can pick its route by setting `routes[].header`: set or strip that header at the gateway. The
+  Coordinator strips a client-sent `x-llm-d-epp-version` on every path.
+- Paths without a pipeline (`/v1/embeddings`, `/v1/models`, allowlisted gRPC) are not split: they reach stable.
+- Not supported with `server.loopback`: the callback lacks the client headers.
+- Not for looser shared limits or pool-wide effects such as KV balance. For new vLLM versions, use the
+  rollout screener.
+- Change the split by editing `coordinator.yaml` and restarting the Coordinator. Rollback: set its percent to 0
+  and remove the routes that name it.
+
+Gateway and canary EPPs:
+
+- Envoy already routes each hop on `x-llm-d-epp-profile` (prefill or decode). On the listener the Coordinator
+  calls (not the client listener), add canary routes that also match the version header, ahead of the stable
+  routes. A version without a route reaches stable.
+- Put the canary EPPs in the stable EPPs' `k8s-peer-discovery` selector, with admission limits no looser
+  than stable's.
 
 ### Adding a step to the pipeline
 

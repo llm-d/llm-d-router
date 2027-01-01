@@ -85,10 +85,10 @@ func (r *ChatCompletionsRequest) WriteConversationPrefix(w PrefixWriter) bool {
 // for Anthropic messages. The top-level system prompt precedes the messages.
 func (r *MessagesRequest) WriteConversationPrefix(w PrefixWriter) bool {
 	writePrefixField(w, r.CacheSalt)
-	if _, ok := writeAnthropicPrefixContent(w, r.System); !ok {
+	if _, ok := writeAnthropicPrefixContent(w, r.System()); !ok {
 		return false
 	}
-	for _, message := range r.Messages {
+	for _, message := range r.Messages() {
 		writePrefixField(w, message.Role)
 		hasText, ok := writeAnthropicPrefixContent(w, message.Content)
 		if !ok {
@@ -111,7 +111,7 @@ func (r *ResponsesRequest) WriteConversationPrefix(w PrefixWriter) bool {
 		return false
 	}
 	writePrefixField(w, r.CacheSalt)
-	switch instructions := r.Instructions.(type) {
+	switch instructions := r.Instructions().(type) {
 	case nil:
 		writePrefixField(w, "")
 	case string:

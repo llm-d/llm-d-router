@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/stickytable"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -36,7 +37,7 @@ func newRoutedStickyScreener(t *testing.T, percent map[string]float64) *Screener
 	config.RevisionGating.TrafficSplit = &TrafficSplit{
 		LabelKey: testClassLabel,
 		Percent:  percent,
-		Routes:   []TrafficRoute{{To: "canary", Values: []string{"team-a"}}},
+		Routes:   []trafficsplit.Route{{To: "canary", Values: []string{"team-a"}}},
 	}
 	screener := newStickyScreener(t, config, nil)
 	seedClassPods(t, screener, "s1", "stable", 4)
@@ -134,17 +135,17 @@ func TestStickyAffinityANarrowedRoutedRequestIsNotAssignedOutsideItsRoute(t *tes
 }
 
 func TestReachableRevisionsLeavesOutARouteEarlierOnesTakeOver(t *testing.T) {
-	route := func(to, header string, values ...string) TrafficRoute {
-		return TrafficRoute{To: to, Header: header, Values: values}
+	route := func(to, header string, values ...string) trafficsplit.Route {
+		return trafficsplit.Route{To: to, Header: header, Values: values}
 	}
 	for name, tc := range map[string]struct {
-		routes []TrafficRoute
+		routes []trafficsplit.Route
 		want   []string
 	}{
-		"every_value_taken":   {[]TrafficRoute{route("a", "x-team", "1", "2"), route("b", "X-Team", "2")}, []string{"rev-a"}},
-		"one_value_left":      {[]TrafficRoute{route("a", "x-team", "1"), route("b", "x-team", "1", "2")}, []string{"rev-a", "rev-b"}},
-		"another_header":      {[]TrafficRoute{route("a", "x-team", "1"), route("b", "x-user", "1")}, []string{"rev-a", "rev-b"}},
-		"taken_by_two_routes": {[]TrafficRoute{route("a", "x-team", "1"), route("a", "x-team", "2"), route("b", "x-team", "1", "2")}, []string{"rev-a"}},
+		"every_value_taken":   {[]trafficsplit.Route{route("a", "x-team", "1", "2"), route("b", "X-Team", "2")}, []string{"rev-a"}},
+		"one_value_left":      {[]trafficsplit.Route{route("a", "x-team", "1"), route("b", "x-team", "1", "2")}, []string{"rev-a", "rev-b"}},
+		"another_header":      {[]trafficsplit.Route{route("a", "x-team", "1"), route("b", "x-user", "1")}, []string{"rev-a", "rev-b"}},
+		"taken_by_two_routes": {[]trafficsplit.Route{route("a", "x-team", "1"), route("a", "x-team", "2"), route("b", "x-team", "1", "2")}, []string{"rev-a"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := stickyConfig()

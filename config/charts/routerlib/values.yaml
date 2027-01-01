@@ -61,6 +61,8 @@ epp:
     publishTimeout: 1s
     p2p:
       port: 9005
+      # Outbound protocol: "v1" or "v2". Empty uses the p2p-syncer default.
+      protocolVersion: ""
       stateTTL: 2s
       refreshInterval: 100ms
       # Most endpoints with peer values under one state key. 0 uses the default, 16384.
@@ -541,7 +543,7 @@ coordinator:
     pullPolicy: Always
 
   # Inference listener port. The chart sets server.listen_addr from it.
-  port: 8081
+  port: 8080
   # Prometheus /metrics port. The chart sets server.metrics_port from it. 0 serves no metrics.
   metricsPort: 9090
   # Serve the inference listener over TLS (the coordinator's default). The chart sets
@@ -565,9 +567,9 @@ coordinator:
 
   # The roles of the pipeline: encode, prefill and decode. Each scheduling profile keeps the pods of
   # its role by their llm-d.ai/role label. The built-in EPP config
-  # (default-plugins.yaml) has one profile for each role that the EPP schedules, uses the Alpha
-  # header-profile-handler plugin and requires router.epp.flags.allow-experimental-plugins=true, which
-  # router.epp.crossReplica.enabled sets. A config set in router.epp.pluginsConfig or pluginsCustomConfig replaces it.
+  # (default-plugins.yaml) has one profile for each role that the EPP schedules, and the
+  # header-profile-handler plugin selects the profile of a call. A config set in
+  # router.epp.pluginsConfig or pluginsCustomConfig replaces it.
   #   matchLabels  perRole: labels added to router.modelServers.matchLabels to select the pods of the
   #                role. A key set to null drops the default label.
   #   epp          perRole: a map merged over router.epp for the EPP of the role (maps merge, lists and

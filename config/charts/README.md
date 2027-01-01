@@ -128,13 +128,12 @@ Linked mode deploys the router (`cmd/router`): the Coordinator pipeline and one 
 | --- | --- | --- | --- |
 | `passthrough` (default) | none | none | none |
 | `tokenize-once` | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | `router.linked.renderAddress` |
-| `disaggregated` | `prefill`, `decode`, after `render` with `router.linked.renderAddress` | `kv-nixl` | `router.epp.flags.allow-experimental-plugins=true` with the built-in EPP config |
+| `disaggregated` | `prefill`, `decode`, after `render` with `router.linked.renderAddress` | `kv-nixl` | none |
 
 ```bash
 helm install my-router ./config/charts/llm-d-router-linked \
   --set router.modelServers.matchLabels.app=my-vllm-service \
-  --set router.linked.mode=disaggregated \
-  --set router.epp.flags.allow-experimental-plugins=true
+  --set router.linked.mode=disaggregated
 ```
 
 `router.linked.renderAddress` must be an `http` or `https` URL with a host. With `forward_prompt_token_ids: true` on a step, on text-only chat completions, Responses and Messages requests, a vLLM worker (v0.27.0 or later) uses the rendered token IDs and does not tokenize the prompt again. The `tokenize-once` mode sets the parameter. The `disaggregated` mode does not set it, because the `prefill` step rejects it with `pipeline.worker_format: tokens`. For vLLM v0.27.0 or later workers with the default `worker_format: passthrough`, set it on the two steps in the config:
@@ -537,6 +536,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.crossReplica.syncInterval` | Publication tick interval for endpoint state and, with the `flowControl` feature gate, priority band demand. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
 | `router.epp.crossReplica.publishTimeout` | With `redis-syncer`, timeout applied per 100-endpoint batch chunk per contributor during publication, and shared across contributors during endpoint deletion. Ignored by `p2p-syncer` writes and deletes, though endpoint removal still waits this long before logging a slow import cancellation. Must be positive. | `1s` |
 | `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
+| `router.epp.crossReplica.p2p.protocolVersion` | Outbound peer sync protocol (`v1` or `v2`). Leave empty to use the `p2p-syncer` default (`v1`). | `""` |
 | `router.epp.crossReplica.p2p.stateTTL` | Expiration of each peer replica's state after its last P2P message; minimum `1ms`. | `2s` |
 | `router.epp.crossReplica.p2p.refreshInterval` | Maximum interval between resends of unchanged values and empty heartbeats in `p2p-syncer`; must be shorter than `stateTTL`. | `100ms` |
 | `router.epp.crossReplica.p2p.maxEntriesPerKey` | Maximum number of endpoints with retained peer values under one state key in `p2p-syncer`. Set it above the number of endpoints in the pool and the number of priority bands. `0` uses the plugin default of `16384`. | `0` |
@@ -1453,7 +1453,7 @@ The EPP must keep the body fields that the coordinator writes, as [EPP behind a 
 | `router.coordinator.enabled` | Deploy the coordinator and switch the Envoy proxy to the two listeners above. | `false` |
 | `router.coordinator.replicas` | Coordinator replicas. | `2` |
 | `router.coordinator.image.registry` / `repository` / `tag` / `digest` / `pullPolicy` | Coordinator image. A digest replaces the tag, as for `router.epp.image`. | `ghcr.io/llm-d` / `llm-d-router-coordinator` / `main` / `""` / `Always` |
-| `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8081` |
+| `router.coordinator.port` | Inference listener port; sets `server.listen_addr`. | `8080` |
 | `router.coordinator.metricsPort` | Prometheus `/metrics` port; sets `server.metrics_port`. `0` serves no metrics. | `9090` |
 | `router.coordinator.secureServing` | Serve the inference listener over TLS; sets `server.secure_serving`. The standalone proxy connects with TLS without verifying the certificate, the probes use HTTPS, and the port of the coordinator is named `https` (`http` without TLS). | `true` in the standalone chart; `false` in the gateway chart, which rejects `true` |
 | `router.coordinator.gatewayPort` | Standalone chart: proxy listener for the coordinator's calls, and the `gateway` port of the proxy Service. | `8082` |
@@ -1498,7 +1498,7 @@ Each per-role EPP renders as the EPP of a release named `<release>-<role>`, with
 
 A change of the topology on an installed release deletes the EPPs of the old topology and creates the new ones, which interrupts traffic.
 
-The built-in EPP config, `default-plugins.yaml`, has one profile for each role that the EPP schedules, built from `router.coordinator.roles.<role>.plugins` and `profile`. It adds a role filter to each profile and the `header-profile-handler` plugin, which has Alpha stability and requires `router.epp.flags.allow-experimental-plugins=true` (`router.epp.crossReplica.enabled` sets it). With the `prefill` role, the handler reports the prefill pod on the prefill response (`prefillProfile: prefill`), and with `router.modelServers.type: sglang` also its rank (`reportPrefillRank: true`), for the SGLang gRPC prefill step. With the built-in config, each `encode` or `prefill` step in `config.pipeline.steps` requires its role. The built-in `payload-agnostic.yaml` has no role profiles, and the chart rejects it with the coordinator. Plugins that every role needs, such as a rollout screener, go in `router.epp.sharedPlugins`. The built-in config does not support `router.latencyPredictor.enabled`. A config set in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig` replaces the built-in config. In the `perRole` topology, set these keys in `router.coordinator.roles.<role>.epp` to replace the config of one role.
+The built-in EPP config, `default-plugins.yaml`, has one profile for each role that the EPP schedules, built from `router.coordinator.roles.<role>.plugins` and `profile`. It adds a role filter to each profile and the `header-profile-handler` plugin, which selects the profile of a call. With the `prefill` role, the handler reports the prefill pod on the prefill response (`reportPrefillEndpoint: true`), and with `router.modelServers.type: sglang` also its rank (`reportPrefillRank: true`), for the SGLang gRPC prefill step. With the built-in config, each `encode` or `prefill` step in `config.pipeline.steps` requires its role. The built-in `payload-agnostic.yaml` has no role profiles, and the chart rejects it with the coordinator. Plugins that every role needs, such as a rollout screener, go in `router.epp.sharedPlugins`. The built-in config does not support `router.latencyPredictor.enabled`. A config set in `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig` replaces the built-in config. In the `perRole` topology, set these keys in `router.coordinator.roles.<role>.epp` to replace the config of one role.
 
 The example schedules prefill by queue depth and decode by prefix cache, then by queue depth. The same values with `eppTopology: perRole` render a prefill EPP and a decode EPP.
 
@@ -1511,9 +1511,6 @@ router:
   modelServers:
     matchLabels:
       app: my-model
-  epp:
-    flags:
-      allow-experimental-plugins: true   # header-profile-handler is Alpha
   proxy:
     enabled: true
     mode: service
@@ -1574,9 +1571,6 @@ router:
   modelServers:
     matchLabels:
       app: my-model
-  epp:
-    flags:
-      allow-experimental-plugins: true   # header-profile-handler is Alpha
   coordinator:
     enabled: true
     config:

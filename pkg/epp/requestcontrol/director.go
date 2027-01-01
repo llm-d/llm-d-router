@@ -58,6 +58,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
@@ -71,7 +72,6 @@ import (
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
@@ -1252,7 +1252,7 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 				shares[model.ModelRewrite] += float64(weight(model))
 			}
 		}
-		target := rendezvous.Pick(shares, key)
+		target := trafficsplit.Pick(shares, key)
 		clear(shares)
 		rewriteSharesPool.Put(shares)
 		return target
@@ -1272,7 +1272,7 @@ func (d *Director) selectWeightedModel(ctx context.Context, models []v1alpha2.Ta
 				share += weight(prev)
 			}
 		}
-		score := rendezvous.Score(key, name, float64(share))
+		score := trafficsplit.Score(key, name, float64(share))
 		if best == "" || score < bestScore || (score == bestScore && name < best) {
 			best, bestScore = name, score
 		}

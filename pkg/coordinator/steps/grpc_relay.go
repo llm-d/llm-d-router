@@ -433,6 +433,8 @@ func grpcStatusToHTTPStatus(statusStr string) int {
 		return http.StatusNotFound
 	case codes.ResourceExhausted:
 		return http.StatusTooManyRequests
+	case codes.Unavailable:
+		return http.StatusServiceUnavailable
 	case codes.DeadlineExceeded:
 		return http.StatusGatewayTimeout
 	default:

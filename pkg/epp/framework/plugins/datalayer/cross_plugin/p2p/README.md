@@ -209,10 +209,18 @@ the key holds more endpoints than the limit, removes those closest to expiry,
 with the values of all their replicas. Until then the key can exceed the limit
 by the new endpoints in that one message, which the message size limit bounds.
 The endpoint whose newest value arrived first goes first, and the endpoint ID
-breaks a tie. The pass leaves the limit minus 1/16 of it, so a limit below 16
-trims to the limit itself. An evicted endpoint behaves as an expired one: `Get`
-returns the local value and `PeerSnapshot` reports an empty aggregate. Its
-version is new only if the aggregate held a peer value before.
+breaks a tie. With no decode running, the pass leaves the limit minus 1/16 of
+it, so a limit below 16 trims to the limit itself. An evicted endpoint behaves
+as an expired one: `Get` returns the local value and `PeerSnapshot` reports an
+empty aggregate. Its version is new only if the aggregate held a peer value
+before.
+
+While messages decode new values for endpoints due for eviction, the pass keeps
+up to 1/16 of the limit plus one endpoint per decoding message. This can leave
+the key over the limit by at most one endpoint per decoding message, until the
+decodes end. A replica that leaves and rejoins during a decode counts again each
+time. The pass evicts decoding endpoints beyond that number. Other peers' values
+for them are then missing until those peers send them again.
 
 A key with sequenced windows, such as the one of `approx-prefix-cache-producer`,
 never evicts. At the limit it ignores endpoints it does not hold yet: it stores

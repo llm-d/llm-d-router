@@ -19,6 +19,8 @@ package request
 
 import (
 	"testing"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 func TestGetRequestPath(t *testing.T) {
@@ -164,6 +166,84 @@ func TestMatchPathSuffix(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := MatchPathSuffix(tt.path, tt.suffix); got != tt.want {
 				t.Errorf("MatchPathSuffix(%q, %q) = %v, want %v", tt.path, tt.suffix, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestHeaderValue(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		headers map[string]string
+		key     string
+		want    string
+		wantOK  bool
+	}{
+		{
+			name:   "nil_map",
+			key:    reqcommon.HeaderContentType,
+			wantOK: false,
+		},
+		{
+			name:    "empty_map",
+			headers: map[string]string{},
+			key:     reqcommon.HeaderContentType,
+			wantOK:  false,
+		},
+		{
+			name:    "exact_case_hit",
+			headers: map[string]string{":status": "200", reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream},
+			key:     reqcommon.HeaderContentType,
+			want:    reqcommon.MediaTypeEventStream,
+			wantOK:  true,
+		},
+		{
+			name:    "exact_case_empty_value",
+			headers: map[string]string{reqcommon.HeaderContentType: ""},
+			key:     reqcommon.HeaderContentType,
+			want:    "",
+			wantOK:  true,
+		},
+		{
+			name:    "case_insensitive_hit",
+			headers: map[string]string{"Content-Type": "application/json"},
+			key:     reqcommon.HeaderContentType,
+			want:    "application/json",
+			wantOK:  true,
+		},
+		{
+			name:    "exact_case_wins_over_mixed_case",
+			headers: map[string]string{reqcommon.HeaderContentType: reqcommon.MediaTypeEventStream, "Content-Type": "application/json"},
+			key:     reqcommon.HeaderContentType,
+			want:    reqcommon.MediaTypeEventStream,
+			wantOK:  true,
+		},
+		{
+			name:    "exact_case_empty_wins_over_mixed_case",
+			headers: map[string]string{reqcommon.HeaderContentType: "", "Content-Type": "application/json"},
+			key:     reqcommon.HeaderContentType,
+			want:    "",
+			wantOK:  true,
+		},
+		{
+			name:    "missing_key",
+			headers: map[string]string{":status": "200", "server": "uvicorn"},
+			key:     reqcommon.HeaderContentType,
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Repeat to catch non-deterministic map iteration if the exact-case lookup is bypassed.
+			for range 64 {
+				got, ok := HeaderValue(tc.headers, tc.key)
+				if got != tc.want || ok != tc.wantOK {
+					t.Fatalf("HeaderValue(%q) = (%q, %v), want (%q, %v)", tc.key, got, ok, tc.want, tc.wantOK)
+				}
 			}
 		})
 	}

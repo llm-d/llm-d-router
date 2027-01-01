@@ -1,0 +1,135 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package eppsplit
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+)
+
+// DefaultVersion receives the share no percent lists.
+const DefaultVersion = "stable"
+
+// Split names the version each request goes to. Version names are
+// lowercased, as the config loader lowercases the percent keys.
+type Split struct {
+	// Default is the version for the share no percent lists. Defaults to
+	// "stable".
+	Default string `json:"default,omitempty"`
+	// Percent fixes the percent of sessions a version receives. The rest
+	// goes to Default.
+	Percent map[string]float64 `json:"percent,omitempty"`
+	// Routes send matching requests to a version, ahead of Percent. The
+	// first match applies. Header defaults to the fairness ID, and then also
+	// matches its deprecated name x-gateway-inference-fairness-id.
+	Routes []trafficsplit.Route `json:"routes,omitempty"`
+
+	// shares holds each version with a positive share, the rest on Default;
+	// validate fills it.
+	shares map[string]float64
+}
+
+// Config is the epp-split step's params.
+type Config struct {
+	Split
+	// SessionHeaders key the sticky pick, first present wins. Without one,
+	// the conversation up to its first user message keys it, and a request
+	// with neither is drawn at random. The conversation is read from the JSON
+	// body only, so a gRPC request needs a session header to stay on one
+	// version. Defaults to [x-session-id].
+	SessionHeaders []string `json:"session_headers,omitempty"`
+}
+
+func parseConfig(params map[string]any) (*Config, error) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
+	}
+	var cfg Config
+	if err := strictDecode(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Config) validate() error {
+	if len(c.SessionHeaders) == 0 {
+		c.SessionHeaders = []string{reqcommon.SessionIDHeaderKey}
+	}
+	for i, h := range c.SessionHeaders {
+		if h == "" {
+			return fmt.Errorf("session_headers[%d] must not be empty", i)
+		}
+	}
+	return c.Split.validate()
+}
+
+func (s *Split) validate() error {
+	s.Default = strings.ToLower(s.Default)
+	if s.Default == "" {
+		s.Default = DefaultVersion
+	}
+	percent := make(map[string]float64, len(s.Percent))
+	for version, value := range s.Percent {
+		lower := strings.ToLower(version)
+		if _, dup := percent[lower]; dup {
+			return fmt.Errorf("percent lists %q twice, in different case", lower)
+		}
+		percent[lower] = value
+	}
+	s.Percent = percent
+	for i := range s.Routes {
+		route := &s.Routes[i]
+		route.To = strings.ToLower(route.To)
+		if route.To == "" {
+			return fmt.Errorf("routes[%d].to must name a version", i)
+		}
+		if err := route.Validate(fmt.Sprintf("routes[%d]", i), metadata.FlowFairnessIDKey); err != nil {
+			return err
+		}
+	}
+	if err := trafficsplit.ValidatePercent("percent", s.Percent); err != nil {
+		return err
+	}
+	s.shares = make(map[string]float64, len(s.Percent))
+	sum := 0.0
+	for version, percent := range s.Percent {
+		sum += percent
+		if percent > 0 {
+			s.shares[version] = percent
+		}
+	}
+	if rest := 100 - sum; rest > trafficsplit.PercentRoundoff {
+		s.shares[s.Default] += rest
+	}
+	return nil
+}
+
+func strictDecode(raw []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(out)
+}

@@ -25,6 +25,10 @@ const GPUTier = "gpu"
 // CPUTier is the tier name of blocks resident in host CPU memory.
 const CPUTier = "cpu"
 
+// NodeCPUTier identifies a CPU pool shared by endpoints on one node.
+// p2psource serves pulls from an endpoint's private CPUTier prefix.
+const NodeCPUTier = "node_cpu"
+
 type KVCacheBackendConfig struct {
 	// Name is the identifier for this medium (e.g., "gpu", "cpu", "disk")
 	Name string `json:"name"`
@@ -45,6 +49,7 @@ func DefaultKVCacheBackendConfig() []*KVCacheBackendConfig {
 	return []*KVCacheBackendConfig{
 		{Name: GPUTier, Weight: 1.0},
 		{Name: CPUTier, Weight: 0.8},
+		{Name: NodeCPUTier, Weight: 0.8},
 		// SGLang reports blocks in its host-memory (HiCache) tier as CPU_PINNED.
 		{Name: "cpu_pinned", Weight: 0.8},
 		{Name: "storage", Weight: 0.6},

@@ -351,6 +351,10 @@ pipeline:
   # On vLLM, a failed decode runs prefill and decode again, and a failed
   # prefill runs encode and prefill again. On SGLang, the coordinator cancels
   # the peer leg and runs prefill and decode again with a new bootstrap_room.
+  # In cmd/router, a vLLM HTTP prefill or decode call that fails before its
+  # response headers, such as a refused connection, runs again as the vLLM gRPC
+  # legs do. The EPP can pick the failed worker again unless the scheduling
+  # profile has retry-avoidance-filter with the header x-request-id as a source.
   # After the last re-run, the client gets the error. A gateway that sheds load
   # can also return UNAVAILABLE on vLLM routes, and each re-run then adds load.
   # An aborted HTTP prefill with no re-run left answers 503.
@@ -401,6 +405,17 @@ pipeline:
     #     # fetch or wait. Zero deletes the result on a delivered fetch; a
     #     # wait delivery keeps it for 5s.
     #     # fetch_grace_seconds: 60
+
+    # -------------------------------------------------------------------
+    # epp-split: optional, and when enabled it must run first (or right
+    # after async-broker). Sends a share of sessions to a canary EPP by
+    # setting x-llm-d-epp-version on every gateway hop; the gateway routes
+    # on it. See docs/coordinator_architecture.md (EPP rollout).
+    # -------------------------------------------------------------------
+    # - type: epp-split
+    #   params:
+    #     percent: {canary: 5}
+    #     # routes: [{values: [team-dev], to: canary}]
 
     # -------------------------------------------------------------------
     # replace-media-urls: an optional step executed prior to request
