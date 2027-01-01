@@ -691,9 +691,10 @@ func TestRunConcurrentPDRejectsOversizedHTTPError(t *testing.T) {
 
 func TestConcurrentPDNonStreamingUsageHoldWriteFailure(t *testing.T) {
 	const (
-		prefillHost  = "prefill:8000"
-		decodeBody   = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49}}}`
-		prefillUsage = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}}}`
+		prefillHost        = "prefill:8000"
+		decodeBody         = `{"id":"chatcmpl-test","object":"chat.completion","choices":[],"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":49}}}`
+		prefillUsage       = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"cached_tokens":7}}}`
+		prefillCreatedOnly = `{"usage":{"prompt_tokens":64,"completion_tokens":1,"total_tokens":65,"prompt_tokens_details":{"created_cache_tokens":57}}}`
 	)
 
 	for _, tc := range []struct {
@@ -702,6 +703,7 @@ func TestConcurrentPDNonStreamingUsageHoldWriteFailure(t *testing.T) {
 	}{
 		{name: "without_prefill_usage", prefillResponse: `{}`},
 		{name: "with_prefill_cached_tokens", prefillResponse: prefillUsage},
+		{name: "with_prefill_created_cache_tokens_only", prefillResponse: prefillCreatedOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spans := recordSpans(t)

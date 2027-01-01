@@ -70,9 +70,7 @@ func decodeMediaString(quoted []byte, plainASCII bool) string {
 	if plainASCII && len(quoted) >= 2 {
 		return viewString(quoted[1 : len(quoted)-1])
 	}
-	var s string
-	_ = json.Unmarshal(quoted, &s)
-	return s
+	return reqcommon.DecodeValidJSONString(quoted, false)
 }
 
 type chatScanner struct {

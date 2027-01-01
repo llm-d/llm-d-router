@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -82,7 +83,19 @@ func (u *uploadBody) update(f func()) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	f()
-	if u.returned && (u.uploaded || u.readers == 0) && u.release != nil {
+	if u.returned && (u.uploaded || u.readers == 0) {
+		u.releaseLocked()
+	}
+}
+
+func (u *uploadBody) abort() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.releaseLocked()
+}
+
+func (u *uploadBody) releaseLocked() {
+	if u.release != nil {
 		u.release()
 		u.release = nil
 		u.data = nil
@@ -122,20 +135,30 @@ func (r *uploadReader) Close() error {
 // io.EOF or Close, because closing it cancels the context of the pod call.
 type skipBody struct {
 	io.ReadCloser
-	c *call
+	c         *call
+	closeOnce sync.Once
 }
 
 func (b *skipBody) Read(p []byte) (int, error) {
+	returned := false
+	defer b.c.endOnPanic(&returned, b)
 	n, err := b.ReadCloser.Read(p)
 	if err == io.EOF {
 		b.c.end()
 	}
+	returned = true
 	return n, err
 }
 
 func (b *skipBody) Close() error {
-	err := b.ReadCloser.Close()
-	b.c.end()
+	var err error
+	b.closeOnce.Do(func() {
+		returned := false
+		defer b.c.endOnPanic(&returned, nil)
+		err = b.ReadCloser.Close()
+		returned = true
+		b.c.end()
+	})
 	return err
 }
 
@@ -147,7 +170,11 @@ type skipRWBody struct {
 }
 
 func (b skipRWBody) Write(p []byte) (int, error) {
-	return b.w.Write(p)
+	returned := false
+	defer b.c.endOnPanic(&returned, b.skipBody)
+	n, err := b.w.Write(p)
+	returned = true
+	return n, err
 }
 
 func newSkipBody(c *call, resp *http.Response) io.ReadCloser {
@@ -193,6 +220,14 @@ func newResponseBody(c *call, resp *http.Response, action engine.ResponseHeaderA
 }
 
 func (b *eppResponseBody) Read(p []byte) (int, error) {
+	returned := false
+	defer b.c.endOnPanic(&returned, b)
+	n, err := b.read(p)
+	returned = true
+	return n, err
+}
+
+func (b *eppResponseBody) read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -291,6 +326,21 @@ func (b *eppResponseBody) Close() error {
 		return nil
 	}
 	b.closed = true
+	returned := false
+	defer b.c.endOnPanic(&returned, nil)
+	err := b.drainAndClose()
+	returned = true
+	if b.err == nil || b.err == io.EOF {
+		// No read from the pod failed, so a call still open here was given up by its caller.
+		b.c.abandon()
+	} else {
+		b.c.end()
+	}
+	return err
+}
+
+func (b *eppResponseBody) drainAndClose() (err error) {
+	defer func() { err = b.upstream.Close() }()
 	// A caller that stopped scanning early did not record the whole stream, so
 	// the response is not drained or completed, and Session.Close ends it
 	// abnormally.
@@ -301,9 +351,7 @@ func (b *eppResponseBody) Close() error {
 	if b.finishOnClose && b.eof && isBlank(b.pending) && !aborted {
 		b.finishAt(b.eofAt)
 	}
-	err := b.upstream.Close()
-	b.c.end()
-	return err
+	return nil
 }
 
 func (b *eppResponseBody) drain() {
@@ -311,6 +359,10 @@ func (b *eppResponseBody) drain() {
 	defer stop.Stop()
 	for total := 0; total < drainLimit; {
 		n, err := b.upstream.Read(b.drainBuf[:])
+		if err != nil && err != io.EOF && context.Cause(b.c.ctx) != errDrainTimeout {
+			// A read that drainTimeout cut short is not a pod failure.
+			b.err = err
+		}
 		data := b.drainBuf[:n]
 		if !isBlank(data) {
 			return

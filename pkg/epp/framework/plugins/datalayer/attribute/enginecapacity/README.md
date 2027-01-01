@@ -54,6 +54,8 @@ The following plugins produce this attribute:
 
 The following plugins consume this attribute:
 
+- **`prefix-cache-affinity-filter`** (Scheduling): Sends a request to other endpoints when
+  the queues of all endpoints that hold its prefix are nearly full.
 - **`concurrency-detector`** (Flow Control): Supplies a limit when neither a matched
   `endpointOverrides` entry nor the pool-level configuration sets it. Logs a warning when
   its limit is above `MaxNumSeqs` plus `MaxQueuedRequests`.

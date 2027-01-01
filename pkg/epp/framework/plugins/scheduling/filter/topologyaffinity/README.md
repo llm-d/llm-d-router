@@ -13,7 +13,9 @@ Supports two deployment modes:
   profiles for a request. `disagg-profile-handler` selects the decode endpoint first,
   then runs the `prefill` profile to select a prefill endpoint. This plugin runs in the
   `prefill` profile and compares candidates against the decode pick, resolved from a
-  request attribute.
+  request attribute. In the `encode` profile, it compares candidates against the endpoint
+  that reads the encoder output: the prefill pick, or the decode pick when no prefill
+  stage runs.
 - **Coordinator, separate P/D EPPs**: the prefill EPP is picked first, in a different
   process. The prefill EPP's `topology-stamp-handler` plugin encodes its selected
   endpoint's topology onto a response header; the coordinator forwards that header onto
@@ -48,7 +50,7 @@ bandwidth. On that hardware, use `minAffinity: rack`, if the extractor populates
 Reads the `Topology` attribute (`topology-extractor`) from the candidate endpoints.
 
 The peer topology is resolved first from the `peer-endpoint` request attribute (single
-EPP, published by `disagg-profile-handler` before running the `prefill` profile), falling
+EPP, published by `disagg-profile-handler` before running the profile of a later stage), falling
 back to the `peerTopologyHeader` request header (coordinator mode) when the attribute is
 absent.
 

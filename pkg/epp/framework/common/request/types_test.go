@@ -1088,6 +1088,28 @@ func TestChatCompletionsRequestLazyMessagesConcurrentRead(t *testing.T) {
 	}
 }
 
+func TestMessagesRequestRawFieldsConcurrentRead(t *testing.T) {
+	r := (&MessagesRequest{}).
+		WithRawMessages(json.RawMessage(`[{"role":"user","content":"hi"}]`)).
+		WithRawSystem(json.RawMessage(`[{"type":"text","text":"s"}]`)).
+		WithRawTools(json.RawMessage(`[{"name":"n"}]`))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff([]AnthropicMessage{{Role: "user", Content: AnthropicContent{Raw: "hi"}}}, r.Messages()); diff != "" {
+				t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(AnthropicContent{Structured: []AnthropicContentBlock{{Type: "text", Text: "s"}}}, r.System()); diff != "" {
+				t.Errorf("System() mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff([]AnthropicTool{{Name: "n"}}, r.Tools()); diff != "" {
+				t.Errorf("Tools() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestLazyValuesReplacedBySetters(t *testing.T) {
 	chat := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message { return []Message{{Role: "lazy"}} })
 	if diff := cmp.Diff([]Message{{Role: "set"}}, chat.WithMessages([]Message{{Role: "set"}}).Messages()); diff != "" {
@@ -1096,6 +1118,21 @@ func TestLazyValuesReplacedBySetters(t *testing.T) {
 	responses := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`"lazy"`))
 	if diff := cmp.Diff("set", responses.WithInput("set").Input()); diff != "" {
 		t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+	}
+	messages := (&MessagesRequest{}).WithRawMessages(json.RawMessage(`[{"role":"lazy"}]`)).
+		WithRawSystem(json.RawMessage(`"lazy"`)).WithRawTools(json.RawMessage(`[{"name":"lazy"}]`)).
+		WithMessages([]AnthropicMessage{{Role: "set"}}).WithSystem(AnthropicContent{Raw: "set"}).WithTools([]AnthropicTool{{Name: "set"}})
+	if diff := cmp.Diff([]AnthropicMessage{{Role: "set"}}, messages.Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(AnthropicContent{Raw: "set"}, messages.System()); diff != "" {
+		t.Errorf("System() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]AnthropicTool{{Name: "set"}}, messages.Tools()); diff != "" {
+		t.Errorf("Tools() mismatch (-want +got):\n%s", diff)
+	}
+	if raw := messages.RawTools(); raw != nil {
+		t.Errorf("RawTools() = %s after WithTools, want nil", raw)
 	}
 }
 
