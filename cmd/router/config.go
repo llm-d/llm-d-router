@@ -75,6 +75,11 @@ type routerServerConfig struct {
 // before the pod closes it under a request.
 const defaultBackendIdleConnTimeout = 4 * time.Second
 
+// defaultBackendTimeout is above flowControl.defaultRequestTTL (60s by default),
+// so a request whose queue wait expires gets the engine's 429 or 503 and not a
+// 502. It also limits how long a hung pod holds a connection and a request body.
+const defaultBackendTimeout = 90 * time.Second
+
 // backendConfig configures the transport from cmd/router to the worker pods.
 type backendConfig struct {
 	Scheme              string        `mapstructure:"scheme"`
@@ -179,7 +184,7 @@ func loadConfig(path string) (*routerConfig, error) {
 	for key, value := range map[string]any{
 		"server.metrics_endpoint_auth":            true,
 		"backend.scheme":                          "http",
-		"backend.timeout":                         60 * time.Second,
+		"backend.timeout":                         defaultBackendTimeout,
 		"backend.max_idle_conns":                  1000,
 		"backend.max_idle_conns_per_host":         100,
 		"backend.idle_conn_timeout":               defaultBackendIdleConnTimeout,

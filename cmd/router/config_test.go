@@ -76,7 +76,7 @@ func TestLoadConfig_Defaults(t *testing.T) {
 
 	assert.Equal(t, backendConfig{
 		Scheme:              "http",
-		Timeout:             60 * time.Second,
+		Timeout:             90 * time.Second,
 		MaxIdleConns:        1000,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     4 * time.Second,
