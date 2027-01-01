@@ -239,19 +239,75 @@ func TestHandleECMooncakeUntypedMedia(t *testing.T) {
 	}
 }
 
-// TestHandleECMooncakeNoMetadataKeepsMedia pins that a part the encoder
-// reported no metadata for keeps its media and gets no ec_items entry.
-func TestHandleECMooncakeNoMetadataKeepsMedia(t *testing.T) {
-	const img = "https://example.com/a.jpg"
-	body := `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + img + `"}}]}]}`
-	h, rec := runECMooncake(t, reqcommon.PathChatCompletions, reqcommon.APITypeChatCompletions, body, func(_ map[string]any) string {
-		return `{"h":{"metadata":{},"item_indices":[0]}}`
-	})
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+// TestHandleECMooncakeKeepsMedia pins which parts keep their media when an
+// encoder reports no metadata for some of them. vLLM rejects a request that has
+// both raw media and embeds parts of one modality.
+func TestHandleECMooncakeKeepsMedia(t *testing.T) {
+	const img, img2, video = "https://example.com/a.jpg", "https://example.com/b.jpg", "https://example.com/a.mp4"
+	image := func(url string) string { return `{"type":"image_url","image_url":{"url":"` + url + `"}}` }
+	raw := func(part map[string]any) map[string]any {
+		part[reqcommon.FieldUUID] = ecMooncakeContentUUID(part)
+		return part
+	}
+	videoItem := func() map[string]any {
+		return map[string]any{"type": "video_url", "video_url": map[string]any{"url": video}}
+	}
 
-	assert.Equal(t, []any{imageURLItem(img)}, prefillContent(t, h.prefillBody))
-	ec := h.prefillBody[reqcommon.FieldECTransferParams].(map[string]any)
-	assert.NotContains(t, ec, ecMooncakeFieldItems)
+	tests := []struct {
+		name    string
+		content string
+		// noMetadata is the media whose encoder reports no metadata.
+		noMetadata string
+		want       []any
+	}{
+		{
+			name:       "single_image",
+			content:    image(img),
+			noMetadata: img,
+			want:       []any{raw(imageURLItem(img))},
+		},
+		{
+			name:       "one_of_two_images",
+			content:    image(img) + "," + image(img2),
+			noMetadata: img,
+			want:       []any{raw(imageURLItem(img)), raw(imageURLItem(img2))},
+		},
+		{
+			name:       "image_next_to_video",
+			content:    image(img) + `,{"type":"video_url","video_url":{"url":"` + video + `"}}`,
+			noMetadata: img,
+			want: []any{
+				raw(imageURLItem(img)),
+				map[string]any{
+					"type":         "video_embeds",
+					"video_embeds": map[string]any{"grid": []any{float64(1), float64(4), float64(6)}},
+					"uuid":         ecMooncakeContentUUID(videoItem()),
+				},
+			},
+		},
+		{
+			name:    "image_next_to_input_image",
+			content: `{"type":"input_image","image_url":"` + img + `"},` + image(img2),
+			want:    []any{inputImageItem(img), raw(imageURLItem(img2))},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := `{"model":"m","messages":[{"role":"user","content":[` + tt.content + `]}]}`
+			h, rec := runECMooncake(t, reqcommon.PathChatCompletions, reqcommon.APITypeChatCompletions, body, func(part map[string]any) string {
+				url := reqcommon.MediaPartURL(part)
+				if url == tt.noMetadata {
+					return `{"` + url + `":{"metadata":{},"item_indices":[0]}}`
+				}
+				return `{"` + url + `":{"metadata":{"grid":[[1,4,6]]},"item_indices":[0]}}`
+			})
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			assert.Equal(t, tt.want, prefillContent(t, h.prefillBody))
+			ec := h.prefillBody[reqcommon.FieldECTransferParams].(map[string]any)
+			assert.Len(t, ec[ecMooncakeFieldItems], len(tt.want), "the consumer loads every pushed embedding")
+		})
+	}
 }
 
 // TestHandleECMooncakeAudioStaysRaw pins that when an audio part is present

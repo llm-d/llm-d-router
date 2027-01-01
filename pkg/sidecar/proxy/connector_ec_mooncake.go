@@ -235,22 +235,27 @@ func applyECMooncakeItems(body map[string]any, items []ecMooncakeItem, apiType r
 }
 
 // rewriteECMooncakeMessages replaces each media part of a chat request with an
-// embeds part sized by the metadata its encoder reported. A part with no
-// metadata is left as sent and gets no ec_items entry, so the consumer
-// processes its media itself. Audio processors may consume placeholders from
-// other modalities, so when an audio part is present and any part lacks
-// metadata, every part stays raw and is tagged with its uuid instead.
+// embeds part sized by the metadata its encoder reported. It returns the
+// ec_items entries of the pushed items and the number of replaced parts.
+//
+// vLLM rejects a request that has both raw media and embeds parts of one
+// modality, so an item that cannot be replaced keeps the media of its whole
+// modality. Audio processors may consume placeholders from other modalities, so
+// in a request with audio it keeps the media of every part. A part that keeps
+// its media is tagged with the uuid the encoder got: the consumer finds the
+// pushed embedding by it, and the blocks of an earlier turn that sent the same
+// media as an embeds part.
 func rewriteECMooncakeMessages(body map[string]any, items []ecMooncakeItem) ([]map[string]any, int, error) {
-	hasAudio, anyMissing := false, false
+	keepMedia := make(map[reqcommon.Modality]bool)
+	hasAudio := false
 	for i := range items {
-		if modality, _ := reqcommon.PartModality(items[i].partType); modality == reqcommon.ModalityAudio {
-			hasAudio = true
-		}
-		if items[i].ecMMHash == "" || len(items[i].metadata()) == 0 {
-			anyMissing = true
+		modality, _ := reqcommon.PartModality(items[i].partType)
+		hasAudio = hasAudio || modality == reqcommon.ModalityAudio
+		if items[i].uuid == "" || len(items[i].metadata()) == 0 {
+			keepMedia[modality] = true
 		}
 	}
-	rawAudio := hasAudio && anyMissing
+	keepAll := hasAudio && len(keepMedia) > 0
 
 	messages, err := requestMessages(body)
 	if err != nil {
@@ -283,31 +288,24 @@ func rewriteECMooncakeMessages(body map[string]any, items []ecMooncakeItem) ([]m
 				}
 				it := &items[idx]
 				idx++
-				if it.ecMMHash == "" || it.uuid == "" {
-					if it.ecMMHash != "" {
-						transferItems = append(transferItems, it.transferItem())
-					}
-					continue
-				}
-				if rawAudio {
-					partMap[reqcommon.FieldUUID] = it.uuid
+				if it.ecMMHash != "" {
 					transferItems = append(transferItems, it.transferItem())
-					turnChanged = true
+				}
+				if it.uuid == "" {
 					continue
 				}
-				md := it.metadata()
-				if len(md) == 0 {
+				turnChanged = true
+				if modality, _ := reqcommon.PartModality(it.partType); keepAll || keepMedia[modality] {
+					partMap[reqcommon.FieldUUID] = it.uuid
 					continue
 				}
 				embedsType := ecMooncakeEmbedsTypes[it.partType]
 				array.Parts[j] = map[string]any{
 					reqcommon.FieldType: embedsType,
-					embedsType:          flattenECMetadata(md),
+					embedsType:          flattenECMetadata(it.metadata()),
 					reqcommon.FieldUUID: it.uuid,
 				}
-				transferItems = append(transferItems, it.transferItem())
 				rewritten++
-				turnChanged = true
 			}
 		}
 		if turnChanged {
