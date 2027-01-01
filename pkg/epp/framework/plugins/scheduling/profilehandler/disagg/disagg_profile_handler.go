@@ -87,11 +87,12 @@ func ParseStageOrder(s string) (StageOrder, error) {
 // The value is an Endpoint.
 var PeerEndpointAttributeKey = plugin.NewDataKey("peer-endpoint", DisaggProfileHandlerType)
 
-// prefillDeclinedAttributeKey marks, for decode-first mode, that the PD
-// decider itself chose not to run the prefill profile, or not to use the
-// endpoint it picked (or no PD decider is configured). ProcessResults reads
-// this to tell that intentional skip apart from a prefill profile that was
-// picked to run and then failed to find any endpoint: both leave
+// prefillDeclinedAttributeKey marks that prefill was skipped on purpose: in
+// decode-first mode the PD decider chose not to run the prefill profile, or not
+// to use the endpoint it picked (or no PD decider is configured, or the route has
+// no P/D), and in either mode decodeOnlyPromptLists skips it for a prompt list.
+// ProcessResults reads this to tell that intentional skip apart from a prefill
+// profile that was picked to run and then failed to find any endpoint: both leave
 // profileResults[prefillProfile] as a nil entry, but only the former is safe to
 // complete decode-only. The value is a bool.
 var prefillDeclinedAttributeKey = plugin.NewDataKey("prefill-declined", DisaggProfileHandlerType)
@@ -115,6 +116,8 @@ type DisaggProfileHandlerParameters struct {
 	Profiles          disaggProfilesParameters `json:"profiles"`
 	Deciders          disaggDecidersParameters `json:"deciders"`
 	ReportPrefillRank bool                     `json:"reportPrefillRank,omitempty"`
+	// DecodeOnlyPromptLists skips prefill for /v1/completions requests with several prompts.
+	DecodeOnlyPromptLists bool `json:"decodeOnlyPromptLists,omitempty"`
 }
 
 // HandlerFactory is the unified factory for all disaggregation profile handlers.
@@ -170,7 +173,8 @@ func HandlerFactory(name string, rawParameters *json.Decoder, handle plugin.Hand
 	handler := NewDisaggProfileHandler(
 		parameters.Profiles.Decode, parameters.Profiles.Prefill, parameters.Profiles.Encode,
 		pdDecider, encodeDecider,
-	).WithStageOrder(parameters.StageOrder).WithReportPrefillRank(parameters.ReportPrefillRank)
+	).WithStageOrder(parameters.StageOrder).WithReportPrefillRank(parameters.ReportPrefillRank).
+		WithDecodeOnlyPromptLists(parameters.DecodeOnlyPromptLists)
 	return handler.WithName(name), nil
 }
 
@@ -260,6 +264,8 @@ type Handler struct {
 	pdDecider         deciderPlugin
 	encodeDecider     deciderPlugin
 	reportPrefillRank bool
+
+	decodeOnlyPromptLists bool
 }
 
 // TypedName returns the typed name of the plugin.
@@ -281,6 +287,13 @@ func (h *Handler) WithStageOrder(stageOrder StageOrder) *Handler {
 // x-llm-d-prefiller-data-parallel-rank for multi-port prefill endpoints.
 func (h *Handler) WithReportPrefillRank(enabled bool) *Handler {
 	h.reportPrefillRank = enabled
+	return h
+}
+
+// WithDecodeOnlyPromptLists controls whether a /v1/completions request with
+// several prompts is scheduled without prefill.
+func (h *Handler) WithDecodeOnlyPromptLists(enabled bool) *Handler {
+	h.decodeOnlyPromptLists = enabled
 	return h
 }
 
@@ -423,7 +436,7 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile && !encodeExecuted {
 		prefillRes, executed := profileResults[h.prefillProfile]
 		if !executed {
-			if h.pdDecider != nil && hasPDRoute(request) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
+			if h.pdDecider != nil && h.prefillApplies(request) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
 				// Publish the decode pick so plugins in the prefill profile (e.g.
 				// topology affinity) can compare candidates against it.
 				request.PutAttribute(PeerEndpointAttributeKey, decodeRes.TargetEndpoints[0])
@@ -440,9 +453,9 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 	return h.pickEncode(ctx, span, request, profiles, profileResults)
 }
 
-// declinePrefill records that the PD decider chose decode-only: the nil result
-// marks the prefill profile as evaluated, so the decider is not asked again, and
-// the attribute tells this intentional skip apart from a failed run.
+// declinePrefill records that the request is served decode-only on purpose: the
+// nil result marks the prefill profile as evaluated, so it is not considered
+// again, and the attribute tells this intentional skip apart from a failed run.
 func (h *Handler) declinePrefill(span trace.Span, request *scheduling.InferenceRequest, profileResults map[string]*scheduling.ProfileRunResult) {
 	profileResults[h.prefillProfile] = nil
 	request.PutAttribute(prefillDeclinedAttributeKey, true)
@@ -468,11 +481,15 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 
 	// ── Stage 1: Prefill (optional) ────────────────────────────────────────
 	// In prefill-first mode, prefill runs whenever the prefill profile is
-	// configured and the request has a P/D route.
+	// configured and the request has a P/D route, except for prompt lists with
+	// decodeOnlyPromptLists.
 	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile && hasPDRoute(request) {
 		if _, executed := profileResults[h.prefillProfile]; !executed {
-			span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_prefill"))
-			return map[string]scheduling.SchedulerProfile{h.prefillProfile: profiles[h.prefillProfile]}
+			if h.prefillApplies(request) {
+				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_prefill"))
+				return map[string]scheduling.SchedulerProfile{h.prefillProfile: profiles[h.prefillProfile]}
+			}
+			h.declinePrefill(span, request, profileResults)
 		}
 	}
 
@@ -491,6 +508,26 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 
 	span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_decode"))
 	return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
+}
+
+// prefillApplies reports whether the handler may schedule prefill for the
+// request. Prompt length and cache state are left to the decider.
+func (h *Handler) prefillApplies(request *scheduling.InferenceRequest) bool {
+	return hasPDRoute(request) && (!h.decodeOnlyPromptLists || !isPromptList(request))
+}
+
+// isPromptList reports whether the request is a /v1/completions request with
+// several prompts.
+func isPromptList(request *scheduling.InferenceRequest) bool {
+	if request.Body == nil {
+		return false
+	}
+	payload, ok := request.Body.Payload.(fwkrequest.PayloadMap)
+	if !ok {
+		return false
+	}
+	apiType, ok := reqcommon.MatchAPIType(inferencePath(request))
+	return ok && apiType == reqcommon.APITypeCompletions && reqcommon.PromptCount(payload) > 1
 }
 
 // pickEncode returns the encode profile if that stage still has to run, and
@@ -545,7 +582,7 @@ func inferencePath(request *scheduling.InferenceRequest) string {
 }
 
 // prefillRequiredButFailed reports whether the prefill profile was picked to
-// run and found no endpoint, as opposed to the PD decider declining it.
+// run and found no endpoint, as opposed to prefill being skipped on purpose.
 func (h *Handler) prefillRequiredButFailed(request *scheduling.InferenceRequest, profileResults map[string]*scheduling.ProfileRunResult) bool {
 	prefillRes, ok := profileResults[h.prefillProfile]
 	if !ok || prefillRes != nil {

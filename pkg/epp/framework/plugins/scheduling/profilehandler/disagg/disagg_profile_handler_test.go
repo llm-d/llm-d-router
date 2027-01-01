@@ -43,7 +43,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -935,6 +937,121 @@ func TestHandler_PD_PathWithoutPDRoute(t *testing.T) {
 			res, err := h.ProcessResults(ctx, req, results)
 			require.NoError(t, err, "a request without a P/D route must not need a prefill pod")
 			assert.NotContains(t, res.ProfileResults, DefaultPrefillProfile)
+		})
+	}
+}
+
+func TestHandler_DecodeOnlyPromptLists(t *testing.T) {
+	ctx := t.Context()
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+	const enabled = `"decodeOnlyPromptLists":true`
+	tests := []struct {
+		name        string
+		option      string
+		path        string
+		parsedPath  string
+		prompt      string
+		wantPrefill bool
+	}{
+		{name: "string_list", option: enabled, path: reqcommon.PathCompletions, prompt: `["a","b"]`},
+		{name: "token_id_lists", option: enabled, path: reqcommon.PathCompletions, prompt: `[[1,2],[3]]`},
+		{name: "envelope_path", option: enabled, path: "/envelope", parsedPath: reqcommon.PathCompletions, prompt: `["a","b"]`},
+		{name: "one_string", option: enabled, path: reqcommon.PathCompletions, prompt: `"a"`, wantPrefill: true},
+		{name: "list_of_one", option: enabled, path: reqcommon.PathCompletions, prompt: `["a"]`, wantPrefill: true},
+		{name: "flat_token_ids", option: enabled, path: reqcommon.PathCompletions, prompt: `[1,2]`, wantPrefill: true},
+		{name: "other_route", option: enabled, path: reqcommon.PathChatCompletions, prompt: `["a","b"]`, wantPrefill: true},
+		{name: "default", path: reqcommon.PathCompletions, prompt: `["a","b"]`, wantPrefill: true},
+	}
+	orders := []struct {
+		name   string
+		params string
+	}{
+		{name: "decode_first", params: `"deciders":{"prefill":"` + AlwaysDisaggPDDeciderPluginType + `"}`},
+		{name: "prefill_first", params: `"stageOrder":"prefill-first"`},
+	}
+	for _, tt := range tests {
+		for _, order := range orders {
+			t.Run(tt.name+"_"+order.name, func(t *testing.T) {
+				handle := handleWithDeciders(ctx)
+				params := order.params
+				if tt.option != "" {
+					params += "," + tt.option
+				}
+				p, err := HandlerFactory("handler", json.NewDecoder(strings.NewReader("{"+params+"}")), handle)
+				require.NoError(t, err)
+				h := p.(*Handler)
+
+				req := completionsRequest(testLongPrompt)
+				req.Headers = map[string]string{":path": tt.path}
+				req.Body.ParsedPath = tt.parsedPath
+				req.Body.Payload = fwkrequest.PayloadMap{reqcommon.FieldPrompt: json.RawMessage(tt.prompt)}
+
+				results := map[string]*scheduling.ProfileRunResult{}
+				for picked := h.Pick(ctx, req, profiles, results); len(picked) > 0; picked = h.Pick(ctx, req, profiles, results) {
+					for name := range picked {
+						results[name] = makeProfileRunResult(name + "-pod")
+					}
+				}
+				res, err := h.ProcessResults(ctx, req, results)
+				require.NoError(t, err)
+				assert.Contains(t, res.ProfileResults, defaultDecodeProfile)
+				assert.Equal(t, tt.wantPrefill, res.ProfileResults[DefaultPrefillProfile] != nil)
+				assert.Equal(t, !tt.wantPrefill, res.PrefillDeclined)
+			})
+		}
+	}
+}
+
+// The decode endpoint computes the prompts of a list that skips prefill, so
+// inflight-load-producer has to count them there.
+func TestHandler_DecodeOnlyPromptLists_InFlightLoad(t *testing.T) {
+	ctx := t.Context()
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+	}
+	for name, params := range map[string]string{
+		"decode_first":  `{"decodeOnlyPromptLists":true,"deciders":{"prefill":"` + AlwaysDisaggPDDeciderPluginType + `"}}`,
+		"prefill_first": `{"decodeOnlyPromptLists":true,"stageOrder":"prefill-first"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			handle := handleWithDeciders(ctx)
+			p, err := HandlerFactory("handler", json.NewDecoder(strings.NewReader(params)), handle)
+			require.NoError(t, err)
+			h := p.(*Handler)
+			p, err = inflightload.InFlightLoadProducerFactory("load", json.NewDecoder(strings.NewReader(
+				`{"addEstimatedOutputTokens":true,"maxEstimatedOutputTokens":0}`)), handle)
+			require.NoError(t, err)
+			load := p.(*inflightload.InFlightLoadProducer)
+
+			req := completionsRequest("")
+			req.RequestID = "prompt-list"
+			req.Headers = map[string]string{":path": reqcommon.PathCompletions}
+			req.Body.Payload = fwkrequest.PayloadMap{reqcommon.FieldPrompt: json.RawMessage(`[[1,2,3],[4,5]]`)}
+			req.Body.TokenizedRequest.Prompts = []fwkrequest.PromptTokens{{TokenIDs: []uint32{1, 2, 3}}, {TokenIDs: []uint32{4, 5}}}
+
+			endpoints := map[string]scheduling.Endpoint{}
+			for profile, role := range map[string]string{defaultDecodeProfile: bylabel.RoleDecode, DefaultPrefillProfile: bylabel.RolePrefill} {
+				endpoints[profile] = kvEndpoint(profile, role, "", nil)
+			}
+			results := map[string]*scheduling.ProfileRunResult{}
+			for picked := h.Pick(ctx, req, profiles, results); len(picked) > 0; picked = h.Pick(ctx, req, profiles, results) {
+				for profile := range picked {
+					results[profile] = &scheduling.ProfileRunResult{TargetEndpoints: []scheduling.Endpoint{endpoints[profile]}}
+				}
+			}
+			res, err := h.ProcessResults(ctx, req, results)
+			require.NoError(t, err)
+			require.NoError(t, load.PreRequest(ctx, req, res))
+
+			decode := endpoints[defaultDecodeProfile].GetMetadata().ID.String()
+			prefill := endpoints[DefaultPrefillProfile].GetMetadata().ID.String()
+			assert.Equal(t, int64(5), load.GetTokens(decode))
+			assert.Zero(t, load.GetTokens(prefill))
+			assert.Zero(t, load.GetRequests(prefill))
 		})
 	}
 }

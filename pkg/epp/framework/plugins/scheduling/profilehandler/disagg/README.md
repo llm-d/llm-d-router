@@ -52,13 +52,14 @@ The handler is invoked repeatedly by the framework until all stages are complete
 ##### Parameters
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `stageOrder` | `string` | No | `"decode-first"` | Order of the stages: `decode-first` runs decode, then prefill, then encode, and the prefill decider inspects the picked decode endpoint. `prefill-first` runs prefill, then decode, then encode, runs prefill for every request on a P/D route when the prefill profile is configured (other routes run decode only), and does not accept a prefill decider. |
+| `stageOrder` | `string` | No | `"decode-first"` | Order of the stages: `decode-first` runs decode, then prefill, then encode, and the prefill decider inspects the picked decode endpoint. `prefill-first` runs prefill, then decode, then encode, runs prefill for every request on a P/D route when the prefill profile is configured (other routes, and prompt lists with `decodeOnlyPromptLists`, run decode only), and does not accept a prefill decider. |
 | `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. An explicit name must match a configured scheduling profile. |
 | `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. An explicit name must match a configured scheduling profile. |
 | `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. An explicit name must match a configured scheduling profile. |
 | `deciders.prefill` | `string` | No | — | Name of the prefill decider plugin. When set, enables P/D disaggregation (`decode-first` only). |
 | `deciders.encode` | `string` | No | — | Name of the encode decider plugin. When set, enables E disaggregation. |
 | `reportPrefillRank` | `bool` | No | `false` | Send the prefill endpoint `RankIndex` in `x-llm-d-prefiller-data-parallel-rank` even when `RankByHeader` is false. Set to `true` for multi-port SGLang prefill pools so the sidecar sets `disagg_prefill_dp_rank` on both legs. |
+| `decodeOnlyPromptLists` | `bool` | No | `false` | Skip prefill, in either stage order, for a `/v1/completions` request with several prompts. Set to `true` when the sidecar runs with `--kv-connector` `nixlv2` or `mooncake`, which send such a request to the decoder only. Otherwise the EPP can pick a prefill endpoint and count load on it for a prefill that does not run. Leave `false` for connectors that keep P/D for prompt lists. It has no effect with `passthrough-parser`, which does not read the prompt. With the sidecar's `--enable-p2p-pull`, use vLLM 0.36.0 or later with `kv_load_failure_policy: recompute`: the prompts of a list share one pull ID, which can stop the engine in 0.27.0 through 0.35.0 and fail the pull in later versions. |
 
 ##### Example
 
