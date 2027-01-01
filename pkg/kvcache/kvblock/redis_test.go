@@ -19,6 +19,7 @@ package kvblock_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -851,4 +852,38 @@ func TestRedisLookup_ConcurrentWithSpeculativeFields(t *testing.T) {
 	for err := range errCh {
 		require.NoError(t, err)
 	}
+}
+
+func TestRedisClear_SkipsNonRequestHashes(t *testing.T) {
+	server := miniredis.RunT(t)
+	index, err := NewRedisIndex(&RedisIndexConfig{Address: server.Addr()})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	target := PodEntry{PodIdentifier: "target", DeviceTier: "gpu"}
+	keys := []BlockHash{111, ^BlockHash(0)}
+	require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{target}))
+
+	// The field decodes as a matching PodEntry but belongs to another hash.
+	const field = `{"PodIdentifier":"target","revision":7}`
+	foreign := []string{"other:metadata", "0111", "111:meta", "18446744073709551616"}
+	for _, key := range foreign {
+		server.HSet(key, field, "v1")
+	}
+	var reads atomic.Int64
+	server.Server().SetPreHook(func(_ *miniredisserver.Peer, command string, args ...string) bool {
+		if command == "HKEYS" && len(args) == 1 && slices.Contains(foreign, args[0]) {
+			reads.Add(1)
+		}
+		return false
+	})
+
+	require.NoError(t, index.Clear(ctx, target.PodIdentifier))
+	for _, key := range keys {
+		require.False(t, server.Exists(key.String()))
+	}
+	for _, key := range foreign {
+		require.Equal(t, "v1", server.HGet(key, field), key)
+	}
+	require.Zero(t, reads.Load())
 }
