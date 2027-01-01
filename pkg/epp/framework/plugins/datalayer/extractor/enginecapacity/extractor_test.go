@@ -19,7 +19,9 @@ package enginecapacity
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -237,50 +239,119 @@ func equalPtr(got, want *int64) bool {
 	return *got == *want
 }
 
-func TestParsePodEngineCapacity_ContainerOrder(t *testing.T) {
-	// The data-parallel flags come from the container that sets --max-num-seqs.
-	pod := makePod("worker-1", true,
-		container([]string{"sidecar"}, []string{"--verbose", "--data-parallel-size", "8"}),
-		container(nil, []string{"--max-num-seqs", "256"}),
-	)
-	got, ok := parsePodEngineCapacity(pod)
-	if want := (podCapacity{hasSeqs: true, engine: 256, port: 256}); !ok || got != want {
-		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
+func TestParseCapacity(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		command, args []string
+		want          podCapacity
+	}{
+		{name: "command_and_args", command: []string{"vllm", "serve", "model", "-dp", "2"}, args: []string{"--max-num-seqs=64"}, want: podCapacity{hasSeqs: true, engine: 64, port: 128}},
+		// A shell wrapper carries the whole engine command line as one argument.
+		{name: "script", command: []string{"bash", "-c"}, args: []string{"vllm serve model --data-parallel-size 4 --max-num-seqs 256"}, want: podCapacity{hasSeqs: true, engine: 256, port: 1024}},
+		{name: "no_limit", args: []string{"--model", "qwen", "-dp", "2"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseCapacity(commandLine(container(tt.command, tt.args))); got != tt.want {
+				t.Errorf("capacity = %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestParsePodEngineCapacity_CommandAndArgsCombined(t *testing.T) {
-	pod := makePod("worker-2", true,
-		container([]string{"vllm", "serve", "model", "-dp", "2"}, []string{"--max-num-seqs=64"}),
-	)
-	got, ok := parsePodEngineCapacity(pod)
-	if want := (podCapacity{hasSeqs: true, engine: 64, port: 128}); !ok || got != want {
-		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
+// portedContainer is a container with the ports that it declares.
+func portedContainer(args []string, ports ...int64) map[string]any {
+	c := container(nil, args)
+	list := make([]any, 0, len(ports))
+	for _, port := range ports {
+		list = append(list, map[string]any{"containerPort": port})
+	}
+	c["ports"] = list
+	return c
+}
+
+// TestEngineBehindPort gives each endpoint the limits of the engine behind its
+// port. Every engine sets another --max-num-seqs.
+func TestEngineBehindPort(t *testing.T) {
+	const unknown = 0
+	prefill, decode := []string{"--max-num-seqs", "16"}, []string{"--max-num-seqs", "256"}
+	sidecar := []string{"--port=8000", "--model-server-port=8200"}
+	native := container(nil, sidecar)
+	native["restartPolicy"] = "Always"
+	for _, tt := range []struct {
+		name             string
+		containers, init []map[string]any
+		// want is the --max-num-seqs of the endpoint on each port.
+		want map[string]int64
+	}{
+		{name: "declared_ports", containers: []map[string]any{portedContainer(prefill, 8000), portedContainer(decode, 8001)}, want: map[string]int64{"8000": 16, "8001": 256}},
+		{name: "ports_on_the_command_line", containers: []map[string]any{container(nil, append([]string{"--port=8000"}, prefill...)), container(nil, append([]string{"--port", "8001"}, decode...))}, want: map[string]int64{"8000": 16, "8001": 256}},
+		{name: "two_engines_without_ports", containers: []map[string]any{container(nil, prefill), container(nil, decode)}, want: map[string]int64{"8000": unknown}},
+		{name: "one_engine_without_ports", containers: []map[string]any{container([]string{"helper"}, []string{"--data-parallel-size", "8"}), container(nil, decode)}, want: map[string]int64{"8000": 256}},
+		{name: "one_engine_with_a_port_for_each_rank", containers: []map[string]any{portedContainer(decode, 8000)}, want: map[string]int64{"8000": 256, "8001": 256}},
+		{name: "llm_d_sidecar", containers: []map[string]any{container(nil, sidecar), portedContainer(decode, 8200), portedContainer(prefill, 8100)}, want: map[string]int64{"8000": 256, "8100": 16}},
+		{name: "llm_d_sidecar_as_init_container", containers: []map[string]any{portedContainer(prefill, 8100), portedContainer(decode, 8200)}, init: []map[string]any{native}, want: map[string]int64{"8000": 256, "8100": 16}},
+		{name: "other_proxy", containers: []map[string]any{portedContainer(nil, 8443), portedContainer(decode, 8000)}, want: map[string]int64{"8443": 256}},
+		{name: "second_engine_without_limits", containers: []map[string]any{portedContainer(prefill, 8000), portedContainer(nil, 8001)}, want: map[string]int64{"8000": 16, "8001": unknown}},
+		{name: "finished_init_container", containers: []map[string]any{portedContainer(decode, 8000)}, init: []map[string]any{portedContainer(prefill, 8000)}, want: map[string]int64{"8000": 256}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, epH, podH := getHandlers(t)
+			pod := makePod("pod", true, tt.containers...)
+			if tt.init != nil {
+				list := make([]any, 0, len(tt.init))
+				for _, c := range tt.init {
+					list = append(list, c)
+				}
+				_ = unstructured.SetNestedSlice(pod.Object, list, "spec", "initContainers")
+			}
+			if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+				t.Fatalf("podH.Extract: %v", err)
+			}
+			endpoints := make(map[string]fwkdl.Endpoint, len(tt.want))
+			// The last port comes first, so an endpoint can lose the limits that it got
+			// before the other one came.
+			for i, port := range slices.Backward(slices.Sorted(maps.Keys(tt.want))) {
+				endpoints[port] = newRankEndpoint("pod", i)
+				endpoints[port].GetMetadata().Port = port
+				if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, endpoints[port])); err != nil {
+					t.Fatalf("epH.Extract: %v", err)
+				}
+			}
+			for port, want := range tt.want {
+				got, ok := readCapacity(endpoints[port])
+				if !ok {
+					t.Fatalf("port %s: no EngineCapacity attribute", port)
+				}
+				if want == unknown && got.MaxNumSeqs != nil || want != unknown && (got.MaxNumSeqs == nil || *got.MaxNumSeqs != want) {
+					t.Errorf("port %s: MaxNumSeqs = %v, want %d", port, ptrStr(got.MaxNumSeqs), want)
+				}
+			}
+		})
 	}
 }
 
-func TestParsePodEngineCapacity_ScriptStringForm(t *testing.T) {
-	// A shell wrapper carries the whole engine command line as one argument.
-	pod := makePod("worker-2b", true,
-		container([]string{"bash", "-c"}, []string{"vllm serve model --data-parallel-size 4 --max-num-seqs 256"}),
-	)
-	got, ok := parsePodEngineCapacity(pod)
-	if want := (podCapacity{hasSeqs: true, engine: 256, port: 1024}); !ok || got != want {
-		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
+// TestQueueOfEachContainer checks that the endpoints of another container do not
+// count as ranks: each SGLang container is behind one port with all its ranks.
+func TestQueueOfEachContainer(t *testing.T) {
+	_, epH, podH := getHandlers(t)
+	pod := makePod("pod", true,
+		portedContainer([]string{"--dp-size", "2", "--max-queued-requests", "5"}, 8000),
+		portedContainer([]string{"--dp-size", "4", "--max-queued-requests", "5"}, 8001))
+	if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
 	}
-}
-
-func TestParsePodEngineCapacity_NoFlags_NotFound(t *testing.T) {
-	pod := makePod("worker-3", true, container(nil, []string{"--model", "qwen", "-dp", "2"}))
-	if got, ok := parsePodEngineCapacity(pod); ok {
-		t.Errorf("expected no capacity, got %+v", got)
+	endpoints := []fwkdl.Endpoint{newRankEndpoint("pod", 0), newRankEndpoint("pod", 1)}
+	for i, ep := range endpoints {
+		ep.GetMetadata().Port = strconv.Itoa(8000 + i)
+		if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+			t.Fatalf("epH.Extract: %v", err)
+		}
 	}
-}
-
-func TestParsePodEngineCapacity_NoContainers_NotFound(t *testing.T) {
-	pod := makePod("worker-4", true)
-	if got, ok := parsePodEngineCapacity(pod); ok {
-		t.Errorf("expected no capacity, got %+v", got)
+	for i, want := range []int64{10, 20} {
+		got, ok := readCapacity(endpoints[i])
+		if !ok || got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != want {
+			t.Errorf("endpoint %d: capacity %+v, want a queue cap of %d", i, got, want)
+		}
 	}
 }
 

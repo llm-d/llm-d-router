@@ -25,9 +25,16 @@ the serving container's command line.
 The following plugins produce this attribute:
 
 - **`engine-capacity-extractor`** (Data Layer): Parses `--max-num-seqs`, the
-  engine's queue cap and the data-parallel flags from the pod's serving
-  container command line and stamps every endpoint of the pod. A rank endpoint
-  (one per rank of a pod with the `llm-d.ai/data-parallel-size-local`
+  engine's queue cap and the data-parallel flags from the container command
+  lines of the pod, and stamps every endpoint of the pod.
+
+  In a pod with several engine containers, each endpoint gets the limits of the
+  container that owns its port, by a declared `containerPort` or by `--port`.
+  Behind an llm-d sidecar that is the container on `--model-server-port`. When
+  the pod spec does not tell the engine of an endpoint, the attribute carries no
+  limits. A pod with one engine container needs no port.
+
+  A rank endpoint (one per rank of a pod with the `llm-d.ai/data-parallel-size-local`
   annotation) gets `--max-num-seqs`. Any other endpoint gets `--max-num-seqs` times the
   engines its port runs requests on: `--data-parallel-size` with internal load
   balancing, `--data-parallel-size-local` with hybrid load balancing, and one
@@ -38,7 +45,7 @@ The following plugins produce this attribute:
   (`--max_num_seqs`).
   The queue cap comes from one of these flags:
   - SGLang's `--max-queued-requests` caps the queue of each rank. The only
-    endpoint of a pod gets it times `--dp-size` and `--attn-dp-size`. Each of
+    endpoint of a container gets it times `--dp-size` and `--attn-dp-size`. Each of
     several endpoints, one per rank behind a header or on a port of its own,
     gets the value itself. With `--disaggregation-mode prefill` or `decode`,
     SGLang ignores the cap and the attribute carries none.

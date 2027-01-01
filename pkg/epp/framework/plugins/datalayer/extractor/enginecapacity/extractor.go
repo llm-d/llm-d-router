@@ -18,10 +18,11 @@ limitations under the License.
 // with an EngineCapacity attribute carrying the request limits the serving
 // engine was configured with.
 //
-// The limits are parsed from the pod's serving container command line
+// The limits are parsed from the command lines of the pod's containers
 // (--max-num-seqs and the engine's queue cap) at Pod notification time and
-// cached per pod. An engine whose command line sets neither yields no
-// attribute, and consumers keep their configured capacity.
+// cached per pod. An endpoint gets those of the engine behind its port. A pod
+// whose command lines set neither yields no attribute, and consumers keep their
+// configured capacity.
 //
 // vLLM applies --max-num-seqs to each data-parallel engine. An endpoint that
 // carries every rank behind its port (RankByHeader unset) gets --max-num-seqs
@@ -32,6 +33,7 @@ package enginecapacity
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -76,6 +78,11 @@ const (
 	// maxWaitingQueueLengthFlag is llm-d-inference-sim's cap on the waiting
 	// queue of one data-parallel rank. Each rank serves on a port of its own.
 	maxWaitingQueueLengthFlag = "--max-waiting-queue-length"
+
+	// portFlag is the port that an engine or the llm-d sidecar listens on, and
+	// modelServerPortFlag the port of the engine behind the sidecar.
+	portFlag            = "--port"
+	modelServerPortFlag = "--model-server-port"
 )
 
 // vLLM data-parallel flags, each in its long and short form.
@@ -96,7 +103,58 @@ var (
 	sglangAttnDPSizeFlags = []string{"--attn-dp-size", "--attention-data-parallel-size"}
 )
 
-// podCapacity is the request capacity parsed from a pod's command line.
+// podEngines is what the command lines and ports of a pod's containers say
+// about its engines.
+type podEngines struct {
+	// engines are the containers whose command line sets a limit.
+	engines []engineContainer
+	// sidecars maps the port of an llm-d sidecar to the port of its engine.
+	sidecars map[string]string
+	// otherPorts are the ports of the containers that set no limit.
+	otherPorts []string
+}
+
+// engineContainer is a container that sets a limit, and its ports as far as the
+// pod spec tells them.
+type engineContainer struct {
+	ports    []string
+	capacity podCapacity
+}
+
+// onPort returns the index of the engine that listens on the port or has an
+// llm-d sidecar there, or -1.
+func (p podEngines) onPort(port string) int {
+	if target, ok := p.sidecars[port]; ok {
+		port = target
+	}
+	return slices.IndexFunc(p.engines, func(e engineContainer) bool { return slices.Contains(e.ports, port) })
+}
+
+// assign returns the index of the engine behind each port, or -1 when the pod
+// spec does not tell. A pod with one engine needs no port: the engine is behind
+// every port, as with one port for each rank or a proxy of another kind in
+// front. The exception is the port of a second container when the engine is
+// reached on its own port. That container can be an engine without limits.
+func (p podEngines) assign(ports []string) []int {
+	assigned := make([]int, len(ports))
+	reached := false
+	for i, port := range ports {
+		assigned[i] = p.onPort(port)
+		reached = reached || assigned[i] >= 0
+	}
+	if len(p.engines) != 1 {
+		return assigned
+	}
+	for i, port := range ports {
+		if assigned[i] < 0 && (!reached || !slices.Contains(p.otherPorts, port)) {
+			assigned[i] = 0
+		}
+	}
+	return assigned
+}
+
+// podCapacity is the request capacity parsed from the command line of an
+// engine container.
 type podCapacity struct {
 	// hasSeqs reports that the command line sets --max-num-seqs. Without it
 	// engine and port are zero.
@@ -109,18 +167,18 @@ type podCapacity struct {
 	// at math.MaxInt64.
 	port int64
 	// engineQueue and portQueue are the requests that can wait on one engine
-	// and on the engines of the pod behind a single port. Nil when the command
+	// and on the engines of the container behind a single port. Nil when the command
 	// line does not tell.
 	engineQueue, portQueue *int64
 }
 
-// forEndpoint returns the EngineCapacity of an endpoint of a pod that has
-// podEndpoints of them. Each of several endpoints has the queue of one engine:
+// forEndpoint returns the EngineCapacity of an endpoint of a container that has
+// endpoints of them. Each of several endpoints has the queue of one engine:
 // the ranks share a port behind a header or, as with SGLang's Rust server, have
 // a port each, which the command line does not show.
-func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, podEndpoints int) *attrenginecapacity.EngineCapacity {
+func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, endpoints int) *attrenginecapacity.EngineCapacity {
 	seqs, queue := c.port, c.portQueue
-	if podEndpoints > 1 {
+	if endpoints > 1 {
 		queue = c.engineQueue
 	}
 	if meta := ep.GetMetadata(); meta != nil && meta.RankByHeader {
@@ -149,10 +207,10 @@ type EngineCapacityExtractor struct {
 	// Outer key: {Name, Namespace}; inner key: endpoint NamespacedName.
 	// One pod may have N rank endpoints, each with a distinct inner key.
 	endpoints map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint
-	// capacities caches the limits parsed from each pod's command line
+	// capacities caches the limits parsed from each pod's command lines
 	// (ready pods only). Populated by Pod notifications; cleared on pod
-	// delete. A pod whose command line sets no limit has no entry.
-	capacities map[types.NamespacedName]podCapacity
+	// delete. A pod whose command lines set no limit has no entry.
+	capacities map[types.NamespacedName]podEngines
 }
 
 // Factory is the plugin factory for engine-capacity-extractor.
@@ -165,7 +223,7 @@ func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplug
 		dk:         attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name),
 		slot:       fwkdl.NewSlot[*attrenginecapacity.EngineCapacity](attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name)),
 		endpoints:  make(map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint),
-		capacities: make(map[types.NamespacedName]podCapacity),
+		capacities: make(map[types.NamespacedName]podEngines),
 	}, nil
 }
 
@@ -206,16 +264,35 @@ func (e *EngineCapacityExtractor) RegisterDependencies(r fwkdl.Registrar) error 
 	})
 }
 
-// stampLocked writes the pod's cached capacity to its endpoints. The caller
-// holds mu.
+// stampLocked writes the cached capacity of the pod's engines to their
+// endpoints. An endpoint whose engine is unknown gets a capacity without
+// limits, since it can carry limits from before the pod's next endpoint came.
+// The caller holds mu.
 func (e *EngineCapacityExtractor) stampLocked(pod types.NamespacedName) {
-	capacity, ok := e.capacities[pod]
+	engines, ok := e.capacities[pod]
 	if !ok {
 		return
 	}
-	endpoints := e.endpoints[pod]
-	for _, ep := range endpoints {
-		e.slot.Put(ep.GetAttributes(), capacity.forEndpoint(ep, len(endpoints)))
+	endpoints := slices.Collect(maps.Values(e.endpoints[pod]))
+	ports := make([]string, len(endpoints))
+	for i, ep := range endpoints {
+		if meta := ep.GetMetadata(); meta != nil {
+			ports[i] = meta.Port
+		}
+	}
+	assigned := engines.assign(ports)
+	perEngine := make([]int, len(engines.engines))
+	for _, engine := range assigned {
+		if engine >= 0 {
+			perEngine[engine]++
+		}
+	}
+	for i, ep := range endpoints {
+		capacity := &attrenginecapacity.EngineCapacity{}
+		if engine := assigned[i]; engine >= 0 {
+			capacity = engines.engines[engine].capacity.forEndpoint(ep, perEngine[engine])
+		}
+		e.slot.Put(ep.GetAttributes(), capacity)
 	}
 }
 
@@ -270,7 +347,7 @@ func (h *endpointHandler) Extract(_ context.Context, event fwkdl.EndpointEvent) 
 }
 
 // podNotificationHandler handles Pod k8s notification events: it parses the
-// serving container's command line, caches the parsed limits for ready pods,
+// containers' command lines and ports, caches the parsed limits for ready pods,
 // and stamps all current endpoints of the pod. The cache entry is evicted when
 // the pod is deleted or becomes not-ready.
 type podNotificationHandler struct {
@@ -298,8 +375,8 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 		return nil
 	}
 
-	capacity, ok := parsePodEngineCapacity(obj)
-	if !ok {
+	engines := parsePodEngines(obj)
+	if len(engines.engines) == 0 {
 		return nil
 	}
 
@@ -308,49 +385,91 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	// last with the endpoint's current metadata.
 	h.ext.mu.Lock()
 	defer h.ext.mu.Unlock()
-	h.ext.capacities[key] = capacity
+	h.ext.capacities[key] = engines
 	h.ext.stampLocked(key)
 	return nil
 }
 
-// parsePodEngineCapacity extracts the engine's request limits and
-// data-parallel layout from the pod's containers. The first container whose
-// command line sets a limit supplies them all. Reports false when no container
-// sets one.
-func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) {
+// parsePodEngines reads the command line and the ports of the pod's containers.
+func parsePodEngines(obj *unstructured.Unstructured) podEngines {
+	var pod podEngines
 	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
-	for _, c := range containers {
+	initContainers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "initContainers")
+	for i, c := range slices.Concat(containers, initContainers) {
 		container, ok := c.(map[string]any)
-		if !ok {
+		// A sidecar is an init container that restarts. The others end before the
+		// pod is ready.
+		if !ok || i >= len(containers) && container["restartPolicy"] != "Always" {
 			continue
 		}
-		var tokens []string
-		for _, field := range []string{"command", "args"} {
-			raw, _, _ := unstructured.NestedStringSlice(container, field)
-			for _, entry := range raw {
-				for _, token := range strings.Fields(entry) {
-					tokens = append(tokens, normalizeFlagName(token))
-				}
-			}
+		tokens := commandLine(container)
+		ports := containerPorts(container, tokens)
+		if capacity := parseCapacity(tokens); capacity != (podCapacity{}) {
+			pod.engines = append(pod.engines, engineContainer{ports: ports, capacity: capacity})
+			continue
 		}
-		var capacity podCapacity
-		if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
-			capacity.hasSeqs = true
-			capacity.engine = *maxNumSeqs
-			capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
-			// vLLM's cap counts the running requests too, so no more than the cap ever run.
-			// A cap of 0 rejects every request.
-			if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil {
-				capacity.engine = min(capacity.engine, *inFlight)
-				capacity.port = min(capacity.port, *inFlight)
+		pod.otherPorts = append(pod.otherPorts, ports...)
+		if target := lastValue(tokens, modelServerPortFlag); target != "" {
+			if pod.sidecars == nil {
+				pod.sidecars = make(map[string]string, len(ports))
 			}
-		}
-		capacity.engineQueue, capacity.portQueue = parseQueueCap(tokens, capacity.port)
-		if capacity != (podCapacity{}) {
-			return capacity, true
+			for _, port := range ports {
+				pod.sidecars[port] = target
+			}
 		}
 	}
-	return podCapacity{}, false
+	return pod
+}
+
+// commandLine returns the tokens of a container's command and args.
+func commandLine(container map[string]any) []string {
+	var tokens []string
+	for _, field := range []string{"command", "args"} {
+		raw, _, _ := unstructured.NestedStringSlice(container, field)
+		for _, entry := range raw {
+			for _, token := range strings.Fields(entry) {
+				tokens = append(tokens, normalizeFlagName(token))
+			}
+		}
+	}
+	return tokens
+}
+
+// containerPorts returns the ports that a container declares and the one on its
+// command line.
+func containerPorts(container map[string]any, tokens []string) []string {
+	var ports []string
+	declared, _, _ := unstructured.NestedSlice(container, "ports")
+	for _, d := range declared {
+		if entry, ok := d.(map[string]any); ok {
+			if port, ok, _ := unstructured.NestedInt64(entry, "containerPort"); ok {
+				ports = append(ports, strconv.FormatInt(port, 10))
+			}
+		}
+	}
+	if port := lastValue(tokens, portFlag); port != "" && !slices.Contains(ports, port) {
+		ports = append(ports, port)
+	}
+	return ports
+}
+
+// parseCapacity extracts the engine's request limits and data-parallel layout
+// from a command line. The result is zero when it sets no limit.
+func parseCapacity(tokens []string) podCapacity {
+	var capacity podCapacity
+	if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
+		capacity.hasSeqs = true
+		capacity.engine = *maxNumSeqs
+		capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
+		// vLLM's cap counts the running requests too, so no more than the cap ever run.
+		// A cap of 0 rejects every request.
+		if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil {
+			capacity.engine = min(capacity.engine, *inFlight)
+			capacity.port = min(capacity.port, *inFlight)
+		}
+	}
+	capacity.engineQueue, capacity.portQueue = parseQueueCap(tokens, capacity.port)
+	return capacity
 }
 
 // parseQueueCap returns the requests that can wait on one engine and on the
