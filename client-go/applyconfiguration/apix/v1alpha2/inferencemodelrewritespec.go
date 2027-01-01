@@ -20,7 +20,8 @@ type InferenceModelRewriteSpecApplyConfiguration struct {
 	// If ties still exist across multiple InferenceModelRewrite resources (e.g.
 	// two rewrites both have an exact match for the same model), matching
 	// precedence MUST be determined by the oldest resource based on
-	// creation timestamp.
+	// creation timestamp. If the creation timestamps are equal, the resource
+	// whose name sorts first takes precedence.
 	//
 	// If ties still exist within a single InferenceModelRewrite resource, the
 	// FIRST matching rule (in list order) is used.

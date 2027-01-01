@@ -17,7 +17,9 @@ limitations under the License.
 package datastore
 
 import (
-	"sort"
+	"cmp"
+	"slices"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -70,17 +72,20 @@ func (ms *modelRewriteStore) set(infModelRewrite *v1alpha2.InferenceModelRewrite
 		}
 	}
 
-	// Sort all rule lists by timestamp to maintain precedence. The sort is stable
-	// so that rules of one rewrite keep their list order.
-	sort.SliceStable(ms.genericRules, func(i, j int) bool {
-		return ms.genericRules[i].createTimestamp.Before(ms.genericRules[j].createTimestamp)
-	})
-
-	for model := range ms.rulesByExactModelMatch {
-		sort.SliceStable(ms.rulesByExactModelMatch[model], func(i, j int) bool {
-			return ms.rulesByExactModelMatch[model][i].createTimestamp.Before(ms.rulesByExactModelMatch[model][j].createTimestamp)
-		})
+	// The sorts are stable so that rules of one rewrite keep their list order.
+	slices.SortStableFunc(ms.genericRules, compareRewritePrecedence)
+	for _, rules := range ms.rulesByExactModelMatch {
+		slices.SortStableFunc(rules, compareRewritePrecedence)
 	}
+}
+
+// compareRewritePrecedence orders rules by the creation time of their rewrite, then
+// by its name, because creation timestamps have one-second resolution.
+func compareRewritePrecedence(a, b *rewriteRuleWithMetadata) int {
+	return cmp.Or(
+		a.createTimestamp.Compare(b.createTimestamp),
+		strings.Compare(a.parentRewriteName, b.parentRewriteName),
+	)
 }
 
 // delete removes an InferenceModelRewrite and all its associated rules from the store.
@@ -122,15 +127,16 @@ func (ms *modelRewriteStore) deleteInternal(n string) {
 }
 
 // getRule returns the single, highest-precedence rule for a given model name.
-// It prioritizes exact matches over generic ones, and among those, the oldest rule wins.
+// It prioritizes exact matches over generic ones. Among those, the oldest rewrite wins,
+// and rewrites with equal creation timestamps are ordered by name.
 // It also returns the name of the InferenceModelRewrite resource that provided the rule.
 func (ms *modelRewriteStore) getRule(modelName string) (*v1alpha2.InferenceModelRewriteRule, string) {
 	// Exact matches have the highest precedence.
 	if rulesWithMd, ok := ms.rulesByExactModelMatch[modelName]; ok && len(rulesWithMd) > 0 {
-		return &rulesWithMd[0].rule, rulesWithMd[0].parentName() // The list is pre-sorted, so the first element is the oldest.
+		return &rulesWithMd[0].rule, rulesWithMd[0].parentName() // The list is pre-sorted, so the first element has the highest precedence.
 	}
 
-	// If no exact match, fall back to the oldest generic rule.
+	// If no exact match, fall back to the first generic rule.
 	if len(ms.genericRules) > 0 {
 		return &ms.genericRules[0].rule, ms.genericRules[0].parentName() // The list is pre-sorted.
 	}

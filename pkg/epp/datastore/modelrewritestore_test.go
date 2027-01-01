@@ -68,6 +68,16 @@ func TestModelRewriteStore(t *testing.T) {
 		Spec:       v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{ruleModel1V2}},
 	}
 
+	// rewriteTieA and rewriteTieB share a creation timestamp and match the same requests.
+	rewriteTieA := &v1alpha2.InferenceModelRewrite{
+		ObjectMeta: metav1.ObjectMeta{Name: "rewrite-tie-a", Namespace: "default", CreationTimestamp: metav1.NewTime(now)},
+		Spec:       v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{ruleModel1V1, ruleGeneric}},
+	}
+	rewriteTieB := &v1alpha2.InferenceModelRewrite{
+		ObjectMeta: metav1.ObjectMeta{Name: "rewrite-tie-b", Namespace: "default", CreationTimestamp: metav1.NewTime(now)},
+		Spec:       v1alpha2.InferenceModelRewriteSpec{Rules: []v1alpha2.InferenceModelRewriteRule{ruleModel1V2, {Targets: []v1alpha2.TargetModel{{ModelRewrite: "tie-b-generic"}}}}},
+	}
+
 	tests := []struct {
 		name         string
 		initialState []*v1alpha2.InferenceModelRewrite
@@ -132,6 +142,38 @@ func TestModelRewriteStore(t *testing.T) {
 			wantRule:     &ruleGeneric,
 			wantName:     rewriteGenericOld.Name,
 			wantGetAll:   []*v1alpha2.InferenceModelRewrite{rewriteGenericNew, rewriteGenericOld},
+		},
+		{
+			name:         "same_timestamp_exact_in_reverse_name_order",
+			initialState: []*v1alpha2.InferenceModelRewrite{rewriteTieB, rewriteTieA},
+			modelToGet:   "model1",
+			wantRule:     &ruleModel1V1,
+			wantName:     rewriteTieA.Name,
+			wantGetAll:   []*v1alpha2.InferenceModelRewrite{rewriteTieA, rewriteTieB},
+		},
+		{
+			name:         "same_timestamp_exact_then_winner_set_again",
+			initialState: []*v1alpha2.InferenceModelRewrite{rewriteTieA, rewriteTieB, rewriteTieA},
+			modelToGet:   "model1",
+			wantRule:     &ruleModel1V1,
+			wantName:     rewriteTieA.Name,
+			wantGetAll:   []*v1alpha2.InferenceModelRewrite{rewriteTieA, rewriteTieB},
+		},
+		{
+			name:         "same_timestamp_generic_in_reverse_name_order",
+			initialState: []*v1alpha2.InferenceModelRewrite{rewriteTieB, rewriteTieA},
+			modelToGet:   "model2",
+			wantRule:     &ruleGeneric,
+			wantName:     rewriteTieA.Name,
+			wantGetAll:   []*v1alpha2.InferenceModelRewrite{rewriteTieA, rewriteTieB},
+		},
+		{
+			name:         "same_timestamp_generic_then_winner_set_again",
+			initialState: []*v1alpha2.InferenceModelRewrite{rewriteTieA, rewriteTieB, rewriteTieA},
+			modelToGet:   "model2",
+			wantRule:     &ruleGeneric,
+			wantName:     rewriteTieA.Name,
+			wantGetAll:   []*v1alpha2.InferenceModelRewrite{rewriteTieA, rewriteTieB},
 		},
 		{
 			name:         "Delete: successfully deletes a rewrite",
