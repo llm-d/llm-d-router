@@ -37,7 +37,7 @@ Multiple stamps are applied in order. When the endpoint lacks a stamp's attribut
 Proxy support notes:
 
 - **agentgateway** applies pseudo-header mutations from ext-proc responses, including `:path`, with no extra configuration.
-- **Envoy** drops mutations of the routing pseudo-headers unless the ext-proc filter sets [`mutation_rules.allow_all_routing: true`](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_proc/v3/external_processor.proto). Without it, a `:path` stamp is silently ignored — set the filter option (or use a regular header with HeaderMatch routes) for the path-discrimination use case.
+- **Envoy** drops mutations of the routing pseudo-headers unless the ext-proc filter sets [`mutation_rules.allow_all_routing: true`](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_proc/v3/ext_proc.proto). Without it, a `:path` stamp is silently ignored — set the filter option (or use a regular header with HeaderMatch routes) for the path-discrimination use case.
 
 ## Example
 
