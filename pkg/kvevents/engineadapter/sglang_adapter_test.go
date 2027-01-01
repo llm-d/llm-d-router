@@ -1082,7 +1082,7 @@ func BenchmarkParseSGLangMessage_RealCapture(b *testing.B) {
 }
 
 func decodeSGLangEvent(payload []byte) (kvevents.GenericEvent, error) {
-	return decodeTypedEventFromDecoder(msgpack.NewDecoder(bytes.NewReader(payload)), &sglangWireSchema)
+	return decodeTypedEventFromDecoder(msgpack.NewDecoder(bytes.NewReader(payload)), &sglangWireSchema, nil)
 }
 
 func TestSGLangParseMessage_EngineSchema(t *testing.T) {

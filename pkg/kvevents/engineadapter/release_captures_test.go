@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vmihailenco/msgpack/v5"
 
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
 )
@@ -73,6 +74,7 @@ func TestReleaseCaptures(t *testing.T) {
 				require.NoError(t, err, path)
 				assert.Equal(t, capture.Model, model, path)
 				assert.Empty(t, batch.SkippedTags, "%s: events the adapter does not decode", path)
+				assert.Empty(t, batch.SkippedFields, "%s: fields the adapter does not read", path)
 				for _, event := range batch.Events {
 					if s, ok := event.(*kvevents.BlockStoredEvent); ok {
 						stored++
@@ -95,4 +97,39 @@ func TestReleaseCaptures(t *testing.T) {
 			assert.Positive(t, indexable, "the capture holds no BlockStored event that the pool indexes")
 		})
 	}
+}
+
+// TestReleaseCaptures_NewField adds a field to every BlockStored event of a
+// recorded batch, as a later release would. The adapter counts it and decodes the
+// events as before.
+func TestReleaseCaptures_NewField(t *testing.T) {
+	payload, err := os.ReadFile(filepath.Join("testdata", "releases", "vllm", "v0.35.0", "000.msgpack"))
+	require.NoError(t, err)
+	parse := func(payload []byte) kvevents.EventBatch {
+		_, _, batch, err := NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{Topic: "kv@pod-1@m", Payload: payload})
+		require.NoError(t, err)
+		return batch
+	}
+	want := parse(payload)
+
+	var recorded []any
+	require.NoError(t, msgpack.Unmarshal(payload, &recorded))
+	events, ok := recorded[1].([]any)
+	require.True(t, ok)
+	stored := 0
+	for _, e := range events {
+		event, ok := e.(map[string]any)
+		require.True(t, ok, "vLLM sends each event as a map")
+		if event["type"] == "BlockStored" {
+			event["chunk_size"] = 64
+			stored++
+		}
+	}
+	require.Positive(t, stored)
+	payload, err = msgpack.Marshal(recorded)
+	require.NoError(t, err)
+
+	got := parse(payload)
+	assert.Equal(t, want.Events, got.Events)
+	assert.Equal(t, map[kvevents.EventField]int{{Event: kvevents.EventTypeBlockStored, Name: "chunk_size"}: stored}, got.SkippedFields)
 }

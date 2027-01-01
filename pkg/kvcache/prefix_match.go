@@ -416,9 +416,8 @@ type matchSlot struct {
 // request-local tables and never size state, so sparse or large values cost
 // nothing.
 type prefixAccumulator struct {
-	weights  map[string]float64
-	tailOnly map[string]bool
-	filter   sets.Set[string]
+	tierScoring
+	filter sets.Set[string]
 
 	table    slotTable
 	slots    []matchSlot
@@ -468,7 +467,7 @@ var accumulatorPool = sync.Pool{New: func() any { return &prefixAccumulator{} }}
 
 func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[string]int) *prefixAccumulator {
 	a, _ := accumulatorPool.Get().(*prefixAccumulator)
-	a.weights, a.tailOnly, a.filter = ts.weights, ts.tailOnly, filter
+	a.tierScoring, a.filter = ts, filter
 	a.hints, a.hintReach, a.hintLive, a.unbound, a.pos = hints, 0, 0, 0, 0
 	for _, length := range hints {
 		a.hintReach = max(a.hintReach, length)
@@ -489,7 +488,7 @@ func acquireAccumulator(ts tierScoring, filter sets.Set[string], hints map[strin
 }
 
 func releaseAccumulator(a *prefixAccumulator) {
-	a.weights, a.tailOnly, a.filter, a.hints = nil, nil, nil, nil
+	a.tierScoring, a.filter, a.hints = tierScoring{}, nil, nil
 	for i := range a.slots {
 		a.slots[i].pod = ""
 		clear(a.slots[i].tiers)
@@ -888,13 +887,7 @@ func (a *prefixAccumulator) weightOf(tier string, ordinal uint32) (float64, bool
 			return a.weightCache[i].weight, a.weightCache[i].primary
 		}
 	}
-	w, primary := unknownTierWeight, false
-	if tier == SpeculativeTier {
-		w, primary = speculativeTierWeight, true
-	}
-	if configured, ok := a.weights[tier]; ok {
-		w, primary = configured, !a.tailOnly[tier]
-	}
+	w, primary, _ := a.weight(tier)
 	a.weightCache = append(a.weightCache, tierWeight{ordinal: ordinal, weight: w, primary: primary})
 	return w, primary
 }
