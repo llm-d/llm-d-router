@@ -34,14 +34,38 @@ import (
 func makeLatencyScorerEndpoint(name string, kvCache float64, queueSize, runningReqs int) fwksched.Endpoint {
 	return fwksched.NewEndpoint(
 		&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: name}},
-		&fwkdl.Metrics{
+		scraped(fwkdl.Metrics{
 			KVCacheUsagePercent: kvCache,
 			WaitingQueueSize:    queueSize,
 			RunningRequestsSize: runningReqs,
-			UpdateTime:          time.Now(),
-		},
+		}, []fwkdl.ScalarField{
+			fwkdl.ScalarFieldWaitingQueueSize,
+			fwkdl.ScalarFieldRunningRequestsSize,
+			fwkdl.ScalarFieldKVCacheUsagePercent,
+		}, nil),
 		nil,
 	)
+}
+
+// scraped returns m as left by two scrapes: the latest one reported the latest
+// fields, and the one before it reported the older fields.
+func scraped(m fwkdl.Metrics, latest, older []fwkdl.ScalarField) *fwkdl.Metrics {
+	values := map[fwkdl.ScalarField]float64{
+		fwkdl.ScalarFieldWaitingQueueSize:    float64(m.WaitingQueueSize),
+		fwkdl.ScalarFieldRunningRequestsSize: float64(m.RunningRequestsSize),
+		fwkdl.ScalarFieldKVCacheUsagePercent: m.KVCacheUsagePercent,
+	}
+	m.UpdateTime = time.Now()
+	previous := fwkdl.NewScalarSampleUpdate(nil, "vllm", m.UpdateTime.Add(-time.Second), 0)
+	for _, field := range older {
+		previous.Observe(field, values[field])
+	}
+	current := fwkdl.NewScalarSampleUpdate(previous.Result(), "vllm", m.UpdateTime, 0)
+	for _, field := range latest {
+		current.Observe(field, values[field])
+	}
+	m.ScalarSamples = current.Result()
+	return &m
 }
 
 func setLatencyPrediction(ep fwksched.Endpoint, ttftValid, tpotValid bool, ttftHeadroom, tpotHeadroom, ttft, tpot float64) {
@@ -520,5 +544,46 @@ func TestScoreNegativeTierPreservesHeadroomSign(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestScoreCompositeFallbackMissingMetrics(t *testing.T) {
+	const (
+		queue   = fwkdl.ScalarFieldWaitingQueueSize
+		running = fwkdl.ScalarFieldRunningRequestsSize
+		kv      = fwkdl.ScalarFieldKVCacheUsagePercent
+	)
+	for _, tc := range []struct {
+		name    string
+		metrics fwkdl.Metrics
+		latest  []fwkdl.ScalarField
+		older   []fwkdl.ScalarField
+		want    float64
+	}{
+		{name: "no_samples", want: 0},
+		{name: "missing_queue_and_kv", metrics: fwkdl.Metrics{RunningRequestsSize: 12}, latest: []fwkdl.ScalarField{running}, want: 0},
+		{name: "missing_queue", metrics: fwkdl.Metrics{KVCacheUsagePercent: 0.2}, latest: []fwkdl.ScalarField{kv}, want: 0.27},
+		{name: "missing_kv", metrics: fwkdl.Metrics{WaitingQueueSize: 2}, latest: []fwkdl.ScalarField{queue}, want: 0.25},
+		{name: "stale_queue", metrics: fwkdl.Metrics{WaitingQueueSize: 50, KVCacheUsagePercent: 0.2}, latest: []fwkdl.ScalarField{kv}, older: []fwkdl.ScalarField{queue}, want: 0.27},
+		{name: "stale_kv", metrics: fwkdl.Metrics{WaitingQueueSize: 2, KVCacheUsagePercent: 0.2}, latest: []fwkdl.ScalarField{queue}, older: []fwkdl.ScalarField{kv}, want: 0.25},
+		{name: "reported_zeros", latest: []fwkdl.ScalarField{queue, kv}, want: 0.67},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			healthy := makeLatencyScorerEndpoint("healthy", 0.2, 2, 3)
+			busy := makeLatencyScorerEndpoint("busy", 0.8, 8, 10)
+			candidate := fwksched.NewEndpoint(
+				&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "candidate"}},
+				scraped(tc.metrics, tc.latest, tc.older),
+				nil,
+			)
+
+			scores := NewPlugin(noExploreConfig()).Score(t.Context(), nil, []fwksched.Endpoint{healthy, busy, candidate})
+			if got, ok := scores[candidate]; !ok || got != tc.want {
+				t.Errorf("candidate score = %f (scored: %t), want %f", got, ok, tc.want)
+			}
+			if scores[healthy] != 0.52 || scores[busy] != 0.07 {
+				t.Errorf("other endpoints should keep their scores: healthy=%f, busy=%f", scores[healthy], scores[busy])
+			}
+		})
 	}
 }

@@ -79,6 +79,10 @@ fully weighted without enabling a dimension whose configured weight is 0.
 When no predictions are available (sidecar down or timed out), falls back to a weighted
 combination of KV cache utilization, queue depth, and prefix cache score.
 
+KV cache utilization and queue depth count only when the latest scrape of the endpoint reported
+them. A missing metric contributes 0, the lowest value. A reported 0 still counts as no load.
+Endpoints that were never scraped are left unscored.
+
 ## Config
 
 | Parameter | Type | Required | Default | Description |

@@ -29,9 +29,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 )
 
@@ -376,7 +378,10 @@ func (s *Plugin) compositeScores(ctx context.Context, endpoints []fwksched.Endpo
 	maxQ := 0
 	for _, ep := range endpoints {
 		podMetrics := ep.GetMetrics()
-		if !podMetrics.Updated() {
+		// A scrape that reported other metrics still advances UpdateTime and leaves this field at zero or its
+		// last value, so require a sample from the latest scrape.
+		sample, ok := podMetrics.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize)
+		if !ok || !sample.ScrapeTime.Equal(podMetrics.UpdateTime) {
 			continue
 		}
 		if q := podMetrics.WaitingQueueSize; q > maxQ {
@@ -391,13 +396,19 @@ func (s *Plugin) compositeScores(ctx context.Context, endpoints []fwksched.Endpo
 		if !podMetrics.Updated() {
 			continue
 		}
-		q := podMetrics.WaitingQueueSize
-		relQueue := 1.0
-		if qRange > 0 {
-			relQueue = float64(maxQ-q) / qRange
+		// A metric missing from the latest scrape contributes 0, so unknown load never raises the score.
+		relQueue := 0.0
+		if sample, ok := podMetrics.ScalarSample(fwkdl.ScalarFieldWaitingQueueSize); ok && sample.ScrapeTime.Equal(podMetrics.UpdateTime) {
+			relQueue = 1.0
+			if qRange > 0 {
+				relQueue = float64(maxQ-podMetrics.WaitingQueueSize) / qRange
+			}
 		}
 
-		kvFree := 1.0 - podMetrics.KVCacheUsagePercent
+		kvFree := 0.0
+		if sample, ok := podMetrics.ScalarSample(fwkdl.ScalarFieldKVCacheUsagePercent); ok && sample.ScrapeTime.Equal(podMetrics.UpdateTime) {
+			kvFree = 1.0 - podMetrics.KVCacheUsagePercent
+		}
 		prefix := s.prefixCacheScore(ep)
 
 		composite := wkv*kvFree + wq*relQueue + wpref*prefix
@@ -418,6 +429,11 @@ func (s *Plugin) Consumes() fwkplugin.DataDependencies {
 		Required: map[fwkplugin.DataKey]any{
 			s.latencyPredictionInfoDataKey: attrlatency.LatencyPredictionInfo{},
 			s.prefixMatchDataKey:           attrprefix.PrefixCacheMatchInfo{},
+		},
+		// Only the composite fallback reads these, and it handles their absence.
+		Optional: map[fwkplugin.DataKey]any{
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldWaitingQueueSize):    fwkdl.ScalarSample{},
+			attrmetrics.ScalarSampleDataKey(fwkdl.ScalarFieldKVCacheUsagePercent): fwkdl.ScalarSample{},
 		},
 	}
 }
