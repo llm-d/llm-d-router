@@ -279,6 +279,17 @@ func TestOutcomeAndPath(t *testing.T) {
 	}
 }
 
+func TestResponseBodyIgnoresNilRequest(t *testing.T) {
+	p := newTestPlugin(t, `{}`)
+	require.NotPanics(t, func() {
+		p.ResponseBody(t.Context(), nil, &fwkrh.Response{StartOfStream: true}, nil)
+		p.ResponseBody(t.Context(), nil, &fwkrh.Response{
+			EndOfStream:      true,
+			TerminationCause: fwkrh.TerminationCauseClientDisconnect,
+		}, nil)
+	})
+}
+
 // A request the EPP answered itself was not dispatched, so no outcome counts it.
 func TestAnsweredRequestIsNotCounted(t *testing.T) {
 	p := newTestPlugin(t, `{}`)
