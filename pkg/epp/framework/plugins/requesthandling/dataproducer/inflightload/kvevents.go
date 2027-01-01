@@ -401,6 +401,7 @@ func (p *InFlightLoadProducer) onPrefillComplete(ctx context.Context, requestID 
 		if endpoint == nil || endpoint.GetMetadata() == nil {
 			continue
 		}
+		p.releaseHeavyPrefill(endpoint, requestID, profileName)
 		switch {
 		case profileName == result.PrefillProfileName:
 			p.release(endpoint, requestID, profileName)

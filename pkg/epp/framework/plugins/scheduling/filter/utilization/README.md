@@ -11,6 +11,7 @@ For each scheduling cycle, the plugin evaluates the configured `conditions` agai
 Supported metrics:
 
 - `active-requests` — the in-flight request count tracked by the EPP, produced by the `inflight-load-producer` data producer. The count covers every request the EPP has routed to the endpoint and not yet seen complete, so it includes both running and queued requests; the EPP does not distinguish the two.
+- `heavy-prefills` — the number of in-flight heavy prefills tracked by the EPP, produced by the `inflight-load-producer` data producer when it sets `heavyPrefillTokenThreshold`. A request counts on the endpoint that executes its prefill when its uncached prompt tokens reach the threshold, until the prefill completes. Capping this metric keeps new cold prefills off endpoints already paying for a long uncached prefill.
 - `running-requests` — the running request count reported by the model server.
 - `waiting-queue` — the waiting queue size reported by the model server, less the `DeferredQueueSize` attribute of the [`core-metrics-extractor`](../../../datalayer/extractor/metrics/README.md): the queued requests that wait on a KV transfer in progress. An endpoint without the attribute, or with a count that is negative or above its waiting queue, keeps the full waiting queue size.
 - `total-requests` — the sum of the running request count and the waiting queue size reported by the model server. The sum uses the raw waiting queue size and does not subtract `DeferredQueueSize`, so it includes queued requests that wait on a KV transfer.
@@ -22,18 +23,18 @@ When `metricsStalenessThreshold` is set, an endpoint whose model-server metrics 
 
 ## Inputs consumed
 
-When a condition uses `active-requests`, the plugin consumes `InFlightLoadDataKey` (`InFlightLoad`) — the per-endpoint in-flight load snapshot maintained by the `inflight-load-producer` data producer. When a condition uses `waiting-queue`, the plugin reads the optional `DeferredQueueSize` attribute. The model-server metrics are read directly from the endpoint's scraped metrics and need no producer.
+When a condition uses `active-requests` or `heavy-prefills`, the plugin consumes `InFlightLoadDataKey` (`InFlightLoad`) — the per-endpoint in-flight load snapshot maintained by the `inflight-load-producer` data producer. When a condition uses `waiting-queue`, the plugin reads the optional `DeferredQueueSize` attribute. The model-server metrics are read directly from the endpoint's scraped metrics and need no producer.
 
 ## Configuration
 
 | Parameter                  | Required | Description                                                                                     |
 |----------------------------|----------|--------------------------------------------------------------------------------------------------|
 | `conditions`               | yes      | List of metric caps; at least one. An endpoint must satisfy all of them to be kept.               |
-| `conditions[].metric`      | yes      | One of `active-requests`, `running-requests`, `waiting-queue`, `total-requests`, `kv-cache-utilization`. |
+| `conditions[].metric`      | yes      | One of `active-requests`, `heavy-prefills`, `running-requests`, `waiting-queue`, `total-requests`, `kv-cache-utilization`. |
 | `conditions[].maxValue`    | yes      | Maximum metric value an endpoint may have and still pass the condition. Must be non-negative; for `kv-cache-utilization` it is a fraction and must be at most 1. |
 | `metricsStalenessThreshold` | no      | Maximum age of an endpoint's model-server metrics, as a duration such as `2s`. Must be greater than 0. Unset by default, which turns the staleness check off. |
 | `fallbackOnEmpty`          | no       | When `true`, return the unfiltered candidates if every endpoint was dropped. Default `false`.     |
-| `inFlightLoadProducerName` | no       | `active-requests` only: name of the in-flight load producer instance to consume from. Defaults to the default producer. |
+| `inFlightLoadProducerName` | no       | `active-requests` and `heavy-prefills` only: name of the in-flight load producer instance to consume from. Defaults to the default producer. |
 
 **Configuration Example:**
 ```yaml
@@ -53,6 +54,24 @@ schedulingProfiles:
   - name: default
     plugins:
       - pluginRef: drop-overloaded-endpoints
+```
+
+**Heavy-prefill cap example:**
+```yaml
+plugins:
+  - type: inflight-load-producer
+    parameters:
+      heavyPrefillTokenThreshold: 8192
+  - type: utilization-filter
+    parameters:
+      conditions:
+        - metric: heavy-prefills
+          maxValue: 1
+      fallbackOnEmpty: true
+schedulingProfiles:
+  - name: prefill
+    plugins:
+      - pluginRef: utilization-filter
 ```
 
 ## See also

@@ -280,6 +280,7 @@ func TestInFlightLoadProducer_Extract(t *testing.T) {
 	// Update trackers
 	producer.requestTracker.add(endpointID, 5)
 	producer.tokenTracker.add(endpointID, 500)
+	producer.heavyPrefillTracker.add(endpointID, 2)
 
 	// Verify values are updated dynamically without calling Produce
 	val2, ok := endpoint.Get(key)
@@ -287,6 +288,7 @@ func TestInFlightLoadProducer_Extract(t *testing.T) {
 	load2 := val2.(*attrconcurrency.InFlightLoad)
 	require.Equal(t, int64(5), load2.Requests)
 	require.Equal(t, int64(500), load2.Tokens)
+	require.Equal(t, int64(2), load2.HeavyPrefills)
 }
 
 func TestInFlightLoadProducer_LocalInFlightLoadExcludesPeers(t *testing.T) {
@@ -2246,21 +2248,24 @@ func TestInFlightLoadProducer_CrossReplicaState(t *testing.T) {
 	producer.requestTracker.add(endpointID, 2)
 	producer.tokenTracker.add(endpointID, 200)
 	producer.pendingTracker.add(endpointID, 1)
+	producer.heavyPrefillTracker.add(endpointID, 1)
 	producer.completionTracker.add(endpointID)
 	producer.completionTracker.record(endpointID, time.Now())
 	supplied := spec.Read(endpointID).(*attrconcurrency.InFlightLoad)
 	require.Equal(t, int64(2), supplied.Requests)
 	require.Equal(t, int64(200), supplied.Tokens)
 	require.Equal(t, int64(1), supplied.PendingRequests)
+	require.Equal(t, int64(1), supplied.HeavyPrefills)
 	require.InDelta(t, 1.0/completionFallbackWindowSeconds, supplied.CompletionsPerSecond, 1e-9)
 
 	total := spec.Aggregate([]any{
-		&attrconcurrency.InFlightLoad{Requests: 1, Tokens: 100, PendingRequests: 1, CompletionsPerSecond: 0.5},
-		&attrconcurrency.InFlightLoad{Requests: 2, Tokens: 200, PendingRequests: 2, CompletionsPerSecond: 0.25},
+		&attrconcurrency.InFlightLoad{Requests: 1, Tokens: 100, PendingRequests: 1, HeavyPrefills: 1, CompletionsPerSecond: 0.5},
+		&attrconcurrency.InFlightLoad{Requests: 2, Tokens: 200, PendingRequests: 2, HeavyPrefills: 2, CompletionsPerSecond: 0.25},
 	}).(*attrconcurrency.InFlightLoad)
 	require.Equal(t, int64(3), total.Requests)
 	require.Equal(t, int64(300), total.Tokens)
 	require.Equal(t, int64(3), total.PendingRequests)
+	require.Equal(t, int64(3), total.HeavyPrefills)
 	require.InDelta(t, 0.75, total.CompletionsPerSecond, 1e-9)
 }
 

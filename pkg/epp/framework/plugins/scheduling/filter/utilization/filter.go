@@ -41,6 +41,11 @@ const (
 	// every request routed to the endpoint and not yet seen complete, covering
 	// both running and queued requests.
 	MetricActiveRequests = "active-requests"
+	// MetricHeavyPrefills is the number of in-flight heavy prefills on the
+	// endpoint: requests whose uncached prompt tokens reached the in-flight
+	// load producer's heavyPrefillTokenThreshold, counted until their prefill
+	// completes.
+	MetricHeavyPrefills = "heavy-prefills"
 	// MetricRunningRequests is the running request count reported by the model server.
 	MetricRunningRequests = "running-requests"
 	// MetricWaitingQueue is the waiting queue size reported by the model
@@ -82,7 +87,8 @@ type parameters struct {
 	// was filtered out, so the request can still be routed somewhere.
 	FallbackOnEmpty bool `json:"fallbackOnEmpty"`
 
-	// InFlightLoadProducerName applies to the active-requests metric only.
+	// InFlightLoadProducerName applies to the active-requests and
+	// heavy-prefills metrics only.
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 }
 
@@ -128,10 +134,10 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 	}
 	for _, cond := range params.Conditions {
 		switch cond.Metric {
-		case MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests, MetricKVCacheUtilization:
+		case MetricActiveRequests, MetricHeavyPrefills, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests, MetricKVCacheUtilization:
 		default:
-			return nil, fmt.Errorf("utilization filter condition metric must be one of %q, %q, %q, %q, %q, got %q",
-				MetricActiveRequests, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests,
+			return nil, fmt.Errorf("utilization filter condition metric must be one of %q, %q, %q, %q, %q, %q, got %q",
+				MetricActiveRequests, MetricHeavyPrefills, MetricRunningRequests, MetricWaitingQueue, MetricTotalRequests,
 				MetricKVCacheUtilization, cond.Metric)
 		}
 		if cond.MaxValue == nil {
@@ -168,12 +174,12 @@ func NewUtilizationFilter(name string, params parameters) (*UtilizationFilter, e
 // UtilizationFilter filters candidate endpoints by utilization metrics. An
 // endpoint is kept only when it satisfies every configured condition; it is
 // dropped when any condition's metric exceeds its maximum. The metrics are
-// the in-flight request count tracked by the EPP (produced by the
-// inflight-load-producer data producer) and the model-server-reported running
-// requests, waiting queue size, their sum, and KV cache utilization. Endpoints
-// missing a metric are treated as having a zero value for it. With a metrics
-// staleness threshold, an endpoint whose model-server metrics are missing or
-// older than the threshold is dropped.
+// the in-flight request and heavy-prefill counts tracked by the EPP (produced
+// by the inflight-load-producer data producer) and the model-server-reported
+// running requests, waiting queue size, their sum, and KV cache utilization.
+// Endpoints missing a metric are treated as having a zero value for it. With a
+// metrics staleness threshold, an endpoint whose model-server metrics are
+// missing or older than the threshold is dropped.
 type UtilizationFilter struct {
 	typedName           plugin.TypedName
 	inFlightLoadDataKey plugin.DataKey
@@ -199,14 +205,14 @@ func (f *UtilizationFilter) MetricsStalenessThreshold() time.Duration {
 }
 
 // Consumes returns the in-flight load attribute when a condition uses the
-// active-requests metric, and the optional DeferredQueueSize attribute when
-// one uses waiting-queue. Model-server metrics are read directly from the
-// endpoint and need no producer.
+// active-requests or heavy-prefills metric, and the optional DeferredQueueSize
+// attribute when one uses waiting-queue. Model-server metrics are read
+// directly from the endpoint and need no producer.
 func (f *UtilizationFilter) Consumes() plugin.DataDependencies {
 	var deps plugin.DataDependencies
 	for _, cond := range f.conditions {
 		switch cond.Metric {
-		case MetricActiveRequests:
+		case MetricActiveRequests, MetricHeavyPrefills:
 			deps.Required = map[plugin.DataKey]any{f.inFlightLoadDataKey: attrconcurrency.InFlightLoad{}}
 		case MetricWaitingQueue:
 			deps.Optional = map[plugin.DataKey]any{attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0)}
@@ -256,8 +262,15 @@ func (f *UtilizationFilter) metricsStale(endpoint scheduling.Endpoint) bool {
 }
 
 func (f *UtilizationFilter) metricValue(ctx context.Context, endpoint scheduling.Endpoint, metric string) float64 {
-	if metric == MetricActiveRequests {
-		return float64(f.activeRequestCount(ctx, endpoint))
+	if metric == MetricActiveRequests || metric == MetricHeavyPrefills {
+		load := f.inFlightLoad(ctx, endpoint)
+		if load == nil {
+			return 0
+		}
+		if metric == MetricHeavyPrefills {
+			return float64(load.HeavyPrefills)
+		}
+		return float64(load.Requests)
 	}
 
 	metrics := endpoint.GetMetrics()
@@ -279,10 +292,10 @@ func (f *UtilizationFilter) metricValue(ctx context.Context, endpoint scheduling
 	}
 }
 
-func (f *UtilizationFilter) activeRequestCount(ctx context.Context, endpoint scheduling.Endpoint) int64 {
+func (f *UtilizationFilter) inFlightLoad(ctx context.Context, endpoint scheduling.Endpoint) *attrconcurrency.InFlightLoad {
 	val, ok := endpoint.Get(f.inFlightLoadDataKey)
 	if !ok {
-		return 0
+		return nil
 	}
 
 	switch load := val.(type) {
@@ -290,13 +303,13 @@ func (f *UtilizationFilter) activeRequestCount(ctx context.Context, endpoint sch
 		if load == nil {
 			log.FromContext(ctx).V(logutil.TRACE).Info("Ignoring nil in-flight load attribute",
 				"endpoint", endpoint.GetMetadata().ID.String())
-			return 0
+			return nil
 		}
-		return load.Requests
+		return load
 	default:
 		log.FromContext(ctx).V(logutil.TRACE).Info("Ignoring in-flight load attribute with unexpected type",
 			"endpoint", endpoint.GetMetadata().ID.String(),
 			"attributeType", fmt.Sprintf("%T", val))
-		return 0
+		return nil
 	}
 }
