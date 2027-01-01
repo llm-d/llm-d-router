@@ -35,7 +35,7 @@ var PeerEndpointDataKey = disagg.PeerEndpointAttributeKey
 //
 // Single-EPP deployments: disagg-profile-handler publishes the peer Endpoint
 // as the disagg.PeerEndpointAttributeKey request attribute before running
-// the prefill profile; its Topology attribute (dataKey) is read directly.
+// the profile of a later stage; its Topology attribute (dataKey) is read directly.
 //
 // Coordinator deployments, where prefill and decode are picked by separate
 // EPPs, carry the peer's topology on headerName instead, stamped by

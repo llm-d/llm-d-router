@@ -32,6 +32,7 @@ import (
 
 // SubscriberManager manages KV event subscribers for serving endpoints.
 type SubscriberManager struct {
+	options     []SubscriberOption
 	pool        *Pool
 	subscribers map[string]*subscriberEntry
 	grpcStreams map[grpcStreamKey]*subscriberEntry
@@ -69,10 +70,23 @@ type subscriberEntry struct {
 	done chan struct{}
 }
 
+// SubscriberOption configures the receivers owned by a subscriber manager.
+type SubscriberOption func(*zmqSubscriber)
+
+// WithResetOnLoss requires a single publisher with contiguous sequence
+// numbers. It resets the source's consumers on a sequence gap or repeat,
+// disconnect, malformed frame, undecodable payload or queue rejection
+// of a nonempty batch. It has no effect with a snapshot endpoint or
+// without a source endpoint.
+func WithResetOnLoss() SubscriberOption {
+	return func(z *zmqSubscriber) { z.resetOnLoss = z.sourceEndpoint != "" && z.snapshotEndpoint == "" }
+}
+
 // NewSubscriberManager creates a new subscriber manager.
-func NewSubscriberManager(pool *Pool) *SubscriberManager {
+func NewSubscriberManager(pool *Pool, options ...SubscriberOption) *SubscriberManager {
 	return &SubscriberManager{
 		pool:         pool,
+		options:      options,
 		subscribers:  make(map[string]*subscriberEntry),
 		grpcStreams:  make(map[grpcStreamKey]*subscriberEntry),
 		grpcOwners:   make(map[string]*subscriberEntry),
@@ -307,6 +321,9 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 	subscriber := newZMQSubscriber(
 		sm.pool, podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 	subscriber.replayTimers = sm.replayTimers
+	for _, opt := range sm.options {
+		opt(subscriber)
+	}
 
 	// Create a context and start subscriber
 	subCtx, cancel := context.WithCancel(ctx)

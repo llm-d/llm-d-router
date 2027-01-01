@@ -104,7 +104,8 @@ type RawMessage struct {
 	// subscriberMetrics guards decode-error writes after the receiver exits.
 	subscriberMetrics *metrics.SubscriberMetrics
 	// reset clears the message's pod before later messages on the same queue.
-	reset bool
+	reset              bool
+	resetOnDecodeError bool
 	// resetGeometry discards cache formats and groups learned from a replaced publisher.
 	resetGeometry bool
 	// retire marks a final reset: the source endpoint has no subscribers left.

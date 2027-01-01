@@ -159,13 +159,10 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 		body:     bodySegments,
 		headers:  headers,
 	})
+	if rerun := rerunOnCallFailure(ctx, s.gwClient, PrefillStepName, reqCtx, err); rerun != nil {
+		return rerun
+	}
 	if err != nil {
-		var upstream *pipeline.UpstreamError
-		if errors.As(err, &upstream) && upstream.StatusCode == http.StatusServiceUnavailable {
-			// No re-run: a Gateway that sheds load answers 503 too, and the
-			// coordinator cannot tell that from a worker's 503.
-			return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, err)
-		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -189,6 +186,9 @@ func (s *PrefillStep) Execute(ctx context.Context, reqCtx *pipeline.RequestConte
 
 	reqCtx.KVTransferParams = coerceParamsMap(logger, prefillResp.KVTransferParams, reqcommon.FieldKVTransferParams)
 	reqCtx.PrefillRan = true
+	// A re-run of this step must not keep the counts of the earlier attempt.
+	reqCtx.PrefillCachedTokens = nil
+	reqCtx.PrefillCreatedCacheTokens = nil
 	cachedTokens, createdCacheTokens := usage.CacheCounts(prefillResp.Usage)
 	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
@@ -570,7 +570,7 @@ func prefillAborted(reqCtx *pipeline.RequestContext) error {
 		from, _ := rerunFrom(PrefillStepName, reqCtx.PrefillRan, reqCtx.EncodeFanout > 0)
 		return &pipeline.StepRerunError{Step: PrefillStepName, From: from, Cause: cause}
 	}
-	return fmt.Errorf("prefill: %w: %w", pipeline.ErrServiceUnavailable, cause)
+	return fmt.Errorf("prefill: %w", cause)
 }
 
 // copyPrefillCacheFields copies the client fields a fresh prefill body needs:

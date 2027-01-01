@@ -17,9 +17,11 @@ limitations under the License.
 package request
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -355,6 +357,20 @@ func TestParseCanonicalTokenIDsNonCanonicalGate(t *testing.T) {
 			if ok {
 				assert.Equal(t, tt.want, got)
 			}
+			const start = len(`{"ids":`)
+			body := []byte(`{"ids":` + tt.input + `,"other":[1]}`)
+			got, end, ok := ScanCanonicalTokenIDs(body, start)
+			assert.Equal(t, tt.canonical, ok, "ScanCanonicalTokenIDs")
+			if ok {
+				assert.Equal(t, tt.want, got)
+				assert.Equal(t, start+len(tt.input), end)
+			}
+			got, end, ok = ScanTokenIDList(body, start)
+			assert.Equal(t, tt.nonCanonical, ok, "ScanTokenIDList")
+			if ok {
+				assert.Equal(t, tt.want, got)
+				assert.Equal(t, start+len(tt.input), end)
+			}
 		})
 	}
 }
@@ -563,6 +579,19 @@ func FuzzParseCanonicalTokenIDArrays(f *testing.F) {
 		// fallback rejects the same element, whatever else the payload holds.
 		if err != nil && refErr == nil {
 			t.Fatalf("scanner rejected %q with %v but the reference accepts it", data, err)
+		}
+		// Inside a body, the array ends where the scan says, and what it read is
+		// what the parser reads from the array alone.
+		// The body is a copy: append could write behind data, which the fuzz
+		// minimizer passes with spare capacity.
+		body := slices.Concat(bytes.TrimLeft(data, " \t\r\n"), []byte(`,"other":[1]}`))
+		scanned, end, scanOK := ScanTokenIDList(body, 0)
+		if scanOK {
+			if want, ok := ParseTokenIDList(body[:end]); !ok || !json.Valid(body[:end]) || !reflect.DeepEqual(want, scanned) {
+				t.Fatalf("ScanTokenIDList read %v from %q, ParseTokenIDList %v, %v", scanned, body[:end], want, ok)
+			}
+		} else if want, ok := ParseTokenIDList(data); ok {
+			t.Fatalf("ScanTokenIDList refused %q, ParseTokenIDList reads %v", data, want)
 		}
 	})
 }

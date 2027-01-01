@@ -61,6 +61,8 @@ epp:
     publishTimeout: 1s
     p2p:
       port: 9005
+      # Outbound protocol: "v1" or "v2". Empty uses the p2p-syncer default.
+      protocolVersion: ""
       stateTTL: 2s
       refreshInterval: 100ms
       # Most endpoints with peer values under one state key. 0 uses the default, 16384.
