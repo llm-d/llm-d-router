@@ -20,10 +20,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -408,6 +410,73 @@ func TestECPipelineForwardsAuthorization(t *testing.T) {
 			assert.Equal(t, int32(1), encoderCalls.Load())
 			assert.Equal(t, int32(1), prefillCalls.Load())
 			assert.Equal(t, int32(1), decodeCalls.Load())
+		})
+	}
+}
+
+// TestECPipelineSkipsCachedItems pins which images go to the encoder when the
+// EPP reports the first ones as cached on the worker that reads the output.
+func TestECPipelineSkipsCachedItems(t *testing.T) {
+	images := []string{"https://example.com/0.jpg", "https://example.com/1.jpg", "https://example.com/2.jpg"}
+	tests := []struct {
+		name        string
+		connector   string
+		cachedItems string
+		wantEncoded []string
+	}{
+		{"shared_storage_first_two_cached", constants.ECExampleConnector, "2/3", images[2:]},
+		{"nixl_first_two_cached", constants.ECConnectorNIXL, "2/3", images[2:]},
+		{"nixl_all_cached", constants.ECConnectorNIXL, "3/3", nil},
+		{"nixl_no_header", constants.ECConnectorNIXL, "", images},
+		{"nixl_other_total", constants.ECConnectorNIXL, "2/4", images},
+		{"nixl_more_than_total", constants.ECConnectorNIXL, "4/3", images},
+		{"nixl_not_a_number", constants.ECConnectorNIXL, "a/3", images},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var encoded []string
+			encoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Empty(t, r.Header.Get(routing.EncoderCachedItemsHeader))
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				mu.Lock()
+				defer mu.Unlock()
+				for _, image := range images {
+					if bytes.Contains(body, []byte(image)) {
+						encoded = append(encoded, image)
+					}
+				}
+				_, _ = w.Write([]byte(`{"ec_transfer_params":{"hash":{"peer_host":"10.0.0.1"}}}`))
+			}))
+			defer encoder.Close()
+
+			decodeURL, err := url.Parse("http://decoder:8000")
+			require.NoError(t, err)
+			srv := NewProxy(Config{Port: "0", DecoderURL: decodeURL, KVConnector: constants.KVConnectorNIXLV2, ECConnector: tt.connector})
+			srv.logger = log.Log
+			srv.allowlistValidator = &AllowlistValidator{}
+			var decodeBody []byte
+			srv.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Empty(t, r.Header.Get(routing.EncoderCachedItemsHeader))
+				decodeBody, err = io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				_, _ = w.Write([]byte(`{}`))
+			})
+
+			body, err := json.Marshal(userMessageRequest(imageURLItem(images[0]), imageURLItem(images[1]), imageURLItem(images[2])))
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, bytes.NewReader(body))
+			req.Header.Set(routing.EncoderEndpointsHeader, strings.TrimPrefix(encoder.URL, "http://"))
+			req.Header.Set(routing.EncoderCachedItemsHeader, tt.cachedItems)
+			recorder := httptest.NewRecorder()
+			srv.disaggregatedPrefillHandler(reqcommon.APITypeChatCompletions)(recorder, req)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.ElementsMatch(t, tt.wantEncoded, encoded)
+			for _, image := range images {
+				assert.Contains(t, string(decodeBody), image)
+			}
 		})
 	}
 }

@@ -29,6 +29,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -196,6 +198,37 @@ func (s *Server) mmItemsForFanout(ctx context.Context, originalRequest map[strin
 	return extractMMItems(log.FromContext(ctx).WithValues("requestID", requestID), originalRequest, apiType)
 }
 
+// encoderCachedItemsKey carries the value of routing.EncoderCachedItemsHeader.
+const encoderCachedItemsKey contextKey = "encoder_cached_items"
+
+// encoderCachedItems returns the two numbers of routing.EncoderCachedItemsHeader,
+// 0 and 0 when it is absent or malformed.
+func encoderCachedItems(ctx context.Context) (cached, total int) {
+	value, _ := ctx.Value(encoderCachedItemsKey).(string)
+	first, second, _ := strings.Cut(value, "/")
+	cached, cachedErr := strconv.Atoi(first)
+	total, totalErr := strconv.Atoi(second)
+	if cachedErr != nil || totalErr != nil || cached < 0 || cached > total {
+		return 0, 0
+	}
+	return cached, total
+}
+
+// mmItemsToEncode returns the items of mmItemsForFanout without those that the
+// worker reading the encoder output has in its prefix cache. The EPP names them
+// as the first ones of a total, and all items are returned when that total is
+// not the number of items here.
+func (s *Server) mmItemsToEncode(ctx context.Context, originalRequest map[string]any, requestID string, apiType reqcommon.APIType) []map[string]any {
+	items := s.mmItemsForFanout(ctx, originalRequest, requestID, apiType)
+	cached, total := encoderCachedItems(ctx)
+	if cached == 0 || total != len(items) {
+		return items
+	}
+	log.FromContext(ctx).V(logging.DEBUG).Info("skipping multimodal items that are in the prefix cache",
+		"requestID", requestID, "cached", cached, "items", len(items))
+	return items[cached:]
+}
+
 // anthropicImagePart turns a Messages API image block into the image_url
 // part the chat-completions encoder primes.
 func anthropicImagePart(part map[string]any) (map[string]any, bool) {
@@ -320,8 +353,9 @@ func (s *Server) fanoutEncoder(
 	return grp.Wait()
 }
 
-// encodeRanKey marks a request whose encoder stage ran, so the P/D connector
-// sends it to prefill instead of trying decode first.
+// encodeRanKey marks a request whose encoder stage ran, or was not needed because
+// the prefiller has all media items in its prefix cache, so the P/D connector sends
+// it to prefill instead of trying decode first.
 const encodeRanKey contextKey = "encode_ran"
 
 // runPDPipeline finalizes the post-encoder request and dispatches it to the
@@ -358,7 +392,8 @@ func (s *Server) runPDPipeline(
 	}
 
 	ctx := r.Context()
-	if p2p.encodeRan {
+	cached, total := encoderCachedItems(ctx)
+	if p2p.encodeRan || cached > 0 && cached == total {
 		ctx = context.WithValue(ctx, encodeRanKey, true)
 	}
 	pdRequest := cloneRequestWithBody(ctx, r, modifiedBody)

@@ -35,9 +35,9 @@ import (
 // there was no multimodal input to encode, so callers can tell a genuine
 // no-op apart from an encoder invocation.
 func (s *Server) fanoutEncoderPrimer(ctx context.Context, baseReq *http.Request, originalRequest map[string]any, encoderHostPorts []string, requestID string, apiType reqcommon.APIType) (int, error) {
-	items := s.mmItemsForFanout(ctx, originalRequest, requestID, apiType)
+	items := s.mmItemsToEncode(ctx, originalRequest, requestID, apiType)
 	if len(items) == 0 {
-		log.FromContext(ctx).V(logging.DEBUG).Info("no multimodal items, skipping encoder", "requestID", requestID)
+		log.FromContext(ctx).V(logging.DEBUG).Info("no multimodal items to encode, skipping encoder", "requestID", requestID)
 		return 0, nil
 	}
 	return len(items), s.fanoutEncoder(ctx, baseReq, originalRequest, items, encoderHostPorts, requestID, apiType, nil, nil)
