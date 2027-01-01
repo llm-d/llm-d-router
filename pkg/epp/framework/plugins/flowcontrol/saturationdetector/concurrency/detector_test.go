@@ -821,6 +821,276 @@ func TestDetector_Filter_FailOpenCounter(t *testing.T) {
 	}
 }
 
+func TestDetector_Filter_FailOpenPrefersUnderLimit(t *testing.T) {
+	eppmetrics.Register()
+
+	type epSpec struct {
+		name           string
+		labels         map[string]string
+		requests       int64
+		tokens         int64
+		incomingTokens int64
+	}
+
+	bigOverride, err := buildConfig(&apiConfig{
+		ConcurrencyMode:     ptr.To(modeTokens),
+		MaxTokenConcurrency: ptr.To[int64](100),
+		EndpointOverrides: []apiEndpointOverride{{
+			LabelSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"gpu": "big"}},
+			MaxTokenConcurrency: ptr.To[int64](200),
+		}},
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name          string
+		cfg           config
+		endpoints     []epSpec
+		withNil       bool
+		wantKept      []string
+		wantFailOpens float64
+	}{
+		{
+			name: "tokens_keeps_only_under_limit",
+			cfg:  config{mode: modeTokens, maxTokenConcurrency: 100},
+			endpoints: []epSpec{
+				{name: "a", tokens: 110, incomingTokens: 20},
+				{name: "b", tokens: 90, incomingTokens: 20},
+			},
+			wantKept:      []string{"b"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "tokens_excludes_exact_limit_preserves_order",
+			cfg:  config{mode: modeTokens, maxTokenConcurrency: 100},
+			endpoints: []epSpec{
+				{name: "z", tokens: 90, incomingTokens: 20},
+				{name: "full", tokens: 100, incomingTokens: 1},
+				{name: "b", tokens: 95, incomingTokens: 10},
+			},
+			withNil:       true,
+			wantKept:      []string{"z", "b"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "hybrid_keeps_only_under_limit_tokens",
+			cfg:  config{mode: modeHybrid, maxConcurrency: 32, maxTokenConcurrency: 100},
+			endpoints: []epSpec{
+				{name: "a", requests: 3, tokens: 110, incomingTokens: 20},
+				{name: "b", requests: 25, tokens: 90, incomingTokens: 20},
+			},
+			wantKept:      []string{"b"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "hybrid_excludes_endpoint_at_request_limit",
+			cfg:  config{mode: modeHybrid, maxConcurrency: 10, maxTokenConcurrency: 100},
+			endpoints: []epSpec{
+				{name: "a", requests: 10, tokens: 50, incomingTokens: 20},
+				{name: "b", requests: 2, tokens: 90, incomingTokens: 20},
+			},
+			wantKept:      []string{"b"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "hybrid_headroom_uses_burst_limit",
+			cfg:  config{mode: modeHybrid, maxConcurrency: 10, maxTokenConcurrency: 100, headroom: 0.2},
+			endpoints: []epSpec{
+				{name: "a", requests: 3, tokens: 125, incomingTokens: 20},
+				{name: "b", requests: 3, tokens: 110, incomingTokens: 20},
+			},
+			wantKept:      []string{"b"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "all_over_limit_returns_all_non_nil",
+			cfg:  config{mode: modeHybrid, maxConcurrency: 10, maxTokenConcurrency: 100},
+			endpoints: []epSpec{
+				{name: "a", requests: 3, tokens: 110, incomingTokens: 20},
+				{name: "b", requests: 25, tokens: 100, incomingTokens: 20},
+			},
+			withNil:       true,
+			wantKept:      []string{"a", "b"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "endpoint_overrides_overloaded_big_keeps_small",
+			cfg:  *bigOverride,
+			endpoints: []epSpec{
+				{name: "big", labels: map[string]string{"gpu": "big"}, tokens: 210, incomingTokens: 20},
+				{name: "small", tokens: 90, incomingTokens: 20},
+			},
+			wantKept:      []string{"small"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "endpoint_overrides_overloaded_small_keeps_big",
+			cfg:  *bigOverride,
+			endpoints: []epSpec{
+				{name: "big", labels: map[string]string{"gpu": "big"}, tokens: 190, incomingTokens: 20},
+				{name: "small", tokens: 110, incomingTokens: 20},
+			},
+			wantKept:      []string{"big"},
+			wantFailOpens: 1,
+		},
+		{
+			name: "admitted_after_under_limit_replaces_fallback",
+			cfg:  config{mode: modeTokens, maxTokenConcurrency: 100},
+			endpoints: []epSpec{
+				{name: "under1", tokens: 90, incomingTokens: 20},
+				{name: "fit1", tokens: 70, incomingTokens: 20},
+				{name: "under2", tokens: 95, incomingTokens: 20},
+				{name: "fit2", tokens: 60, incomingTokens: 20},
+			},
+			wantKept:      []string{"fit1", "fit2"},
+			wantFailOpens: 0,
+		},
+		{
+			name: "under_limit_after_admitted_does_not_overwrite",
+			cfg:  config{mode: modeTokens, maxTokenConcurrency: 100},
+			endpoints: []epSpec{
+				{name: "fit1", tokens: 70, incomingTokens: 20},
+				{name: "under1", tokens: 90, incomingTokens: 20},
+				{name: "fit2", tokens: 60, incomingTokens: 20},
+				{name: "under2", tokens: 95, incomingTokens: 20},
+			},
+			wantKept:      []string{"fit1", "fit2"},
+			wantFailOpens: 0,
+		},
+		{
+			name: "fail_closed_returns_empty",
+			cfg:  config{mode: modeHybrid, maxConcurrency: 32, maxTokenConcurrency: 100, failClosed: true},
+			endpoints: []epSpec{
+				{name: "a", requests: 3, tokens: 110, incomingTokens: 20},
+				{name: "b", requests: 25, tokens: 90, incomingTokens: 20},
+			},
+			wantKept:      []string{},
+			wantFailOpens: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newLocalRegistry()
+			d := newDetector(t.Name(), tc.cfg, logr.Discard())
+			candidates := make([]fwksched.Endpoint, 0, len(tc.endpoints)+1)
+			for i, spec := range tc.endpoints {
+				if tc.withNil && i == 1 {
+					candidates = append(candidates, nil)
+				}
+				reg.update(fullEndpointName(spec.name), func(load *attrconcurrency.InFlightLoad) {
+					load.Requests = spec.requests
+					load.Tokens = spec.tokens
+				})
+				ep := newStubSchedulingEndpoint(reg, spec.name)
+				ep.metadata.Labels = spec.labels
+				ep.incomingTokens = spec.incomingTokens
+				candidates = append(candidates, ep)
+			}
+
+			start := failOpenCount(t, t.Name())
+			kept := d.Filter(t.Context(), nil, candidates)
+			gotNames := make([]string, 0, len(kept))
+			for _, ep := range kept {
+				gotNames = append(gotNames, ep.GetMetadata().ID.Name)
+			}
+			require.Equal(t, tc.wantKept, gotNames)
+			require.Equal(t, start+tc.wantFailOpens, failOpenCount(t, t.Name()))
+		})
+	}
+}
+
+// TestDetector_FailOpenFillsTwoEndpointsSequentially alternates Saturation and Filter on two
+// endpoints where endpoint a is preferred whenever available (no scorers or flow control are run):
+// once a exceeds its filter limit, the second Filter call returns only b, so two sequential
+// placements fill both endpoints and bring Saturation to 1.0.
+func TestDetector_FailOpenFillsTwoEndpointsSequentially(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		cfg      config
+		initA    attrconcurrency.InFlightLoad
+		initB    attrconcurrency.InFlightLoad
+		incoming int64
+	}{
+		{
+			name:     "tokens_zero_headroom",
+			cfg:      config{mode: modeTokens, maxTokenConcurrency: 11300},
+			initA:    attrconcurrency.InFlightLoad{Requests: 3, Tokens: 9384},
+			initB:    attrconcurrency.InFlightLoad{Requests: 25, Tokens: 9320},
+			incoming: 3128,
+		},
+		{
+			name:     "hybrid_zero_headroom",
+			cfg:      config{mode: modeHybrid, maxConcurrency: 32, maxTokenConcurrency: 11300},
+			initA:    attrconcurrency.InFlightLoad{Requests: 3, Tokens: 9384},
+			initB:    attrconcurrency.InFlightLoad{Requests: 25, Tokens: 9320},
+			incoming: 3128,
+		},
+		{
+			name:     "hybrid_with_headroom",
+			cfg:      config{mode: modeHybrid, maxConcurrency: 32, maxTokenConcurrency: 11300, headroom: 0.2},
+			initA:    attrconcurrency.InFlightLoad{Requests: 3, Tokens: 12500},
+			initB:    attrconcurrency.InFlightLoad{Requests: 25, Tokens: 9320},
+			incoming: 5000,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			reg := newLocalRegistry()
+			d := newDetector(t.Name(), tc.cfg, logr.Discard())
+
+			reg.update(fullEndpointName("a"), func(load *attrconcurrency.InFlightLoad) { *load = tc.initA })
+			reg.update(fullEndpointName("b"), func(load *attrconcurrency.InFlightLoad) { *load = tc.initB })
+
+			pool := []datalayer.Endpoint{newFakeEndpoint(reg, "a"), newFakeEndpoint(reg, "b")}
+			schedA := newStubSchedulingEndpoint(reg, "a")
+			schedA.incomingTokens = tc.incoming
+			schedB := newStubSchedulingEndpoint(reg, "b")
+			schedB.incomingTokens = tc.incoming
+			candidates := []fwksched.Endpoint{schedA, schedB}
+
+			steps := 0
+			var secondKept []string
+			for d.Saturation(ctx, pool) < 1.0 && steps < 10 {
+				kept := d.Filter(ctx, nil, candidates)
+				require.NotEmpty(t, kept)
+
+				if steps == 1 {
+					secondKept = make([]string, 0, len(kept))
+					for _, ep := range kept {
+						secondKept = append(secondKept, ep.GetMetadata().ID.Name)
+					}
+				}
+
+				// Endpoint a is preferred whenever available.
+				chosen := kept[0].GetMetadata().ID.Name
+				for _, ep := range kept {
+					if ep.GetMetadata().ID.Name == "a" {
+						chosen = "a"
+						break
+					}
+				}
+				reg.update(fullEndpointName(chosen), func(load *attrconcurrency.InFlightLoad) {
+					load.Requests++
+					load.Tokens += tc.incoming
+				})
+				steps++
+			}
+
+			require.Equal(t, []string{"b"}, secondKept, "second Filter call must exclude overloaded a and return only b")
+			require.Equal(t, 2, steps, "two sequential placements should fill both endpoints")
+			require.InDelta(t, 1.0, d.Saturation(ctx, pool), 1e-6, "pool saturation must reach 1.0")
+			require.Equal(t, tc.initA.Tokens+tc.incoming, reg.get(fullEndpointName("a")).Tokens)
+			require.Equal(t, tc.initB.Tokens+tc.incoming, reg.get(fullEndpointName("b")).Tokens)
+		})
+	}
+}
+
 func failOpenCount(t *testing.T, detectorName string) float64 {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()

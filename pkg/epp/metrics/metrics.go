@@ -932,8 +932,8 @@ func RecordUtilizationDetectorFilterFailOpen(detector string) {
 	llmdUtilizationDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
 }
 
-// RecordConcurrencyDetectorFilterFailOpen counts a concurrency detector Filter call that returned
-// all candidates because none passed.
+// RecordConcurrencyDetectorFilterFailOpen counts a concurrency detector Filter call that failed
+// open because no candidate passed.
 func RecordConcurrencyDetectorFilterFailOpen(detector string) {
 	llmdConcurrencyDetectorFilterFailOpenTotal.WithLabelValues(detector).Inc()
 }

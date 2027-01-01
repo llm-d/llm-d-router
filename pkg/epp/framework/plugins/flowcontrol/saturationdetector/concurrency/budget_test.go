@@ -176,6 +176,51 @@ func TestDetector_DynamicBudgetHybridMode(t *testing.T) {
 	require.Empty(t, dAtLimit.Filter(t.Context(), nil, []fwksched.Endpoint{newStubSchedulingEndpoint(reg, "a")}))
 }
 
+func TestDetector_DynamicBudgetHybridFailOpenPrefersUnderLimit(t *testing.T) {
+	t.Parallel()
+
+	cfg := config{
+		mode:                   modeHybrid,
+		maxConcurrency:         10,
+		maxTokenConcurrency:    1000,
+		dynamicBudget:          true,
+		budgetOversubscription: 1.0,
+	}
+	reg := newLocalRegistry()
+	// Aggregate requests=8 on both; 2 replicas -> share=5.
+	// Endpoint a is at its local request share (5); endpoint b is below share (2) and below
+	// token capacity (900), though 900+200 exceeds the token limit.
+	reg.update(fullEndpointName("a"), func(load *attrconcurrency.InFlightLoad) {
+		load.Requests = 8
+		load.Tokens = 500
+	})
+	reg.update(fullEndpointName("b"), func(load *attrconcurrency.InFlightLoad) {
+		load.Requests = 8
+		load.Tokens = 900
+	})
+
+	schedA := newStubSchedulingEndpoint(reg, "a")
+	schedA.incomingTokens = 200
+	schedB := newStubSchedulingEndpoint(reg, "b")
+	schedB.incomingTokens = 200
+	candidates := []fwksched.Endpoint{schedA, schedB}
+
+	d := newBudgetDetector(t, cfg, &fakeReplicaCounter{count: 2, ok: true}, fakeLocalLoad{
+		fullEndpointName("a"): 5,
+		fullEndpointName("b"): 2,
+	})
+	kept := d.Filter(t.Context(), nil, candidates)
+	require.Len(t, kept, 1)
+	require.Equal(t, "b", kept[0].GetMetadata().ID.Name)
+
+	// Once b also reaches its local request share, neither is under limit and fail-open returns both.
+	dAllFull := newBudgetDetector(t, cfg, &fakeReplicaCounter{count: 2, ok: true}, fakeLocalLoad{
+		fullEndpointName("a"): 5,
+		fullEndpointName("b"): 5,
+	})
+	require.Len(t, dAllFull.Filter(t.Context(), nil, candidates), 2)
+}
+
 func TestDetector_DynamicBudgetEndpointOverrides(t *testing.T) {
 	t.Parallel()
 

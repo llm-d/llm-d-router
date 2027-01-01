@@ -1317,7 +1317,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_pool_saturation` | Gauge | `inference_pool`, `stage` | Saturation signal used to gate dispatch. |
 | `llm_d_epp_flow_control_stale_endpoints` | Gauge | `detector`, `stage` | Candidate endpoints with missing or stale metrics. |
 | `llm_d_epp_utilization_detector_filter_fail_open_total` | Counter | `detector` | Utilization detector `Filter` calls that returned their input unchanged because no endpoint passed. |
-| `llm_d_epp_concurrency_detector_filter_fail_open_total` | Counter | `detector` | Concurrency detector `Filter` calls that returned all candidates because no endpoint passed. |
+| `llm_d_epp_concurrency_detector_filter_fail_open_total` | Counter | `detector` | Concurrency detector `Filter` calls that failed open because no endpoint passed (returning candidates still under their current-load limit, or all candidates when none is). |
 | `llm_d_epp_flow_control_detector_saturation` | Gauge | `detector`, `stage` | Saturation reported by each child of a `max-saturation-detector`, from its most recent evaluation. `stage` is `prefill`, `decode`, or empty when the pool has no endpoints. |
 | `llm_d_epp_flow_control_detector_capacity` | Gauge | `detector`, `stage`, `unit` | Aggregate capacity of the endpoints a `concurrency-detector` evaluated, from its most recent evaluation: the sum of per-endpoint `maxConcurrency` (`unit="requests"`) or `maxTokenConcurrency` (`unit="tokens"`), with `endpointOverrides` applied. Only the unit(s) the detector's `concurrencyMode` evaluates are exported. `stage` as for `llm_d_epp_flow_control_detector_saturation`. Interleaved (`prefill-decode`) endpoints are in both stage partitions, so their capacity is reported under both `stage="prefill"` and `stage="decode"` and summing across stages double counts them. Defined only when flow control is enabled. With `dynamicBudget`, the `requests` unit sums each endpoint's per-replica share. |
 | `llm_d_epp_flow_control_pool_capacity_requests` | Gauge | `inference_pool`, `capacity_source` | Live intake request capacity of the pool, summed across endpoints and grouped by the source of each limit. See `llm_d_epp_flow_control_pool_capacity_tokens` for the bucket semantics. Defined only when flow control is enabled and the active saturation detector reports endpoint capacity. |
@@ -1423,7 +1423,8 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Counter
 *   **Labels:** `detector`
 *   **Description:** Number of `concurrency-detector` `Filter` calls in which no candidate endpoint
-    passed the configured limits, so the filter returned all candidates. Calls with
+    passed the configured limits, so the filter failed open (returning candidates still under their
+    current-load limit in `tokens` and `hybrid` modes, or all candidates when none is). Calls with
     `failOpen: false` are not counted. Recorded with flow control on or off; emitted under the
     `llm_d_epp` prefix only.
 *   **Usage:** A rising value means requests reach the filter while no candidate has room. The filter

@@ -94,11 +94,13 @@ type apiConfig struct {
 	MaxTokenConcurrency      *int64 `json:"maxTokenConcurrency,omitempty"`
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 
-	// FailOpen controls the scheduling filter when every candidate endpoint is over its limit.
+	// FailOpen controls the scheduling filter when no candidate endpoint passes its limit.
 	//
-	// When true, the filter returns all candidates and the scorers pick the least loaded one.
-	// When false, the filter returns no candidates, so the profile finds no endpoint and the
-	// request fails instead of overloading an endpoint.
+	// When true, in tokens and hybrid modes the filter returns candidates whose current load is
+	// still below their limit, falling back to all candidates when none is (and returning all
+	// candidates in requests mode). The scheduler scores the returned candidates. When false,
+	// the filter returns no candidates, so the profile finds no endpoint and the request fails
+	// instead of overloading an endpoint.
 	//
 	// Defaults to true if unset.
 	FailOpen *bool `json:"failOpen,omitempty"`

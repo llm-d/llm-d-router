@@ -275,8 +275,8 @@ func (p *Plugin) sheddable(request *fwksched.InferenceRequest) bool {
 // Saturation stays on the post-screener list: it is the pool signal, and flow
 // control reads it before profile filters run. When the referenced detector
 // implements Filter, these checks use the pods Filter returns. That includes
-// its fail-open result, where an empty kept list is replaced by the original
-// list, so a home pod the scheduler will consider again still counts. A profile
+// its fail-open result, which can be a subset of the candidates or the full
+// list, so only pods the scheduler will still consider count. A profile
 // filter that is not this detector is not visible here.
 func (p *Plugin) decisionEndpoints(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
 	filter, ok := p.detector.(fwksched.Filter)
