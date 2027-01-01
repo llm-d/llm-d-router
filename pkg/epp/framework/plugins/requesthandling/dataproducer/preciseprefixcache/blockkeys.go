@@ -46,6 +46,7 @@ type kvCacheIndexer interface {
 	CacheFormat(podID string) kvblock.CacheFormat
 	KVBlockIndex() kvblock.Index
 	MatchBlockKeys(ctx context.Context, keys []kvblock.BlockHash, podFilter sets.Set[string]) (map[string]kvcache.PodMatch, error)
+	MatchBlockKeysWithSharedCPU(ctx context.Context, keys []kvblock.BlockHash, servable int, candidates sets.Set[string], readers map[string]kvcache.SharedCPUReader) (map[string]kvcache.PodMatch, error)
 }
 
 // mmPromptContent carries one prompt's multimodal content for match

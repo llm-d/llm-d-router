@@ -30,6 +30,21 @@ type deciderPlugin interface {
 	disaggregate(ctx context.Context, request *scheduling.InferenceRequest, endpoint scheduling.Endpoint) bool
 }
 
+// prefillPickDecider is implemented by PD deciders that also judge the endpoint
+// the prefill profile picked, which is not known yet when disaggregate runs.
+type prefillPickDecider interface {
+	// acceptPrefillPick reports whether prefillEndpoint should prefill the
+	// request. If not, decodeEndpoint prefills it.
+	acceptPrefillPick(ctx context.Context, decodeEndpoint, prefillEndpoint scheduling.Endpoint) bool
+}
+
+// acceptPrefillPick asks decider about the prefill endpoint. A decider without
+// an opinion on it accepts every pick.
+func acceptPrefillPick(ctx context.Context, decider deciderPlugin, decodeEndpoint, prefillEndpoint scheduling.Endpoint) bool {
+	d, ok := decider.(prefillPickDecider)
+	return !ok || d.acceptPrefillPick(ctx, decodeEndpoint, prefillEndpoint)
+}
+
 // prefixMatchInfoConsumer is implemented by deciders that read PrefixCacheMatchInfo
 // from endpoint attributes. The profile handler declares the decider's key in its own
 // Consumes() so the data layer wires the producer the decider reads.

@@ -124,11 +124,11 @@ func hasContentParts(body map[string]any) bool {
 	}
 }
 
-// idsForwardedIn reports whether the leg's body carries the rendered token IDs,
+// idsForwardedIn reports whether the leg's body carries the prompt's token IDs,
 // so the worker should not render at all: the generate route by definition,
-// completions when the step put the IDs in as the prompt, and the chat-shaped
-// routes when kv_transfer_params.prompt_token_ids is set (vLLM reuses it on
-// text requests). It reads the body rather than the route so the label follows
+// completions when the prompt holds IDs from the step or from the client, and the
+// chat-shaped routes when kv_transfer_params.prompt_token_ids is set (vLLM reuses
+// it on text requests). It reads the body rather than the route so the label follows
 // whatever a step sends.
 func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 	switch apiType {
@@ -142,16 +142,26 @@ func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 	return ok && kv[reqcommon.FieldPromptTokenIDs] != nil
 }
 
+// willScanSSEStream reports whether parityResponseWriter will wrap a streaming
+// response in an SSE-scanning usage.ResponseWriter.
+func willScanSSEStream(reqCtx *pipeline.RequestContext, check *parityCheck) bool {
+	return reqCtx.Stream && (reqCtx.PrefillCachedTokens != nil || reqCtx.PrefillCreatedCacheTokens != nil || check != nil)
+}
+
 // parityResponseWriter returns the writer a leg's response is streamed
 // through, and the function that flushes whatever it buffered. Without a
 // prefill count and without a parity check the client gets the worker's bytes
 // untouched; with only a check the writer is a passthrough that reads usage on
 // the side.
-func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool) (http.ResponseWriter, func() error) {
+func parityResponseWriter(reqCtx *pipeline.RequestContext, check *parityCheck, injected bool, sseObs *usage.SSEResponseObserver) (http.ResponseWriter, func() error) {
 	if reqCtx.PrefillCachedTokens == nil && reqCtx.PrefillCreatedCacheTokens == nil && check == nil {
 		return reqCtx.ResponseWriter, func() error { return nil }
 	}
-	return usage.NewResponseWriter(reqCtx.ResponseWriter, usageOptions(reqCtx, check, injected), reqCtx.Stream)
+	opts := usageOptions(reqCtx, check, injected)
+	if reqCtx.Stream {
+		opts.SSEObserver = sseObs
+	}
+	return usage.NewResponseWriter(reqCtx.ResponseWriter, opts, reqCtx.Stream)
 }
 
 // usageOptions is what a leg's reply does with its usage blocks: report them to

@@ -33,13 +33,14 @@ var ErrTrailingData = errors.New("unexpected trailing data after JSON value")
 
 // ParseRenderRequest reads only the envelope required for model routing.
 func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
-	payload, err := UnmarshalEnvelope(data, "prompt", "system", reqcommon.FieldInput, reqcommon.FieldInstructions)
+	payload, err := UnmarshalEnvelope(data, "prompt", reqcommon.FieldSystem, reqcommon.FieldInput, reqcommon.FieldInstructions)
 	if err != nil {
 		return nil, err
 	}
 	model, _ := payload["model"].(string)
 	return &fwkrh.ParseResult{
 		Body:                   &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadMap(payload), RawBody: data, Model: model, RenderRequest: true},
+		JSONValidated:          true,
 		SkipResponseProcessing: true,
 	}, nil
 }
@@ -49,7 +50,7 @@ func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
 // values can share memory with data, so callers must not modify them in place; to
 // change a value, replace it.
 func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error) {
-	if result, _, ok := scanEnvelope(data, rawFields); ok {
+	if result, _, ok := scanEnvelope(data, nil, rawFields); ok {
 		return result, nil
 	}
 
@@ -83,17 +84,26 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 // from decoding data at once. It returns false if data is invalid, repeats a
 // top-level key, or may hold a number outside the float64 range.
 func UnmarshalStrictEnvelope(data []byte, rawFields ...string) (map[string]any, bool) {
-	result, strict, _ := scanEnvelope(data, rawFields)
+	return UnmarshalStrictEnvelopeFunc(data, nil, rawFields...)
+}
+
+// UnmarshalStrictEnvelopeFunc is UnmarshalStrictEnvelope with a scanner that
+// checks or decodes heavy fields while the envelope is read, so that they need
+// no second scan. The result holds the same values as without scan, but numbers
+// in the values that scan reads are not checked.
+func UnmarshalStrictEnvelopeFunc(data []byte, scan reqcommon.FieldScanner, rawFields ...string) (map[string]any, bool) {
+	result, strict, _ := scanEnvelope(data, scan, rawFields)
 	return result, strict
 }
 
 // scanEnvelope reads the envelope in one pass. ok is false if data is not a valid
 // JSON object. strict is the condition of UnmarshalStrictEnvelope.
-func scanEnvelope(data []byte, rawFields []string) (result map[string]any, strict, ok bool) {
+func scanEnvelope(data []byte, scan reqcommon.FieldScanner, rawFields []string) (result map[string]any, strict, ok bool) {
 	result = make(map[string]any, 8)
 	keys := 0
-	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, func(key string, raw json.RawMessage, plainASCII bool) error {
+	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, scan, func(keyBytes []byte, raw json.RawMessage, plainASCII bool) error {
 		keys++
+		key := reqcommon.InternKey(keyBytes)
 		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
 			result[key] = raw
 			return nil
@@ -152,30 +162,4 @@ func Unmarshal(data []byte, v any) error {
 	default:
 		return fmt.Errorf("%w: %v", ErrTrailingData, err)
 	}
-}
-
-// UnmarshalMapWithRawField decodes a JSON object while preserving one field's
-// original JSON representation. All other numbers are preserved as json.Number.
-func UnmarshalMapWithRawField(data []byte, rawField string) (map[string]any, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
-			return nil, fallbackErr
-		}
-	}
-
-	result := make(map[string]any, len(fields))
-	for key, raw := range fields {
-		if key == rawField {
-			result[key] = raw
-			continue
-		}
-
-		var value any
-		if err := Unmarshal(raw, &value); err != nil {
-			return nil, err
-		}
-		result[key] = value
-	}
-	return result, nil
 }

@@ -36,6 +36,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -262,20 +263,21 @@ func TestChatCompletions_OneAllocation(t *testing.T) {
 		"a text-only chat packs in one allocation")
 	require.Positive(t, packed)
 
-	msgs := &fwkrequest.MessagesRequest{Messages: make([]fwkrequest.AnthropicMessage, messages)}
-	for i := range msgs.Messages {
-		msgs.Messages[i] = fwkrequest.AnthropicMessage{
+	anthropicMessages := make([]fwkrequest.AnthropicMessage, messages)
+	for i := range anthropicMessages {
+		anthropicMessages[i] = fwkrequest.AnthropicMessage{
 			Role:    "user",
 			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{{Type: reqcommon.PartTypeText, Text: text}}},
 		}
 	}
+	msgs := (&fwkrequest.MessagesRequest{}).WithMessages(anthropicMessages)
 	allocs = testing.AllocsPerRun(3, func() {
 		var p tokenPacker
 		_ = b.messages(&p, msgs)
 		packedSink = p.Finish()
 	})
 	packed = len(packedSink)
-	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages)), allocs,
+	assert.Equal(t, sizeBaseline(messagesTextBytes(msgs.Messages())), allocs,
 		"a text-only messages request packs in one allocation")
 	require.Positive(t, packed)
 
@@ -380,6 +382,35 @@ func TestEstimateBackend_Conversations(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tp.Prompts, 1)
 	assert.Equal(t, referencePack(raw), tp.Prompts[0].TokenIDs)
+}
+
+// producedTokenIDs returns the token IDs that an estimating token-producer
+// attaches to a request with one prompt.
+func producedTokenIDs(t *testing.T, body *fwkrequest.InferenceRequestBody) []uint32 {
+	t.Helper()
+	p, err := PluginFactory("estimate", plugin.StrictDecoder(json.RawMessage(`{"estimate":{}}`)), plugin.NewEppHandle(t.Context(), nil))
+	require.NoError(t, err)
+	req := &fwksched.InferenceRequest{Body: body}
+	require.NoError(t, p.(fwkrh.DataProducer).Produce(t.Context(), req, nil))
+	require.Len(t, body.TokenizedRequest.Prompts, 1)
+	return body.TokenizedRequest.Prompts[0].TokenIDs
+}
+
+// TestEstimateBackend_ConversationsRawItems asserts that the raw items of the
+// payload pack like the decoded ones.
+func TestEstimateBackend_ConversationsRawItems(t *testing.T) {
+	raw := json.RawMessage(`[ {"id": "msg_1", "content": [{"text": "hi", "type": "input_text"}], "role": "user", "type": "message"}, {"type": "reasoning"} ]`)
+	var items []fwkrequest.ConversationItem
+	require.NoError(t, json.Unmarshal(raw, &items))
+	for name, body := range map[string]*fwkrequest.InferenceRequestBody{
+		"raw":     {Conversations: &fwkrequest.ConversationsRequest{}, Payload: fwkrequest.PayloadMap{"items": raw}},
+		"decoded": {Conversations: &fwkrequest.ConversationsRequest{Items: items}, Payload: fwkrequest.PayloadMap{"items": []any{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := producedTokenIDs(t, body)
+			require.Equal(t, referencePack([]byte(`[{"type":"message","role":"user","content":[{"text":"hi","type":"input_text"}]},{"type":"reasoning"}]`)), got)
+		})
+	}
 }
 
 // FuzzTokenPacker asserts that any input, split at any point, packs to the
@@ -532,6 +563,94 @@ func BenchmarkEstimatePromptWithTools(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := (estimateBackend{}).produce(context.Background(), tc.body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkEstimateMessagesTools measures estimateBackend.produce on a new
+// /v1/messages request with 40 tool definitions.
+func BenchmarkEstimateMessagesTools(b *testing.B) {
+	definitions := make([]map[string]any, 40)
+	for i := range definitions {
+		definitions[i] = map[string]any{
+			"name":        "tool_" + strconv.Itoa(i),
+			"description": strings.Repeat("fetch matching records from the index. ", 20),
+			"input_schema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":   map[string]any{"type": "string", "description": strings.Repeat("search filter expression. ", 10)},
+					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+					"filters": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []any{"query"},
+			},
+		}
+	}
+	definitions[39]["cache_control"] = map[string]any{"type": "ephemeral"}
+	tools, err := json.Marshal(definitions)
+	require.NoError(b, err)
+	messages := []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}}}
+
+	b.SetBytes(int64(len(tools)))
+	b.ReportAllocs()
+	for b.Loop() {
+		body := &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithRawTools(tools).WithMessages(messages)}
+		if _, err := (estimateBackend{}).produce(b.Context(), body); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkEstimateChatToolCalls measures estimateBackend.produce on a 128 KiB
+// prompt followed by an assistant message whose eight tool calls carry JSON
+// object arguments, compact and pretty. Object arguments stream through
+// writeCompactJSON: no re-validation, no copy, and literal HTML characters, the
+// same contract the raw Tools path keeps.
+func BenchmarkEstimateChatToolCalls(b *testing.B) {
+	const promptSize = 128 << 10
+	text := strings.Repeat("the quick brown fox ", promptSize/20)
+	compact := make([]json.RawMessage, 8)
+	for i := range compact {
+		name := "call_" + strconv.Itoa(i)
+		compact[i] = json.RawMessage(`{"id":"` + name + `","type":"function","function":{"name":"get_weather","arguments":{"city":"Zurich","unit":"celsius","forecast":[{"day":1,"high":18.5,"low":9.5},{"day":2,"high":20.25,"low":11.0}],"note":"keeps <b>& literal"}}}`)
+	}
+	pretty := make([]json.RawMessage, len(compact))
+	prettyBytes := 0
+	for i, call := range compact {
+		var out bytes.Buffer
+		if err := json.Indent(&out, call, "", "    "); err != nil {
+			b.Fatal(err)
+		}
+		pretty[i] = out.Bytes()
+		prettyBytes += len(pretty[i])
+	}
+	compactBytes := 0
+	for _, call := range compact {
+		compactBytes += len(call)
+	}
+	for _, tc := range []struct {
+		name  string
+		calls []json.RawMessage
+		bytes int
+	}{
+		{name: "object_args_compact", calls: compact, bytes: len(text) + compactBytes},
+		{name: "object_args_pretty", calls: pretty, bytes: len(text) + prettyBytes},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			calls := make([]json.RawMessage, len(tc.calls))
+			copy(calls, tc.calls)
+			body := &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).
+				WithMessages([]fwkrequest.Message{
+					{Role: "user", Content: fwkrequest.Content{Raw: text}},
+					{Role: "assistant", ToolCalls: calls},
+				})}
+			b.SetBytes(int64(tc.bytes))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := (estimateBackend{}).produce(context.Background(), body); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -1381,9 +1500,8 @@ func TestEstimateBackend_ResponsesTools(t *testing.T) {
 	produceWithInstr := func(tools string) []uint32 {
 		tp, err := estimateBackend{}.produce(context.Background(), &fwkrequest.InferenceRequestBody{
 			Responses: (&fwkrequest.ResponsesRequest{
-				Tools:        json.RawMessage(tools),
-				Instructions: "system prompt",
-			}).WithInput("hello world"),
+				Tools: json.RawMessage(tools),
+			}).WithInstructions("system prompt").WithInput("hello world"),
 		})
 		require.NoError(t, err)
 		require.Len(t, tp.Prompts, 1)
@@ -2232,17 +2350,15 @@ func TestEstimateBackend_ChatAudioWeightingDistinct(t *testing.T) {
 // span inside the token stream. The base64 source must hash by its raw payload.
 func TestEstimateBackend_MessagesImageFeature(t *testing.T) {
 	body := &fwkrequest.InferenceRequestBody{
-		Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{
-				Role: "user",
-				Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "text", Text: "describe this"},
-					{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{
-						Type: "base64", MediaType: "image/png", Data: pngBase64Raw,
-					})},
-				}},
+		Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{
+			Role: "user",
+			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "text", Text: "describe this"},
+				{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{
+					Type: "base64", MediaType: "image/png", Data: pngBase64Raw,
+				})},
 			}},
-		},
+		}}),
 	}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
@@ -2261,14 +2377,12 @@ func TestEstimateBackend_MessagesImageFeature(t *testing.T) {
 func TestEstimateBackend_MessagesURLImageKey(t *testing.T) {
 	const url = "https://example.com/a.png"
 	body := &fwkrequest.InferenceRequestBody{
-		Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{{
-				Role: "user",
-				Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
-					{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{Type: "url", URL: url})},
-				}},
+		Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{{
+			Role: "user",
+			Content: fwkrequest.AnthropicContent{Structured: []fwkrequest.AnthropicContentBlock{
+				{Type: "image", Source: imageSource(fwkrequest.AnthropicImageSource{Type: "url", URL: url})},
 			}},
-		},
+		}}),
 	}
 	tp, err := estimateBackend{}.produce(context.Background(), body)
 	require.NoError(t, err)
@@ -2283,12 +2397,11 @@ func TestEstimateBackend_MessagesURLImageKey(t *testing.T) {
 // into the seed, not this estimator.
 func TestEstimateBackend_MessagesDeterministic(t *testing.T) {
 	build := func(system, userText string) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			System: fwkrequest.AnthropicContent{Raw: system},
-			Messages: []fwkrequest.AnthropicMessage{
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).
+			WithSystem(fwkrequest.AnthropicContent{Raw: system}).
+			WithMessages([]fwkrequest.AnthropicMessage{
 				{Role: "user", Content: fwkrequest.AnthropicContent{Raw: userText}},
-			},
-		}}
+			})}
 	}
 	a, err := estimateBackend{}.produce(context.Background(), build("you are helpful", "hello world"))
 	require.NoError(t, err)
@@ -2340,13 +2453,12 @@ func TestEstimateBackend_MessagesToolsBeforeSystem(t *testing.T) {
 	// -1 skips the token straddling the tools/system byte boundary.
 	sharedTokens := len(toolsJSON)/fwkrequest.BytesPerToken - 1
 	build := func(systemContent string) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			System: fwkrequest.AnthropicContent{Raw: systemContent},
-			Messages: []fwkrequest.AnthropicMessage{
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).
+			WithSystem(fwkrequest.AnthropicContent{Raw: systemContent}).
+			WithTools(tools).
+			WithMessages([]fwkrequest.AnthropicMessage{
 				{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}},
-			},
-			Tools: tools,
-		}}
+			})}
 	}
 	a, err := estimateBackend{}.produce(context.Background(), build("you are a helpful assistant"))
 	require.NoError(t, err)
@@ -2481,6 +2593,52 @@ func TestTokenPacker_WriteCompactJSONArrayRestoresPrefix(t *testing.T) {
 	assert.Equal(t, referencePack([]byte("prefix")), p.Finish())
 }
 
+// TestEstimateBackend_ChatToolCallsObjectArgsNoExtraAllocs verifies that
+// tool calls with object arguments add no heap allocations beyond a text-only
+// chat request: the arguments stream through writeCompactJSON instead of a
+// json.Marshal copy per call.
+func TestEstimateBackend_ChatToolCallsObjectArgsNoExtraAllocs(t *testing.T) {
+	text := strings.Repeat("hello world ", 128)
+	baseBody := &fwkrequest.InferenceRequestBody{
+		ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).WithMessages([]fwkrequest.Message{{Role: "user", Content: fwkrequest.Content{Raw: text}}}),
+	}
+	compact := make([]json.RawMessage, 8)
+	pretty := make([]json.RawMessage, 8)
+	for i := range compact {
+		name := "call_" + strconv.Itoa(i)
+		compact[i] = json.RawMessage(`{"id":"` + name + `","type":"function","function":{"name":"get_weather","arguments":{"city":"Zurich","unit":"celsius","forecast":[{"day":1,"high":18.5,"low":9.5}],"note":"keeps <b>& literal"}}}`)
+		var out bytes.Buffer
+		if err := json.Indent(&out, compact[i], "", "    "); err != nil {
+			t.Fatal(err)
+		}
+		pretty[i] = out.Bytes()
+	}
+	baseAllocs := testing.AllocsPerRun(50, func() {
+		_, _ = estimateBackend{}.produce(context.Background(), baseBody)
+	})
+	for _, tc := range []struct {
+		name  string
+		calls []json.RawMessage
+	}{
+		{name: "compact", calls: compact},
+		{name: "pretty", calls: pretty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make([]json.RawMessage, len(tc.calls))
+			copy(calls, tc.calls)
+			body := &fwkrequest.InferenceRequestBody{ChatCompletions: (&fwkrequest.ChatCompletionsRequest{}).
+				WithMessages([]fwkrequest.Message{
+					{Role: "user", Content: fwkrequest.Content{Raw: text}},
+					{Role: "assistant", ToolCalls: calls},
+				})}
+			got := testing.AllocsPerRun(50, func() {
+				_, _ = estimateBackend{}.produce(context.Background(), body)
+			})
+			assert.Equal(t, baseAllocs, got, "object tool-call arguments must not allocate")
+		})
+	}
+}
+
 // TestEstimateBackend_ChatToolsNoExtraAllocs verifies that streaming raw chat
 // tools adds no heap allocations beyond a text-only chat request.
 func TestEstimateBackend_ChatToolsNoExtraAllocs(t *testing.T) {
@@ -2547,7 +2705,7 @@ func TestResponses_OneAllocation(t *testing.T) {
 				Tools: prettyResp.Bytes(),
 			}).WithInput(input)
 			if tc.instructions != "" {
-				resp.Instructions = tc.instructions
+				resp.WithInstructions(tc.instructions)
 			}
 			allocs := testing.AllocsPerRun(50, func() {
 				var p tokenPacker
@@ -2568,12 +2726,9 @@ func TestResponses_OneAllocation(t *testing.T) {
 // TestEstimateBackend_ChatToolsAffectPrefix.
 func TestEstimateBackend_MessagesToolsAffectPrefix(t *testing.T) {
 	build := func(tools []fwkrequest.AnthropicTool) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{
-				{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hello world"}},
-			},
-			Tools: tools,
-		}}
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithTools(tools).WithMessages([]fwkrequest.AnthropicMessage{
+			{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hello world"}},
+		})}
 	}
 	noTools, err := estimateBackend{}.produce(context.Background(), build(nil))
 	require.NoError(t, err)
@@ -2589,6 +2744,66 @@ func TestEstimateBackend_MessagesToolsAffectPrefix(t *testing.T) {
 	}}))
 	require.NoError(t, err)
 	assert.NotEqual(t, hashTokens(withTools.Prompts[0].TokenIDs), hashTokens(otherTools.Prompts[0].TokenIDs), "different tools lists produced identical tokens")
+}
+
+// TestEstimateBackend_MessagesRawTools asserts that raw tools pack like the
+// decoded ones: the fields of a definition in a fixed order, without the ones
+// that are no part of the prompt.
+func TestEstimateBackend_MessagesRawTools(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tools string
+		want  string
+	}{
+		{
+			name:  "compact",
+			tools: `[{"name":"f","description":"d","input_schema":{"type":"object"}},{"name":"g","strict":false}]`,
+			want:  `[{"name":"f","description":"d","input_schema":{"type":"object"}},{"name":"g","strict":false}]`,
+		},
+		{
+			name:  "cache_breakpoint_and_type",
+			tools: `[{"type":"custom","name":"f","input_schema":{},"cache_control":{"type":"ephemeral"}}]`,
+			want:  `[{"name":"f","input_schema":{}}]`,
+		},
+		{
+			name:  "spaces_and_another_field_order",
+			tools: " [ { \"defer_loading\" : true, \"input_schema\": {\n  \"b\": 1, \"a\": [1, 2]\n}, \"name\": \"f\" } ] ",
+			want:  `[{"name":"f","input_schema":{"b":1,"a":[1,2]},"defer_loading":true}]`,
+		},
+		{
+			name:  "literal_html",
+			tools: `[{"name":"f","description":"a < b & c"}]`,
+			want:  `[{"name":"f","description":"a < b & c"}]`,
+		},
+		{
+			name:  "null_and_empty_fields",
+			tools: `[{"name":"f","description":"","strict":null}]`,
+			want:  `[{"name":"f"}]`,
+		},
+		{
+			name:  "no_known_field",
+			tools: `[{"type":"custom"}]`,
+			want:  `[{}]`,
+		},
+		{
+			name:  "null_element_is_decoded",
+			tools: `[{"name":"f"},null]`,
+			want:  `[{"name":"f"},{"name":""}]`,
+		},
+		{
+			name:  "empty_array",
+			tools: `[]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := producedTokenIDs(t, &fwkrequest.InferenceRequestBody{
+				Messages: (&fwkrequest.MessagesRequest{}).WithRawTools(json.RawMessage(tc.tools)).WithMessages([]fwkrequest.AnthropicMessage{
+					{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}},
+				}),
+			})
+			require.Equal(t, referencePack([]byte(tc.want+"userhi")), got)
+		})
+	}
 }
 
 // TestEstimateBackend_NonChatNoFeatures asserts non-chat protocols carry no
@@ -2643,11 +2858,9 @@ func TestEstimateBackend_SingleStringCompletionsSetsPrompts(t *testing.T) {
 // conversations differing only in tool traffic do not collide on one key.
 func TestEstimateBackend_MessagesToolBlocksAffectPrefix(t *testing.T) {
 	build := func(blocks []fwkrequest.AnthropicContentBlock) *fwkrequest.InferenceRequestBody {
-		return &fwkrequest.InferenceRequestBody{Messages: &fwkrequest.MessagesRequest{
-			Messages: []fwkrequest.AnthropicMessage{
-				{Role: "assistant", Content: fwkrequest.AnthropicContent{Structured: blocks}},
-			},
-		}}
+		return &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithMessages([]fwkrequest.AnthropicMessage{
+			{Role: "assistant", Content: fwkrequest.AnthropicContent{Structured: blocks}},
+		})}
 	}
 	base := build([]fwkrequest.AnthropicContentBlock{})
 	baseOut, err := estimateBackend{}.produce(context.Background(), base)
@@ -2757,6 +2970,17 @@ func TestEstimateBackend_ChatToolCallsRawJSON(t *testing.T) {
 			name:  "object_arguments_compacted_in_input_order",
 			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"get_time","arguments":{"z": 1, "a": 2}}}`)},
 			want:  `get_time{"z":1,"a":2}`,
+		},
+		{
+			name:  "object_arguments_keep_html_literal",
+			calls: []json.RawMessage{json.RawMessage(`{"function":{"name":"write","arguments":{"q":"a<b&c>","z":1}}}`)},
+			// json.Marshal escaped these to \u003c-style escapes on the old path.
+			want: `write{"q":"a<b&c>","z":1}`,
+		},
+		{
+			name:  "object_arguments_pretty_whitespace_compacted",
+			calls: []json.RawMessage{json.RawMessage("{\n  \"function\": {\n    \"name\": \"f\",\n    \"arguments\": {\"z\":  1, \"a\":\t2}\n  }\n}")},
+			want:  `f{"z":1,"a":2}`,
 		},
 		{
 			name:  "duplicate_keys_last_wins",

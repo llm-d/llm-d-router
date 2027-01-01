@@ -33,6 +33,23 @@ engines.
 - **Worker pool.** `Pool` fans messages out to workers keyed by a sharding key
   so events for the same block are processed in order, then applies them to the
   index.
+- **Queue bound.** A worker whose queue holds `maxQueueDepth` messages (default
+  16384) refuses live events and counts them as `queue_full` drops. Resets,
+  removals and snapshots always go in, so a queue can exceed the bound by the
+  snapshots it holds.
+  - A pod with a snapshot endpoint keeps its indexed state and its queued events, and
+    loads a snapshot once the queue is below a quarter of the bound. Until then, its
+    further events are dropped as `queue_full`. A snapshot waits in the same way
+    after any other gap, on connect, and for a resync, but not after an engine
+    restart. A pod that has no base yet follows live events while it waits.
+  - A waiting pod checks the queue at its next message. An SGLang pod also checks at
+    the cursor poll while its stream is silent. An idle vLLM engine that serves
+    snapshots sends an empty batch every second, so its pod checks within about a
+    second.
+  - A batch without events is not counted as a drop, also during the snapshot
+    cooldown. A pod that missed no events is not rebuilt when the queue refuses one.
+  - A pod without a snapshot endpoint keeps its indexed state and its queued events,
+    and the refused events stay missed.
 - **Engine keys.** The index stores each engine block hash under a hash of the
   model in the pod's KV-events topic and the engine hash, so pods of different
   models keep separate mappings even when their engines report the same block

@@ -424,7 +424,7 @@ func NewPlugin(ctx context.Context, name string, config *tokenizerPluginConfig) 
 		backend = renderBackend{
 			tk: renderer, modelName: config.ModelName,
 			legacyMessages: legacyMessages, legacyResponses: legacyResponses,
-			warmupAuth: vllmWarmupAuthHeader(),
+			warmupAuth: reqcommon.VLLMAPIKeyAuthorization(),
 		}
 		endpointPicker, _ = renderer.endpointPicker.(*discoveredEndpointPicker)
 		if endpointPicker != nil && endpointPicker.config.DiscoverModelLimits {

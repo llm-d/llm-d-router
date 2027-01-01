@@ -74,10 +74,12 @@ func newSGLangLoopbackServer(t *testing.T, cfg config.ServerConfig, steps []pipe
 // open until the test ends.
 func openCorrelationID(t *testing.T, srv *Server) string {
 	t.Helper()
+	slot := srv.renderSlots.acquire()
+	t.Cleanup(slot.release)
 	id, release := srv.forwarded.add(t.Context(), &pipeline.RequestContext{
 		RequestID:       "client-id",
 		OriginalHeaders: http.Header{"X-Tenant": {"tenant"}},
-	})
+	}, slot)
 	t.Cleanup(release)
 	return id
 }
@@ -441,7 +443,7 @@ func BenchmarkForwardedRequests(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				id, release := forwarded.add(context.Background(), req)
+				id, release := forwarded.add(context.Background(), req, nil)
 				if forwarded.find(id) == nil {
 					b.Error("open request not found")
 				}
@@ -451,7 +453,7 @@ func BenchmarkForwardedRequests(b *testing.B) {
 	})
 
 	var forwarded forwardedRequests
-	id, release := forwarded.add(context.Background(), req)
+	id, release := forwarded.add(context.Background(), req, nil)
 	defer release()
 	for _, tc := range []struct {
 		name, value string

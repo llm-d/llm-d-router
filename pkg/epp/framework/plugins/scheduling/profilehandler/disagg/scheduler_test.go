@@ -18,7 +18,9 @@ package disagg_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +28,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log" // Import config for thresholds
 
@@ -37,8 +41,12 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	attrtopology "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/topology"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/topologyaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
@@ -50,6 +58,7 @@ import (
 const (
 	prefill = "prefill"
 	decode  = "decode"
+	encode  = "encode"
 
 	// averageCharactersPerToken derives token counts from character-length
 	// prompt fixtures in tests.
@@ -138,6 +147,7 @@ func TestPDSchedule(t *testing.T) {
 		},
 		PrimaryProfileName: decode,
 		PrefillProfileName: prefill,
+		PrefillDeclined:    true,
 	}
 
 	tests := []struct {
@@ -362,6 +372,73 @@ func TestPDSchedule(t *testing.T) {
 	}
 }
 
+// A burst of 400-token prompts goes to the prefill endpoint until it has
+// prefillBusyTokens in flight. The decode endpoint then prefills the rest,
+// unless its KV cache is too full. The load comes from the real producer, which
+// charges the decode endpoint for the prompts it prefills.
+func TestPDSchedule_BusyPrefillEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		producerParams   string
+		decodeKV         float64
+		wantRemote       []bool
+		wantDecodeTokens int64
+	}{
+		{"decode_endpoint_has_room", `{}`, 0.5, []bool{true, true, true, false, false}, 5 * 400},
+		{"decode_endpoint_is_full", `{}`, 0.9, []bool{true, true, true, true, true}, 5 * 400},
+		{
+			"output_tokens_estimated", `{"addEstimatedOutputTokens": true, "maxEstimatedOutputTokens": 100}`,
+			0.5, []bool{true, true, true, false, false}, 5*100 + 2*400,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			plugin, err := inflightload.InFlightLoadProducerFactory(inflightload.InFlightLoadProducerType, json.NewDecoder(strings.NewReader(tt.producerParams)),
+				fwkplugin.NewEppHandle(ctx, nil, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry())))
+			require.NoError(t, err)
+			producer := plugin.(*inflightload.InFlightLoadProducer)
+			scrapedAt := time.Now()
+			newEndpoint := func(role string, kvUsage float64) fwksched.Endpoint {
+				samples := fwkdl.NewScalarSampleUpdate(nil, "vllm", scrapedAt, 0)
+				samples.Observe(fwkdl.ScalarFieldKVCacheUsagePercent, kvUsage)
+				endpoint := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+					ID:     k8stypes.NamespacedName{Name: role},
+					Labels: map[string]string{bylabel.RoleLabel: role},
+				}, &fwkdl.Metrics{KVCacheUsagePercent: kvUsage, UpdateTime: scrapedAt, ScalarSamples: samples.Result()})
+				require.NoError(t, producer.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
+				endpoint.GetAttributes().Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 400, 1))
+				return fwksched.NewEndpoint(endpoint.GetMetadata(), endpoint.GetMetrics(), endpoint.GetAttributes())
+			}
+			endpoints := []fwksched.Endpoint{newEndpoint(bylabel.RolePrefill, 0), newEndpoint(bylabel.RoleDecode, tt.decodeKV)}
+
+			decider, err := disagg.NewPrefixBasedPDDecider(disagg.PrefixBasedPDDeciderConfig{
+				NonCachedTokens: 16, PrefillBusyTokens: 1000, DecodeKVCacheUtilThreshold: 0.8,
+			})
+			require.NoError(t, err)
+			scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(
+				disagg.NewDisaggProfileHandler(decode, prefill, "", decider, nil),
+				map[string]fwksched.SchedulerProfile{
+					prefill: scheduling.NewSchedulerProfile().WithFilters(bylabel.NewPrefillRole()).
+						WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints)),
+					decode: scheduling.NewSchedulerProfile().WithFilters(bylabel.NewDecodeRole()).
+						WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints)),
+				}))
+
+			for i, wantRemote := range tt.wantRemote {
+				req := &fwksched.InferenceRequest{RequestID: uuid.NewString(), Body: completionsBody(strings.Repeat("x", 400*averageCharactersPerToken))}
+				result, err := scheduler.Schedule(ctx, req, endpoints)
+				require.NoError(t, err)
+				_, remote := result.ProfileResults[prefill]
+				assert.Equal(t, wantRemote, remote, "request %d", i+1)
+				require.NoError(t, producer.PreRequest(ctx, req, result))
+			}
+			load, ok := endpoints[1].Get(attrconcurrency.InFlightLoadDataKey)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantDecodeTokens, load.(*attrconcurrency.InFlightLoad).Tokens)
+		})
+	}
+}
+
 func TestPDSchedule_PrefillFirst(t *testing.T) {
 	ctx := context.Background()
 	scrapedAt := time.Now()
@@ -436,5 +513,67 @@ func TestPDSchedule_PrefillFirst(t *testing.T) {
 	if diff := cmp.Diff(prefillDecodeResult, got, cmpopts.IgnoreUnexported(fwkdl.Attributes{}), cmpopts.IgnoreFields(fwksched.ScoredEndpoint{}, "Score"),
 		cmpopts.IgnoreFields(fwksched.ProfileRunResult{}, "ScoredCandidates")); diff != "" {
 		t.Errorf("Unexpected output (-want +got): %v", diff)
+	}
+}
+
+// With topology-affinity-filter in the encode profile, the encode endpoint shares the
+// rack of the endpoint that reads the encoder output.
+func TestEPDSchedule_EncodeNearReader(t *testing.T) {
+	endpoint := func(name, role, rack string) fwksched.Endpoint {
+		attributes := fwkdl.NewAttributes()
+		attributes.Put(attrtopology.TopologyAttributeKey, &attrtopology.Topology{Rack: rack})
+		attributes.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 10, 1))
+		return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID:      k8stypes.NamespacedName{Name: name},
+			Address: name,
+			Labels:  map[string]string{bylabel.RoleLabel: role},
+		}, scrapedQueue(0, time.Now()), attributes)
+	}
+	pool := []fwksched.Endpoint{
+		endpoint("prefill", bylabel.RolePrefill, "rack-1"),
+		endpoint("decode", bylabel.RoleDecode, "rack-2"),
+		endpoint("encode-1", bylabel.RoleEncode, "rack-1"),
+		endpoint("encode-2", bylabel.RoleEncode, "rack-2"),
+	}
+	nearReader, err := topologyaffinity.Factory("", json.NewDecoder(strings.NewReader(`{"minAffinity": "rack"}`)), nil)
+	require.NoError(t, err)
+	profile := func(filters ...fwksched.Filter) fwksched.SchedulerProfile {
+		return scheduling.NewSchedulerProfile().WithFilters(filters...).WithPicker(maxscore.NewMaxScorePicker(1))
+	}
+
+	for _, tt := range []struct {
+		name        string
+		withPrefill bool
+		wantEncode  string
+	}{
+		{"e_p_d", true, "encode-1"},
+		{"e_pd", false, "encode-2"},
+	} {
+		for _, stageOrder := range []disagg.StageOrder{disagg.StageOrderDecodeFirst, disagg.StageOrderPrefillFirst} {
+			t.Run(tt.name+"_"+strings.ReplaceAll(string(stageOrder), "-", "_"), func(t *testing.T) {
+				profiles := map[string]fwksched.SchedulerProfile{
+					decode: profile(bylabel.NewDecodeRole()),
+					encode: profile(bylabel.NewEncodeRole(), nearReader.(fwksched.Filter)),
+				}
+				if tt.withPrefill {
+					profiles[prefill] = profile(bylabel.NewPrefillRole())
+				}
+				decider, err := disagg.NewPrefixBasedPDDecider(disagg.PrefixBasedPDDeciderConfig{NonCachedTokens: 1})
+				require.NoError(t, err)
+				scheduler := scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(
+					disagg.NewDisaggProfileHandler(decode, prefill, encode, decider, disagg.NewAlwaysDisaggEncodeDecider()).WithStageOrder(stageOrder),
+					profiles))
+
+				// The picker breaks ties at random, so one matching pick proves nothing.
+				for range 10 {
+					body := completionsBody(strings.Repeat("a", 40))
+					body.TokenizedRequest.Prompts[0].MultiModalFeatures = []fwkrequest.MultiModalFeature{{Modality: reqcommon.ModalityImage}}
+					result, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString(), Body: body}, pool)
+					require.NoError(t, err)
+					require.Contains(t, result.ProfileResults, encode)
+					assert.Equal(t, tt.wantEncode, result.ProfileResults[encode].TargetEndpoints[0].GetMetadata().ID.Name)
+				}
+			})
+		}
 	}
 }
