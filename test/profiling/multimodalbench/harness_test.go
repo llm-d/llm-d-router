@@ -18,7 +18,8 @@ limitations under the License.
 // in-process proxy routing (pkg/epp/proxy) on large multimodal payloads
 // (1 MiB, 16 MiB, and 64 MiB), reporting TTFT, process CPU, allocations,
 // and the live heap while a request is in flight. It also compares them on
-// concurrent chat requests with a long streamed response.
+// concurrent chat requests with a long streamed response, and measures the
+// ext_proc exchange of gRPC calls with raw media.
 package multimodalbench
 
 import (
@@ -265,8 +266,8 @@ func startMockRenderer(tb testing.TB, stats *mockWorkerStats) (url string) {
 	return srv.URL
 }
 
-func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engine.Engine {
-	registry := parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard())
+func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind, parser fwkrh.Parser) *engine.Engine {
+	registry := parsing.NewParserRegistry([]fwkrh.Parser{parser}, logr.Discard())
 	cfg := engine.DefaultConfig()
 	cfg.MaxRequestBodySize = benchMaxBodyBytes
 	cfg.RequestBodyMemoryLimit = benchMemoryLimit
@@ -278,22 +279,17 @@ func newBenchEngine(pod *fwkdl.EndpointMetadata, spanKind trace.SpanKind) *engin
 	})
 }
 
-// extProcGateway emulates Envoy's HTTP gateway plus the FULL_DUPLEX_STREAMED
-// ext_proc gRPC hop to an EPP ext_proc server on localhost.
-type extProcGateway struct {
-	grpcConn   *grpc.ClientConn
-	httpServer *httptest.Server
-}
-
-func startExtProcGateway(tb testing.TB, eng *engine.Engine, podTransport *http.Transport) *extProcGateway {
+// startExtProc serves eng over ext_proc as cmd/epp does, with TLS, a self-signed
+// certificate, and the server options and receive windows of the real runner. It
+// returns a client that dials like the ext_proc cluster of the standalone
+// chart's Envoy.
+func startExtProc(tb testing.TB, eng *engine.Engine) extProcPb.ExternalProcessorClient {
 	tb.Helper()
 
 	grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		tb.Fatalf("listen ext_proc grpc: %v", err)
 	}
-	// Serve ext_proc as cmd/epp does: TLS with a self-signed certificate, and
-	// the server options and receive windows of the real runner.
 	opts := eppserver.NewOptions()
 	opts.RequestBodyTimeout = benchBodyTimeout
 	runner := eppserver.NewExtProcServerRunner(opts, controller.NewDefaultControllerConfig(), eng)
@@ -304,12 +300,11 @@ func startExtProcGateway(tb testing.TB, eng *engine.Engine, podTransport *http.T
 		defer close(srvDone)
 		_ = runner.AsRunnable(logr.Discard()).Start(srvCtx)
 	}()
-	stopSrv := func() {
+	tb.Cleanup(func() {
 		cancelSrv()
 		<-srvDone
-	}
+	})
 
-	// Dial like the ext_proc cluster of the standalone chart's Envoy.
 	grpcConn, err := grpc.NewClient(
 		grpcLis.Addr().String(),
 		// The EPP serves a self-signed certificate on loopback.
@@ -325,10 +320,22 @@ func startExtProcGateway(tb testing.TB, eng *engine.Engine, podTransport *http.T
 		),
 	)
 	if err != nil {
-		stopSrv()
 		tb.Fatalf("dial ext_proc grpc: %v", err)
 	}
-	epClient := extProcPb.NewExternalProcessorClient(grpcConn)
+	tb.Cleanup(func() { _ = grpcConn.Close() })
+	return extProcPb.NewExternalProcessorClient(grpcConn)
+}
+
+// extProcGateway emulates Envoy's HTTP gateway plus the FULL_DUPLEX_STREAMED
+// ext_proc gRPC hop to an EPP ext_proc server on localhost.
+type extProcGateway struct {
+	httpServer *httptest.Server
+}
+
+func startExtProcGateway(tb testing.TB, eng *engine.Engine, podTransport *http.Transport) *extProcGateway {
+	tb.Helper()
+
+	epClient := startExtProc(tb, eng)
 	podClient := &http.Client{Transport: podTransport}
 
 	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -336,17 +343,8 @@ func startExtProcGateway(tb testing.TB, eng *engine.Engine, podTransport *http.T
 			http.Error(w, err.Error(), http.StatusBadGateway)
 		}
 	}))
-
-	gw := &extProcGateway{
-		grpcConn:   grpcConn,
-		httpServer: httpSrv,
-	}
-	tb.Cleanup(func() {
-		httpSrv.Close()
-		_ = grpcConn.Close()
-		stopSrv()
-	})
-	return gw
+	tb.Cleanup(httpSrv.Close)
+	return &extProcGateway{httpServer: httpSrv}
 }
 
 func handleExtProcRequest(w http.ResponseWriter, r *http.Request, epClient extProcPb.ExternalProcessorClient, podClient *http.Client) error {
@@ -586,7 +584,7 @@ func startHarness(tb testing.TB, topo topologyKind, mode routingMode) *benchHarn
 	if topo == topologyLinked {
 		spanKind = trace.SpanKindInternal
 	}
-	eng := newBenchEngine(pod, spanKind)
+	eng := newBenchEngine(pod, spanKind, openai.NewOpenAIParser())
 
 	var gwClient *gateway.Client
 	switch topo {
