@@ -33,6 +33,9 @@ const (
 	// reasonDisconnect: the client disconnected before any response body
 	// arrived.
 	reasonDisconnect = "disconnect"
+	// reasonFailover: the sidecar retried prefill on another endpoint after the
+	// attempt failed.
+	reasonFailover = "failover"
 )
 
 var (

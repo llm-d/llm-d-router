@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -465,7 +466,7 @@ func (f *EndpointHealthFilter) observeStallHeader(request *fwksched.InferenceReq
 		return
 	}
 	var peer fwkdl.ID
-	if prefill := prefillTarget(request); prefill != nil {
+	if prefill := servedPrefill(request, response); prefill != nil {
 		peer = prefill.ID
 	}
 	f.tracker.observeDispatch(targetEndpoint.ID, address, id, peer, f.now())
@@ -625,6 +626,13 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 	prefill := prefillTarget(request)
 	stage := failedStage(request, response)
 
+	// The sidecar retried prefill on other endpoints. Each failed attempt is
+	// charged to the endpoint that made it, whatever the response returned.
+	retried := failedPrefills(request, response)
+	for _, md := range retried {
+		f.tracker.observeResponse(log.FromContext(ctx), md.ID, addressOf(md), true, f.now())
+	}
+
 	switch stage {
 	case routing.StageDecode, routing.StageNone:
 		// The decode stage ran on the picked endpoint. StageNone covers a
@@ -638,10 +646,14 @@ func (f *EndpointHealthFilter) observeResponseStatus(ctx context.Context, reques
 	case routing.StageNonePrefilled:
 		// As StageNone, and the prefill stage completed, which resets the
 		// prefill endpoint's failure run whatever the decode stage returned.
-		if prefill != nil {
-			f.tracker.observeResponse(log.FromContext(ctx), prefill.ID, addressOf(prefill), false, f.now())
+		if served := servedPrefill(request, response); served != nil {
+			f.tracker.observeResponse(log.FromContext(ctx), served.ID, addressOf(served), false, f.now())
 		}
 	case routing.StagePrefill:
+		if len(retried) > 0 {
+			// Every attempt is charged above, the last one included.
+			return
+		}
 		// A prefill 504 reports a sidecar-attributed prefill timeout, so it
 		// counts against the prefill endpoint even when 504 is outside
 		// responseFailureCodes.
@@ -683,10 +695,46 @@ func answeredByUpstream(headers map[string]string) bool {
 // prefill routing header, which the disagg profile handler sets from the
 // prefill profile's pick.
 func prefillTarget(request *fwksched.InferenceRequest) *fwkdl.EndpointMetadata {
-	if request == nil || request.SchedulingResult == nil {
+	if request == nil {
 		return nil
 	}
-	host, port, err := net.SplitHostPort(request.Headers[routing.PrefillEndpointHeader])
+	return scheduledAt(request, request.Headers[routing.PrefillEndpointHeader])
+}
+
+// servedPrefill returns the endpoint that served the prefill stage: the one
+// the sidecar names after a failover, else the one the EPP picked.
+func servedPrefill(request *fwksched.InferenceRequest, response *fwkrh.Response) *fwkdl.EndpointMetadata {
+	picked := prefillTarget(request)
+	if served := response.Headers[routing.PrefillServedEndpointHeader]; served != "" && picked != nil {
+		return scheduledAt(request, served)
+	}
+	return picked
+}
+
+// failedPrefills returns the endpoints of the prefill attempts that the
+// sidecar reports as failed, one entry per attempt. An address that matches no
+// scheduled endpoint is left out.
+func failedPrefills(request *fwksched.InferenceRequest, response *fwkrh.Response) []*fwkdl.EndpointMetadata {
+	list := response.Headers[routing.PrefillFailedEndpointsHeader]
+	if list == "" || prefillTarget(request) == nil {
+		return nil
+	}
+	var failed []*fwkdl.EndpointMetadata
+	for hostPort := range strings.SplitSeq(list, ",") {
+		if md := scheduledAt(request, strings.TrimSpace(hostPort)); md != nil {
+			failed = append(failed, md)
+		}
+	}
+	return failed
+}
+
+// scheduledAt returns the endpoint of the scheduling result at hostPort, or
+// nil when there is none.
+func scheduledAt(request *fwksched.InferenceRequest, hostPort string) *fwkdl.EndpointMetadata {
+	if request.SchedulingResult == nil {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(hostPort)
 	if err != nil {
 		return nil
 	}
