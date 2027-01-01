@@ -124,6 +124,15 @@ var (
 		[]string{"plugin_name", "plugin_type", "model_name", "target_model_name"},
 	)
 
+	llmdSloEvaluatedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
+			Name:      "request_slo_evaluated_total",
+			Help:      metricsutil.HelpMsgWithStability("Counter of latency SLO evaluations for each model, target model, and SLO type.", compbasemetrics.ALPHA),
+		},
+		[]string{"plugin_name", "plugin_type", "model_name", "target_model_name", "type"},
+	)
+
 	llmdSloViolationCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
@@ -154,6 +163,7 @@ func registerMetrics(registerer prometheus.Registerer) error {
 		llmdRequestPredictedTPOT,
 		llmdRequestTPOTPredictionDuration,
 		llmdSloViolationCounter,
+		llmdSloEvaluatedCounter,
 		llmdRequestPredictionFailures,
 	} {
 		if err := registerer.Register(collector); err != nil {
@@ -225,10 +235,13 @@ func recordRequestTPOTWithSLO(ctx context.Context, pluginName, pluginType, model
 		return false
 	}
 	modelLabel, targetLabel, overflow := boundModels(modelName, targetModelName)
+	// Pair both series even when the first evaluated request meets its SLO.
+	violations := llmdSloViolationCounter.WithLabelValues(pluginName, pluginType, modelLabel, targetLabel, typeTPOT)
+	llmdSloEvaluatedCounter.WithLabelValues(pluginName, pluginType, modelLabel, targetLabel, typeTPOT).Inc()
 
 	if tpot > sloThreshold {
 		setInferenceGauge(pluginName, pluginType, modelLabel, targetLabel, typeTPOTSLOViolation, overflow, 1)
-		llmdSloViolationCounter.WithLabelValues(pluginName, pluginType, modelLabel, targetLabel, typeTPOT).Inc()
+		violations.Inc()
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("TPOT SLO violation detected",
 			"modelName", modelName, "targetModelName", targetModelName, "tpot", tpot, "threshold", sloThreshold)
 	} else {
@@ -282,10 +295,12 @@ func recordRequestTTFTWithSLO(ctx context.Context, pluginName, pluginType, model
 		return false
 	}
 	modelLabel, targetLabel, overflow := boundModels(modelName, targetModelName)
+	violations := llmdSloViolationCounter.WithLabelValues(pluginName, pluginType, modelLabel, targetLabel, typeTTFT)
+	llmdSloEvaluatedCounter.WithLabelValues(pluginName, pluginType, modelLabel, targetLabel, typeTTFT).Inc()
 
 	if ttft > sloThreshold {
 		setInferenceGauge(pluginName, pluginType, modelLabel, targetLabel, typeTTFTSLOViolation, overflow, 1)
-		llmdSloViolationCounter.WithLabelValues(pluginName, pluginType, modelLabel, targetLabel, typeTTFT).Inc()
+		violations.Inc()
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("TTFT SLO violation detected",
 			"modelName", modelName, "targetModelName", targetModelName, "ttft", ttft, "threshold", sloThreshold)
 	} else {

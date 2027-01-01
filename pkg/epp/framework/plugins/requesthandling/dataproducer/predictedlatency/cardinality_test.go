@@ -42,6 +42,7 @@ var modelLabeledVecs = map[string]interface {
 	"request_predicted_tpot_seconds":           llmdRequestPredictedTPOT,
 	"request_tpot_prediction_duration_seconds": llmdRequestTPOTPredictionDuration,
 	"request_slo_violation_total":              llmdSloViolationCounter,
+	"request_slo_evaluated_total":              llmdSloEvaluatedCounter,
 }
 
 // seriesFor returns the label sets of the series c holds for pluginName, so a test
