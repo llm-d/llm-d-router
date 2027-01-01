@@ -141,6 +141,11 @@ type Config struct {
 	LatencyPredictionInfoProducerName string `json:"latencyPredictionInfoProducerName,omitempty"`
 	InFlightLoadProducerName          string `json:"inFlightLoadProducerName,omitempty"`
 
+	// EngineCapacityExtractorName names the engine-capacity-extractor whose
+	// EngineCapacity holds the queue cap of each engine. Empty reads the
+	// instance with the default name.
+	EngineCapacityExtractorName string `json:"engineCapacityExtractorName,omitempty"`
+
 	// P2PSourceProducerName names the p2p-source-producer whose decision for
 	// each request is paired with this filter's outcome in
 	// llm_d_epp_prefix_cache_affinity_filter_p2p_decisions_total. Empty disables
@@ -170,6 +175,7 @@ type Plugin struct {
 	outcomeDataKey               fwkplugin.DataKey
 	p2pDecisionDataKey           fwkplugin.DataKey
 	uncachedRequestDataKey       fwkplugin.DataKey
+	engineCapacityDataKey        fwkplugin.DataKey
 }
 
 // pairedPlugin is the filter with p2pSourceProducerName set. Only it implements
@@ -214,6 +220,7 @@ func Factory(name string, rawParameters *json.Decoder, handle fwkplugin.Handle) 
 		outcomeDataKey:               outcomeKey(name),
 		p2pDecisionDataKey:           attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(config.P2PSourceProducerName),
 		uncachedRequestDataKey:       attrconcurrency.UncachedRequestTokensDataKey.WithNonEmptyProducerName(config.InFlightLoadProducerName),
+		engineCapacityDataKey:        attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(config.EngineCapacityExtractorName),
 	}
 	if p.pairsP2P() {
 		return &pairedPlugin{Plugin: p}, nil
@@ -432,7 +439,7 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 		p.prefixMatchDataKey: attrprefix.PrefixCacheMatchInfo{},
 	}
 	optional := map[fwkplugin.DataKey]any{
-		attrenginecapacity.EngineCapacityAttributeKey: attrenginecapacity.EngineCapacity{},
+		p.engineCapacityDataKey: attrenginecapacity.EngineCapacity{},
 	}
 	if p.config.MaxTTFTPenaltyMs > 0 {
 		if p.config.usesLatencyPredictor() {
@@ -545,7 +552,7 @@ func without(endpoints []fwksched.Endpoint, drop func(fwksched.Endpoint) bool) [
 // the queue full, and InFlightLoad misses the requests that are being placed at the same moment: it
 // counts a request from PreRequest on. The result is false when the engine's cap is unknown.
 func (p *Plugin) atQueueCap(ep fwksched.Endpoint) bool {
-	raw, _ := peekAttribute(ep, attrenginecapacity.EngineCapacityAttributeKey)
+	raw, _ := peekAttribute(ep, p.engineCapacityDataKey)
 	capacity, _ := raw.(*attrenginecapacity.EngineCapacity)
 	if capacity == nil || capacity.MaxQueuedRequests == nil {
 		return false

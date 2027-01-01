@@ -33,7 +33,7 @@ With the default thresholds (5 and 0.95), two endpoints with empty queues and 95
 The line is logged at most once every 30 seconds for each stage. An admission plugin such as `prefix-cache-aware-admitter` evaluates the endpoints kept for one request under the same stage name, so its evaluation can log the line for that interval, with `endpoints` below the size of the stage.
 
 **Heterogeneous Deployments:** Because this detector calculates saturation as an unweighted average of individual endpoint scores, it treats all endpoints equally regardless of their physical capacity. In deployments with heterogeneous compute (e.g., mixing H100 and L4 nodes), a small, saturated endpoint has the exact same impact on global backpressure as a massive, saturated endpoint. Contrast this with the Concurrency Detector, which evaluates saturation as a single aggregate fraction, biasing toward larger endpoints.
-*Note: Endpoints with missing or stale metrics are scored according to `stalenessPolicy`: as 100% saturated under `saturated` (default), or excluded from the pool average under `ignore`. An empty candidate list reads 1.0 under both policies.*
+*Note: Endpoints with missing or stale metrics are scored according to `stalenessPolicy`: as 100% saturated under `saturated` (default), or excluded from the pool average under `ignore` and `hold`. While no endpoint has fresh metrics, `hold` scores each with its last ones for `stalenessHoldDuration`. An empty candidate list reads 1.0 under each policy.*
 
 **Operational dependency:** under `saturated`, a fleet-wide scrape outage pins
 `flow_control_pool_saturation` at 1.0 and halts dispatch entirely. The `flow_control_stale_endpoints` gauge and a
@@ -47,12 +47,18 @@ average and scores an all-stale pool at 0.0, consistent with the Filter's fail-o
 a fleet-wide scrape outage means dispatching with no backpressure signal at all; the stale-endpoints gauge and
 detector log are the primary operational signal in that posture.
 
+`hold` is between the two. While some endpoints have fresh metrics, it excludes the stale ones as `ignore` does. The
+last scores of pods that stopped answering would show room that the live pods do not have. When no endpoint is fresh,
+each keeps the score of its last scrape for `stalenessHoldDuration` and is then excluded. A short scrape gap of the
+whole pool therefore neither halts dispatch nor drops the backpressure, and with an `inflight-load-producer` the queue
+term still counts every request that is sent during the gap. A pool whose metrics EPP has never read dispatches, so a
+wrong scrape path does not stop its traffic.
+
 `stalenessPolicy` governs the `SaturationDetector` role only. The `Filter` role always drops stale candidates
 and falls back to the original list when every candidate is stale, independent of this setting. Slow scrape
 cadences should be tuned with `metricsStalenessThreshold` rather than `ignore`: if the poll interval is
 longer than the staleness threshold, every sample reads stale between polls and `saturated` will block
-dispatch almost continuously. The policy field is an enum so additional degradations (for example, holding
-the last known score for a bounded window) can be added later.
+dispatch almost continuously.
 
 **Scrape-lag compensation:** `WaitingQueueSize` is scraped on a poller while the Flow Controller's dispatch loop runs far faster, so between two scrapes the queue term is stale-low and the gate would let the controller over-dispatch. When an `inflight-load-producer` is configured, the queue term is corrected by the in-flight requests the scrape does not yet reflect:
 
@@ -67,11 +73,11 @@ With the `flowControl` gate on and this detector gating dispatch, directly or as
 
 The detector adds each reservation to the queue estimate as one queued request, so a pool with empty queues has at most `queueDepthThreshold x endpoints` requests between release and `PreRequest` at a time, 20 with four endpoints and a threshold of five. That bounds the dispatch rate at `queueDepthThreshold x endpoints / window`, where the window is the time a request spends between release and `PreRequest`, which includes a `token-producer` render call. A pool whose endpoints each complete more than `queueDepthThreshold` requests within one window is held below its capacity. Set `queueDepthThreshold` above that count for such a pool. The bound of `queueDepthThreshold x endpoints` holds for each EPP replica. Replicas that release within one publication cycle of each other have not read each other's requests, so a burst that reaches N replicas at once can release up to N times as many.
 
-If a possible destination has a higher KV score, measured or projected, than queue score, its queue can grow to that score before its saturation increases. The pool score rises when the reservations exceed that difference, summed over the fresh endpoints the scheduling filter keeps. When fresh endpoints exist but the filter keeps none, it returns its original list and the detector sums the difference over all fresh endpoints.
+If a possible destination has a higher KV score, measured or projected, than queue score, its queue can grow to that score before its saturation increases. The pool score rises when the reservations exceed that difference, summed over the fresh endpoints the scheduling filter keeps. When fresh endpoints exist but the filter keeps none, it returns its original list and the detector sums the difference over all fresh endpoints. Under `hold`, when no endpoint is fresh, the filter also returns its original list, and the sum covers the held endpoints.
 
 The detector reads pending dispatches before it samples the endpoints. From the in-flight producer's `PreRequest` until the director's release, a request can appear in both readings. Dispatch and in-flight eviction use the same saturation. With `enableEviction`, a gate that the queue estimate closes, reservations included, evicts a sheddable request for a waiting higher-priority one even while the engines have free slots.
 
-In a disaggregated pool, the controller evaluates prefill and decode separately and gates on the higher score. Each stage uses the same pending count and its own endpoints. Interleaved endpoints count in both stages. With `stalenessPolicy: ignore`, the denominator is the number of fresh endpoints in that stage.
+In a disaggregated pool, the controller evaluates prefill and decode separately and gates on the higher score. Each stage uses the same pending count and its own endpoints. Interleaved endpoints count in both stages. With `stalenessPolicy: ignore`, the denominator is the number of fresh endpoints in that stage. With `hold` it is the same, or the number of held endpoints when none in that stage is fresh.
 
 The correction rests on these assumptions:
 
@@ -111,7 +117,7 @@ An engine with a cap on its waiting queue rejects a request that finds the queue
 | vLLM | `--max-num-queued-reqs`, a cap on the waiting and running requests of all engines behind the port | The value less `--max-num-seqs` times those engines |
 | `llm-d-inference-sim` | `--max-waiting-queue-length` | The value |
 
-With an `engine-capacity-extractor` configured under its default name, the filter compares `MaxQueueLimit` every 30 seconds with the cap on the command line of its candidate pods and logs a warning with both numbers, once for each distinct cap. The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. This configuration keeps `MaxQueueLimit` at 6 for SGLang with `--max-queued-requests 8`:
+With an `engine-capacity-extractor` configured, the filter compares `MaxQueueLimit` every 30 seconds with the cap on the command line of its candidate pods and logs a warning with both numbers, once for each distinct cap. The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. This configuration keeps `MaxQueueLimit` at 6 for SGLang with `--max-queued-requests 8`:
 
 ```yaml
 plugins:
@@ -142,9 +148,11 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `queueDepthThreshold` (`int`): Target waiting queue depth limit. Serves as the "ideal" queue capacity for a single endpoint. Must be > 0. (Default: `5`)
 - `kvCacheUtilThreshold` (`float64`): Target KV cache memory utilization limit, expressed as a fraction. Must be in `(0.0, 1.0]`. (Default: `0.95`)
 - `metricsStalenessThreshold` (`string` / duration): Maximum age of metrics before an endpoint is considered stale. How stale endpoints are scored is controlled by `stalenessPolicy`. Must be > 0. (Default: `"200ms"`)
-- `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average. (Default: `"saturated"`)
+- `stalenessPolicy` (`string`): How endpoints with missing or stale metrics contribute to pool saturation: `"saturated"` scores them as fully saturated; `"ignore"` excludes them from the saturation average; `"hold"` excludes them too, except that while no endpoint has fresh metrics it scores each with its last ones for `stalenessHoldDuration`. (Default: `"saturated"`)
+- `stalenessHoldDuration` (`string` / duration): How long past `metricsStalenessThreshold` the `"hold"` policy scores an endpoint with its last metrics while none is fresh. Must be > 0, and only valid with `"hold"`. (Default: `"5s"`)
 - `headroom` (`float64`): Allowed burst capacity above the ideal thresholds, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)
 - `inFlightLoadProducerName` (`string`): Name of the `inflight-load-producer` whose `InFlightLoad` attribute supplies the scrape-lag credit and the projected KV cache growth. Empty selects the default producer. (Default: `""`)
+- `engineCapacityExtractorName` (`string`): Name of the `engine-capacity-extractor` whose `EngineCapacity` attribute holds the queue cap of each engine. Empty selects the instance named `engine-capacity-extractor`, the name an unnamed instance gets. (Default: `""`)
 
 ## Trade-offs
 

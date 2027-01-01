@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -93,9 +94,9 @@ type detector struct {
 	// warnedConfigFallback records that the built-in-default fallback has already been
 	// logged, so the warning is emitted once per detector.
 	warnedConfigFallback atomic.Bool
-	// warnedEngineLimit is one more than the lowest engine limit that warnEngineLimit has logged, or
-	// zero when it has logged none. An engine that accepts no request is recorded as one.
-	warnedEngineLimit atomic.Int64
+	// warnedEngineLimits holds the distinct engine limits that warnEngineLimit has logged. The slice
+	// is replaced and never changed, so Filter reads it without a lock or an allocation.
+	warnedEngineLimits atomic.Pointer[[]int64]
 
 	// The fields below serve dynamicBudget; see budget.go.
 	inFlightLoadProducerName string
@@ -266,9 +267,9 @@ func (d *detector) resolveCapacity(meta *datalayer.EndpointMetadata, engine *att
 }
 
 // warnEngineLimit logs that Filter admits more requests to the endpoint than its engine accepts:
-// the ones it runs and the ones that can wait. It logs the first such engine, and another one only
-// when that engine accepts fewer. capacity is the endpoint's request capacity, and share the part of
-// it that each of the replicas enforces.
+// the ones it runs and the ones that can wait. It logs once for each distinct number of requests that
+// an engine accepts. capacity is the endpoint's request capacity, and share the part of it that each
+// of the replicas enforces.
 func (d *detector) warnEngineLimit(meta *datalayer.EndpointMetadata, engine *attrenginecapacity.EngineCapacity, capacity, share int64, replicas int) {
 	if d.config.mode == modeTokens || meta == nil || engine.MaxNumSeqs == nil || engine.MaxQueuedRequests == nil {
 		return
@@ -288,13 +289,17 @@ func (d *detector) warnEngineLimit(meta *datalayer.EndpointMetadata, engine *att
 		return
 	}
 	// The engine accepts fewer requests than limit, so the sum cannot overflow.
-	recorded := *engine.MaxNumSeqs + *engine.MaxQueuedRequests + 1
+	accepted := *engine.MaxNumSeqs + *engine.MaxQueuedRequests
 	for {
-		warned := d.warnedEngineLimit.Load()
-		if warned != 0 && warned <= recorded {
+		warned := d.warnedEngineLimits.Load()
+		if warned != nil && slices.Contains(*warned, accepted) {
 			return
 		}
-		if d.warnedEngineLimit.CompareAndSwap(warned, recorded) {
+		next := []int64{accepted}
+		if warned != nil {
+			next = append(next, *warned...)
+		}
+		if d.warnedEngineLimits.CompareAndSwap(warned, &next) {
 			break
 		}
 	}
