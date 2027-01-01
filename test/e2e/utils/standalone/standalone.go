@@ -95,6 +95,8 @@ type Config struct {
 	// so the EPP exits on SIGTERM while Envoy still counts it healthy, which
 	// ends a test case sooner but drops the requests in flight.
 	EPPDrain bool
+	// EPPDrainTimeout overrides router.epp.flags.drain-timeout when non-empty.
+	EPPDrainTimeout string
 	// EPPVerbosity sets the EPP's --v flag when positive. Zero keeps the EPP default.
 	EPPVerbosity int
 	// PriorityRouting selects router.epp.haMode=priority-routing when non-nil and
@@ -103,6 +105,25 @@ type Config struct {
 	// HAMode overrides router.epp.haMode. Empty leaves it to the replica count:
 	// leader-elected for more than one replica, the chart default otherwise.
 	HAMode HAMode
+	// CrossReplica enables router.epp.crossReplica when non-nil. The chart
+	// rejects it when HAMode resolves to none or the EPP config already defines
+	// crossReplica.
+	CrossReplica *CrossReplica
+	// MutateObjects rewrites the rendered manifests before Create applies them.
+	// It runs after renderRouter reads the selectors, replica counts, and pool name.
+	MutateObjects func([]*unstructured.Unstructured) ([]*unstructured.Unstructured, error)
+}
+
+// CrossReplica is the subset of router.epp.crossReplica the suite sets.
+type CrossReplica struct {
+	Type string
+	P2P  *P2PCrossReplica
+}
+
+// P2PCrossReplica is the subset of router.epp.crossReplica.p2p the suite sets.
+type P2PCrossReplica struct {
+	ProtocolVersion string
+	StateTTL        string
 }
 
 // PriorityRouting is the subset of router.proxy.priorityRouting the suite sets.
@@ -179,10 +200,10 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 	})
 	ginkgo.By("Creating router resources from " + chartPath)
 	gomega.Expect(resources.Create(ctx, router.objects)).To(gomega.Succeed())
-	// The StatefulSet modes run without leader election, so every EPP Pod
-	// becomes Ready and the count comes from the rendered workload.
-	eppStatefulSet := router.eppWorkloadKind == testutils.KindStatefulSet
-	if eppStatefulSet {
+	// The StatefulSet and all-active modes run without leader election, so every
+	// EPP Pod becomes Ready and the count comes from the rendered workload.
+	allReadyEPPs := router.allReadyEPPs()
+	if allReadyEPPs {
 		waitForReadyPods(cfg, router.Selector, router.eppReplicas)
 	} else {
 		WaitForReadyLeader(cfg, replicas, cfg.Namespace, router.Selector)
@@ -193,17 +214,21 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 	if cfg.K8sContext != "" {
 		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:%d", cfg.MetricsPort, EPPMetricsPort)
 		if router.ProxySelector == nil {
-			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, eppStatefulSet, httpPort, metricsPort))
+			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, allReadyEPPs, httpPort, metricsPort))
 		} else {
 			// In service mode any proxy Pod serves traffic, and metrics come from
-			// one Ready EPP Pod: the leader, or any of them for a StatefulSet.
+			// one Ready EPP Pod: the leader, or any of them without leader election.
 			stopForwards = append(stopForwards,
 				startPortForward(cfg, router.ProxySelector, true, httpPort),
-				startPortForward(cfg, router.Selector, eppStatefulSet, metricsPort))
+				startPortForward(cfg, router.Selector, allReadyEPPs, metricsPort))
 		}
 	}
 	router.WaitForRouting()
 	return router
+}
+
+func (r *Router) allReadyEPPs() bool {
+	return r.eppWorkloadKind == testutils.KindStatefulSet || r.cfg.HAMode == HAModeAllActive
 }
 
 // ScaleEPP sets the EPP workload's replica count. Scaling to 0 blocks until
@@ -249,7 +274,41 @@ func (r *Router) WaitForRouting() {
 		body, err := io.ReadAll(resp.Body)
 		return err == nil && (resp.StatusCode == http.StatusOK || len(body) > 0)
 	}, r.cfg.TestConfig.ReadyTimeout, time.Second).Should(gomega.BeTrue())
+	if r.cfg.HAMode == HAModeAllActive {
+		r.waitForAllEPPsToDiscoverPods()
+		return
+	}
 	metrics.WaitForEPPToDiscoverPods(r.cfg.TestConfig, r.cfg.MetricsPort, r.PoolName)
+}
+
+func (r *Router) waitForAllEPPsToDiscoverPods() {
+	cfg := r.cfg.TestConfig
+	ginkgo.By("Waiting for every all-active EPP to discover pool members")
+	gomega.Eventually(func() error {
+		pods := &corev1.PodList{}
+		if err := cfg.K8sClient.List(cfg.Context, pods, client.InNamespace(r.cfg.Namespace), client.MatchingLabels(r.Selector)); err != nil {
+			return err
+		}
+		ready := 0
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if !ReadyRouterPod(pod) {
+				continue
+			}
+			ready++
+			count, err := metrics.SumPodCounterMetric(cfg, r.cfg.Namespace, pod.Name, EPPMetricsPort, "llm_d_epp_ready_endpoints")
+			if err != nil {
+				return err
+			}
+			if count < 1 {
+				return fmt.Errorf("EPP Pod %s reports %d ready endpoints", pod.Name, count)
+			}
+		}
+		if ready == 0 {
+			return fmt.Errorf("no Ready EPP Pods match %v", r.Selector)
+		}
+		return nil
+	}, cfg.ReadyTimeout, time.Second).Should(gomega.Succeed())
 }
 
 func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int, targetPorts []int32) (*Router, error) {
@@ -293,11 +352,33 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 		eppValues["lifecycle"] = map[string]any{}
 		eppFlags["drain-timeout"] = "0"
 	}
+	if cfg.EPPDrainTimeout != "" {
+		eppFlags["drain-timeout"] = cfg.EPPDrainTimeout
+	}
 	if cfg.EPPVerbosity > 0 {
 		eppFlags["v"] = strconv.Itoa(cfg.EPPVerbosity)
 	}
 	if len(eppFlags) > 0 {
 		eppValues["flags"] = eppFlags
+	}
+	if cr := cfg.CrossReplica; cr != nil {
+		crossReplicaValues := map[string]any{"enabled": true}
+		if cr.Type != "" {
+			crossReplicaValues["type"] = cr.Type
+		}
+		if cr.P2P != nil {
+			p2pValues := map[string]any{}
+			if cr.P2P.ProtocolVersion != "" {
+				p2pValues["protocolVersion"] = cr.P2P.ProtocolVersion
+			}
+			if cr.P2P.StateTTL != "" {
+				p2pValues["stateTTL"] = cr.P2P.StateTTL
+			}
+			if len(p2pValues) > 0 {
+				crossReplicaValues["p2p"] = p2pValues
+			}
+		}
+		eppValues["crossReplica"] = crossReplicaValues
 	}
 	routerValues := map[string]any{
 		"modelServers": map[string]any{"matchLabels": cfg.PodSelector, "targetPorts": ports},
@@ -397,6 +478,13 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	}
 	if router.ProxySelector != nil && router.proxyReplicas < 1 {
 		return nil, fmt.Errorf("proxy Deployment has %d replicas, want at least 1", router.proxyReplicas)
+	}
+	if cfg.MutateObjects != nil {
+		mutated, err := cfg.MutateObjects(router.objects)
+		if err != nil {
+			return nil, err
+		}
+		router.objects = mutated
 	}
 	return router, nil
 }
