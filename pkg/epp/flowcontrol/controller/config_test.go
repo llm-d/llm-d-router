@@ -194,6 +194,47 @@ func TestNewConfig(t *testing.T) {
 			},
 			expectErr: true,
 		},
+		{
+			name: "WithStarvationProtectionThreshold_ShouldUpdateConfig",
+			opts: []ConfigOption{
+				WithStarvationProtectionThreshold(250 * time.Millisecond),
+			},
+			expectErr: false,
+			expectedCfg: Config{
+				DefaultRequestTTL:             defaultRequestTTL,
+				NoEndpointRequestTTL:          defaultNoEndpointRequestTTL,
+				ExpiryCleanupInterval:         defaultExpiryCleanupInterval,
+				EnqueueChannelBufferSize:      defaultEnqueueChannelBufferSize,
+				MaxRevocationsPerDecision:     defaultMaxRevocationsPerDecision,
+				EvictionConfirmationGrace:     defaultEvictionConfirmationGrace,
+				EvictionConfirmationTimeout:   defaultEvictionConfirmationTimeout,
+				StarvationProtectionThreshold: 250 * time.Millisecond,
+			},
+		},
+		{
+			name: "ZeroStarvationProtectionThreshold_ShouldDisablePromotion",
+			opts: []ConfigOption{
+				WithStarvationProtectionThreshold(0),
+			},
+			expectErr: false,
+			expectedCfg: Config{
+				DefaultRequestTTL:             defaultRequestTTL,
+				NoEndpointRequestTTL:          defaultNoEndpointRequestTTL,
+				ExpiryCleanupInterval:         defaultExpiryCleanupInterval,
+				EnqueueChannelBufferSize:      defaultEnqueueChannelBufferSize,
+				MaxRevocationsPerDecision:     defaultMaxRevocationsPerDecision,
+				EvictionConfirmationGrace:     defaultEvictionConfirmationGrace,
+				EvictionConfirmationTimeout:   defaultEvictionConfirmationTimeout,
+				StarvationProtectionThreshold: 0,
+			},
+		},
+		{
+			name: "NegativeStarvationProtectionThreshold_ShouldError",
+			opts: []ConfigOption{
+				WithStarvationProtectionThreshold(-1 * time.Millisecond),
+			},
+			expectErr: true,
+		},
 	}
 
 	for _, tc := range testCases {

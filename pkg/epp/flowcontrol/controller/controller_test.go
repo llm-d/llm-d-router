@@ -285,7 +285,8 @@ func (m *mockProcessor) Context() context.Context {
 
 // mockProcessorFactory allows tests to inject specific `mockProcessor` instances.
 type mockProcessorFactory struct {
-	processor *mockProcessor
+	processor                     *mockProcessor
+	starvationProtectionThreshold time.Duration
 }
 
 // new is the factory function conforming to the `ProcessorFactory` signature.
@@ -300,10 +301,12 @@ func (f *mockProcessorFactory) new(
 	_ clock.WithTicker,
 	_ time.Duration,
 	_ time.Duration,
+	starvationProtectionThreshold time.Duration,
 	_ int,
 	_ logr.Logger,
 	_ *internal.ReclamationController,
 ) processor {
+	f.starvationProtectionThreshold = starvationProtectionThreshold
 	if f.processor != nil {
 		return f.processor
 	}
@@ -2115,4 +2118,17 @@ func TestEnqueueAndWait_ReleasesRequestBodyOnControllerShutdownRace(t *testing.T
 	require.ErrorIs(t, err, types.ErrFlowControllerNotRunning)
 	require.Equal(t, types.QueueOutcomeRejectedOther, outcome)
 	require.Zero(t, refs.Load(), "controller shutdown must release the item's request body reservation")
+}
+
+func TestNewFlowController_WiresStarvationProtectionThreshold(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	cfg, err := NewConfig(WithStarvationProtectionThreshold(150 * time.Millisecond))
+	require.NoError(t, err)
+
+	h := newUnitHarness(ctx, t, cfg, nil, &mockProcessor{})
+	assert.Equal(t, 150*time.Millisecond, h.mockProcessorFactory.starvationProtectionThreshold)
 }

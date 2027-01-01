@@ -147,8 +147,15 @@ type testHarness struct {
 type harnessOption func(*harnessConfig)
 
 type harnessConfig struct {
-	saturationDetector flowcontrol.SaturationDetector
-	requiredStages     []string
+	saturationDetector            flowcontrol.SaturationDetector
+	requiredStages                []string
+	starvationProtectionThreshold time.Duration
+}
+
+func withStarvationProtectionThreshold(d time.Duration) harnessOption {
+	return func(c *harnessConfig) {
+		c.starvationProtectionThreshold = d
+	}
 }
 
 // withRequiredStages makes the harness detector declare stages through flowcontrol.RequiredStagesDetector.
@@ -227,6 +234,7 @@ func newTestHarness(t testing.TB, expiryCleanupInterval time.Duration, opts ...h
 		h.clock,
 		testNoEndpointTTL,
 		expiryCleanupInterval,
+		cfg.starvationProtectionThreshold,
 		100,
 		h.logger,
 		nil)
@@ -3680,4 +3688,296 @@ func TestProcessor_GlobalCapacityUtilizationGone(t *testing.T) {
 	h.processor.recordCapacityUtilization()
 	assert.Equal(t, 0.25, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
 	assert.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
+}
+
+func TestProcessor_StarvationProtection(t *testing.T) {
+	t.Parallel()
+
+	keyHigh := flowcontrol.FlowKey{ID: "flow-high", Priority: 100}
+	keyMid := flowcontrol.FlowKey{ID: "flow-mid", Priority: 50}
+	keyLow := flowcontrol.FlowKey{ID: "flow-low", Priority: 10}
+
+	t.Run("disabled_preserves_strict_priority", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t, testCleanupTick)
+		qHigh := h.addQueue(keyHigh)
+		qLow := h.addQueue(keyLow)
+
+		lowItem := h.newTestItem("low-0", keyLow, testTTL)
+		require.NoError(t, qLow.Add(lowItem))
+
+		const highStreamCount = 50
+		highDispatched := 0
+		lowDispatchedBeforeDrain := 0
+		for n := range highStreamCount {
+			highItem := h.newTestItem(fmt.Sprintf("high-%d", n), keyHigh, testTTL)
+			require.NoError(t, qHigh.Add(highItem))
+
+			require.True(t, h.processor.dispatchCycle(context.Background()))
+			if highItem.FinalState() != nil && highItem.FinalState().Outcome == types.QueueOutcomeDispatched {
+				highDispatched++
+			}
+			if lowItem.FinalState() != nil && lowItem.FinalState().Outcome == types.QueueOutcomeDispatched {
+				lowDispatchedBeforeDrain++
+			}
+			h.clock.Step(10 * time.Millisecond)
+		}
+
+		assert.Equal(t, highStreamCount, highDispatched, "all 50 dispatches should serve the higher priority band")
+		assert.Equal(t, 0, lowDispatchedBeforeDrain, "low-priority item must not preempt when starvation protection is disabled")
+		assert.Nil(t, lowItem.FinalState(), "low-priority item should remain queued until high-priority traffic drains")
+
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, lowItem.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, lowItem.FinalState().Outcome)
+	})
+
+	t.Run("continuous_high_priority_stream_promotes_starved_low_priority", func(t *testing.T) {
+		t.Parallel()
+		const (
+			threshold       = 100 * time.Millisecond
+			step            = 10 * time.Millisecond
+			highStreamCount = 50
+		)
+		h := newTestHarness(t, testCleanupTick, withStarvationProtectionThreshold(threshold))
+		qHigh := h.addQueue(keyHigh)
+		qLow := h.addQueue(keyLow)
+
+		policy := &fakeBandSelectionPolicy{}
+		h.processor.bandSelectionPolicy = policy
+
+		lowEnqueuedAt := h.clock.Now()
+		lowItem := h.newTestItem("low-starved", keyLow, testTTL)
+		require.NoError(t, qLow.Add(lowItem))
+
+		lowDispatchedCycle := -1
+		var lowWait time.Duration
+		for n := range highStreamCount {
+			highItem := h.newTestItem(fmt.Sprintf("high-%d", n), keyHigh, testTTL)
+			require.NoError(t, qHigh.Add(highItem))
+
+			require.True(t, h.processor.dispatchCycle(context.Background()))
+			if lowDispatchedCycle == -1 && lowItem.FinalState() != nil {
+				require.Equal(t, types.QueueOutcomeDispatched, lowItem.FinalState().Outcome)
+				lowDispatchedCycle = n
+				lowWait = h.clock.Now().Sub(lowEnqueuedAt)
+			}
+			h.clock.Step(step)
+		}
+
+		assert.Equal(t, 10, lowDispatchedCycle, "low-priority item should be promoted on the cycle its wait reaches the threshold")
+		assert.Equal(t, threshold, lowWait, "promoted item wait should be bounded by the threshold")
+		assert.Equal(t, keyLow.Priority, policy.dispatched[lowDispatchedCycle],
+			"bandSelectionPolicy must record the promoted band's dispatch")
+		assert.Equal(t, 1, qHigh.Len(), "one high-priority item should remain queued after low-priority took one slot")
+	})
+
+	t.Run("promotes_longest_starved_and_breaks_ties_by_order", func(t *testing.T) {
+		t.Parallel()
+		const threshold = 100 * time.Millisecond
+		h := newTestHarness(t, testCleanupTick, withStarvationProtectionThreshold(threshold))
+		qHigh := h.addQueue(keyHigh)
+		qMid := h.addQueue(keyMid)
+		qLow := h.addQueue(keyLow)
+
+		lowOldest := h.newTestItem("low-oldest", keyLow, testTTL)
+		require.NoError(t, qLow.Add(lowOldest))
+
+		h.clock.Step(20 * time.Millisecond)
+		midTied := h.newTestItem("mid-tied", keyMid, testTTL)
+		lowTied := h.newTestItem("low-tied", keyLow, testTTL)
+		require.NoError(t, qMid.Add(midTied))
+		require.NoError(t, qLow.Add(lowTied))
+
+		h.clock.Step(100 * time.Millisecond)
+		highFresh := h.newTestItem("high-fresh", keyHigh, testTTL)
+		require.NoError(t, qHigh.Add(highFresh))
+
+		// At t=120ms: lowOldest waited 120ms, midTied & lowTied waited 100ms, highFresh waited 0ms.
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, lowOldest.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, lowOldest.FinalState().Outcome,
+			"longest-starved item should dispatch first")
+
+		// Next cycle: midTied and lowTied are tied at 100ms wait; higher-ranked band (mid) wins.
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, midTied.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, midTied.FinalState().Outcome,
+			"equal starvation wait should break ties by band selection order")
+
+		// Next cycle: lowTied is still starved at 100ms while highFresh is at 0ms.
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, lowTied.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, lowTied.FinalState().Outcome)
+
+		// Finally no starved items remain and highFresh dispatches normally.
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, highFresh.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, highFresh.FinalState().Outcome)
+	})
+
+	t.Run("respects_saturation_and_usage_limit_ceilings", func(t *testing.T) {
+		t.Parallel()
+		const threshold = 50 * time.Millisecond
+		h := newTestHarness(t, testCleanupTick, withStarvationProtectionThreshold(threshold))
+		qHigh := h.addQueue(keyHigh)
+		qLow := h.addQueue(keyLow)
+
+		lowItem := h.newTestItem("low-gated", keyLow, testTTL)
+		require.NoError(t, qLow.Add(lowItem))
+
+		h.clock.Step(100 * time.Millisecond)
+		highItem := h.newTestItem("high-open", keyHigh, testTTL)
+		require.NoError(t, qHigh.Add(highItem))
+
+		sat := 0.7
+		h.saturationDetector.SaturationFunc = func(_ context.Context, _ []fwkdl.Endpoint) float64 {
+			return sat
+		}
+		h.processor.usageLimitPolicy = usagelimits.NewPolicyFunc("gate-low",
+			func(_ context.Context, _ float64, priorities []int, ceilings []float64) {
+				for i, p := range priorities {
+					if p == keyLow.Priority {
+						ceilings[i] = 0.5
+						continue
+					}
+					ceilings[i] = 1.0
+				}
+			})
+
+		// Low band is gated (0.7 >= 0.5) so it must not be promoted despite waiting past threshold.
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, highItem.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, highItem.FinalState().Outcome)
+		assert.Nil(t, lowItem.FinalState(), "gated band must not bypass UsageLimitPolicy ceiling")
+
+		// Full pool saturation blocks promotion even when ceilings allow it.
+		sat = 1.0
+		highItem2 := h.newTestItem("high-blocked", keyHigh, testTTL)
+		require.NoError(t, qHigh.Add(highItem2))
+		assert.False(t, h.processor.dispatchCycle(context.Background()))
+		assert.Nil(t, lowItem.FinalState())
+		assert.Nil(t, highItem2.FinalState())
+	})
+
+	t.Run("skips_expired_ttl_and_cancelled_head_items", func(t *testing.T) {
+		t.Parallel()
+		const (
+			threshold = 50 * time.Millisecond
+			shortTTL  = 80 * time.Millisecond
+		)
+		h := newTestHarness(t, testCleanupTick, withStarvationProtectionThreshold(threshold))
+		qHigh := h.addQueue(keyHigh)
+		qMid := h.addQueue(keyMid)
+		qLow := h.addQueue(keyLow)
+
+		expiredLow := h.newTestItem("low-expired", keyLow, shortTTL)
+		cancelledMid := h.newTestItem("mid-cancelled", keyMid, testTTL)
+		require.NoError(t, qLow.Add(expiredLow))
+		require.NoError(t, qMid.Add(cancelledMid))
+		cancelledMid.Finalize(context.Canceled)
+
+		// Advance past shortTTL so expiredLow is expired while cancelledMid is already finalized.
+		h.clock.Step(90 * time.Millisecond)
+		highFresh := h.newTestItem("high-live", keyHigh, testTTL)
+		require.NoError(t, qHigh.Add(highFresh))
+
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, highFresh.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, highFresh.FinalState().Outcome,
+			"expired and cancelled head items must not preempt live higher-priority work")
+		assert.Nil(t, expiredLow.FinalState(), "expired item remains awaiting cleanup sweep")
+
+		h.processor.sweepFinalizedItems()
+		require.NotNil(t, expiredLow.FinalState())
+		assert.Equal(t, types.QueueOutcomeEvictedTTL, expiredLow.FinalState().Outcome)
+		assert.ErrorIs(t, expiredLow.FinalState().Err, types.ErrTTLExpired)
+		assert.Zero(t, qLow.Len())
+		assert.Zero(t, qMid.Len())
+	})
+
+	t.Run("handles_concurrent_finalization_during_promoted_dispatch", func(t *testing.T) {
+		t.Parallel()
+		const threshold = 50 * time.Millisecond
+		h := newTestHarness(t, testCleanupTick, withStarvationProtectionThreshold(threshold))
+		qHigh := h.addQueue(keyHigh)
+		qLow := h.addQueue(keyLow)
+
+		lowItem := h.newTestItem("low-raced", keyLow, testTTL)
+		require.NoError(t, qLow.Add(lowItem))
+
+		h.clock.Step(100 * time.Millisecond)
+		highItem := h.newTestItem("high-live", keyHigh, testTTL)
+		require.NoError(t, qHigh.Add(highItem))
+
+		h.saturationDetector.ReserveDispatchFunc = func(string) bool {
+			lowItem.Finalize(context.Canceled)
+			return true
+		}
+		var released []string
+		h.saturationDetector.ReleaseDispatchFunc = func(requestID string) bool {
+			released = append(released, requestID)
+			return true
+		}
+		policy := &fakeBandSelectionPolicy{}
+		h.processor.bandSelectionPolicy = policy
+
+		assert.False(t, h.processor.dispatchCycle(context.Background()))
+		assert.Empty(t, policy.dispatched, "lost dispatch race on a promoted item must not record a dispatch")
+		assert.Equal(t, []string{"low-raced"}, released)
+		assert.Equal(t, uint64(1), h.processor.dropCounts[types.QueueOutcomeEvictedContextCancelled].Load())
+		assert.Nil(t, highItem.FinalState())
+	})
+
+	t.Run("promotes_starved_flow_within_same_band", func(t *testing.T) {
+		t.Parallel()
+		const threshold = 50 * time.Millisecond
+		h := newTestHarness(t, testCleanupTick, withStarvationProtectionThreshold(threshold))
+
+		keyA := flowcontrol.FlowKey{ID: "flow-a", Priority: 10}
+		keyB := flowcontrol.FlowKey{ID: "flow-b", Priority: 10}
+		qA := h.addQueue(keyA)
+		qB := h.addQueue(keyB)
+
+		// Bias intra-band fairness exclusively toward flow-b.
+		h.fairnessPolicyPick = func(_ context.Context, _ flowcontrol.PriorityBandAccessor) (flowcontrol.FlowQueueAccessor, error) {
+			if qB.Len() > 0 {
+				return qB.FlowQueueAccessor(), nil
+			}
+			return qA.FlowQueueAccessor(), nil
+		}
+
+		starvedA := h.newTestItem("a-starved", keyA, testTTL)
+		require.NoError(t, qA.Add(starvedA))
+
+		h.clock.Step(60 * time.Millisecond)
+		freshB := h.newTestItem("b-fresh", keyB, testTTL)
+		require.NoError(t, qB.Add(freshB))
+
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, starvedA.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, starvedA.FinalState().Outcome,
+			"aged head item in flow-a should be promoted ahead of fresh flow-b")
+		assert.Nil(t, freshB.FinalState())
+	})
+
+	t.Run("ignores_zero_enqueue_time", func(t *testing.T) {
+		t.Parallel()
+		const threshold = 50 * time.Millisecond
+		h := newTestHarness(t, testCleanupTick, withStarvationProtectionThreshold(threshold))
+		qHigh := h.addQueue(keyHigh)
+		qLow := h.addQueue(keyLow)
+
+		zeroTimeLow := NewItem(context.Background(), fwkfcmocks.NewMockFlowControlRequest(100, "low-zero-time", keyLow),
+			testTTL, time.Time{}, h.clock, logr.Discard())
+		require.NoError(t, qLow.Add(zeroTimeLow))
+		highItem := h.newTestItem("high-normal", keyHigh, testTTL)
+		require.NoError(t, qHigh.Add(highItem))
+
+		require.True(t, h.processor.dispatchCycle(context.Background()))
+		require.NotNil(t, highItem.FinalState())
+		assert.Equal(t, types.QueueOutcomeDispatched, highItem.FinalState().Outcome,
+			"an item with a zero enqueue time must not preempt higher-priority traffic")
+		assert.Nil(t, zeroTimeLow.FinalState())
+	})
 }

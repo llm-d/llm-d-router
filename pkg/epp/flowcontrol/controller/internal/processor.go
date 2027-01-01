@@ -100,19 +100,20 @@ var ErrProcessorBusy = errors.New("processor is busy")
 // loop is the sole writer for all state-mutating operations. This makes complex transactions (like capacity checks)
 // inherently atomic without coarse-grained locks.
 type Processor struct {
-	poolName             string
-	registry             contracts.FlowRegistry
-	registryBackground   contracts.FlowRegistryBackground
-	saturationDetector   flowcontrol.SaturationDetector
-	burstDrain           bool
-	requiredStages       []string
-	endpointCandidates   contracts.EndpointCandidates
-	usageLimitPolicy     flowcontrol.UsageLimitPolicy
-	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
-	clock                clock.WithTicker
-	noEndpointRequestTTL time.Duration
-	cleanupSweepInterval time.Duration
-	logger               logr.Logger
+	poolName                      string
+	registry                      contracts.FlowRegistry
+	registryBackground            contracts.FlowRegistryBackground
+	saturationDetector            flowcontrol.SaturationDetector
+	burstDrain                    bool
+	requiredStages                []string
+	endpointCandidates            contracts.EndpointCandidates
+	usageLimitPolicy              flowcontrol.UsageLimitPolicy
+	bandSelectionPolicy           flowcontrol.BandSelectionPolicy
+	clock                         clock.WithTicker
+	noEndpointRequestTTL          time.Duration
+	cleanupSweepInterval          time.Duration
+	starvationProtectionThreshold time.Duration
+	logger                        logr.Logger
 
 	// reclamation, when non-nil, enables demand-driven in-flight eviction on HoL blocking.
 	reclamation *ReclamationController
@@ -139,6 +140,12 @@ type Processor struct {
 	// the sequence in which bands are offered a dispatch opportunity as indices into the priority slice.
 	// Only accessed from the Run goroutine, so it needs no synchronization.
 	order []int
+
+	// starvationScan holds per-cycle scratch state for scanning active queues for aged head items, paired
+	// with the pre-bound starvationVisit callback to avoid per-cycle closure allocations across the
+	// PriorityBandAccessor interface. Only accessed from the Run goroutine.
+	starvationScan  starvationScan
+	starvationVisit func(flowcontrol.FlowQueueAccessor) bool
 
 	// prefillEndpoints, decodeEndpoints and interleavedEndpoints are the reusable buffers
 	// partitionEndpoints fills each dispatch cycle, avoiding a per-cycle allocation. Only accessed
@@ -183,6 +190,18 @@ type regimeSample struct {
 	since time.Time
 }
 
+type starvationScan struct {
+	now             time.Time
+	cutoff          time.Time
+	regime          *regimeSample
+	currentPriority int
+
+	item        flowcontrol.QueueItemAccessor
+	priority    int
+	enqueueTime time.Time
+	flowKey     flowcontrol.FlowKey
+}
+
 // NewProcessor creates a new Processor instance.
 func NewProcessor(
 	ctx context.Context,
@@ -196,29 +215,32 @@ func NewProcessor(
 	clock clock.WithTicker,
 	noEndpointRequestTTL time.Duration,
 	cleanupSweepInterval time.Duration,
+	starvationProtectionThreshold time.Duration,
 	enqueueChannelBufferSize int,
 	logger logr.Logger,
 	reclamation *ReclamationController,
 ) *Processor {
 	p := &Processor{
-		registry:             registry,
-		registryBackground:   registryBackground,
-		poolName:             poolName,
-		saturationDetector:   saturationDetector,
-		burstDrain:           reservationsBoundSaturation(saturationDetector),
-		requiredStages:       requiredStages(saturationDetector),
-		endpointCandidates:   endpointCandidates,
-		usageLimitPolicy:     usageLimitPolicy,
-		bandSelectionPolicy:  bandSelectionPolicy,
-		clock:                clock,
-		noEndpointRequestTTL: noEndpointRequestTTL,
-		cleanupSweepInterval: cleanupSweepInterval,
-		logger:               logger,
-		lifecycleCtx:         ctx,
-		enqueueChan:          make(chan *FlowItem, enqueueChannelBufferSize),
-		reclamation:          reclamation,
-		drain:                newDrainEstimator(),
+		registry:                      registry,
+		registryBackground:            registryBackground,
+		poolName:                      poolName,
+		saturationDetector:            saturationDetector,
+		burstDrain:                    reservationsBoundSaturation(saturationDetector),
+		requiredStages:                requiredStages(saturationDetector),
+		endpointCandidates:            endpointCandidates,
+		usageLimitPolicy:              usageLimitPolicy,
+		bandSelectionPolicy:           bandSelectionPolicy,
+		clock:                         clock,
+		noEndpointRequestTTL:          noEndpointRequestTTL,
+		cleanupSweepInterval:          cleanupSweepInterval,
+		starvationProtectionThreshold: starvationProtectionThreshold,
+		logger:                        logger,
+		lifecycleCtx:                  ctx,
+		enqueueChan:                   make(chan *FlowItem, enqueueChannelBufferSize),
+		reclamation:                   reclamation,
+		drain:                         newDrainEstimator(),
 	}
+	p.starvationVisit = p.visitStarvedQueue
 	// Seeded so readers never handle a nil sample. The pool reads as non-empty until the first dispatch cycle observes
 	// otherwise, which keeps a request that arrives before that cycle on the saturation budget.
 	p.regime.Store(&regimeSample{})
@@ -758,6 +780,12 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		Ceilings:   ceilings,
 	}, order)
 
+	if p.starvationProtectionThreshold > 0 {
+		if outcome, handled := p.tryDispatchStarvedItem(ctx, priorities, ceilings, order, saturation); handled {
+			return outcome
+		}
+	}
+
 	for _, i := range order {
 		priority := priorities[i]
 		// Gating is per band, so a gated band is skipped wherever it is ranked rather than ending the cycle.
@@ -884,6 +912,100 @@ func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, dec
 	decode = append(decode, interleaved...)
 	p.prefillEndpoints, p.decodeEndpoints, p.interleavedEndpoints = prefill, decode, interleaved
 	return prefill, decode
+}
+
+// tryDispatchStarvedItem checks ungated bands for an aged head item that has waited at least
+// p.starvationProtectionThreshold and attempts to dispatch the longest-waiting one.
+func (p *Processor) tryDispatchStarvedItem(
+	ctx context.Context,
+	priorities []int,
+	ceilings []float64,
+	order []int,
+	saturation float64,
+) (dispatchStepOutcome, bool) {
+	item, priority := p.selectStarvedItem(priorities, ceilings, order, saturation)
+	if item == nil {
+		return dispatchStepBlocked, false
+	}
+	req := item.OriginalRequest()
+	dispatched, err := p.dispatchItem(item)
+	if err != nil {
+		p.logger.Error(err, "Failed to dispatch starved item, falling back to band order",
+			"flowKey", req.FlowKey(), "requestID", req.ID())
+		return dispatchStepBlocked, false
+	}
+	if !dispatched {
+		return dispatchStepProgressed, true
+	}
+	if v := p.logger.V(logutil.DEBUG); v.Enabled() {
+		v.Info("Dispatched aged item under starvation protection.",
+			"flowKey", req.FlowKey(), "requestID", req.ID(),
+			"threshold", p.starvationProtectionThreshold)
+	}
+	p.bandSelectionPolicy.RecordDispatch(ctx, priority)
+	return dispatchStepDispatched, true
+}
+
+// selectStarvedItem scans ungated bands in ranked order for the live, unexpired head item that has
+// waited at least p.starvationProtectionThreshold and waited the longest. Ties between bands follow
+// order; ties within a band follow FlowKey order. Returns nil when no head item meets the threshold.
+func (p *Processor) selectStarvedItem(
+	priorities []int,
+	ceilings []float64,
+	order []int,
+	saturation float64,
+) (flowcontrol.QueueItemAccessor, int) {
+	now := p.clock.Now()
+	p.starvationScan = starvationScan{
+		now:    now,
+		cutoff: now.Add(-p.starvationProtectionThreshold),
+		regime: p.regime.Load(),
+	}
+	for _, i := range order {
+		if saturation >= ceilings[i] {
+			continue
+		}
+		priority := priorities[i]
+		band, err := p.registry.PriorityBandAccessor(priority)
+		if err != nil {
+			continue
+		}
+		p.starvationScan.currentPriority = priority
+		band.IterateQueues(p.starvationVisit)
+	}
+	item, priority := p.starvationScan.item, p.starvationScan.priority
+	// Clear references so dispatched items and regime samples are not retained between cycles.
+	p.starvationScan = starvationScan{}
+	return item, priority
+}
+
+// visitStarvedQueue inspects a queue head during selectStarvedItem. Only accessed from the Run goroutine.
+func (p *Processor) visitStarvedQueue(q flowcontrol.FlowQueueAccessor) bool {
+	if q == nil {
+		return true
+	}
+	head := q.Peek()
+	if head == nil {
+		return true
+	}
+	if fi, ok := head.(*FlowItem); ok {
+		if fi.FinalState() != nil || isExpired(fi, p.starvationScan.now, p.starvationScan.regime, p.noEndpointRequestTTL) {
+			return true
+		}
+	}
+	enq := head.EnqueueTime()
+	if enq.IsZero() || enq.After(p.starvationScan.cutoff) {
+		return true
+	}
+	s := &p.starvationScan
+	if s.item == nil || enq.Before(s.enqueueTime) ||
+		(enq.Equal(s.enqueueTime) && s.priority == s.currentPriority && q.FlowKey().Compare(s.flowKey) < 0) {
+		s.item = head
+		s.priority = s.currentPriority
+		s.enqueueTime = enq
+		s.flowKey = q.FlowKey()
+	}
+	return true
 }
 
 // selectItem applies the configured fairness and ordering policies to select a single item.
