@@ -83,11 +83,16 @@ func (s *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 		log.FromContext(ctx).V(logutil.DEBUG).Info("pin is not an ip:port", "pin", pin)
 		return nil
 	}
-	// Parsed so that any spelling of the address matches the one the endpoint stores.
-	host, port := addrPort.Addr().String(), strconv.Itoa(int(addrPort.Port()))
+	// Both sides are parsed and unmapped so that any spelling of the address matches,
+	// including an IPv4-mapped form (::ffff:10.0.3.7), which file discovery accepts.
+	pinAddr, port := addrPort.Addr(), strconv.Itoa(int(addrPort.Port()))
 	var pinnedEndpoints []fwksched.Endpoint
 	for _, endpoint := range endpoints {
-		if md := endpoint.GetMetadata(); md != nil && md.GetIPAddress() == host && md.GetPort() == port {
+		md := endpoint.GetMetadata()
+		if md == nil || md.GetPort() != port {
+			continue
+		}
+		if addr, err := netip.ParseAddr(md.GetIPAddress()); err == nil && sameAddr(addr, pinAddr) {
 			pinnedEndpoints = append(pinnedEndpoints, endpoint)
 		}
 	}
@@ -95,4 +100,10 @@ func (s *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 		log.FromContext(ctx).V(logutil.DEBUG).Info("pinned endpoint is not a candidate", "pin", pin)
 	}
 	return pinnedEndpoints
+}
+
+// sameAddr reports whether a and b are the same address once unmapped. The zone is
+// compared separately because Unmap drops it from an IPv4-mapped address.
+func sameAddr(a, b netip.Addr) bool {
+	return a.Unmap() == b.Unmap() && a.Zone() == b.Zone()
 }
