@@ -212,6 +212,88 @@ func TestStatefulResponsesBackgroundAndFiles(t *testing.T) {
 	}
 }
 
+// The parsers keep an array input raw. Only one that names a file is held back.
+func TestStatefulResponsesRawInput(t *testing.T) {
+	p, _ := New("fwd", Config{})
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "text", input: `[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]`, want: true},
+		{name: "null_file_id", input: `[{"role":"user","content":[{"type":"input_image","file_id":null}]}]`, want: true},
+		{name: "file_id", input: `[{"role":"user","content":[{"type":"input_file","file_id":"file-1"}]}]`},
+		{name: "unreadable", input: `42`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := json.RawMessage(tc.input)
+			body := &fwkrequest.InferenceRequestBody{
+				Responses: (&fwkrequest.ResponsesRequest{}).WithRawInput(raw),
+				Payload:   fwkrequest.PayloadMap{"input": raw}, TokenizedRequest: tokenized(1, 2),
+			}
+			run(t, p, body)
+			assert.Equal(t, tc.want, body.Mutated)
+		})
+	}
+}
+
+// Without an input in the payload, the typed one is checked.
+func TestStatefulResponsesInputNotInPayload(t *testing.T) {
+	p, _ := New("fwd", Config{})
+	for name, tc := range map[string]struct {
+		input string
+		want  bool
+	}{
+		"text":    {`[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]`, true},
+		"file_id": {`[{"role":"user","content":[{"type":"input_file","file_id":"file-1"}]}]`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := &fwkrequest.InferenceRequestBody{
+				Responses: (&fwkrequest.ResponsesRequest{}).WithRawInput(json.RawMessage(tc.input)),
+				Payload:   fwkrequest.PayloadMap{}, TokenizedRequest: tokenized(1, 2),
+			}
+			run(t, p, body)
+			assert.Equal(t, tc.want, body.Mutated)
+		})
+	}
+}
+
+// An input that names no file is never decoded, so more items cost no more allocations.
+func TestStatefulResponsesRawInputAllocations(t *testing.T) {
+	p, _ := New("fwd", Config{})
+	const item = `{"role":"user","content":[{"type":"input_text","text":"hi"}]}`
+	allocs := func(items int) float64 {
+		raw := json.RawMessage("[" + strings.Repeat(item+",", items-1) + item + "]")
+		return testing.AllocsPerRun(20, func() {
+			run(t, p, &fwkrequest.InferenceRequestBody{
+				Responses: (&fwkrequest.ResponsesRequest{}).WithRawInput(raw),
+				Payload:   fwkrequest.PayloadMap{"input": raw}, TokenizedRequest: tokenized(1, 2),
+			})
+		})
+	}
+	require.Equal(t, allocs(1), allocs(200))
+}
+
+// BenchmarkForwardResponses forwards the IDs of a new /v1/responses request
+// with 200 input items of 4 KiB.
+func BenchmarkForwardResponses(b *testing.B) {
+	p, err := New("fwd", Config{})
+	require.NoError(b, err)
+	item := `{"type":"message","role":"user","content":[{"type":"input_text","text":"` + strings.Repeat("the quick brown fox ", 200) + `"}]}`
+	raw := json.RawMessage("[" + strings.Repeat(item+",", 199) + item + "]")
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		body := &fwkrequest.InferenceRequestBody{
+			Responses: (&fwkrequest.ResponsesRequest{}).WithRawInput(raw),
+			Payload:   fwkrequest.PayloadMap{"input": raw}, TokenizedRequest: tokenized(1, 2),
+		}
+		if err := p.PreRequest(b.Context(), &scheduling.InferenceRequest{Body: body}, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // Background as an empty string is not a background request under any
 // coercion pydantic applies; it is treated as absent and forwarded.
 func TestStatefulResponsesBackgroundEmptyString(t *testing.T) {

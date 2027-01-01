@@ -132,11 +132,13 @@ func newDecodeProxyRequest(ctx context.Context, logger logr.Logger, step string,
 // answered 502. Both fields let the caller emit error metrics without another
 // write to the client, which is already committed by the proxy. Cancelled
 // carries the request context's error when the round trip failed because the
-// client's request ended.
+// client's request ended. Rerun is set when the round trip failed and the step
+// runs again; the proxy then answered nothing.
 type decodeOutcome struct {
 	Status       int
 	TransportErr error
 	Cancelled    error
+	Rerun        *pipeline.StepRerunError
 }
 
 // newDecodeProxy builds the streaming reverse proxy for a decode-phase request
@@ -144,10 +146,11 @@ type decodeOutcome struct {
 // when non-nil, inspects each upstream response (the conditional cache probe
 // uses it to detect a miss) and runs after the outcome captures the status.
 // Transport errors are logged and answered 502, except errCacheMiss, which is
-// swallowed so the miss falls through. An upstream 5xx with no body is also
-// answered 502, but is not logged or recorded as a transport error (see
-// gateway.ErrEmptyServerError). A round trip ended by the client's request
-// context is recorded on the outcome and answered with nothing.
+// swallowed so the miss falls through. An upstream 5xx with no body is
+// answered 502 too, or 503 when that is its status, but is not logged or
+// recorded as a transport error (see gateway.ErrEmptyServerError). A round trip
+// ended by the client's request context, or by a StepRerunError (see
+// rerunTransport), is recorded on the outcome and answered with nothing.
 //
 // A failure after the upstream response has started streaming cannot become a
 // 502: the 200 status and partial body are already on the wire, so the proxy
@@ -192,26 +195,38 @@ func newDecodeProxy(logger logr.Logger, transport http.RoundTripper, modifyRespo
 				logger.V(logutil.VERBOSE).Info("decode proxy: client cancelled", "error", proxyErr)
 				return
 			}
+			// The pipeline logs the cause when it runs the step again.
+			if errors.As(proxyErr, &out.Rerun) {
+				return
+			}
+			status := out.Status
 			if !errors.Is(proxyErr, gateway.ErrEmptyServerError) {
+				status = 0
 				out.TransportErr = proxyErr
 				logger.Error(proxyErr, "proxy error")
 			}
-			writeGatewayError(logger, w, reqcommon.DetectAPIType(req.URL.Path), req.Header.Get(reqcommon.RequestIDHeaderKey))
+			writeGatewayError(logger, w, status, reqcommon.DetectAPIType(req.URL.Path), req.Header.Get(reqcommon.RequestIDHeaderKey))
 		},
 	}
 	return proxy, out
 }
 
-// writeGatewayError answers 502 in the error envelope of apiType with the
-// request id, or with no body on a route that has no envelope.
-func writeGatewayError(logger logr.Logger, w http.ResponseWriter, apiType reqcommon.APIType, requestID string) {
+// writeGatewayError answers for a decode leg that gave no response to relay:
+// 503 when upstreamStatus is 503, as the server does for the other legs, and 502
+// otherwise. It writes the error envelope of apiType with the request id, or no
+// body on a route that has no envelope.
+func writeGatewayError(logger logr.Logger, w http.ResponseWriter, upstreamStatus int, apiType reqcommon.APIType, requestID string) {
+	status, message := http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)
+	if upstreamStatus == http.StatusServiceUnavailable {
+		status, message = upstreamStatus, reqcommon.WithRequestID(DecodeStepName+" service unavailable", requestID)
+	}
 	switch apiType {
 	case reqcommon.APITypeChatCompletions, reqcommon.APITypeCompletions, reqcommon.APITypeResponses, reqcommon.APITypeMessages:
-		if err := reqcommon.WriteAPIError(w, apiType, http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)); err != nil {
+		if err := reqcommon.WriteAPIError(w, apiType, status, message); err != nil {
 			logger.Error(err, "failed to write error response")
 		}
 	default:
-		w.WriteHeader(http.StatusBadGateway)
+		w.WriteHeader(status)
 	}
 }
 
@@ -242,11 +257,14 @@ func serveDecode(logger logr.Logger, transport http.RoundTripper, w http.Respons
 
 // streamedError converts a decode outcome to the error its step returns. A
 // Cancelled round trip returns the context error, so the caller ends the
-// request as a cancellation; otherwise a TransportErr takes precedence over a
-// recorded Status.
+// request as a cancellation, and Rerun returns as it is; otherwise a
+// TransportErr takes precedence over a recorded Status.
 func (o *decodeOutcome) streamedError(step string) error {
 	if o.Cancelled != nil {
 		return fmt.Errorf("%s: %w", step, o.Cancelled)
+	}
+	if o.Rerun != nil {
+		return o.Rerun
 	}
 	if o.TransportErr != nil {
 		return &pipeline.UpstreamStreamedError{Step: step, Cause: o.TransportErr}

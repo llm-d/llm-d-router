@@ -51,9 +51,7 @@ func TestResponsesPayloadWire_StringInput(t *testing.T) {
 }
 
 func TestResponsesPayloadWire_InstructionsAndMessages(t *testing.T) {
-	r := (&fwkrequest.ResponsesRequest{
-		Instructions: "be terse",
-	}).WithInput([]any{
+	r := (&fwkrequest.ResponsesRequest{}).WithInstructions("be terse").WithInput([]any{
 		map[string]any{"role": "user", "content": "hi"},
 		map[string]any{"type": "message", "role": "assistant", "content": "assistant-reply"},
 	})

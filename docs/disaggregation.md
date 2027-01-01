@@ -198,8 +198,8 @@ The full three-stage pipeline combines both encode and prefill disaggregation:
 1. **User Request** – Multimodal request sent via OpenAI API
 2. **EPP Scheduling Decision** – The `disagg-profile-handler` runs all three stages in order:
    1. **Decode**: selects a decode pod
-   2. **Encode** (optional): if multimodal content is detected, an encode pod is selected
-   3. **Prefill** (optional): if the PD decider determines disaggregation is beneficial, a prefill pod is selected
+   2. **Prefill** (optional): if the PD decider determines disaggregation is beneficial, a prefill pod is selected
+   3. **Encode** (optional): if multimodal content is detected, an encode pod is selected
 3. **Execution** – Request lands on Decode Worker:
    - If encode was scheduled → sidecar sends encoding work to the selected Encode Worker(s) via the `x-llm-d-encoder-hosts-ports` header
    - Encode Worker processes multimodal content and returns encoding metadata (embedding references)
@@ -303,7 +303,7 @@ sequenceDiagram
 
 - **Decode Worker**: Prefer longest prefix match / kv-cache utilization (depends on available scorers) and low load
 - **Prefill Worker**: Same scoring criteria as decode
-- **Encode Worker**: Selected when multimodal content is detected in the request
+- **Encode Worker**: Selected when multimodal content is detected in the request, after the worker that reads its embeddings (the prefill worker, or the decode worker without a prefill stage). `topology-affinity-filter` or `topology-affinity-scorer` in the `encode` profile picks an encode worker close to that worker
 
 > **Skip prefill** when:
 > - Prefix match / kv-cache hit is high
@@ -338,7 +338,7 @@ sequenceDiagram
 
 - Cache coordination (we can talk about 3 different types of cache: KV-cache, embeddings, and multimedia content)
 - Pre-allocation of kv blocks in the decode node, push cache from the prefill to the decode worker during calculation
-- More sophisticated encode worker selection (e.g., load-aware scheduling, cache content, locality-aware placement)
+- More sophisticated encode worker selection (e.g., load-aware scheduling, cache content)
 
 ---
 
@@ -626,8 +626,8 @@ The `disagg-profile-handler` plugin is the entry point for all disaggregation to
 ### Parameters
 
 - `stageOrder` (optional, default: `decode-first`): order of execution for disaggregation stages.
-  - `decode-first`: Decode runs first, followed by Encode (optional) and Prefill (optional). The PD decider inspects the chosen decode pod's cache state to determine whether prefill should be disaggregated.
-  - `prefill-first`: Prefill runs first, followed by Encode (optional) and Decode. When the prefill profile is configured, prefill always runs, and the chosen prefill pod is published so the decode stage can apply topology affinity constraints (e.g., co-locating decode on the same rack).
+  - `decode-first`: Decode runs first, followed by Prefill (optional) and Encode (optional). The PD decider inspects the chosen decode pod's cache state to determine whether prefill should be disaggregated.
+  - `prefill-first`: Prefill runs first, followed by Decode and Encode (optional). When the prefill profile is configured, prefill always runs, and the chosen prefill pod is published so the decode stage can apply topology affinity constraints (e.g., co-locating decode on the same rack).
 - `profiles` (optional): names of the scheduling profiles to use.
   - `decode` (default: `decode`)
   - `prefill` (default: `prefill`)

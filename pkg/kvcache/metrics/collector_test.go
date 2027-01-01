@@ -71,6 +71,7 @@ func TestCollectorsIncludesAllMetrics(t *testing.T) {
 		{"PoolQueueDepth", PoolQueueDepth},
 		{"PoolCapacity", PoolCapacity},
 		{"EventsSequenceGaps", EventsSequenceGaps},
+		{"EventsSequenceRepeats", EventsSequenceRepeats},
 		{"EventsMissed", EventsMissed},
 		{"EventsDropped", EventsDropped},
 		{"EventsProcessingLag", EventsProcessingLag},
@@ -91,7 +92,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 		KVEventStoresSkipped, KVEventRemovalsSkipped, KVEventUnknownTagsSkipped,
 		SubscriberActive, SubscriberReconnections, MessagesReceived,
 		ZMQErrors, LiveOnlySubscribers, SnapshotLoadDuration, PoolQueueDepth, PoolCapacity,
-		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
+		EventsSequenceGaps, EventsSequenceRepeats, EventsMissed, EventsDropped, EventsProcessingLag,
 	}
 	for _, c := range kvevents {
 		reg.MustRegister(c)
@@ -110,6 +111,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 	PoolQueueDepth.Set(3)
 	PoolCapacity.Set(4)
 	EventsSequenceGaps.WithLabelValues("pod-a").Inc()
+	EventsSequenceRepeats.WithLabelValues("pod-a").Inc()
 	EventsMissed.WithLabelValues("pod-a").Add(2)
 	EventsDropped.WithLabelValues("pod-a", "decode_error").Inc()
 	EventsProcessingLag.WithLabelValues("vllm", "pod-a").Observe(0.05)
@@ -137,6 +139,7 @@ func TestKVEventsMetricNames(t *testing.T) {
 		"llm_d_epp_kv_cache_events_pool_queue_depth",
 		"llm_d_epp_kv_cache_events_pool_capacity",
 		"llm_d_epp_kv_cache_events_sequence_gaps_total",
+		"llm_d_epp_kv_cache_events_sequence_repeats_total",
 		"llm_d_epp_kv_cache_events_missed_total",
 		"llm_d_epp_kv_cache_events_dropped_total",
 		"llm_d_epp_kv_cache_events_processing_lag_seconds",
@@ -155,6 +158,7 @@ func TestCleanupSubscriberDropsPerPodSeries(t *testing.T) {
 	ZMQErrors.WithLabelValues("pod-a", "recv").Inc()
 	ZMQErrors.WithLabelValues("pod-a", "connect").Inc()
 	EventsSequenceGaps.WithLabelValues("pod-a").Inc()
+	EventsSequenceRepeats.WithLabelValues("pod-a").Inc()
 	EventsMissed.WithLabelValues("pod-a").Add(3)
 	EventsDropped.WithLabelValues("pod-a", "malformed_frame").Inc()
 	EventsDropped.WithLabelValues("pod-a", "decode_error").Inc()
@@ -163,6 +167,7 @@ func TestCleanupSubscriberDropsPerPodSeries(t *testing.T) {
 	MessagesReceived.WithLabelValues("pod-b").Inc()
 	ZMQErrors.WithLabelValues("pod-b", "recv").Inc()
 	EventsSequenceGaps.WithLabelValues("pod-b").Inc()
+	EventsSequenceRepeats.WithLabelValues("pod-b").Inc()
 	EventsMissed.WithLabelValues("pod-b").Inc()
 	EventsDropped.WithLabelValues("pod-b", "replay_cooldown").Inc()
 	// A second engine type under the same pod: the lag histogram is the one
@@ -174,7 +179,7 @@ func TestCleanupSubscriberDropsPerPodSeries(t *testing.T) {
 	CleanupSubscriber("pod-a")
 
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(SubscriberReconnections, MessagesReceived, ZMQErrors, EventsSequenceGaps, EventsMissed,
+	reg.MustRegister(SubscriberReconnections, MessagesReceived, ZMQErrors, EventsSequenceGaps, EventsSequenceRepeats, EventsMissed,
 		EventsDropped, EventsProcessingLag)
 	mfs, err := reg.Gather()
 	if err != nil {
@@ -191,13 +196,13 @@ func TestCleanupSubscriberDropsPerPodSeries(t *testing.T) {
 		}
 	}
 
-	// pod-b must be untouched: seven series across the seven per-pod metrics.
+	// pod-b must be untouched: eight series across the eight per-pod metrics.
 	remaining := 0
 	for _, mf := range mfs {
 		remaining += len(mf.GetMetric())
 	}
-	if remaining != 7 {
-		t.Errorf("expected 7 remaining pod-b series, got %d", remaining)
+	if remaining != 8 {
+		t.Errorf("expected 8 remaining pod-b series, got %d", remaining)
 	}
 
 	CleanupSubscriber("pod-b")

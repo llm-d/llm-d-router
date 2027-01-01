@@ -50,8 +50,14 @@ func (b *bands) CapacitySnapshot(priority int) (contracts.CapacitySnapshot, erro
 }
 
 func TestBandDemandReachesPeerAndExcludesLocal(t *testing.T) {
-	a := newReplica(t, "a", time.Second, 100*time.Millisecond)
-	b := newReplica(t, "b", time.Second, 100*time.Millisecond)
+	for _, protocolVersion := range protocolVersions {
+		t.Run(protocolVersion, func(t *testing.T) { testBandDemand(t, protocolVersion) })
+	}
+}
+
+func testBandDemand(t *testing.T, protocolVersion string) {
+	a := newReplicaWithProtocol(t, "a", protocolVersion, "127.0.0.1:0", time.Second, 100*time.Millisecond)
+	b := newReplicaWithProtocol(t, "b", protocolVersion, "127.0.0.1:0", time.Second, 100*time.Millisecond)
 	mesh(a, b)
 	bandsA := &bands{queued: map[int]uint64{80: 0, 0: 0}}
 	bandsB := &bands{queued: map[int]uint64{80: 0, 0: 0}}
@@ -77,6 +83,8 @@ func TestBandDemandReachesPeerAndExcludesLocal(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return queued(viewB, 80) == 3 && queued(viewA, 0) == 7
 	}, eventually, tick, "each replica sees the other's queued band")
+	require.Equal(t, protocolVersion, a.linkProtocol("b"))
+	require.Equal(t, protocolVersion, b.linkProtocol("a"))
 	require.Zero(t, queued(viewA, 80), "a replica's own queue is not peer demand")
 	require.Zero(t, queued(viewB, 0), "a replica's own queue is not peer demand")
 

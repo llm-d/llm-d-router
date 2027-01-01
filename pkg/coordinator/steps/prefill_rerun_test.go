@@ -202,10 +202,10 @@ func TestPrefillStep_AnswersServiceUnavailableForAbortWithoutRerunLeft(t *testin
 
 			err := newPrefillOnlyPipeline(t, gwClient, tt.maxReruns).Execute(ctx, reqCtx)
 
-			require.ErrorIs(t, err, pipeline.ErrServiceUnavailable)
 			var upstream *pipeline.UpstreamError
 			require.ErrorAs(t, err, &upstream)
 			require.Equal(t, PrefillStepName, upstream.Step)
+			require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
 			require.EqualValues(t, tt.maxReruns+1, attempts.Load())
 			require.Empty(t, reqCtx.KVTransferParams, "a prefill that did not run leaves no KV handoff")
 			require.InDelta(t, 1.0, counterValue(t, reg, stepErrorMetric,
@@ -276,7 +276,6 @@ func TestPrefillStep_InternalServerErrorIsNotRerun(t *testing.T) {
 	var upstream *pipeline.UpstreamError
 	require.ErrorAs(t, err, &upstream)
 	require.Equal(t, http.StatusInternalServerError, upstream.StatusCode)
-	require.NotErrorIs(t, err, pipeline.ErrServiceUnavailable)
 	require.EqualValues(t, 1, attempts.Load())
 }
 

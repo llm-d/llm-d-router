@@ -3799,6 +3799,10 @@ expect_linked "p2p NetworkPolicy" "$("${YQ}" -N 'select(.kind == "NetworkPolicy"
 expect_linked "p2p env and port" "$("${YQ}" -N "${linked_router} | (.env | map(.name) | join(\",\")) + \" \" + (.ports | map(.name + \":\" + (.containerPort | tostring)) | join(\",\"))" "${linked_output}")" "NAMESPACE,POD_NAME,GOMEMLIMIT,POD_IP https:8080,metrics:9090,p2p:9005"
 expect_linked "p2p peers" "$(linked_epp_config '(.plugins[] | select(.type == "k8s-peer-discovery") | .parameters.selector) + " " + .dataLayer.crossReplica.syncerPluginRef')" "llm-d-router-linked=release-name-router p2p-syncer"
 expect_linked "p2p turns the experimental plugins on" "$(linked_router_config '.epp.allow_experimental_plugins')" "true"
+expect_linked "p2p uses the plugin default" "$(linked_epp_config '.plugins[] | select(.type == "p2p-syncer") | .parameters | has("protocolVersion")')" "false"
+
+render_linked p2p-v2 "${linked_p2p_args[@]}" --set router.epp.crossReplica.p2p.protocolVersion=v2
+expect_linked "p2p protocol version" "$(linked_epp_config '.plugins[] | select(.type == "p2p-syncer") | .parameters.protocolVersion')" "v2"
 
 render_linked p2p-extra-ingress "${linked_p2p_args[@]}" --set router.epp.crossReplica.p2p.port=9100 --set 'router.linked.networkPolicy.extraIngress[0].ports[0].port=6060'
 expect_linked "NetworkPolicy ports" "$("${YQ}" -N 'select(.kind == "NetworkPolicy") | .spec.ingress | map(.ports | map(.port | tostring) | join("+")) | join(" ")' "${linked_output}")" "8080+9090 9100 6060"

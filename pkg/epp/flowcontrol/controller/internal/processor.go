@@ -1025,13 +1025,9 @@ func (p *Processor) sweepFinalizedItems() {
 			for _, itemAcc := range removedItems {
 				if fi, ok := itemAcc.(*FlowItem); ok && fi != nil {
 					fi.ReleaseRequestBody()
-					if fi.FinalState() == nil {
-						// The predicate finalizes every item it chooses. The queue removed this one because its
-						// ordering policy panicked on it.
-						fi.FinalizeWithError(fmt.Errorf("%w: OrderingPolicy plugin %s panicked", types.ErrEvicted,
-							managedQ.FlowQueueAccessor().OrderingPolicy().TypedName()))
+					if fi.FinalState() != nil {
+						p.recordDrop(fi.FinalState().Outcome)
 					}
-					p.recordDrop(fi.FinalState().Outcome)
 				}
 			}
 			logger.V(logutil.TRACE).Info("Swept finalized items and released capacity.",

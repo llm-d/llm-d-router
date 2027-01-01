@@ -80,6 +80,7 @@ var bodylessTestParameters = map[string]string{
 	"selective-kv-policy":               `{"loadPolicy": "disable"}`,
 	"session-id-producer":               `{"headerName": "x-session-id"}`,
 	"session-prefix-cache-producer":     `{"cacheNamespace": "llama", "kvEventsSourceRef": "kv-events-source", "sessionCacheRequestProducerName": "session-manager"}`,
+	"shared-cpu-events-source":          `{"podDiscoveryConfig": {"podLabelSelector": "cache=blue", "socketPort": 15557}, "modelName": "llama", "chunkSizeTokens": 256}`,
 	"utilization-filter":                `{"conditions": [{"metric": "waiting-queue", "maxValue": 10}]}`,
 }
 
