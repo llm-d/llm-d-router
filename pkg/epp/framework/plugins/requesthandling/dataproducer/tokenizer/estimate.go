@@ -903,15 +903,11 @@ func (b estimateBackend) appendResponsesInput(p *tokenPacker, features []fwkrequ
 	return features
 }
 
-// appendResponsesItem flattens one Input item. An item shaped like a plain chat
-// message ({"role": ..., "content": ...}, with an optional "type": "message")
-// flattens through content. function_call, function_call_output, and reasoning
-// items contribute their text fields. Tool outputs also contribute images.
-// An agentic Responses turn is mostly these item types, and
-// undercounting their length feeds a too-short estimate into the P/D
-// disaggregation decider, context-length admission, and prefix-hash scoring,
-// all of which read this backend's token count. An item of any other type
-// contributes nothing, since this code does not know its shape.
+// appendResponsesItem flattens one Input item. Plain messages contribute their
+// role and content; agent messages count as user messages. function_call,
+// function_call_output, and reasoning contribute their text fields, and tool
+// outputs can also contribute images. Unknown item types contribute nothing
+// and disable calibration.
 func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkrequest.MultiModalFeature, item any) []fwkrequest.MultiModalFeature {
 	m, ok := item.(map[string]any)
 	if !ok {
@@ -928,6 +924,8 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 			p.WriteString(role)
 		}
 		return b.appendResponsesContent(p, features, m["content"])
+	case "agent_message":
+		return b.appendResponsesAgentMessage(p, features, m["content"])
 	case responsesItemTypeFunctionCall:
 		if name, ok := m["name"].(string); ok {
 			p.WriteString(name)
@@ -950,6 +948,65 @@ func (b estimateBackend) appendResponsesItem(p *tokenPacker, features []fwkreque
 		p.nonCalibratable = true
 	}
 	return features
+}
+
+// An agent message's encrypted_content part is passed to the model as text.
+const responsesAgentPartEncryptedContent = "encrypted_content"
+
+func (b estimateBackend) appendResponsesAgentMessage(p *tokenPacker, features []fwkrequest.MultiModalFeature, content any) []fwkrequest.MultiModalFeature {
+	parts, ok := content.([]any)
+	if !ok {
+		p.nonCalibratable = true
+		return features
+	}
+	// Validate before writing: an invalid part invalidates the entire item.
+	for _, part := range parts {
+		if !validResponsesAgentMessagePart(part) {
+			p.nonCalibratable = true
+			return features
+		}
+	}
+
+	p.WriteString(reqcommon.RoleUser)
+	for _, part := range parts {
+		m := part.(map[string]any)
+		if m[reqcommon.FieldType] == responsesAgentPartEncryptedContent {
+			p.WriteString(m[responsesAgentPartEncryptedContent].(string))
+		} else {
+			features = b.appendResponsesContentPart(p, features, m)
+		}
+	}
+	return features
+}
+
+func validResponsesAgentMessagePart(part any) bool {
+	m, ok := part.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch m[reqcommon.FieldType] {
+	case reqcommon.PartTypeInputText:
+		_, ok := m[reqcommon.FieldText].(string)
+		return ok
+	case responsesAgentPartEncryptedContent:
+		_, ok := m[responsesAgentPartEncryptedContent].(string)
+		return ok
+	case reqcommon.PartTypeInputImage:
+		if detail, exists := m["detail"]; exists {
+			switch detail {
+			case "auto", "low", "high", "original":
+			default:
+				return false
+			}
+		}
+		url, urlOK := m[reqcommon.FieldImageURL].(string)
+		fileID, fileOK := m[reqcommon.FieldFileID].(string)
+		return (urlOK || m[reqcommon.FieldImageURL] == nil) &&
+			(fileOK || m[reqcommon.FieldFileID] == nil) &&
+			(url != "" || fileID != "")
+	default:
+		return false
+	}
 }
 
 // hasNonEmptyResponsesField reports whether an unpacked Responses reasoning
