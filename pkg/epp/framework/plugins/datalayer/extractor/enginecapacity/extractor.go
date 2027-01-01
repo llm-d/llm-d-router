@@ -457,27 +457,24 @@ func parsePodEngines(obj *unstructured.Unstructured) podEngines {
 // data-parallel rank. They count up from --port or its default, and the sidecar
 // forwards each to the same rank counted up from --model-server-port.
 func addSidecarRanks(sidecars map[string][]string, tokens []string, target string) {
-	ranks := 1
+	ranks := int64(1)
 	if size := lastPositiveInt(tokens, "--"+constants.DataParallelSizeFlag); size != nil {
-		ranks = fwkdl.MaxDataParallelSizeLocal
-		if *size >= 1 && *size < int64(ranks) {
-			ranks = int(*size)
-		}
+		ranks = min(*size, fwkdl.MaxDataParallelSizeLocal)
 	}
 	listen := lastValue(tokens, "--"+constants.PortFlag)
 	if listen == "" {
 		listen = constants.DefaultPort
 	}
-	first, err := strconv.Atoi(listen)
+	first, err := strconv.ParseInt(listen, 10, 64)
 	if err != nil {
 		return
 	}
-	engine, err := strconv.Atoi(target)
+	engine, err := strconv.ParseInt(target, 10, 64)
 	if err != nil {
 		return
 	}
 	for rank := range ranks {
-		sidecars[strconv.Itoa(first+rank)] = []string{strconv.Itoa(engine + rank), target}
+		sidecars[strconv.FormatInt(first+rank, 10)] = []string{strconv.FormatInt(engine+rank, 10), target}
 	}
 }
 
