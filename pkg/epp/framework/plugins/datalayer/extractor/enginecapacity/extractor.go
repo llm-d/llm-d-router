@@ -83,6 +83,10 @@ const (
 	// modelServerPortFlag the port of the engine behind the sidecar.
 	portFlag            = "--port"
 	modelServerPortFlag = "--model-server-port"
+
+	// rustServerEnv switches SGLang to its Rust server, where each data-parallel
+	// rank listens on a port of its own.
+	rustServerEnv = "SGLANG_RUST_SERVER"
 )
 
 // vLLM data-parallel flags, each in its long and short form.
@@ -174,8 +178,7 @@ type podCapacity struct {
 
 // forEndpoint returns the EngineCapacity of an endpoint of a container that has
 // endpoints of them. Each of several endpoints has the queue of one engine:
-// the ranks share a port behind a header or, as with SGLang's Rust server, have
-// a port each, which the command line does not show.
+// the ranks share a port behind a header, or have a port each.
 func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, endpoints int) *attrenginecapacity.EngineCapacity {
 	seqs, queue := c.port, c.portQueue
 	if endpoints > 1 {
@@ -405,6 +408,9 @@ func parsePodEngines(obj *unstructured.Unstructured) podEngines {
 		tokens := commandLine(container)
 		ports := containerPorts(container, tokens)
 		if capacity := parseCapacity(tokens); capacity != (podCapacity{}) {
+			if hasRustServer(container) {
+				capacity.portQueue = capacity.engineQueue
+			}
 			pod.engines = append(pod.engines, engineContainer{ports: ports, capacity: capacity})
 			continue
 		}
@@ -433,6 +439,20 @@ func commandLine(container map[string]any) []string {
 		}
 	}
 	return tokens
+}
+
+// hasRustServer reports whether the container's env turns SGLang's Rust server
+// on, with the values that SGLang accepts.
+func hasRustServer(container map[string]any) bool {
+	env, _, _ := unstructured.NestedSlice(container, "env")
+	on := false
+	for _, e := range env {
+		if entry, ok := e.(map[string]any); ok && entry["name"] == rustServerEnv {
+			value, _ := entry["value"].(string)
+			on = slices.Contains([]string{"true", "1", "yes", "y", "on"}, strings.ToLower(value))
+		}
+	}
+	return on
 }
 
 // containerPorts returns the ports that a container declares and the one on its

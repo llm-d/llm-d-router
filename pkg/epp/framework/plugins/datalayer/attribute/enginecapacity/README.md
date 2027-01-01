@@ -47,7 +47,9 @@ The following plugins produce this attribute:
   - SGLang's `--max-queued-requests` caps the queue of each rank. The only
     endpoint of a container gets it times `--dp-size` and `--attn-dp-size`. Each of
     several endpoints, one per rank behind a header or on a port of its own,
-    gets the value itself. With `--disaggregation-mode prefill` or `decode`,
+    gets the value itself. So does a single endpoint of SGLang's Rust server
+    (`SGLANG_RUST_SERVER=1` in the container's `env`), where each rank listens
+    on a port of its own. With `--disaggregation-mode prefill` or `decode`,
     SGLang ignores the cap and the attribute carries none.
   - vLLM's `--max-num-queued-reqs` counts the waiting and running requests of
     every engine behind the port. The cap is what it leaves when each engine

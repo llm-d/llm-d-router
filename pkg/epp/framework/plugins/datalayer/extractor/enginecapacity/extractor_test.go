@@ -357,6 +357,46 @@ func TestQueueOfEachContainer(t *testing.T) {
 
 // --- pod event then endpoint event (normal production order) ---
 
+// TestQueueOfRustServerRank checks that a port of SGLang's Rust server has the queue of one rank, also
+// when the pool lists one port only and after an update of the pod.
+func TestQueueOfRustServerRank(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []any
+		want int64
+	}{
+		{name: "rust_server", env: []any{map[string]any{"name": "SGLANG_RUST_SERVER", "value": "1"}}, want: 5},
+		{name: "rust_server_in_words", env: []any{map[string]any{"name": "SGLANG_RUST_SERVER", "value": "True"}}, want: 5},
+		{name: "rust_server_off", env: []any{map[string]any{"name": "SGLANG_RUST_SERVER", "value": "0"}}, want: 10},
+		{name: "value_not_in_the_pod_spec", env: []any{map[string]any{"name": "SGLANG_RUST_SERVER", "valueFrom": map[string]any{}}}, want: 10},
+		{name: "no_env", want: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, epH, podH := getHandlers(t)
+			c := container(nil, []string{"--max-queued-requests", "5", "--dp-size", "2"})
+			if tc.env != nil {
+				c["env"] = tc.env
+			}
+			ep := newRankEndpoint("worker-sglang", 0)
+			if err := epH.Extract(t.Context(), epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+				t.Fatalf("epH.Extract: %v", err)
+			}
+			for range 2 {
+				if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, makePod("worker-sglang", true, c))); err != nil {
+					t.Fatalf("podH.Extract: %v", err)
+				}
+				got, ok := readCapacity(ep)
+				if !ok {
+					t.Fatal("expected EngineCapacity attribute")
+				}
+				if got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != tc.want {
+					t.Errorf("MaxQueuedRequests = %v, want %d", ptrStr(got.MaxQueuedRequests), tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestPodFirst_SingleEndpoint(t *testing.T) {
 	_, epH, podH := getHandlers(t)
 
