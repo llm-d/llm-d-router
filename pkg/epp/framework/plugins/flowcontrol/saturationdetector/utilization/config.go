@@ -139,17 +139,23 @@ type apiConfig struct {
 	// PreRequest. Without the selected producer, the queue estimate after that uses
 	// engine metrics only.
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
+
+	// EngineCapacityExtractorName selects the engine-capacity-extractor whose EngineCapacity
+	// attribute Filter compares with the queue limit. Empty selects the instance with the default
+	// name.
+	EngineCapacityExtractorName string `json:"engineCapacityExtractorName,omitempty"`
 }
 
 // Config is the internal, fully-validated configuration used by the detector.
 type Config struct {
-	QueueDepthThreshold       int
-	KVCacheUtilThreshold      float64
-	MetricsStalenessThreshold time.Duration
-	Headroom                  float64
-	StalenessPolicy           StalenessPolicy
-	StalenessHoldDuration     time.Duration
-	InFlightLoadProducerName  string
+	QueueDepthThreshold         int
+	KVCacheUtilThreshold        float64
+	MetricsStalenessThreshold   time.Duration
+	Headroom                    float64
+	StalenessPolicy             StalenessPolicy
+	StalenessHoldDuration       time.Duration
+	InFlightLoadProducerName    string
+	EngineCapacityExtractorName string
 }
 
 // buildConfig applies the configuration lifecycle (defaulting and validation) and translates the
@@ -172,13 +178,14 @@ func buildConfig(apiCfg *apiConfig) (*Config, error) {
 		hold = safeCfg.StalenessHoldDuration.Duration
 	}
 	return &Config{
-		QueueDepthThreshold:       *safeCfg.QueueDepthThreshold,
-		KVCacheUtilThreshold:      *safeCfg.KVCacheUtilThreshold,
-		MetricsStalenessThreshold: safeCfg.MetricsStalenessThreshold.Duration,
-		Headroom:                  *safeCfg.Headroom,
-		StalenessPolicy:           *safeCfg.StalenessPolicy,
-		StalenessHoldDuration:     hold,
-		InFlightLoadProducerName:  safeCfg.InFlightLoadProducerName,
+		QueueDepthThreshold:         *safeCfg.QueueDepthThreshold,
+		KVCacheUtilThreshold:        *safeCfg.KVCacheUtilThreshold,
+		MetricsStalenessThreshold:   safeCfg.MetricsStalenessThreshold.Duration,
+		Headroom:                    *safeCfg.Headroom,
+		StalenessPolicy:             *safeCfg.StalenessPolicy,
+		StalenessHoldDuration:       hold,
+		InFlightLoadProducerName:    safeCfg.InFlightLoadProducerName,
+		EngineCapacityExtractorName: safeCfg.EngineCapacityExtractorName,
 	}, nil
 }
 

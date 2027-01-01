@@ -44,16 +44,20 @@ import (
 // 5e0; all three name the same value and NonNegativeInt reads each.
 func TestParseUint32ArrayJSONNumberForms(t *testing.T) {
 	tests := []struct {
-		name    string
-		raw     any
-		want    []uint32
-		errOK   bool
-		errPart string
+		name       string
+		raw        any
+		allowEmpty bool
+		want       []uint32
+		errOK      bool
+		errPart    string
 	}{
 		{name: "integer literal", raw: []any{json.Number("5")}, want: []uint32{5}},
 		{name: "decimal form", raw: []any{json.Number("5.0")}, want: []uint32{5}},
 		{name: "exponent form", raw: []any{json.Number("1e3")}, want: []uint32{1000}},
 		{name: "float64 decoded", raw: []any{float64(9)}, want: []uint32{9}},
+		{name: "uint32_decoded", raw: []uint32{9}, want: []uint32{9}},
+		{name: "empty_uint32_allowed", raw: []uint32{}, allowEmpty: true, want: []uint32{}},
+		{name: "empty_uint32_rejected", raw: []uint32{}, errOK: true, errPart: "token_ids"},
 		{name: "non-integral rejected", raw: []any{json.Number("5.5")}, errOK: true, errPart: "token_ids"},
 		{name: "above uint32 rejected", raw: []any{json.Number("5000000000")}, errOK: true, errPart: "token_ids"},
 		{name: "bad element names the field and index", raw: []any{json.Number("1"), json.Number("2"), "x"}, errOK: true, errPart: "index 2"},
@@ -61,7 +65,7 @@ func TestParseUint32ArrayJSONNumberForms(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseUint32Array(tt.raw, "token_ids", false)
+			got, err := parseUint32Array(tt.raw, "token_ids", tt.allowEmpty)
 			if tt.errOK {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.errPart)

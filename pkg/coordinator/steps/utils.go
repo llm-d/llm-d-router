@@ -676,6 +676,9 @@ func extractTokenIDs(raw any) ([]uint32, error) {
 	if raw == nil {
 		return nil, fmt.Errorf("token_ids is required: %w", pipeline.ErrBadRequest)
 	}
+	if ids, ok := raw.([]uint32); ok && len(ids) > 0 {
+		return ids, nil
+	}
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil, fmt.Errorf("token_ids must be an array, got %T: %w", raw, pipeline.ErrBadRequest)

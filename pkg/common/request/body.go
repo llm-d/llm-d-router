@@ -26,7 +26,8 @@ import (
 // json.RawMessage so its bytes are forwarded unchanged. encoding/json sorts
 // map keys at every depth on Marshal, which would reorder free-form content
 // such as tools[].function.parameters that chat templates render verbatim.
-// Each caller passes the set of fields it reads.
+// Each caller passes the set of fields it reads. An inspected non-empty flat
+// array of token IDs decodes to []uint32, and every other array to []any.
 //
 // Non-inspected json.RawMessage values alias raw with capacity capped at
 // length. Callers must not mutate raw or any returned json.RawMessage in
@@ -42,12 +43,8 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 			parsed[k] = v
 			return nil
 		}
-		if v[0] == '"' {
-			parsed[k] = DecodeValidJSONString(v, plainASCII)
-			return nil
-		}
-		var decoded any
-		if err := json.Unmarshal(v, &decoded); err != nil {
+		decoded, err := decodeInspected(v, plainASCII)
+		if err != nil {
 			return err
 		}
 		parsed[k] = decoded
@@ -75,11 +72,25 @@ func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]an
 			parsed[k] = v
 			continue
 		}
-		var decoded any
-		if err := json.Unmarshal(v, &decoded); err != nil {
+		decoded, err := decodeInspected(v, false)
+		if err != nil {
 			return nil, err
 		}
 		parsed[k] = decoded
 	}
 	return parsed, nil
+}
+
+// decodeInspected decodes a validated inspected field. It tries ParseTokenIDList
+// before encoding/json, which allocates a value for every array element.
+func decodeInspected(v json.RawMessage, plainASCII bool) (any, error) {
+	if v[0] == '"' {
+		return DecodeValidJSONString(v, plainASCII), nil
+	}
+	if ids, ok, _ := ParseTokenIDList(v); ok {
+		return ids, nil
+	}
+	var decoded any
+	err := json.Unmarshal(v, &decoded)
+	return decoded, err
 }

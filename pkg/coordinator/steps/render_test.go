@@ -919,23 +919,34 @@ func TestRenderStep_CompletionsTokenArray_SkipsRender(t *testing.T) {
 	step, _ := NewRenderStep(nil, map[string]any{})
 	step.(*RenderStep).SetServiceAddress(server.URL)
 
-	reqCtx := &pipeline.RequestContext{
-		OriginalPath: reqcommon.PathCompletions,
-		Body: map[string]any{
-			"model":  "test",
-			"prompt": []any{float64(1), float64(2345), float64(6789)},
-		},
-	}
+	// The request decoder returns []uint32 for a valid array.
+	for _, tc := range []struct {
+		name   string
+		prompt any
+	}{
+		{name: "any_float64", prompt: []any{float64(1), float64(2345), float64(6789)}},
+		{name: "uint32", prompt: []uint32{1, 2345, 6789}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body: map[string]any{
+					"model":  "test",
+					"prompt": tc.prompt,
+				},
+			}
 
-	err := step.Execute(context.Background(), reqCtx)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(reqCtx.TokenIDs) != 3 {
-		t.Fatalf("expected 3 token_ids, got %d", len(reqCtx.TokenIDs))
-	}
-	if reqCtx.TokenIDs[0] != 1 || reqCtx.TokenIDs[1] != 2345 || reqCtx.TokenIDs[2] != 6789 {
-		t.Fatalf("unexpected token_ids: %v", reqCtx.TokenIDs)
+			err := step.Execute(context.Background(), reqCtx)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(reqCtx.TokenIDs) != 3 {
+				t.Fatalf("expected 3 token_ids, got %d", len(reqCtx.TokenIDs))
+			}
+			if reqCtx.TokenIDs[0] != 1 || reqCtx.TokenIDs[1] != 2345 || reqCtx.TokenIDs[2] != 6789 {
+				t.Fatalf("unexpected token_ids: %v", reqCtx.TokenIDs)
+			}
+		})
 	}
 }
 
@@ -1217,20 +1228,30 @@ func TestRenderStep_RejectsTooManyTotalTokens_CompletionsTokenArray(t *testing.T
 	step, _ := NewRenderStep(nil, map[string]any{"max_total_tokens": 2})
 	step.(*RenderStep).SetServiceAddress("http://unused")
 
-	reqCtx := &pipeline.RequestContext{
-		OriginalPath: reqcommon.PathCompletions,
-		Body:         map[string]any{"model": "test", "prompt": []any{float64(1), float64(2), float64(3)}},
-	}
+	for _, tc := range []struct {
+		name   string
+		prompt any
+	}{
+		{name: "any_float64", prompt: []any{float64(1), float64(2), float64(3)}},
+		{name: "uint32", prompt: []uint32{1, 2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body:         map[string]any{"model": "test", "prompt": tc.prompt},
+			}
 
-	err := step.Execute(context.Background(), reqCtx)
-	if err == nil {
-		t.Fatal("expected error for exceeding max_total_tokens on token-array prompt")
-	}
-	if !strings.Contains(err.Error(), "too many total tokens") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !errors.Is(err, pipeline.ErrBadRequest) {
-		t.Fatalf("token-limit rejection should be a client error: %v", err)
+			err := step.Execute(context.Background(), reqCtx)
+			if err == nil {
+				t.Fatal("expected error for exceeding max_total_tokens on token-array prompt")
+			}
+			if !strings.Contains(err.Error(), "too many total tokens") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !errors.Is(err, pipeline.ErrBadRequest) {
+				t.Fatalf("token-limit rejection should be a client error: %v", err)
+			}
+		})
 	}
 }
 

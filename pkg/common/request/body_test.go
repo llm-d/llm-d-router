@@ -131,6 +131,21 @@ func TestDecodeRequestBody(t *testing.T) {
 			inspected: map[string]struct{}{"model": {}},
 			wantErr:   true,
 		},
+		{
+			name:      "inspected_token_ids_decode_to_uint32",
+			raw:       `{"a":[1,2.0,3e0],"b":[],"c":[1,-1],"d":[[1]],"e":["x"],"raw":[1]}`,
+			inspected: map[string]struct{}{"a": {}, "b": {}, "c": {}, "d": {}, "e": {}},
+			want: map[string]any{
+				"a": []uint32{1, 2, 3}, "b": []any{}, "c": []any{1.0, -1.0}, "d": []any{[]any{1.0}}, "e": []any{"x"},
+				"raw": json.RawMessage(`[1]`),
+			},
+		},
+		{
+			name:      "fallback_decodes_token_ids_to_uint32",
+			raw:       `{"a":[1,2],"model":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"a": {}, "model": {}},
+			want:      map[string]any{"a": []uint32{1, 2}, "model": "ok"},
+		},
 		{name: "array body errors", raw: `[1,2]`, wantErr: true},
 		{name: "null body errors", raw: `null`, wantErr: true},
 		{name: "string body errors", raw: `"text"`, wantErr: true},
@@ -233,6 +248,21 @@ func TestDecodeRequestBodyAllocationsConstantAcrossPayloadSizes(t *testing.T) {
 	}
 }
 
+func TestDecodeRequestBodyTokenIDsDoNotAllocatePerToken(t *testing.T) {
+	inspected := map[string]struct{}{"token_ids": {}}
+	measure := func(n int) float64 {
+		data := []byte(`{"token_ids":[` + strings.Repeat("42,", n-1) + `42]}`)
+		return testing.AllocsPerRun(50, func() {
+			if _, err := DecodeRequestBody(data, inspected); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if one, many := measure(1), measure(4096); many != one {
+		t.Fatalf("allocations grew with the token count: 1 = %.0f, 4096 = %.0f", one, many)
+	}
+}
+
 func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
 	inspected := map[string]struct{}{"model": {}, "stream": {}, "max_tokens": {}}
 	for _, input := range []string{
@@ -240,6 +270,7 @@ func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
 		`{"model":"a","model":"b","a":1,"a":2}`,
 		`{"model":1e1000}`,
 		`{"model":1e1000,"model":"ok"}`,
+		`{"model":[1,2.0,3e0],"stream":[1,-1],"max_tokens":[[1]]}`,
 		`{"\u006dodel":1e1000,"model":"ok"}`,
 		`{"\u006dodel":"x","é":1,"\ud800":2}`,
 		"{\"k\xff\":1}",
@@ -268,6 +299,11 @@ func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
 			var decoded any
 			if err := json.Unmarshal(v, &decoded); err != nil {
 				return nil, err
+			}
+			if values, ok := decoded.([]any); ok && len(values) > 0 {
+				if ids, err := ParseTokenIDs(values); err == nil {
+					decoded = ids
+				}
 			}
 			parsed[k] = decoded
 		}
@@ -326,5 +362,17 @@ func BenchmarkDecodeRequestBody(b *testing.B) {
 				_ = out
 			}
 		})
+	}
+}
+
+func BenchmarkDecodeRequestBodyTokenIDs(b *testing.B) {
+	inspected := map[string]struct{}{FieldPrompt: {}}
+	raw := []byte(`{"model":"m","prompt":[` + strings.Repeat("12345,", 32767) + `12345]}`)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	for b.Loop() {
+		if _, err := DecodeRequestBody(raw, inspected); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
