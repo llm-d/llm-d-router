@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
@@ -774,4 +775,28 @@ func runSpread(fn func(cMin, cMax float64, priorities []int, ceilings []float64)
 	ceilings := make([]float64, len(priorities))
 	fn(cMin, cMax, priorities, ceilings)
 	return ceilings
+}
+
+// BenchmarkComputeLimit sets the ceilings of 16 priorities.
+func BenchmarkComputeLimit(b *testing.B) {
+	for name, params := range map[string]string{
+		"rank":     `{"domain": "rank", "minCeiling": 0.4}`,
+		"value":    `{"domain": "value", "minCeiling": 0.4}`,
+		"explicit": `{"domain": "explicit", "ceilings": {"16": 1.0, "8": 0.7, "1": 0.4}}`,
+	} {
+		b.Run(name, func(b *testing.B) {
+			p, err := PolicyFactory("", fwkplugin.StrictDecoder([]byte(params)), nil)
+			require.NoError(b, err)
+			policy := p.(flowcontrol.UsageLimitPolicy)
+			priorities, ceilings := make([]int, 16), make([]float64, 16)
+			for i := range priorities {
+				priorities[i] = len(priorities) - i
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				policy.ComputeLimit(b.Context(), 0.5, priorities, ceilings)
+			}
+			require.InDelta(b, 0.4, ceilings[15], 1e-9)
+		})
+	}
 }

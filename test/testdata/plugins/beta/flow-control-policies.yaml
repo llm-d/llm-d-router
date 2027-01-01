@@ -1,0 +1,35 @@
+# Runnable example for the Beta graduation of five flow control policies, listed in
+# ../beta_maturity.yaml: strict-band-selection-policy, static-usage-limit-policy,
+# round-robin-fairness-policy, slo-deadline-ordering-policy and
+# edf-ordering-policy. The first two are the defaults, written out. See the README
+# of each policy.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+featureGates:
+- flowControl
+plugins:
+- type: single-profile-handler
+- type: max-score-picker
+- type: queue-scorer
+- type: strict-band-selection-policy
+- type: static-usage-limit-policy
+  parameters:
+    threshold: 1.0
+- type: round-robin-fairness-policy
+- type: slo-deadline-ordering-policy
+- type: edf-ordering-policy
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: queue-scorer
+  - pluginRef: max-score-picker
+flowControl:
+  bandSelectionPolicyPluginRef: strict-band-selection-policy
+  usageLimitPolicyPluginRef: static-usage-limit-policy
+  priorityBands:
+  - priority: 10
+    fairnessPolicyRef: round-robin-fairness-policy
+    orderingPolicyRef: slo-deadline-ordering-policy
+  - priority: 0
+    fairnessPolicyRef: round-robin-fairness-policy
+    orderingPolicyRef: edf-ordering-policy

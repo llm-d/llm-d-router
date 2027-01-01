@@ -194,3 +194,15 @@ func TestCalculateSLODeadline(t *testing.T) {
 	accNoInfReq := &mocks.MockQueueItemAccessor{OriginalRequestV: reqNilInfReq}
 	assert.Equal(t, sloMaxDeadlineTime, calculateSLODeadline(accNoInfReq))
 }
+
+func BenchmarkSLODeadline_Less(b *testing.B) {
+	policy := newSLODeadlinePolicy()
+	now := time.Now()
+	early, late := makeSLOItem("early", now, "50"), makeSLOItem("late", now, "100")
+	b.ReportAllocs()
+	for b.Loop() {
+		if !policy.Less(early, late) {
+			b.Fatal("the earlier deadline goes first")
+		}
+	}
+}

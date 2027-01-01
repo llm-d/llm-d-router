@@ -126,3 +126,18 @@ func TestCalculateDeadline(t *testing.T) {
 	deadlineNeg := calculateDeadline(itemNegTTL)
 	assert.Equal(t, maxDeadlineTime, deadlineNeg)
 }
+
+func BenchmarkEDF_Less(b *testing.B) {
+	policy := newEDFPolicy()
+	now := time.Now()
+	early := mocks.NewMockQueueItemAccessor(10, "early", testFlowKey)
+	early.EnqueueTimeV, early.EffectiveTTLV = now, 5*time.Second
+	late := mocks.NewMockQueueItemAccessor(10, "late", testFlowKey)
+	late.EnqueueTimeV, late.EffectiveTTLV = now, 10*time.Second
+	b.ReportAllocs()
+	for b.Loop() {
+		if !policy.Less(early, late) {
+			b.Fatal("the earlier deadline goes first")
+		}
+	}
+}

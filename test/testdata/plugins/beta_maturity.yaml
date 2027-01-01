@@ -6,6 +6,11 @@
 #   user_guide:      non-empty user-facing documentation file
 #   config_example:  non-empty runnable EndpointPickerConfig YAML or recipe file
 plugins:
+  - type: edf-ordering-policy
+    benchmark: pkg/epp/framework/plugins/flowcontrol/ordering/edf/edf_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/ordering/edf/edf_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/ordering/edf/README.md
+    config_example: test/testdata/plugins/beta/flow-control-policies.yaml
   - type: endpoint-health-filter
     benchmark: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/stall_test.go
     behavioral_test: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/filter_test.go
@@ -16,18 +21,48 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/header_profile_handler_test.go
     user_guide: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/README.md
     config_example: test/testdata/plugins/beta/header-profile-handler.yaml
+  - type: priority-holdback-policy
+    benchmark: pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback/priority_holdback_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback/priority_holdback_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/usagelimits/priorityholdback/README.md
+    config_example: test/testdata/plugins/beta/priority-holdback-policy.yaml
   - type: priority-then-time-eviction-order-policy
     benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
     user_guide: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/README.md
     config_example: test/e2e/artifacts/config/flow-control-eviction-epp-config.yaml
+  - type: program-aware-fairness
+    benchmark: pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/plugin_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/plugin_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/fairness/program-aware/README.md
+    config_example: test/e2e/artifacts/config/sim-program-aware-config.yaml
   - type: retry-avoidance-filter
     benchmark: pkg/epp/framework/plugins/scheduling/filter/retryavoidance/filter_test.go
     behavioral_test: pkg/epp/framework/plugins/scheduling/filter/retryavoidance/filter_test.go
     user_guide: pkg/epp/framework/plugins/scheduling/filter/retryavoidance/README.md
     config_example: test/testdata/plugins/beta/retry-avoidance-filter.yaml
+  - type: round-robin-fairness-policy
+    benchmark: pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin/roundrobin_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin/roundrobin_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/fairness/roundrobin/README.md
+    config_example: test/testdata/plugins/beta/flow-control-policies.yaml
   - type: sheddable-eviction-filter
     benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
     user_guide: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/README.md
     config_example: test/e2e/artifacts/config/flow-control-eviction-epp-config.yaml
+  - type: slo-deadline-ordering-policy
+    benchmark: pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline/slo_deadline_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline/slo_deadline_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/ordering/slodeadline/README.md
+    config_example: test/testdata/plugins/beta/flow-control-policies.yaml
+  - type: static-usage-limit-policy
+    benchmark: pkg/epp/framework/plugins/flowcontrol/usagelimits/usagelimitpolicy_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/usagelimits/usagelimitpolicy_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/usagelimits/README.md
+    config_example: test/testdata/plugins/beta/flow-control-policies.yaml
+  - type: strict-band-selection-policy
+    benchmark: pkg/epp/framework/plugins/flowcontrol/bandselection/bandselectionpolicy_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/bandselection/bandselectionpolicy_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/bandselection/README.md
+    config_example: test/testdata/plugins/beta/flow-control-policies.yaml

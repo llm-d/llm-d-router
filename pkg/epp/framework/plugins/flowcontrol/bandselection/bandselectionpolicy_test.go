@@ -96,3 +96,23 @@ func TestStrictPolicyRecordDispatch(t *testing.T) {
 	p.RecordDispatch(context.Background(), 100)
 	p.RecordDispatch(context.Background(), -1)
 }
+
+// BenchmarkStrictPolicyRank ranks 16 priority bands. The framework calls Rank on
+// every dispatch cycle.
+func BenchmarkStrictPolicyRank(b *testing.B) {
+	const numBands = 16
+	policy := DefaultPolicy()
+	params := flowcontrol.BandSelectionParameters{
+		Saturation: 0.5,
+		Priorities: make([]int, numBands),
+		Ceilings:   make([]float64, numBands),
+	}
+	order := make([]int, numBands)
+	for i := range order {
+		params.Priorities[i], params.Ceilings[i], order[i] = numBands-i, 1, i
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		policy.Rank(b.Context(), params, order)
+	}
+}
