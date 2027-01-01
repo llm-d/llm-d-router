@@ -248,7 +248,7 @@ func (c *kvBlocksCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 		id := key.(string)
 		name, namespace := splitNamespacedName(id)
-		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(c.producer.kvBlocksHeld(id)), name, namespace, "router")
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(c.producer.kvBlocks.blocks(id, m.CacheBlockSize)), name, namespace, "router")
 		// As in kvcache-utilization-scorer: a scrape without the usage leaves the field at zero or
 		// its last value.
 		usage, ok := m.ScalarSample(datalayer.ScalarFieldKVCacheUsagePercent)

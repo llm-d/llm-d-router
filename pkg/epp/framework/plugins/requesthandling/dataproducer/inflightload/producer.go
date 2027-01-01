@@ -1384,11 +1384,20 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	}
 }
 
+// kvBlocksHeld returns the count in blocks of the size the endpoint's engine reports.
 func (p *InFlightLoadProducer) kvBlocksHeld(endpointID string) int64 {
 	if p.kvBlocks == nil {
 		return 0
 	}
-	return p.kvBlocks.blocks(endpointID)
+	registered, ok := p.registeredEndpoints.Load(endpointID)
+	if !ok {
+		return 0
+	}
+	m := registered.(datalayer.Endpoint).GetMetrics()
+	if m == nil {
+		return 0
+	}
+	return p.kvBlocks.blocks(endpointID, m.CacheBlockSize)
 }
 
 func (p *InFlightLoadProducer) kvGrowthTokens(endpointID string, now time.Time) int64 {

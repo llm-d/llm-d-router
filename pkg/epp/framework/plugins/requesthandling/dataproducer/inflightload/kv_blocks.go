@@ -18,6 +18,7 @@ package inflightload
 
 import (
 	"context"
+	"maps"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -168,19 +169,27 @@ func (e *kvBlocksEntry) Clone() fwkplugin.StateData {
 
 func (e *kvBlocksEntry) OnEvicted(_ string, _ fwkplugin.StateKey) { e.endpoint.remove(e.request) }
 
-// kvBlocksTracker holds an endpointKVBlocks per endpoint.
+// kvBlocksCount names a count: an endpoint and the block size its engine reported.
+type kvBlocksCount struct {
+	endpointID string
+	blockSize  int64
+}
+
+// kvBlocksTracker holds an endpointKVBlocks per endpoint and block size. An engine restarted with
+// another block size thus starts an empty count, and a request scheduled on the metrics of the
+// engine before it, which can be dispatched later, leaves that count alone.
 type kvBlocksTracker struct {
-	mu        sync.RWMutex
-	endpoints map[string]*endpointKVBlocks
+	mu     sync.RWMutex
+	counts map[kvBlocksCount]*endpointKVBlocks
 }
 
 func newKVBlocksTracker() *kvBlocksTracker {
-	return &kvBlocksTracker{endpoints: map[string]*endpointKVBlocks{}}
+	return &kvBlocksTracker{counts: map[kvBlocksCount]*endpointKVBlocks{}}
 }
 
-func (t *kvBlocksTracker) blocks(endpointID string) int64 {
+func (t *kvBlocksTracker) blocks(endpointID string, blockSize int) int64 {
 	t.mu.RLock()
-	b, ok := t.endpoints[endpointID]
+	b, ok := t.counts[kvBlocksCount{endpointID: endpointID, blockSize: int64(blockSize)}]
 	t.mu.RUnlock()
 	if !ok {
 		return 0
@@ -191,23 +200,18 @@ func (t *kvBlocksTracker) blocks(endpointID string) int64 {
 func (t *kvBlocksTracker) delete(endpointID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.endpoints, endpointID)
+	maps.DeleteFunc(t.counts, func(c kvBlocksCount, _ *endpointKVBlocks) bool { return c.endpointID == endpointID })
 }
 
 func (t *kvBlocksTracker) add(endpointID string, r *kvBlocksRequest) *kvBlocksEntry {
-	t.mu.RLock()
-	b, ok := t.endpoints[endpointID]
-	t.mu.RUnlock()
-	// An engine that reports another block size was restarted: its count starts empty, and the
-	// requests of the engine before it end in the count they started in.
-	if !ok || b.blockSize != r.blockSize {
-		t.mu.Lock()
-		if b, ok = t.endpoints[endpointID]; !ok || b.blockSize != r.blockSize {
-			b = &endpointKVBlocks{blockSize: r.blockSize, chunks: map[prefixhash.BlockHash]kvChunk{}, requests: map[*kvBlocksRequest]struct{}{}}
-			t.endpoints[endpointID] = b
-		}
-		t.mu.Unlock()
+	count := kvBlocksCount{endpointID: endpointID, blockSize: r.blockSize}
+	t.mu.Lock()
+	b, ok := t.counts[count]
+	if !ok {
+		b = &endpointKVBlocks{blockSize: r.blockSize, chunks: map[prefixhash.BlockHash]kvChunk{}, requests: map[*kvBlocksRequest]struct{}{}}
+		t.counts[count] = b
 	}
+	t.mu.Unlock()
 	b.add(r)
 	return &kvBlocksEntry{endpoint: b, request: r}
 }

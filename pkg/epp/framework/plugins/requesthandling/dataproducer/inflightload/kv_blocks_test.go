@@ -351,7 +351,7 @@ func TestInFlightLoadProducer_KVBlocksReportsTheEngineUsage(t *testing.T) {
 }
 
 // A pod that returns under the same name starts empty, and the old pod's request does not take
-// blocks from it when it ends.
+// blocks from it when it ends. The other pods keep their counts.
 func TestInFlightLoadProducer_KVBlocksOfAReplacedPod(t *testing.T) {
 	t.Parallel()
 	bed := newKVBlocksBed(t, `{"kvBlocks":true}`)
@@ -359,9 +359,12 @@ func TestInFlightLoadProducer_KVBlocksOfAReplacedPod(t *testing.T) {
 	r := kvRequest("r", kvPrompt(0, 0, 0, 17600))
 	bed.start(t, r, ep, "default")
 	bed.requireBlocks(t, "e", 1100)
+	bed.start(t, kvRequest("elsewhere", kvPrompt(0, 0, 0, 64)), bed.pod(t, "other", vllm16(), nil), "default")
 	require.NoError(t, bed.p.Extract(t.Context(), datalayer.EndpointEvent{Type: datalayer.EventDelete, Endpoint: ep}))
 	_, ok := bed.blocks(t, "e", "router")
 	require.False(t, ok)
+	bed.requireBlocks(t, "other", 4)
+	require.Len(t, bed.p.kvBlocks.counts, 1)
 	again := bed.pod(t, "e", vllm16(), nil)
 	bed.requireBlocks(t, "e", 0)
 	bed.start(t, kvRequest("new", kvPrompt(0, 0, 0, 64)), again, "default")
@@ -369,8 +372,9 @@ func TestInFlightLoadProducer_KVBlocksOfAReplacedPod(t *testing.T) {
 	bed.requireBlocks(t, "e", 4)
 }
 
-// An engine restarted with another block size starts an empty count, and the request of the engine
-// before it takes nothing from that count when it ends.
+// An engine restarted with another block size starts an empty count. The requests scheduled on the
+// metrics of the engine before it add nothing to that count, also when they are dispatched after a
+// request of the new engine, and take nothing from it when they end.
 func TestInFlightLoadProducer_KVBlocksAfterTheBlockSizeChanges(t *testing.T) {
 	t.Parallel()
 	bed := newKVBlocksBed(t, `{"kvBlocks":true}`)
@@ -378,12 +382,22 @@ func TestInFlightLoadProducer_KVBlocksAfterTheBlockSizeChanges(t *testing.T) {
 	before := kvRequest("before", kvPrompt(1, 1, 16000, 17600))
 	bed.start(t, before, ep, "default")
 	bed.requireBlocks(t, "e", 275)
+	scheduledBefore := datalayer.NewEndpoint(ep.GetMetadata(), ep.GetMetrics())
 	ep.UpdateMetrics(vllm16())
+	bed.requireBlocks(t, "e", 0)
 	after := kvRequest("after", kvPrompt(1, 2, 16000, 17600))
 	bed.start(t, after, ep, "default")
 	bed.requireBlocks(t, "e", 1100)
-	bed.p.ResponseBody(t.Context(), before, &fwkrh.Response{EndOfStream: true}, nil)
+	late := kvRequest("late", kvPrompt(1, 3, 16000, 17600))
+	bed.start(t, late, scheduledBefore, "default")
 	bed.requireBlocks(t, "e", 1100)
+	state, err := bed.p.DumpState()
+	require.NoError(t, err)
+	require.Contains(t, string(state), `"kvBlocks":1100`)
+	for _, r := range []*fwksched.InferenceRequest{before, late} {
+		bed.p.ResponseBody(t.Context(), r, &fwkrh.Response{EndOfStream: true}, nil)
+		bed.requireBlocks(t, "e", 1100)
+	}
 	bed.p.ResponseBody(t.Context(), after, &fwkrh.Response{EndOfStream: true}, nil)
 	bed.requireBlocks(t, "e", 0)
 }
@@ -453,7 +467,7 @@ func TestInFlightLoadProducer_KVBlocksConcurrentWithScrapes(t *testing.T) {
 	wg.Wait()
 	require.Zero(t, failed.Load())
 	bed.requireBlocks(t, "e", 0)
-	require.Empty(t, bed.p.kvBlocks.endpoints["default/e"].chunks)
+	require.Empty(t, bed.p.kvBlocks.counts[kvBlocksCount{endpointID: "default/e", blockSize: 16}].chunks)
 }
 
 // Compare the count with sets of (prompt prefix) chunks kept by a plain model, over random
@@ -488,7 +502,7 @@ func TestKVBlocksMatchesSetModel(t *testing.T) {
 		for c := range held {
 			shared += chunkTokens[c]
 		}
-		require.Equal(t, private+(shared+size-1)/size, tracker.blocks("e"), "step %d", step)
+		require.Equal(t, private+(shared+size-1)/size, tracker.blocks("e", size), "step %d", step)
 	}
 	for step := range 400 {
 		// With few requests in flight, a batch often brings the first use of a prefix.
@@ -528,8 +542,8 @@ func TestKVBlocksMatchesSetModel(t *testing.T) {
 	for _, l := range running {
 		l.entry.OnEvicted("", "")
 	}
-	require.Zero(t, tracker.blocks("e"))
-	require.Empty(t, tracker.endpoints["e"].chunks)
+	require.Zero(t, tracker.blocks("e", size))
+	require.Empty(t, tracker.counts[kvBlocksCount{endpointID: "e", blockSize: size}].chunks)
 }
 
 // BenchmarkKVBlocks is the cost kvBlocks adds to a request with a 17,600-token prompt: counting and
