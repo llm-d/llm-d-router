@@ -392,8 +392,10 @@ describe('evaluateAndEnqueue', () => {
       enqueued: false,
     },
     { name: 'contexts are paginated (hasNextPage)', commits: rollup(okNodes, true), enqueued: false },
+    // A required check that never ran leaves no context, only BLOCKED.
+    { name: 'every context is ok', state: 'BLOCKED', commits: rollup(okNodes), retryBlocked: false, enqueued: false },
   ]) {
-    it(`UNSTABLE: ${tc.enqueued ? 'enqueues' : 'does not enqueue'} when ${tc.name}`, async () => {
+    it(`${tc.state ?? 'UNSTABLE'}: ${tc.enqueued ? 'enqueues' : 'does not enqueue'} when ${tc.name}`, async () => {
       let fetchCount = 0;
       let sleeps = 0;
       const mutations = [];
@@ -411,7 +413,7 @@ describe('evaluateAndEnqueue', () => {
           return {
             repository: {
               pullRequest: makePr({
-                mergeStateStatus: 'UNSTABLE',
+                mergeStateStatus: tc.state ?? 'UNSTABLE',
                 // Rollup data only comes back when the status query asks for it.
                 commits: query.includes('statusCheckRollup') ? tc.commits : undefined,
               }),
