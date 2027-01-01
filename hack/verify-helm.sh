@@ -88,6 +88,70 @@ verify_caller_auth() {
   fi
 }
 
+# Renders a chart with the Coordinator and Prometheus Operator monitoring enabled and
+# checks that the Coordinator ServiceMonitor selects only the Coordinator metrics Service.
+verify_coordinator_service_monitor() {
+  local chart="$1" release="$2" namespace="$3" key="$4"
+  shift 4
+  local name_prefix="${release}" scheme="null"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name-prefix)
+        name_prefix="$2"
+        shift 2
+        ;;
+      --scheme)
+        scheme="$2"
+        shift 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  local output="${TEMP_DIR}/${chart}-${key}-coordinator-monitor.yaml"
+  if ! "${HELM}" template "${release}" "${SCRIPT_ROOT}/config/charts/${chart}" --namespace "${namespace}" "$@" > "${output}"; then
+    echo "Helm template failed for Coordinator ServiceMonitor test: ${key}"
+    exit 1
+  fi
+  local monitor="select(.kind == \"ServiceMonitor\" and .metadata.name == \"${name_prefix}-coordinator-monitor\")"
+  local coordinator_service="select(.kind == \"Service\" and .metadata.name == \"${name_prefix}-coordinator\")"
+  local monitor_count
+  monitor_count="$("${YQ}" -N "${monitor} | .metadata.name" "${output}" | wc -l | tr -d ' ')"
+  if [ "${monitor_count}" -ne 1 ]; then
+    echo "Validation failed: ${key} rendered ${monitor_count} ${name_prefix}-coordinator-monitor ServiceMonitors, expected 1"
+    exit 1
+  fi
+  local got want
+  want="${namespace}|platform|1|30s|metrics|/metrics|false|llm-d-router-coordinator|${name_prefix}-coordinator|llm-d-router-coordinator|${namespace}|1|${name_prefix}-coordinator|${name_prefix}-coordinator|true|${scheme}"
+  got="$("${YQ}" -N "${monitor} | .metadata.namespace + \"|\" + .metadata.labels.team + \"|\" + (.spec.endpoints | length | tostring) + \"|\" + .spec.endpoints[0].interval + \"|\" + .spec.endpoints[0].port + \"|\" + .spec.endpoints[0].path + \"|\" + (.spec.endpoints[0] | has(\"authorization\") | tostring) + \"|\" + .spec.jobLabel + \"|\" + .spec.selector.matchLabels[\"llm-d-router-coordinator\"] + \"|\" + (.spec.selector.matchLabels | keys | join(\",\")) + \"|\" + .spec.namespaceSelector.matchNames[0] + \"|\" + (.spec.namespaceSelector.matchNames | length | tostring) + \"|\" + .metadata.labels[\"llm-d-router-coordinator\"] + \"|\" + .metadata.labels[\"app.kubernetes.io/name\"] + \"|\" + (.metadata.labels | has(\"app.kubernetes.io/version\") | tostring) + \"|\" + (.spec.endpoints[0].scheme // \"null\")" "${output}")"
+  if [ "${got}" != "${want}" ]; then
+    echo "Validation failed: Coordinator ServiceMonitor for ${key} is ${got}, expected ${want}"
+    exit 1
+  fi
+  local matched_services
+  matched_services="$("${YQ}" -N 'select(.kind == "Service" and (.metadata.labels | has("llm-d-router-coordinator"))) | .metadata.name' "${output}" | sort | tr '\n' ' ')"
+  if [ "${matched_services}" != "${name_prefix}-coordinator " ]; then
+    echo "Validation failed: Coordinator ServiceMonitor selector for ${key} matches Services '${matched_services}', expected only ${name_prefix}-coordinator"
+    exit 1
+  fi
+  local job_label job_value port_names
+  job_label="$("${YQ}" -N "${monitor} | .spec.jobLabel" "${output}")"
+  job_value="$(JOB_LABEL="${job_label}" "${YQ}" -N "${coordinator_service} | .metadata.labels[strenv(JOB_LABEL)]" "${output}")"
+  if [ "${job_value}" != "${name_prefix}-coordinator" ]; then
+    echo "Validation failed: Coordinator ServiceMonitor jobLabel '${job_label}' gives job '${job_value}' for ${key}, expected ${name_prefix}-coordinator"
+    exit 1
+  fi
+  port_names="$("${YQ}" -N "${coordinator_service} | .spec.ports | map(.name) | join(\",\")" "${output}")"
+  case ",${port_names}," in
+    *",metrics,"*) ;;
+    *)
+      echo "Validation failed: Coordinator Service for ${key} has no metrics port"
+      exit 1
+      ;;
+  esac
+}
+
 declare -A test_cases_llm_d_router_gateway
 
 # llm_d_router_gateway Helm Chart test cases
@@ -555,6 +619,153 @@ echo "Processing dependencies for llm-d-router-standalone chart..."
 ${HELM} dependency ${DEP_CMD} ${SCRIPT_ROOT}/config/charts/llm-d-router-standalone
 if [ $? -ne 0 ]; then
   echo "Helm dependency ${DEP_CMD} failed."
+  exit 1
+fi
+
+echo "Verifying the Coordinator ServiceMonitor..."
+verify_coordinator_service_monitor "llm-d-router-standalone" "coord-sm" "coord-sm-ns" "standalone-per-role" \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway \
+  --set router.inferencePool.create=false \
+  --set router.proxy.mode=service \
+  --set router.proxy.failOpen=false \
+  --set router.coordinator.enabled=true \
+  --set router.epp.flags.allow-experimental-plugins=true \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.coordinator.eppTopology=perRole \
+  --set router.coordinator.roles.encode.enabled=true \
+  --set router.monitoring.prometheus.enabled=true \
+  --set router.monitoring.interval=30s \
+  --set router.monitoring.prometheus.extraLabels.team=platform
+verify_coordinator_service_monitor "llm-d-router-standalone" "coord-sm-single" "coord-sm-ns" "standalone-single" \
+  ${coordinator_base_flags} \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.monitoring.prometheus.enabled=true \
+  --set router.monitoring.interval=30s \
+  --set router.monitoring.prometheus.extraLabels.team=platform
+verify_coordinator_service_monitor "llm-d-router-gateway" "coord-sm" "coord-sm-ns" "gateway-per-role" \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway \
+  --set router.coordinator.enabled=true \
+  --set router.epp.flags.allow-experimental-plugins=true \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.coordinator.config.gateway.address=http://my-gateway \
+  --set router.inferencePool.failureMode=FailClose \
+  --set httpRoute.create=true \
+  --set router.coordinator.eppTopology=perRole \
+  --set router.coordinator.roles.encode.enabled=true \
+  --set router.monitoring.prometheus.enabled=true \
+  --set router.monitoring.interval=30s \
+  --set router.monitoring.prometheus.extraLabels.team=platform
+verify_coordinator_service_monitor "llm-d-router-standalone" "coord-sm-full" "coord-sm-ns" "standalone-fullname-override" \
+  --name-prefix "coord-full" \
+  ${coordinator_base_flags} \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.fullnameOverride=coord-full \
+  --set router.monitoring.prometheus.enabled=true \
+  --set router.monitoring.interval=30s \
+  --set router.monitoring.prometheus.extraLabels.team=platform
+verify_coordinator_service_monitor "llm-d-router-standalone" "coord-sm" "coord-sm-ns" "standalone-metrics-tls" \
+  --scheme "https" \
+  ${coordinator_base_flags} \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.coordinator.config.server.metrics_cert_dir=/etc/coordinator-metrics \
+  --set router.monitoring.prometheus.enabled=true \
+  --set router.monitoring.interval=30s \
+  --set router.monitoring.prometheus.extraLabels.team=platform
+
+echo "Verifying the Coordinator ServiceMonitor is omitted without Coordinator metrics..."
+coordinator_no_metrics_output="${TEMP_DIR}/coordinator-no-metrics-monitor.yaml"
+if ! "${HELM}" template coord-sm "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace coord-sm-ns \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway \
+  --set router.inferencePool.create=false \
+  --set router.proxy.mode=service \
+  --set router.proxy.failOpen=false \
+  --set router.coordinator.enabled=true \
+  --set router.epp.flags.allow-experimental-plugins=true \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.coordinator.metricsPort=0 \
+  --set router.monitoring.prometheus.enabled=true > "${coordinator_no_metrics_output}"; then
+  echo "Helm template failed for the Coordinator metricsPort=0 test"
+  exit 1
+fi
+if "${YQ}" -e 'select(.kind == "ServiceMonitor" and .metadata.name == "coord-sm-coordinator-monitor")' "${coordinator_no_metrics_output}" > /dev/null; then
+  echo "Validation failed: Coordinator ServiceMonitor rendered with router.coordinator.metricsPort=0"
+  exit 1
+fi
+if ! "${YQ}" -e 'select(.kind == "ServiceMonitor" and .metadata.name == "coord-sm-epp-monitor")' "${coordinator_no_metrics_output}" > /dev/null; then
+  echo "Validation failed: EPP ServiceMonitor missing when router.coordinator.metricsPort=0"
+  exit 1
+fi
+coordinator_no_monitoring_output="${TEMP_DIR}/coordinator-no-monitoring-monitor.yaml"
+if ! "${HELM}" template coord-sm "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace coord-sm-ns \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway \
+  --set router.inferencePool.create=false \
+  --set router.proxy.mode=service \
+  --set router.proxy.failOpen=false \
+  --set router.coordinator.enabled=true \
+  --set router.epp.flags.allow-experimental-plugins=true \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.monitoring.prometheus.enabled=false > "${coordinator_no_monitoring_output}"; then
+  echo "Helm template failed for the Coordinator monitoring-disabled test"
+  exit 1
+fi
+if ! "${YQ}" -e 'select(.kind == "Service" and .metadata.name == "coord-sm-coordinator")' "${coordinator_no_monitoring_output}" > /dev/null; then
+  echo "Validation failed: Coordinator Service missing when Prometheus monitoring is disabled"
+  exit 1
+fi
+if "${YQ}" -e 'select(.kind == "ServiceMonitor" and .metadata.name == "coord-sm-coordinator-monitor")' "${coordinator_no_monitoring_output}" > /dev/null; then
+  echo "Validation failed: Coordinator ServiceMonitor rendered when Prometheus monitoring is disabled"
+  exit 1
+fi
+coordinator_gmp_output="${TEMP_DIR}/coordinator-gmp-monitor.yaml"
+if ! "${HELM}" template coord-sm "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace coord-sm-ns \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway \
+  --set router.inferencePool.create=false \
+  --set router.proxy.mode=service \
+  --set router.proxy.failOpen=false \
+  --set router.coordinator.enabled=true \
+  --set router.epp.flags.allow-experimental-plugins=true \
+  --set router.callerAuth.secretName=caller-auth \
+  --set router.monitoring.provider.name=gmp \
+  --set router.monitoring.prometheus.enabled=true \
+  --set router.monitoring.prometheus.auth.enabled=true > "${coordinator_gmp_output}"; then
+  echo "Helm template failed for the Coordinator GMP test"
+  exit 1
+fi
+if ! "${YQ}" -e 'select(.kind == "PodMonitoring")' "${coordinator_gmp_output}" > /dev/null; then
+  echo "Validation failed: PodMonitoring missing for the GMP provider"
+  exit 1
+fi
+if grep -q -- 'name: coord-sm-coordinator-monitor' "${coordinator_gmp_output}"; then
+  echo "Validation failed: Coordinator ServiceMonitor rendered for the GMP provider"
+  exit 1
+fi
+coordinator_gmp_gateway_output="${TEMP_DIR}/coordinator-gmp-gateway-monitor.yaml"
+if ! "${HELM}" template coord-sm "${SCRIPT_ROOT}/config/charts/llm-d-router-gateway" --namespace coord-sm-ns \
+  ${coordinator_gateway_flags} \
+  --set provider.name=gke \
+  --set router.monitoring.provider.name=gmp \
+  --set router.monitoring.prometheus.enabled=true \
+  --set router.monitoring.prometheus.auth.enabled=true > "${coordinator_gmp_gateway_output}"; then
+  echo "Helm template failed for the Coordinator GMP gateway test"
+  exit 1
+fi
+if ! "${YQ}" -e 'select(.kind == "PodMonitoring")' "${coordinator_gmp_gateway_output}" > /dev/null; then
+  echo "Validation failed: PodMonitoring missing for the GMP provider in the gateway chart"
+  exit 1
+fi
+if grep -q -- 'name: coord-sm-coordinator-monitor' "${coordinator_gmp_gateway_output}"; then
+  echo "Validation failed: Coordinator ServiceMonitor rendered for the GMP provider in the gateway chart"
+  exit 1
+fi
+
+echo "Verifying router.coordinator.metricsPort is ignored when the Coordinator is disabled..."
+coordinator_disabled_output="${TEMP_DIR}/coordinator-disabled-invalid-metrics-port.yaml"
+if ! "${HELM}" template coord-sm "${SCRIPT_ROOT}/config/charts/llm-d-router-standalone" --namespace coord-sm-ns \
+  --set router.modelServers.matchLabels.app=llm-instance-gateway \
+  --set router.inferencePool.create=false \
+  --set router.coordinator.enabled=false \
+  --set router.coordinator.metricsPort=abc > "${coordinator_disabled_output}"; then
+  echo "Validation failed: router.coordinator.metricsPort was validated with the Coordinator disabled"
   exit 1
 fi
 

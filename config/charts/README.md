@@ -1081,6 +1081,22 @@ With `prometheusoperator`, the ServiceMonitor takes the scrape `job` from the EP
 including the per-replica Services of GKE preferred backends; the `service` and `instance`
 labels tell the replicas apart.
 
+With `router.coordinator.enabled`, `router.monitoring.prometheus.enabled`, and the
+`prometheusoperator` provider, a separate ServiceMonitor
+`<release>-coordinator-monitor` scrapes the Coordinator Service's `metrics` port at
+`/metrics`. It has the labels `app.kubernetes.io/name: <release>-coordinator`,
+`app.kubernetes.io/version` when the chart sets an app version,
+`llm-d-router-coordinator: <release>-coordinator`, and
+`router.monitoring.prometheus.extraLabels`. Its selector is
+`llm-d-router-coordinator: <release>-coordinator`, which gives the scrape `job`
+`<release>-coordinator` and selects no EPP Service. The endpoint has no
+`authorization` block because the Coordinator metrics endpoint does not check a
+token. When `router.coordinator.config.server.metrics_cert_dir` is non-empty, the
+endpoint sets `scheme: https`; otherwise it omits `scheme`, and Prometheus defaults to
+HTTP. The monitor sets no `tlsConfig`, so Prometheus must trust the certificate or the
+ServiceMonitor must carry a matching `tlsConfig`. The monitor is not rendered when
+`router.coordinator.metricsPort` is `0`.
+
 When tracing is enabled, EPP request-associated spans carry `llm_d.epp.fairness.id` and
 `llm_d.epp.fairness.source` together. The value is the fairness identity the EPP resolved
 for the request, and the source records which branch resolved it: `header` for the

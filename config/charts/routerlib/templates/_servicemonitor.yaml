@@ -34,3 +34,48 @@ spec:
 ---
 {{- end }}
 {{- end }}
+
+{{- define "llm-d-router.coordinator.service-monitor" -}}
+{{- if eq (include "llm-d-router.coordinator.enabled" .) "true" -}}
+{{- $monitoringProviderName := include "llm-d-router.monitoring.provider.name" . | lower -}}
+{{- if and .Values.router.monitoring.prometheus.enabled (eq $monitoringProviderName "prometheusoperator") -}}
+{{- $metricsPort := include "llm-d-router.coordinator.metricsPort" . | int -}}
+{{- $coord := .Values.router.coordinator | default dict -}}
+{{- $server := index ($coord.config | default dict) "server" | default dict -}}
+{{- if gt $metricsPort 0 }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "llm-d-router.coordinatorName" . }}-monitor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "llm-d-router.coordinatorName" . }}
+    {{- if .Chart.AppVersion }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    {{- end }}
+    {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 4 }}
+    {{- with .Values.router.monitoring.prometheus.extraLabels }}
+    {{- . | toYaml | nindent 4 }}
+    {{- end }}
+spec:
+  endpoints:
+  - interval: {{ .Values.router.monitoring.interval }}
+    port: "metrics"
+    path: "/metrics"
+    {{- if index $server "metrics_cert_dir" }}
+    scheme: https
+    {{- end }}
+  {{- /* The Coordinator Service carries this label, so the scrape job is <release>-coordinator and the selector matches no EPP Service. */}}
+  jobLabel: llm-d-router-coordinator
+  namespaceSelector:
+    matchNames:
+    - {{ .Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "llm-d-router.coordinatorSelectorLabels" . | nindent 6 }}
+---
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
