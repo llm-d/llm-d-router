@@ -25,7 +25,8 @@ Scoring rules:
 - **Neutral score (0.5):** Pods without the configured range label.
 
 When `enableFiltering` is `true`, pods whose range does not contain the
-request's routing length are also filtered out.
+request's routing length are also filtered out. The opt-in policy for a
+[missing prompt count](#missing-prompt-count) replaces these range checks.
 
 #### Pod Label Format
 
@@ -46,6 +47,10 @@ metadata:
   request's output token cap to the routing length. See
   [Output token reservation](#output-token-reservation). Cannot be combined
   with `reusableTokensProducerName`.
+- `neutralOnMissingPrompt` (bool, optional, default: `false`): Use
+  [neutral routing when prompt tokens are missing](#missing-prompt-count).
+  Requires the default `label`, an empty `reusableTokensProducerName`, and
+  `includeMaxOutputTokens: false`.
 
 **Configuration Example:**
 ```yaml
@@ -80,6 +85,24 @@ name-bound attribute from that `p2p-source-producer`. Missing request data at
 runtime leaves the total prompt length unchanged. This includes requests for
 which the producer finds no pullable source. The default configuration does
 not consume this attribute.
+
+#### Missing Prompt Count
+
+The prompt count is missing when no tokenized request is available, or when it
+has no tokens but has multimodal features. The latter happens when the
+estimating token producer drops the tokens of a multimodal request that sets
+`truncate_prompt_tokens`.
+
+With `neutralOnMissingPrompt: true` and a missing prompt count, the scorer
+gives each pod with a valid range `0.5`. When `enableFiltering` is `true`, the
+filter also keeps those pods. Pods with no range label or with a malformed
+range label are handled as usual.
+
+Risk: the prompt length is unknown, so a pod kept by this policy may be too
+small for the request. With the setting off, which is the default, a missing
+prompt count is treated as zero, and turning the setting off restores that
+behavior. A zero count without multimodal features is known and follows the normal range
+checks in either mode.
 
 #### Output Token Reservation
 
