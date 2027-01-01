@@ -31,7 +31,8 @@ import (
 
 // VllmPriorityHeader is vLLM's per-request priority header. vLLM reads it ahead
 // of the body "priority" field, so EPP removes a client copy whenever
-// requestHandler.propagatePriority is on.
+// requestHandler.propagatePriority is on, and sets its own value on requests
+// whose body it cannot write the priority into.
 const VllmPriorityHeader = "x-vllm-priority"
 
 var (

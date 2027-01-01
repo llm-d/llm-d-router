@@ -442,8 +442,10 @@ type RequestHandlerConfig struct {
 	// +optional
 	// PropagatePriority, when true, lets the EPP inject the resolved request
 	// priority into the outbound request body's top-level "priority" field so the
-	// backend's native priority scheduler can consume it. It is off by default:
-	// when disabled the request body is forwarded unchanged.
+	// backend's native priority scheduler can consume it. Requests to vLLM whose
+	// body cannot carry the field, such as /v1/messages and multipart audio, get
+	// the priority in the X-Vllm-Priority header. It is off by default: when
+	// disabled the request is forwarded with the client's priority unchanged.
 	PropagatePriority bool `json:"propagatePriority,omitempty"`
 
 	// +optional

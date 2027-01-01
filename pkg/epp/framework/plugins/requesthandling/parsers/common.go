@@ -95,6 +95,15 @@ func ComposeSGLangCacheSalt(extraKey, cacheSalt string) (string, error) {
 	return string(pair), nil
 }
 
+// ToVLLMPriority negates EPP priority (sourced from InferenceObjective's int32
+// Spec.Priority) into vLLM scheduler priority.
+func ToVLLMPriority(priority int) int32 {
+	if priority <= math.MinInt32 {
+		return math.MaxInt32
+	}
+	return -int32(priority) //#nosec G115 -- InferenceObjective.Spec.Priority is int32
+}
+
 // RewritePriority strips any client-supplied priority from a JSON-map payload and
 // writes the EPP-resolved priority; it reports whether the payload changed.
 // Non-map payloads are returned unchanged. Callers decide whether priority
@@ -109,15 +118,15 @@ func RewritePriority(ctx fwkrh.PriorityRewriteContext, payload fwkrequest.Marsha
 		return payload, false, nil
 	}
 	delete(m, "priority")
-	if isVLLMTarget(ctx) {
+	if IsVLLMTarget(ctx) {
 		priority = -priority
 	}
 	m["priority"] = priority
 	return m, true, nil
 }
 
-// isVLLMTarget reports whether the scheduled endpoint is a vLLM backend.
-func isVLLMTarget(ctx fwkrh.PriorityRewriteContext) bool {
+// IsVLLMTarget reports whether the scheduled endpoint is a vLLM backend.
+func IsVLLMTarget(ctx fwkrh.PriorityRewriteContext) bool {
 	meta := ctx.TargetEndpoint
 	if meta == nil || meta.Labels == nil {
 		return false

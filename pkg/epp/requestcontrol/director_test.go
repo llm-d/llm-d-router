@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -63,6 +64,7 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
@@ -77,6 +79,7 @@ import (
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
@@ -86,6 +89,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/systemone"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vertexai"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllminference"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
@@ -93,6 +97,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
+	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	fwkapix "github.com/llm-d/llm-d-router/test/framework/apix"
@@ -176,6 +181,87 @@ func TestDirector_ModelRewriteIfNeeded(t *testing.T) {
 			} else {
 				require.Equal(t, tt.raw, reqCtx.Request.RawBody)
 			}
+		})
+	}
+}
+
+func TestDirector_PriorityRewriteIfNeeded(t *testing.T) {
+	const boundary = "boundary"
+	messages := []byte(`{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	audioForm := []byte(strings.Join([]string{
+		"--" + boundary, `Content-Disposition: form-data; name="model"`, "", "m",
+		"--" + boundary, `Content-Disposition: form-data; name="priority"`, "", "-1000",
+		"--" + boundary, `Content-Disposition: form-data; name="file"; filename="a.wav"`, "Content-Type: audio/wav", "", "raw-wav-bytes",
+		"--" + boundary + "--", "",
+	}, "\r\n"))
+	grpcFrame, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+		Model:  "m",
+		Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"},
+	})
+	require.NoError(t, err)
+
+	anthropicParser, openaiParser := anthropic.NewAnthropicParser(), openai.NewOpenAIParser()
+	for _, tt := range []struct {
+		name        string
+		parser      fwkrh.Parser
+		path        string
+		contentType string
+		raw         []byte
+		engine      string
+		priority    int
+		disabled    bool
+		// wantHeader is the forwarded X-Vllm-Priority; empty means none.
+		wantHeader  string
+		wantMutated bool
+	}{
+		{name: "messages_on_vllm", parser: anthropicParser, path: "/v1/messages", raw: messages,
+			engine: "vllm", priority: 10, wantHeader: "-10"},
+		{name: "messages_on_vllm_negative_priority", parser: anthropicParser, path: "/v1/messages", raw: messages,
+			engine: "vllm", priority: -1, wantHeader: "1"},
+		{name: "messages_on_vllm_min_int32", parser: anthropicParser, path: "/v1/messages", raw: messages,
+			engine: "vllm", priority: math.MinInt32, wantHeader: "2147483647"},
+		{name: "messages_on_sglang", parser: anthropicParser, path: "/v1/messages", raw: messages,
+			engine: "sglang", priority: 10},
+		{name: "messages_on_unlabeled_endpoint", parser: anthropicParser, path: "/v1/messages", raw: messages,
+			priority: 10},
+		{name: "messages_on_vllm_propagation_disabled", parser: anthropicParser, path: "/v1/messages", raw: messages,
+			engine: "vllm", priority: 10, disabled: true, wantHeader: "-1000"},
+		{name: "transcription_form_on_vllm", parser: openaiParser, path: "/v1/audio/transcriptions", raw: audioForm,
+			contentType: "multipart/form-data; boundary=" + boundary, engine: "vllm", priority: 5, wantHeader: "-5"},
+		// The header is needed at priority 0 too, or the form field applies.
+		{name: "translation_form_on_vllm_zero_priority", parser: openaiParser, path: "/v1/audio/translations", raw: audioForm,
+			contentType: "multipart/form-data; boundary=" + boundary, engine: "vllm", priority: 0, wantHeader: "0"},
+		{name: "chat_on_vllm_uses_body", parser: openaiParser, path: "/v1/chat/completions", raw: messages,
+			engine: "vllm", priority: 10, wantMutated: true},
+		{name: "grpc_on_vllm", parser: vllminference.NewVllmInferenceParser(), path: "/vllm.Inference/Generate", raw: grpcFrame,
+			contentType: "application/grpc", engine: "vllm", priority: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			headers := map[string]string{
+				":path":                     tt.path,
+				reqcommon.HeaderContentType: tt.contentType,
+				requtil.VllmPriorityHeader:  "-1000",
+			}
+			parsed, err := tt.parser.ParseRequest(ctx, tt.raw, headers)
+			require.NoError(t, err)
+			target := &fwkdl.EndpointMetadata{}
+			if tt.engine != "" {
+				target.Labels = map[string]string{fwkplugins.EngineTypeLabelKey: tt.engine}
+			}
+			reqCtx := &RequestContext{
+				Request:   &Request{Headers: headers, RawBody: tt.raw},
+				Parser:    tt.parser,
+				TargetPod: target,
+				Priority:  tt.priority,
+			}
+			ds := &mockDatastore{}
+			director := NewDirectorWithConfig(ds, &mockScheduler{}, &mockAdmissionController{}, NewDatastoreEndpointCandidates(ds),
+				NewConfig().WithPropagatePriority(!tt.disabled), "")
+
+			require.NoError(t, director.priorityRewriteIfNeeded(ctx, reqCtx, parsed.Body))
+			require.Equal(t, tt.wantHeader, reqCtx.Request.Headers[requtil.VllmPriorityHeader])
+			require.Equal(t, tt.wantMutated, parsed.Body.Mutated)
 		})
 	}
 }

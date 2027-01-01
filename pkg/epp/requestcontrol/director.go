@@ -69,6 +69,7 @@ import (
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
@@ -1089,8 +1090,10 @@ func (d *Director) streamUsageRequestIfNeeded(reqCtx *RequestContext, inferenceR
 	reqCtx.StreamUsageRequested = true
 }
 
+// priorityRewriteIfNeeded forwards the resolved priority to the model server in
+// the request body, or in the X-Vllm-Priority header when the parser cannot
+// write it into the body and the target is vLLM.
 func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
-	logger := log.FromContext(ctx)
 	// Priority propagation is an explicit opt-in policy; when disabled the request
 	// body is forwarded unchanged.
 	if !d.requestControlPlugins.propagatePriority {
@@ -1100,29 +1103,46 @@ func (d *Director) priorityRewriteIfNeeded(ctx context.Context, reqCtx *RequestC
 	// so a client copy would override it, including on routes where the parser
 	// leaves the body unchanged.
 	delete(reqCtx.Request.Headers, requtil.VllmPriorityHeader)
+	target := fwkrh.PriorityRewriteContext{
+		TargetEndpoint: reqCtx.TargetPod,
+		RequestPath:    fwkrequest.GetRequestPath(reqCtx.Request.Headers),
+	}
+	written, err := writeBodyPriority(ctx, reqCtx, target, inferenceRequestBody)
+	if err != nil || written {
+		return err
+	}
+	// Priority 0 is sent too: it overrides the priority form field that a client
+	// can set on the audio routes. vLLM's gRPC server does not read the header.
+	if parsers.IsVLLMTarget(target) && !grpcframe.IsContentType(reqCtx.Request.Headers[reqcommon.HeaderContentType]) {
+		reqCtx.Request.Headers[requtil.VllmPriorityHeader] = strconv.Itoa(int(parsers.ToVLLMPriority(reqCtx.Priority)))
+	}
+	return nil
+}
+
+// writeBodyPriority writes the resolved priority into the request body and
+// reports whether the body changed.
+func writeBodyPriority(ctx context.Context, reqCtx *RequestContext, target fwkrh.PriorityRewriteContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (bool, error) {
+	logger := log.FromContext(ctx)
 	rewriter, ok := reqCtx.Parser.(fwkrh.PriorityRewriter)
 	if !ok {
 		logger.V(logutil.DEBUG).Info("parser does not implement PriorityRewriter, skipping priority rewrite")
-		return nil
+		return false, nil
 	}
 	payload, ok := inferenceRequestBody.Payload.(fwkrequest.MarshalablePayload)
 	if !ok {
 		logger.V(logutil.DEBUG).Info("payload does not implement MarshalablePayload, skipping priority rewrite")
-		return nil
+		return false, nil
 	}
-	mutatedPayload, mutated, err := rewriter.RewritePriority(fwkrh.PriorityRewriteContext{
-		TargetEndpoint: reqCtx.TargetPod,
-		RequestPath:    fwkrequest.GetRequestPath(reqCtx.Request.Headers),
-	}, payload, reqCtx.Priority)
+	mutatedPayload, mutated, err := rewriter.RewritePriority(target, payload, reqCtx.Priority)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if mutated {
 		// Store the result back so repackage serializes the mutated payload.
 		inferenceRequestBody.Payload = mutatedPayload
 		inferenceRequestBody.Mutated = true
 	}
-	return nil
+	return mutated, nil
 }
 
 // dataParallelRankRewriteIfNeeded writes the rank of a data-parallel rank

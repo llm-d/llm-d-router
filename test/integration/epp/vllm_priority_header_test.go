@@ -19,12 +19,14 @@ package epp
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	requtil "github.com/llm-d/llm-d-router/pkg/epp/util/request"
 	fwkepp "github.com/llm-d/llm-d-router/test/framework/epp"
@@ -40,6 +42,7 @@ kind: EndpointPickerConfig
 plugins:
   - type: queue-scorer
   - type: openai-parser
+  - type: anthropic-parser
   - type: mock-metrics-source
   - type: core-metrics-extractor
 schedulingProfiles:
@@ -50,6 +53,7 @@ requestHandler:
   propagatePriority: %t
   parsers:
   - pluginRef: openai-parser
+  - pluginRef: anthropic-parser
 dataLayer:
   injectDefaults: false
   sources:
@@ -59,8 +63,9 @@ dataLayer:
 
 // TestVllmPriorityHeader_FollowsPropagatePriority sends a client
 // X-Vllm-Priority, which vLLM reads ahead of the body priority. With
-// propagatePriority on, EPP owns the body priority, so it removes the header;
-// with it off, the client body priority reaches vLLM unchanged, so the header
+// propagatePriority on, EPP owns the priority: it removes the header, and sets
+// its own value when it leaves the body of a request to a vLLM pod unchanged.
+// With it off, the client body priority reaches vLLM unchanged, so the header
 // is forwarded too.
 func TestVllmPriorityHeader_FollowsPropagatePriority(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
@@ -72,20 +77,38 @@ func TestVllmPriorityHeader_FollowsPropagatePriority(t *testing.T) {
 	decisions := `{"model":"` + modelMyModelTarget + `","input":"Charged twice",` +
 		`"questions":[{"type":"predicate","name":"urgent","instructions":"Is it urgent?"}]}`
 
+	messages := `{"model":"` + modelMyModelTarget + `","max_tokens":100,"messages":[{"role":"user","content":"priority"}]}`
+
+	const boundary = "audioBoundary"
+	transcription := strings.Join([]string{
+		"--" + boundary, `Content-Disposition: form-data; name="model"`, "", modelMyModelTarget,
+		"--" + boundary, `Content-Disposition: form-data; name="priority"`, "", "-1000",
+		"--" + boundary, `Content-Disposition: form-data; name="file"; filename="a.wav"`, "Content-Type: audio/wav", "", "raw-wav-bytes",
+		"--" + boundary + "--", "",
+	}, "\r\n")
+
+	vllm := map[string]string{fwkplugins.EngineTypeLabelKey: "vllm"}
 	for _, tt := range []struct {
 		name        string
 		propagate   bool
+		podLabels   map[string]string
 		path        string
+		contentType string
 		body        string
+		wantSet     string
 		wantRemoved bool
 	}{
 		{name: "propagatePriority on removes the client header", propagate: true, body: string(body), wantRemoved: true},
 		{name: "propagatePriority off forwards the client header", propagate: false, body: string(body), wantRemoved: false},
 		{name: "propagatePriority on removes it when the body is left unchanged", propagate: true, path: "/v1/decisions", body: decisions, wantRemoved: true},
+		{name: "vllm_body_priority_removes_the_client_header", propagate: true, podLabels: vllm, body: string(body), wantRemoved: true},
+		{name: "vllm_messages_get_the_epp_priority_in_the_header", propagate: true, podLabels: vllm, path: "/v1/messages", body: messages, wantSet: "-2"},
+		{name: "vllm_transcriptions_get_the_epp_priority_in_the_header", propagate: true, podLabels: vllm, path: "/v1/audio/transcriptions",
+			contentType: "multipart/form-data; boundary=" + boundary, body: transcription, wantSet: "-2"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := eppharness.NewTestHarness(t.Context(), t, eppharness.WithStandardMode(), eppharness.WithConfigText(vllmPriorityConfig(tt.propagate))).WithBaseResources()
-			h.WithPods([]eppharness.PodState{eppharness.P(0, 0, 0.1)}).WaitForSync(1, modelMyModel).WaitForReadyPodsMetric(1)
+			h.WithPods([]eppharness.PodState{eppharness.P(0, 0, 0.1).WithLabels(tt.podLabels)}).WaitForSync(1, modelMyModel).WaitForReadyPodsMetric(1)
 
 			headers := map[string]string{
 				reqcommon.RequestIDHeaderKey: "vllm-priority",
@@ -96,6 +119,9 @@ func TestVllmPriorityHeader_FollowsPropagatePriority(t *testing.T) {
 			if tt.path != "" {
 				headers[":path"] = tt.path
 			}
+			if tt.contentType != "" {
+				headers[reqcommon.HeaderContentType] = tt.contentType
+			}
 			requests := fwkepp.ReqRaw(headers, tt.body)
 			client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
 			require.NoError(t, err)
@@ -104,7 +130,7 @@ func TestVllmPriorityHeader_FollowsPropagatePriority(t *testing.T) {
 			require.Len(t, responses, 2, "the request must be routed")
 
 			mutation := responses[0].GetRequestHeaders().GetResponse().GetHeaderMutation()
-			require.Empty(t, headerValue(mutation.GetSetHeaders(), requtil.VllmPriorityHeader), "EPP must not set the header")
+			require.Equal(t, tt.wantSet, headerValue(mutation.GetSetHeaders(), requtil.VllmPriorityHeader))
 			if tt.wantRemoved {
 				require.Contains(t, mutation.GetRemoveHeaders(), requtil.VllmPriorityHeader)
 			} else {
