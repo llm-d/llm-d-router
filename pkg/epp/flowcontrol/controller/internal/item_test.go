@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,14 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
+
+var nameSeq atomic.Int64
+
+// uniqueName returns a name no earlier test run has used, so tests that read
+// process-wide metrics start from empty series under -count.
+func uniqueName(base string) string {
+	return fmt.Sprintf("%s-%d", base, nameSeq.Add(1))
+}
 
 func TestFlowItem_New(t *testing.T) {
 	t.Parallel()
@@ -253,10 +262,8 @@ func TestFlowItem_Finalize_RecordsQueueDurationFromClock(t *testing.T) {
 	t.Parallel()
 	metrics.Register()
 
-	const (
-		flowID       = "fake-clock-duration-flow"
-		simulatedLag = 250 * time.Millisecond
-	)
+	const simulatedLag = 250 * time.Millisecond
+	flowID := uniqueName("fake-clock-duration-flow")
 	baseTime := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	fakeClock := testclock.NewFakeClock(baseTime)
 
@@ -293,11 +300,9 @@ func TestFlowItem_Finalize_RecordsQueueDurationFromClock(t *testing.T) {
 func TestFlowItem_Finalize_ResumedQueueDuration(t *testing.T) {
 	metrics.Register()
 
-	const (
-		resumedPool  = "resumed-item-duration-pool"
-		freshPool    = "fresh-item-duration-pool"
-		simulatedLag = 125 * time.Millisecond
-	)
+	const simulatedLag = 125 * time.Millisecond
+	resumedPool := uniqueName("resumed-item-duration-pool")
+	freshPool := uniqueName("fresh-item-duration-pool")
 	baseTime := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	fakeClock := testclock.NewFakeClock(baseTime)
 

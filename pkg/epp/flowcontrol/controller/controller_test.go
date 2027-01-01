@@ -66,6 +66,14 @@ type mockSaturationDetector struct {
 	flowcontrol.SaturationDetector
 }
 
+var nameSeq atomic.Int64
+
+// uniqueName returns a name no earlier test run has used, so tests that read
+// process-wide metrics start from empty series under -count.
+func uniqueName(base string) string {
+	return fmt.Sprintf("%s-%d", base, nameSeq.Add(1))
+}
+
 func (m *mockSaturationDetector) Saturation(_ context.Context, _ []datalayer.Endpoint) float64 {
 	return 0.0
 }
@@ -1257,9 +1265,9 @@ func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T
 
 	const (
 		flowID           = "batch"
-		poolName         = "fallback-pool"
 		originalPriority = 100
 	)
+	poolName := uniqueName("fallback-pool")
 
 	gaugeValue := func(metricName, priority string) (float64, bool) {
 		families, err := ctrlmetrics.Registry.Gather()
@@ -1374,11 +1382,9 @@ func TestFlowController_EnqueueAndWait_FallbackRewritesItemPriority(t *testing.T
 func TestFlowController_EnqueueAndWait_ResumedMetrics(t *testing.T) {
 	metrics.Register()
 
-	const (
-		resumedPool      = "resumed-fallback-metrics-pool"
-		freshPool        = "fresh-no-resumed-metrics-pool"
-		originalPriority = 100
-	)
+	const originalPriority = 100
+	resumedPool := uniqueName("resumed-fallback-metrics-pool")
+	freshPool := uniqueName("fresh-no-resumed-metrics-pool")
 
 	resumedGauge := func(pool, priority string) (float64, bool) {
 		families, err := ctrlmetrics.Registry.Gather()
@@ -1508,10 +1514,8 @@ func TestFlowController_EnqueueAndWait_FallbackConnectionFailureUsesFallbackPrio
 	t.Parallel()
 	metrics.Register()
 
-	const (
-		poolName         = "fallback-conn-failure-pool"
-		originalPriority = 100
-	)
+	const originalPriority = 100
+	poolName := uniqueName("fallback-conn-failure-pool")
 
 	registry := &mockRegistryClient{FlowRegistryDataPlane: &mocks.MockRegistryDataPlane{}}
 	registry.WithConnectionFunc = func(key flowcontrol.FlowKey, _ func(conn contracts.ActiveFlowConnection) error) error {
@@ -1790,7 +1794,7 @@ func TestFlowController_EnqueueAndWait_QueueDurationCarriesTraceExemplar(t *test
 			h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
 
 			// A flow ID per case keeps each case on its own series.
-			flowID := "queue-exemplar/" + tc.name
+			flowID := uniqueName("queue-exemplar/" + tc.name)
 			outcome, err := h.fc.EnqueueAndWait(tc.ctx, newTestRequest(flowcontrol.FlowKey{ID: flowID, Priority: 100}))
 			require.NoError(t, err)
 			require.Equal(t, types.QueueOutcomeDispatched, outcome)
