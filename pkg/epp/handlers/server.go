@@ -169,35 +169,58 @@ func (s *StreamingServer) poolKeeps(buf *bytes.Buffer) bool {
 	return s.maxPoolBufferSize == 0 || buf.Cap() <= s.maxPoolBufferSize
 }
 
+type streamBody struct {
+	buf         *bytes.Buffer
+	reserved    int64
+	reservation *engine.RequestBodyReservation
+}
+
+func (b *streamBody) release(s *StreamingServer) {
+	if b.reservation != nil {
+		b.reservation.Release()
+		b.reservation = nil
+	}
+	if b.reserved > 0 && s.requestBodyBudget != nil {
+		s.requestBodyBudget.Release(b.reserved)
+		b.reserved = 0
+	}
+}
+
+func (b *streamBody) cleanup(s *StreamingServer) {
+	b.release(s)
+	if b.buf != nil {
+		s.putBuffer(b.buf)
+	}
+}
+
 func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer) error {
 	ctx := srv.Context()
+	sess := s.newSession(ctx)
+	var body streamBody
+	defer body.cleanup(s)
+	// Close runs before body.cleanup so cleanup hooks keep the body reserved.
+	defer sess.Close(ctx)
+	// Mark the session failed during a panic unwind before sess.Close records outcomes and spans.
+	returned := false
+	defer func() {
+		if !returned {
+			sess.RecordError(errcommon.Error{Code: errcommon.Internal, Msg: "internal error"})
+		}
+	}()
+	err := s.process(ctx, srv, sess, &body)
+	returned = true
+	return err
+}
+
+func (s *StreamingServer) process(
+	ctx context.Context,
+	srv extProcPb.ExternalProcessor_ProcessServer,
+	sess *engine.Session,
+	body *streamBody,
+) error {
 	logger := log.FromContext(ctx)
 	loggerTrace := logger.V(logutil.TRACE)
 	loggerTrace.Info("Processing")
-
-	sess := s.newSession(ctx)
-
-	var buf *bytes.Buffer
-	defer func() {
-		if buf != nil {
-			s.putBuffer(buf)
-		}
-	}()
-	var reserved int64
-	var reservation *engine.RequestBodyReservation
-	releaseBody := func() {
-		if reservation != nil {
-			reservation.Release()
-			reservation = nil
-		}
-		if reserved > 0 && s.requestBodyBudget != nil {
-			s.requestBodyBudget.Release(reserved)
-			reserved = 0
-		}
-	}
-	defer releaseBody()
-	// Close runs before releaseBody and putBuffer so cleanup hooks keep the body reserved.
-	defer sess.Close(ctx)
 
 	var bodyTimer *time.Timer
 	var bodyTimeoutC <-chan time.Time
@@ -289,7 +312,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		var err error
 		switch v := req.GetRequest().(type) {
 		case *extProcPb.ProcessingRequest_RequestHeaders:
-			if headersReceived || requestEnded || buf != nil {
+			if headersReceived || requestEnded || body.buf != nil {
 				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request headers"}
 				sess.RecordError(err)
 				break
@@ -332,17 +355,17 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			if loggerTrace.Enabled() {
 				loggerTrace.Info("Incoming body chunk", "EoS", req.GetRequestBody().GetEndOfStream(), "trailers", trailers)
 			}
-			if buf == nil {
-				buf = s.bufferPool.Get().(*bytes.Buffer)
-				buf.Reset()
+			if body.buf == nil {
+				body.buf = s.bufferPool.Get().(*bytes.Buffer)
+				body.buf.Reset()
 			}
 			var added int64
-			if added, err = s.engine.ReserveRequestBodyChunk(buf.Len(), len(chunk)); err != nil {
+			if added, err = s.engine.ReserveRequestBodyChunk(body.buf.Len(), len(chunk)); err != nil {
 				sess.RecordError(err)
 				break
 			}
-			reserved += added
-			buf.Write(chunk)
+			body.reserved += added
+			body.buf.Write(chunk)
 			if rb := req.GetRequestBody(); rb != nil {
 				rb.Body = nil
 			}
@@ -351,33 +374,33 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				requestEnded = true
 				stopBodyTimer()
 				loggerTrace.Info("decoding")
-				inboundBody := buf.Bytes()
+				inboundBody := body.buf.Bytes()
 				// Parsers may return strings that point into rawBody without
 				// copying, so rawBody must not go back to the pool or be modified
 				// while the request is live: an oversized buffer leaves the pool,
 				// and a pooled buffer is copied.
 				var rawBody []byte
-				if !s.poolKeeps(buf) {
+				if !s.poolKeeps(body.buf) {
 					rawBody = inboundBody
-					buf = nil
+					body.buf = nil
 				} else {
 					rawBody = make([]byte, len(inboundBody))
 					copy(rawBody, inboundBody)
 				}
 
 				bodyCtx := ctx
-				if reserved > 0 && s.requestBodyBudget != nil {
-					reservation = s.requestBodyBudget.NewReservation(reserved)
-					reserved = 0
-					bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, reservation.Retain)
+				if body.reserved > 0 && s.requestBodyBudget != nil {
+					body.reservation = s.requestBodyBudget.NewReservation(body.reserved)
+					body.reserved = 0
+					bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, body.reservation.Retain)
 				}
 				var decision engine.RoutingDecision
-				if buf != nil {
+				if body.buf != nil {
 					decision, err = sess.OnRequestBodyWithBaseline(bodyCtx, rawBody, inboundBody, envoy.ExtractMetadataValues(req))
 					// Nothing the request phase leaves behind references inboundBody:
 					// the tool-calling snapshot keeps rawBody, which is a copy.
-					s.putBuffer(buf)
-					buf = nil
+					s.putBuffer(body.buf)
+					body.buf = nil
 				} else {
 					decision, err = sess.OnRequestBody(bodyCtx, rawBody, envoy.ExtractMetadataValues(req))
 				}
@@ -469,7 +492,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			return sendErr
 		}
 		if st.requestState == bodyRequestResponsesComplete {
-			releaseBody()
+			body.release(s)
 		}
 		if st.requestState == requestResponseProcessingSkipped {
 			logger.V(logutil.DEFAULT).Info("EPP skipped response interception, routed request",

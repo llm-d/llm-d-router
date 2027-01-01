@@ -29,6 +29,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 )
 
@@ -217,4 +218,21 @@ func TestScoreTokensOmitsTopPodAgeWithoutEvents(t *testing.T) {
 
 	attrs := spanAttributes(t, recorder, "score_tokens")
 	assert.NotContains(t, attrs, semconv.LLMDKVCacheIndexFreshnessTopPodAgeSecondsKey)
+}
+
+func TestSharedCPUReaderFreshness(t *testing.T) {
+	recorder := setupSpanRecorder(t)
+	indexer := newTestIndexer(t, &mockTokenProcessor{})
+	now := time.Now()
+	indexer.EventFreshness().Record(testPodA, now.Add(-time.Second), trace.SpanContext{})
+	indexer.EventFreshness().Record("pool", now.Add(-30*time.Second), trace.SpanContext{})
+	indexer.EventFreshness().Record("other", now.Add(-time.Minute), trace.SpanContext{})
+	readers := map[string]kvcache.SharedCPUReader{
+		testPodA: {Pool: "pool", BlocksPerChunk: 1, MinLoadBlocks: 1},
+		testPodB: {Pool: "other", BlocksPerChunk: 1, MinLoadBlocks: 1},
+	}
+	_, err := indexer.MatchBlockKeysWithSharedCPU(logging.NewTestLoggerIntoContext(t.Context()), []kvblock.BlockHash{10}, 1, sets.New(testPodA), readers)
+	require.NoError(t, err)
+	attrs := spanAttributes(t, recorder, "match_block_keys")
+	assert.InDelta(t, 30.0, attrs[semconv.LLMDKVCacheIndexFreshnessMaxAgeSecondsKey].AsFloat64(), 1.0)
 }

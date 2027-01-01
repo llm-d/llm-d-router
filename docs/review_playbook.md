@@ -70,7 +70,7 @@ Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation
 When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout`: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers.
 
 - **Why it matters:** Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.
-- **Settled decision:** [Plugin panics recovered at the call, failing the affected request](review/decisions/plugin_panic_isolation.md).
+- **Settled decision:** [Isolate per-request plugin panics and fail-stop on shared loops](review/decisions/plugin_panic_isolation.md).
 - **Examples:** Observed in 46 PRs: [#4732](https://github.com/llm-d/llm-d-router/pull/4732#discussion_r4736740625), [#3884](https://github.com/llm-d/llm-d-router/pull/3884#discussion_r4451933613), [#822](https://github.com/llm-d/llm-d-router/pull/822#discussion_r3182740756)
 
 ### Envoy ext_proc early header-skip metrics and decode-pod filtering

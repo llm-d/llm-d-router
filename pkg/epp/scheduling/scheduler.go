@@ -113,6 +113,8 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 		}
 		p, ok := r.(*pluginPanic)
 		if !ok {
+			result, err = nil, errcommon.Error{Code: errcommon.Internal, Msg: "internal error"}
+			failureReason = metrics.SchedulerFailureReasonInternalPanic
 			panic(r)
 		}
 		result, err = nil, errcommon.Error{

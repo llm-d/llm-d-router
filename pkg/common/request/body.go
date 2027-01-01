@@ -33,12 +33,17 @@ import (
 // place; replace the map entry to modify a field.
 func DecodeRequestBody(raw []byte, inspected map[string]struct{}) (map[string]any, error) {
 	var parsed map[string]any
-	ok, err := VisitJSONObject(raw, func(k string, v json.RawMessage, _ bool) error {
+	ok, _, err := VisitJSONObjectNumbers(raw, nil, func(key []byte, v json.RawMessage, plainASCII bool) error {
 		if parsed == nil {
 			parsed = make(map[string]any, 8)
 		}
+		k := InternKey(key)
 		if _, inspect := inspected[k]; !inspect {
 			parsed[k] = v
+			return nil
+		}
+		if v[0] == '"' {
+			parsed[k] = DecodeValidJSONString(v, plainASCII)
 			return nil
 		}
 		var decoded any

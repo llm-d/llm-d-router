@@ -668,6 +668,7 @@ const (
 	SchedulerFailureReasonNoProfileSelected   = "no_profile_selected"
 	SchedulerFailureReasonProfileHandlerError = "profile_handler_error"
 	SchedulerFailureReasonPluginPanic         = "plugin_panic"
+	SchedulerFailureReasonInternalPanic       = "internal_panic"
 )
 
 // RecordSchedulerFailure records a failed scheduling attempt with its reason.

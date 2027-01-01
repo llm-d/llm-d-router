@@ -23,11 +23,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
+	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	attrlatency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/latency"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
@@ -374,6 +376,8 @@ func TestConsumes_ConditionalAttributes(t *testing.T) {
 	assert.False(t, ok, "InFlightLoadDataKey should not be consumed when the gate is disabled")
 	_, ok = consumed.Required[p.latencyPredictionInfoDataKey]
 	assert.False(t, ok, "LatencyPredictionInfoDataKey should not be consumed when the gate is disabled")
+	assert.Contains(t, consumed.Optional, p.inFlightLoadDataKey, "the queue cap reads the in-flight requests in every mode")
+	assert.Contains(t, consumed.Optional, attrenginecapacity.EngineCapacityAttributeKey)
 
 	// Gate using the latency predictor.
 	p = newTestPlugin(Config{MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourceLatencyPredictor})
@@ -723,6 +727,177 @@ func TestFilter_MaxColdKVCacheUsage(t *testing.T) {
 			p := newTestPlugin(tc.config)
 			got := p.Filter(context.Background(), nil, tc.endpoints)
 			assert.Equal(t, tc.want, endpointNames(got))
+		})
+	}
+}
+
+// cappedEndpoint is an endpoint whose engine runs 8 requests and lets 10 wait. inFlight is the EPP's
+// count, running and waiting are the last scrape.
+func cappedEndpoint(name string, prefixMatch int, inFlight int64, running, waiting int, kvCacheUsage float64) fwksched.Endpoint {
+	ep := makeQueuedEndpoint(name, prefixMatch, attrconcurrency.InFlightLoad{Requests: inFlight}, waiting, kvCacheUsage)
+	ep.GetMetrics().RunningRequestsSize = running
+	return withCapacity(ep, &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(10))})
+}
+
+func withCapacity(ep fwksched.Endpoint, capacity *attrenginecapacity.EngineCapacity) fwksched.Endpoint {
+	ep.Put(attrenginecapacity.EngineCapacityAttributeKey, capacity)
+	return ep
+}
+
+func TestFilter_QueueCap(t *testing.T) {
+	alwaysStick := DefaultConfig
+	alwaysStick.MaxTTFTPenaltyMs = 0
+	for _, tc := range []struct {
+		name string
+		// config is DefaultConfig when nil.
+		config    *Config
+		endpoints []fwksched.Endpoint
+		want      []string
+		outcome   string
+	}{
+		{
+			// The filter leaves two of the ten places free.
+			name: "last_place_that_the_filter_uses",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm", 100, 15, 8, 7, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm"}, outcome: OutcomeSticky,
+		},
+		{
+			// The scrape is older than the burst.
+			name: "full_by_the_in_flight_requests",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm", 100, 16, 0, 0, 0.1), cappedEndpoint("cold-1", 0, 0, 0, 0, 0.1), cappedEndpoint("cold-2", 0, 3, 3, 0, 0.1),
+			},
+			want: []string{"cold-1", "cold-2"}, outcome: outcomeQueueCapOverride,
+		},
+		{
+			// Another replica sent the requests.
+			name: "full_by_the_scraped_queue",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm", 100, 0, 8, 8, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
+		},
+		{
+			// Requests wait although slots are free, so new ones wait too.
+			name: "full_with_free_slots",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm", 100, 10, 2, 1, 0.98), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
+		},
+		{
+			name: "one_warm_endpoint_has_room",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm-full", 100, 18, 8, 10, 0.1), cappedEndpoint("warm", 100, 9, 8, 1, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm"}, outcome: OutcomeSticky,
+		},
+		{
+			name: "full_and_congested_cold_endpoints_are_no_targets",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm", 100, 18, 8, 10, 0.1), cappedEndpoint("cold-full", 0, 18, 8, 10, 0.1),
+				cappedEndpoint("cold-kv", 0, 0, 0, 0, 0.85), cappedEndpoint("cold", 0, 0, 0, 0, 0.84),
+			},
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
+		},
+		{
+			name: "no_cold_target_keeps_the_warm_endpoint",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm", 100, 18, 8, 10, 0.1), cappedEndpoint("cold-full", 0, 18, 8, 10, 0.1), cappedEndpoint("cold-kv", 0, 0, 0, 0, 0.85),
+			},
+			want: []string{"warm"}, outcome: outcomeColdTargetGuard,
+		},
+		{
+			name: "all_endpoints_warm_and_full",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm-1", 100, 18, 8, 10, 0.1), cappedEndpoint("warm-2", 100, 18, 8, 10, 0.1),
+			},
+			want: []string{"warm-1", "warm-2"}, outcome: outcomeColdTargetGuard,
+		},
+		{
+			name: "unknown_cap",
+			endpoints: []fwksched.Endpoint{
+				makeQueuedEndpoint("warm", 100, attrconcurrency.InFlightLoad{Requests: 18}, 10, 0.1),
+				withCapacity(makeQueuedEndpoint("warm-seqs", 100, attrconcurrency.InFlightLoad{Requests: 18}, 10, 0.1),
+					&attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8))}),
+				withCapacity(makeQueuedEndpoint("warm-nil", 100, attrconcurrency.InFlightLoad{Requests: 18}, 10, 0.1), nil),
+				cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm", "warm-seqs", "warm-nil"}, outcome: OutcomeSticky,
+		},
+		{
+			// A queue with three places keeps one free, a queue with one place uses it.
+			name: "short_queues",
+			endpoints: []fwksched.Endpoint{
+				withCapacity(cappedEndpoint("warm-three-full", 100, 10, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(3))}),
+				withCapacity(cappedEndpoint("warm-three", 100, 9, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(3))}),
+				withCapacity(cappedEndpoint("warm-one-full", 100, 9, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(1))}),
+				withCapacity(cappedEndpoint("warm-one", 100, 8, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(1))}),
+				cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm-three", "warm-one"}, outcome: OutcomeSticky,
+		},
+		{
+			// The scraped running requests stand in for the slots.
+			name: "unknown_slots",
+			endpoints: []fwksched.Endpoint{
+				withCapacity(cappedEndpoint("warm-full", 100, 16, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxQueuedRequests: ptr.To(int64(10))}),
+				withCapacity(cappedEndpoint("warm", 100, 15, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxQueuedRequests: ptr.To(int64(10))}),
+				cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm"}, outcome: OutcomeSticky,
+		},
+		{
+			// The scrape alone shows that every slot of the second endpoint is taken.
+			name: "engine_without_a_queue",
+			endpoints: []fwksched.Endpoint{
+				withCapacity(cappedEndpoint("warm-full", 100, 8, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(0))}),
+				withCapacity(cappedEndpoint("warm-full-scraped", 100, 0, 8, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(0))}),
+				withCapacity(cappedEndpoint("warm", 100, 7, 7, 0, 0.1), &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To(int64(8)), MaxQueuedRequests: ptr.To(int64(0))}),
+				cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm"}, outcome: OutcomeSticky,
+		},
+		{
+			name:   "without_the_ttft_gate",
+			config: &alwaysStick,
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm", 100, 18, 8, 10, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"cold"}, outcome: outcomeQueueCapOverride,
+		},
+		{
+			// 7 queued requests at one completion in 30 s are above maxTTFTPenaltyMs.
+			name: "the_ttft_gate_does_not_bring_a_full_endpoint_back",
+			config: &Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 5000, TTFTSource: TTFTSourcePrefillThroughput,
+				PeakPrefillThroughput: 15928, TTFTEstimate: TTFTEstimateFull, MaxNumSeqs: 8},
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm-full", 100, 18, 8, 10, 0.1), cappedEndpoint("warm", 100, 15, 8, 7, 0.1), cappedEndpoint("cold", 0, 0, 0, 0, 0.1),
+			},
+			want: []string{"warm", "cold"}, outcome: OutcomeLoadOverride,
+		},
+		{
+			// The cold endpoint has no in-flight load, so the TTFT gate cannot compare.
+			name: "a_missing_ttft_signal_does_not_bring_a_full_endpoint_back",
+			endpoints: []fwksched.Endpoint{
+				cappedEndpoint("warm-full", 100, 18, 8, 10, 0.1), cappedEndpoint("warm", 100, 9, 8, 1, 0.1), makeEndpoint("cold", 0, -1, -1, -1),
+			},
+			want: []string{"warm", "cold"}, outcome: outcomeMissingSignal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := DefaultConfig
+			if tc.config != nil {
+				config = *tc.config
+			}
+			request := &fwksched.InferenceRequest{RequestID: "req"}
+
+			got := newTestPlugin(config).Filter(t.Context(), request, tc.endpoints)
+
+			assert.Equal(t, tc.want, endpointNames(got))
+			assert.Equal(t, tc.outcome, Decision(request, "test"))
 		})
 	}
 }

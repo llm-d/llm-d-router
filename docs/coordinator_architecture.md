@@ -376,10 +376,11 @@ draining.
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
-   - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
-     the render service, or an HTTP `prefill` leg got `503` or, with `kv-nixl`, finished as
-     `abort` without a KV handoff; see [Step re-runs](#step-re-runs)) returns
-     `503 Service Unavailable` with a message that names the step's service;
+   - an `UpstreamError` carrying `503` (a service or worker did not take the request, a
+     gRPC worker answered `UNAVAILABLE`, or an HTTP `prefill` leg with `kv-nixl` finished as
+     `abort` without a KV handoff; see [Step re-runs](#step-re-runs)), and a step error
+     wrapping `ErrServiceUnavailable` (the `render` step could not connect to the render
+     service), return `503 Service Unavailable` with a message that names the step's service;
    - any other error, including any other upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
@@ -681,8 +682,9 @@ decision is made by decider plugins (EPP-side configuration):
 | `always-disagg-pd-decider` | Prefill | Always disaggregate prefill from decode. |
 | `prefix-based-pd-decider` | Prefill | Disaggregate prefill when `(inputTokens - hitPrefixTokens) >= nonCachedTokens`. `nonCachedTokens = 0` disables it. |
 
-The decode-before-prefill ordering matters: the encode and prefill deciders inspect the
-chosen decode endpoint, so the decode pod is selected first.
+The order matters: the prefill deciders inspect the chosen decode endpoint, so the decode
+pod is selected first. The encode pod is selected last, when the pod that reads its
+output is known.
 
 ### Conditional decode handshake
 
@@ -782,8 +784,9 @@ match `--port`.
 
 On `POST /sglang.api.v1.SglangService/Generate`, `GenerateResponse` carries no bootstrap
 host field, so the prefill EPP reports the prefill pod on the prefill response instead.
-Configure the prefill EPP with `header-profile-handler` and set `prefillProfile` to the
-prefill profile name. When that profile ran, the handler adds
+Configure the prefill EPP with `header-profile-handler` and set `reportPrefillEndpoint:
+true`, and `prefillProfileName` when the prefill profile is not named `prefill`. When
+that profile ran, the handler adds
 `x-llm-d-prefiller-host-port` to the response with the endpoint the proxy reports it
 served, or the picked endpoint when the proxy reports none. The EPP `ext_proc` filter
 needs `response_header_mode: SEND`. This needs no gateway route rule and works on any
@@ -795,7 +798,7 @@ configured profile it runs that profile for every request.
 plugins:
 - type: header-profile-handler
   parameters:
-    prefillProfile: prefill
+    reportPrefillEndpoint: true
 ```
 
 For multi-rank SGLang prefill pools (port-per-rank on `sglang-server`), set
@@ -923,9 +926,9 @@ worker**. No sidecar or coordination logic runs on the prefill or encode nodes. 
 
 1. A request reaches the Inference Gateway and the EPP runs its
    `disagg-profile-handler` plugin. In a **single scheduling cycle** it selects pods for
-   every phase the request needs, in a fixed order: decode (always), then encode (if
-   multimodal content is detected), then prefill (if the P/D decider judges it
-   beneficial).
+   every phase the request needs, in a fixed order: decode (always), then prefill (if
+   the P/D decider judges it beneficial), then encode (if multimodal content is
+   detected).
 2. The EPP communicates the selected pods to the decode sidecar as **request headers**:
    `x-llm-d-prefiller-host-port` (the selected prefill worker) and `x-llm-d-encoder-hosts-ports` (one
    or more encode workers). The gateway then forwards the request to the decode pod.
@@ -1362,10 +1365,18 @@ The pipeline runs a step again when no response byte reached the client and one 
 conditions is true:
 
 - A `vllm.Inference` gRPC `prefill` or `decode` leg returns the gRPC status `UNAVAILABLE`.
+- In `cmd/router`, a vLLM HTTP `prefill` or `decode` call fails before any response header,
+  such as on a refused connection. A header timeout does not count, since a second attempt
+  can wait as long again.
 - An `sglang.api.v1` gRPC `prefill` or `decode` leg sends a `GenerateStreamItem.error`
   with `retryable: true`.
 - With `kv-nixl`, a vLLM HTTP `prefill` leg returns `200` with a choice whose
   `finish_reason` is `abort` and no `kv_transfer_params.remote_block_ids`.
+
+`cmd/router` sends each call to the worker pod itself, so a failed HTTP call is a failure of
+the pod, and the re-run follows the `vllm.Inference` rows below. Behind a gateway, the
+coordinator cannot tell a failure of the pod from one of the gateway, so it does not run the
+step again.
 
 vLLM returns `UNAVAILABLE` for an error that the engine marks as retryable.
 [vllm-project/vllm#67430](https://github.com/vllm-project/vllm/issues/67430) proposes to
@@ -1380,9 +1391,9 @@ A vLLM engine that drains for shutdown answers a new request `503`
 request still running at the deadline as `abort`, with HTTP `200` and no KV handoff.
 The coordinator does not re-run an HTTP leg on `503` or another `5xx`: a Gateway that
 sheds load answers `5xx` too, and the coordinator cannot tell that from a worker's `5xx`.
-An HTTP `prefill` leg that gets `503` answers the client `503`. SGLang's native `/generate`
-leg, which also carries `/v1/completions` with [loopback](#pod-local-sglang-frontend) and
-`kv-sglang`, keeps its own error handling: a `503` answers `502`, and it never runs again.
+The client gets the `503`. SGLang's native `/generate` leg, which also carries
+`/v1/completions` with [loopback](#pod-local-sglang-frontend) and `kv-sglang`, never runs
+again.
 
 The failed step cannot use the output of the step before it, so the re-run starts at
 that earlier step:
@@ -1404,6 +1415,12 @@ the re-runs.
 
 A gateway that sheds load can also return `UNAVAILABLE` on vLLM routes. Each re-run then
 adds load, so use a small value.
+
+The EPP can send a re-run to the worker that just failed. In `cmd/router`,
+[`retry-avoidance-filter`](../pkg/epp/framework/plugins/scheduling/filter/retryavoidance/README.md)
+in the scheduling profile prevents that. Give it the header `x-request-id` as a source: all
+legs of a request carry the same value. A call that fails before the response headers counts
+as `503`, which is in the filter's default `failureCodes`.
 
 ### The built-in steps
 

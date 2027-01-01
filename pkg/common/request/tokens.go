@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"strconv"
@@ -387,11 +388,11 @@ func RejectStatefulResponsesFields(body map[string]any) error {
 	if BoolFieldEnabled(body, FieldBackground) {
 		return fmt.Errorf("field %q is not supported by the router", FieldBackground)
 	}
-	items, readable := arrayFromAny(body[FieldInput])
+	hasFile, readable := InputReferencesFile(body[FieldInput])
 	if !readable {
 		return fmt.Errorf("field %q could not be read as a JSON array or string", FieldInput)
 	}
-	if ReferencesFile(items) {
+	if hasFile {
 		return fmt.Errorf("field %q is not supported by the router", FieldFileID)
 	}
 	return nil
@@ -437,29 +438,86 @@ func BoolFieldEnabled(body map[string]any, field string) bool {
 	return !isBool || enabled
 }
 
-// arrayFromAny coerces a JSON-decoded value, or the json.RawMessage a caller
-// that decodes selectively leaves behind, into a []any. An absent value and a
-// string both yield a nil slice the caller walks as empty; anything else reports
-// false so the caller refuses an input it could not inspect. UseNumber keeps that
-// refusal off bodies the model server parses: a number outside float64 range
-// fails a default []any decode while leaving the document valid.
-func arrayFromAny(v any) ([]any, bool) {
+var (
+	rawFileIDKey     = []byte(`"` + FieldFileID + `"`)
+	rawUnicodeEscape = []byte(`\u`)
+)
+
+// InputReferencesFile reports whether a Responses input value (decoded or raw)
+// nests a Files API file_id reference. readable is false when v is neither
+// absent, null, a JSON string, nor a valid JSON array.
+func InputReferencesFile(v any) (hasFile, readable bool) {
 	switch t := v.(type) {
 	case nil, string:
-		return nil, true
+		return false, true
 	case []any:
-		return t, true
+		return ReferencesFile(t), true
 	case json.RawMessage:
-		dec := json.NewDecoder(bytes.NewReader(t))
-		dec.UseNumber()
-		var decoded []any
-		if dec.Decode(&decoded) == nil {
-			return decoded, true
-		}
-		var text string
-		return nil, json.Unmarshal(t, &text) == nil
+		return rawInputReferencesFile(t)
+	default:
+		return false, false
 	}
-	return nil, false
+}
+
+// rawInputReferencesFile validates a raw Responses input in place when it is a
+// string, null, or an array with no non-null file_id key. Arrays that may hold
+// one are decoded, with UseNumber if a number is outside float64 range: such an
+// input remains readable, matching what the model server parses.
+func rawInputReferencesFile(raw json.RawMessage) (hasFile, readable bool) {
+	raw = trimJSONSpace(raw)
+	if len(raw) == 0 {
+		return false, false
+	}
+	switch raw[0] {
+	case '"':
+		end, _, ok := scanJSONString(raw, 0)
+		return false, ok && end == len(raw)
+	case 'n':
+		return false, bytes.Equal(raw, jsonNull)
+	case '[':
+		if !mayContainNonNullFileID(raw) {
+			ok, _ := VisitJSONArrayElements(raw, func(json.RawMessage) error { return nil })
+			return false, ok
+		}
+		var decoded []any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) {
+				return false, false
+			}
+			decoded = nil
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if dec.Decode(&decoded) != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+				return false, false
+			}
+		}
+		return ReferencesFile(decoded), true
+	default:
+		return false, false
+	}
+}
+
+// mayContainNonNullFileID reports whether raw contains a \u escape (which could
+// spell FieldFileID) or a literal "file_id" key followed by a non-null value.
+func mayContainNonNullFileID(raw []byte) bool {
+	if bytes.Contains(raw, rawUnicodeEscape) {
+		return true
+	}
+	for {
+		_, after, found := bytes.Cut(raw, rawFileIDKey)
+		if !found {
+			return false
+		}
+		raw = after[skipJSONSpace(after, 0):]
+		if len(raw) == 0 || raw[0] != ':' {
+			continue
+		}
+		raw = raw[skipJSONSpace(raw, 1):]
+		if !bytes.HasPrefix(raw, jsonNull) {
+			return true
+		}
+	}
 }
 
 // fileHydrationPartTypes are the content part types whose FieldFileID names a
