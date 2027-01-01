@@ -288,3 +288,69 @@ func TestPollingIntervalsMatchConfigure(t *testing.T) {
 		})
 	}
 }
+
+type singleSourcePollingExtractor struct {
+	*extractormocks.Extractor
+	single bool
+}
+
+func (e singleSourcePollingExtractor) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "single-ext", Name: e.Extractor.TypedName().Name}
+}
+func (e singleSourcePollingExtractor) RequiresSingleSource() bool { return e.single }
+
+func TestRuntimeConfigure_DuplicatePollingExtractorBinding(t *testing.T) {
+	ex := func(p ...fwkplugin.Plugin) []fwkplugin.Plugin { return p }
+	stateless := extractormocks.NewPollingExtractor("models-data-extractor")
+	optOut := singleSourcePollingExtractor{extractormocks.NewPollingExtractor("opt-out-ext"), false}
+	shared := singleSourcePollingExtractor{extractormocks.NewPollingExtractor("shared-ext"), true}
+	override := singleSourcePollingExtractor{extractormocks.NewPollingExtractor("override-ext"), true}
+	specB := singleSourcePollingExtractor{extractormocks.NewPollingExtractor("spec-b"), true}
+	type srcSpec struct {
+		srcType, name string
+		exts          []fwkplugin.Plugin
+	}
+	type pendSpec struct {
+		owner, srcType, defName string
+		ext                     fwkplugin.Plugin
+	}
+	for _, tc := range []struct {
+		name    string
+		sources []srcSpec
+		pending []pendSpec
+		wantErr error
+	}{
+		{"stateless_shared_across_two_sources_allowed", []srcSpec{{"poll-a", "src-a", ex(stateless)}, {"poll-b", "src-b", ex(stateless)}}, nil, nil},
+		{"requires_single_false_shared_across_two_sources_allowed", []srcSpec{{"poll-a", "src-a", ex(optOut)}, {"poll-b", "src-b", ex(optOut)}}, nil, nil},
+		{"same_default_pending_extractors_on_one_source_allowed", nil, []pendSpec{
+			{"first", "models-src", "models-data-source", extractormocks.NewPollingExtractor("models-data-extractor")},
+			{"second", "models-src", "models-data-source", extractormocks.NewPollingExtractor("models-data-extractor")},
+		}, nil},
+		{"restricted_pending_yields_to_user_override_on_second_source", []srcSpec{{"poll-a", "src-a", ex(shared)}, {"poll-b", "src-b", ex(override)}}, []pendSpec{{"b", "poll-b", "", shared}}, nil},
+		{"restricted_separate_named_instances_allowed", []srcSpec{{"poll-a", "src-a", ex(shared)}, {"poll-b", "src-b", ex(specB)}}, nil, nil},
+		{"restricted_two_configured_sources_rejected", []srcSpec{{"poll-a", "src-a", ex(shared)}, {"poll-b", "src-b", ex(shared)}}, nil, ErrDuplicateExtractorBinding},
+		{"restricted_configured_and_pending_rejected", []srcSpec{{"poll-a", "src-a", ex(shared)}, {"poll-b", "src-b", nil}}, []pendSpec{{"p", "poll-b", "", shared}}, ErrDuplicateExtractorBinding},
+		{"restricted_two_pending_sources_rejected", []srcSpec{{"poll-a", "src-a", nil}, {"poll-b", "src-b", nil}}, []pendSpec{{"a", "poll-a", "", shared}, {"b", "poll-b", "", shared}}, ErrDuplicateExtractorBinding},
+		{"restricted_configured_and_auto_created_default_rejected", []srcSpec{{"poll-a", "src-a", ex(shared)}}, []pendSpec{{"b", "poll-b", "def-b", shared}}, ErrDuplicateExtractorBinding},
+		{"restricted_two_auto_created_defaults_rejected", nil, []pendSpec{{"a", "poll-a", "def-a", shared}, {"b", "poll-b", "def-b", shared}}, ErrDuplicateExtractorBinding},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRuntime(0)
+			for _, p := range tc.pending {
+				reg := fwkdl.PendingRegistration{Owner: fwkplugin.TypedName{Type: "owner", Name: p.owner}, SourceType: p.srcType, Extractor: p.ext}
+				if p.defName != "" {
+					reg.DefaultSource = mocks.NewDataSource(fwkplugin.TypedName{Type: p.srcType, Name: p.defName})
+				}
+				require.NoError(t, r.Register(reg))
+			}
+			var cfg *Config
+			if len(tc.sources) > 0 {
+				cfg = &Config{Sources: make([]DataSourceConfig, 0, len(tc.sources))}
+				for _, s := range tc.sources {
+					cfg.Sources = append(cfg.Sources, DataSourceConfig{Plugin: mocks.NewDataSource(fwkplugin.TypedName{Type: s.srcType, Name: s.name}), Extractors: s.exts})
+				}
+			}
+			require.ErrorIs(t, r.Configure(cfg, newTestLogger(t)), tc.wantErr)
+		})
+	}
+}

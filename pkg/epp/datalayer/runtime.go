@@ -37,11 +37,16 @@ import (
 )
 
 var (
-	ErrSourceTypeCollision    = errors.New("source type registered across variants")
-	ErrDuplicateExtractorType = errors.New("duplicate extractor type configured for the same source")
-	ErrNoDefaultProducer      = errors.New("no default producer found for missing data key")
-	ErrUnresolvedDataKeys     = errors.New("required data keys remain unproduced after default producer resolution")
+	ErrSourceTypeCollision       = errors.New("source type registered across variants")
+	ErrDuplicateExtractorType    = errors.New("duplicate extractor type configured for the same source")
+	ErrDuplicateExtractorBinding = errors.New("extractor instance configured for multiple polling sources")
+	ErrNoDefaultProducer         = errors.New("no default producer found for missing data key")
+	ErrUnresolvedDataKeys        = errors.New("required data keys remain unproduced after default producer resolution")
 )
+
+type singleSourceExtractor interface {
+	RequiresSingleSource() bool
+}
 
 type sourceVariant string
 
@@ -175,6 +180,19 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		}
 		boundTypes[srcName][extType] = struct{}{}
 	}
+	boundPolling := make(map[fwkplugin.TypedName]string)
+	checkPollingBinding := func(srcName string, ext fwkplugin.Plugin) error {
+		if ss, ok := ext.(singleSourceExtractor); !ok || !ss.RequiresSingleSource() {
+			return nil
+		}
+		tn := ext.TypedName()
+		if firstSrc, dup := boundPolling[tn]; dup && firstSrc != srcName {
+			return fmt.Errorf("%w: extractor %s already bound to polling source %s, cannot also bind to %s",
+				ErrDuplicateExtractorBinding, tn, firstSrc, srcName)
+		}
+		boundPolling[tn] = srcName
+		return nil
+	}
 
 	var polled []polledSource
 	gvk := newGvk()
@@ -209,6 +227,9 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 			// PollingDispatchers own their extractors; notification/endpoint use extractorMap.
 			if disp, ok := src.(fwkdl.PollingDispatcher); ok {
 				for _, ext := range srcCfg.Extractors {
+					if err := checkPollingBinding(srcName, ext); err != nil {
+						return err
+					}
 					if err := disp.AppendExtractor(ext); err != nil {
 						return fmt.Errorf("dispatcher %s rejected extractor %s: %w",
 							src.TypedName(), ext.TypedName(), err)
@@ -276,6 +297,9 @@ func (r *Runtime) Configure(cfg *Config, logger logr.Logger) error {
 		}
 
 		if disp, ok := matchedSrc.(fwkdl.PollingDispatcher); ok {
+			if err := checkPollingBinding(srcName, pending.Extractor); err != nil {
+				return err
+			}
 			if err := disp.AppendExtractor(pending.Extractor); err != nil {
 				return fmt.Errorf("dispatcher %s rejected pending extractor %s: %w",
 					matchedSrc.TypedName(), pending.Extractor.TypedName(), err)
