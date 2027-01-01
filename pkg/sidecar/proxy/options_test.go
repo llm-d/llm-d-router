@@ -240,22 +240,22 @@ func TestSidecarConfiguration(t *testing.T) {
 		{
 			name: "flags override inline YAML",
 			inputFlags: map[string]any{
-				port:                    "8111",
-				modelServerPort:         "8222",
-				dataParallelSize:        2,
-				kvConnector:             constants.KVConnectorNIXLV2,
-				ecConnector:             constants.ECExampleConnector,
-				enableSSRFProtection:    true,
-				enablePrefillerSampling: true,
-				enableTLS:               &[]string{prefillStage},
-				tlsInsecureSkipVerify:   &[]string{prefillStage},
-				secureServing:           false,
-				certPath:                "/etc/certificates",
-				inferencePool:           "ns/inference-pool",
-				poolGroup:               "pool-group",
-				enableP2PPull:           false, // overrides enable-p2p-pull: true in the inline YAML
-				healthPath:              "/flag/health",
-				inlineConfiguration:     &inlineYAML,
+				constants.PortFlag:             "8111",
+				constants.ModelServerPortFlag:  "8222",
+				constants.DataParallelSizeFlag: 2,
+				kvConnector:                    constants.KVConnectorNIXLV2,
+				ecConnector:                    constants.ECExampleConnector,
+				enableSSRFProtection:           true,
+				enablePrefillerSampling:        true,
+				enableTLS:                      &[]string{prefillStage},
+				tlsInsecureSkipVerify:          &[]string{prefillStage},
+				secureServing:                  false,
+				certPath:                       "/etc/certificates",
+				inferencePool:                  "ns/inference-pool",
+				poolGroup:                      "pool-group",
+				enableP2PPull:                  false, // overrides enable-p2p-pull: true in the inline YAML
+				healthPath:                     "/flag/health",
+				inlineConfiguration:            &inlineYAML,
 			},
 			expected: func(o *Options) {
 				o.Port = "8111"
@@ -319,23 +319,23 @@ func TestSidecarConfiguration(t *testing.T) {
 		{
 			name: "flags override file YAML",
 			inputFlags: map[string]any{
-				port:                      "8111",
-				modelServerPort:           "8222",
-				dataParallelSize:          2,
-				kvConnector:               constants.KVConnectorNIXLV2,
-				ecConnector:               constants.ECExampleConnector,
-				enableSSRFProtection:      true,
-				enablePrefillerSampling:   true,
-				forwardPromptTokenIDs:     false, // overrides forward-prompt-token-ids: true in the file YAML
-				enableTLS:                 &[]string{prefillStage},
-				tlsInsecureSkipVerify:     &[]string{prefillStage},
-				secureServing:             false,
-				certPath:                  "/etc/certificates",
-				inferencePool:             "ns/inference-pool",
-				poolGroup:                 "pool-group",
-				configurationFile:         validYAMLPath,
-				maxIdleConnsPerHost:       400,
-				mooncakeBootstrapPortFlag: 9002,
+				constants.PortFlag:             "8111",
+				constants.ModelServerPortFlag:  "8222",
+				constants.DataParallelSizeFlag: 2,
+				kvConnector:                    constants.KVConnectorNIXLV2,
+				ecConnector:                    constants.ECExampleConnector,
+				enableSSRFProtection:           true,
+				enablePrefillerSampling:        true,
+				forwardPromptTokenIDs:          false, // overrides forward-prompt-token-ids: true in the file YAML
+				enableTLS:                      &[]string{prefillStage},
+				tlsInsecureSkipVerify:          &[]string{prefillStage},
+				secureServing:                  false,
+				certPath:                       "/etc/certificates",
+				inferencePool:                  "ns/inference-pool",
+				poolGroup:                      "pool-group",
+				configurationFile:              validYAMLPath,
+				maxIdleConnsPerHost:            400,
+				mooncakeBootstrapPortFlag:      9002,
 			},
 			expected: func(o *Options) {
 				o.Port = "8111"
@@ -563,10 +563,10 @@ func compareOptions(t *testing.T, expected, actual *Options) {
 			name, expected, actual, extra, missing)
 	}
 
-	assertEqual(port, expected.Port, actual.Port)
+	assertEqual(constants.PortFlag, expected.Port, actual.Port)
 	assertEqual(healthPath, expected.HealthPath, actual.HealthPath)
-	assertEqual(modelServerPort, expected.modelServerPort, actual.modelServerPort)
-	assertEqual(dataParallelSize, expected.DataParallelSize, actual.DataParallelSize)
+	assertEqual(constants.ModelServerPortFlag, expected.modelServerPort, actual.modelServerPort)
+	assertEqual(constants.DataParallelSizeFlag, expected.DataParallelSize, actual.DataParallelSize)
 	assertEqual(maxIdleConnsPerHost, expected.MaxIdleConnsPerHost, actual.MaxIdleConnsPerHost)
 
 	assertEqual(kvConnector, expected.KVConnector, actual.KVConnector)

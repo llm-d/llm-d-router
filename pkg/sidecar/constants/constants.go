@@ -17,6 +17,18 @@ limitations under the License.
 package constants
 
 const (
+	// PortFlag names the flag for the port that the sidecar listens on.
+	PortFlag = "port"
+	// DefaultPort is the value of PortFlag when it is not set.
+	DefaultPort = "8000"
+	// ModelServerPortFlag names the flag for the port of the model server.
+	ModelServerPortFlag = "model-server-port"
+	// DataParallelSizeFlag names the flag for the data-parallel size of the
+	// model server. The sidecar listens on one port for each rank, counted up
+	// from PortFlag, and forwards it to the port counted up from
+	// ModelServerPortFlag.
+	DataParallelSizeFlag = "data-parallel-size"
+
 	// KVConnectorNIXLV2 enables the P/D KV NIXL v2 protocol
 	KVConnectorNIXLV2 = "nixlv2"
 

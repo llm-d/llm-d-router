@@ -57,10 +57,7 @@ const (
 	MoRIIOFeatureEnabled = true
 
 	// Flags
-	port                      = "port"
 	healthPath                = "health-path"
-	modelServerPort           = "model-server-port"
-	dataParallelSize          = "data-parallel-size"
 	kvConnector               = "kv-connector"
 	ecConnector               = "ec-connector"
 	mooncakeBootstrapPortFlag = "mooncake-bootstrap-port"
@@ -100,7 +97,6 @@ const (
 	envECMooncakePort          = "EC_MOONCAKE_PORT"
 
 	// Defaults
-	defaultPort                  = "8000"
 	defaultHealthPath            = "/health"
 	defaultModelServerPort       = "8200"
 	defaultDataParallelSize      = 1
@@ -241,7 +237,7 @@ func NewOptions() *Options {
 
 	return &Options{
 		Config: Config{
-			Port:                    defaultPort,
+			Port:                    constants.DefaultPort,
 			HealthPath:              defaultHealthPath,
 			KVConnector:             constants.KVConnectorNIXLV2,
 			DataParallelSize:        defaultDataParallelSize,
@@ -290,15 +286,15 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	opts.loggingOptions.BindFlags(goFlagSet)
 	// Add Go flags to pflag (for zap options compatibility)
 	fs.AddGoFlagSet(goFlagSet)
-	fs.StringVar(&opts.Port, port, opts.Port, "the port the sidecar is listening on")
+	fs.StringVar(&opts.Port, constants.PortFlag, opts.Port, "the port the sidecar is listening on")
 	fs.StringVar(&opts.HealthPath, healthPath, opts.HealthPath,
 		"HTTP path for the sidecar's own GET/HEAD health check (200 OK). "+
 			"Setting a path other than /health (e.g. /proxy/health) lets GET/HEAD /health pass through to the local decoder model server. "+
 			"Do not use a path the model server serves, such as /metrics, which the sidecar would then answer instead. "+
 			"When changed, update any Kubernetes probes on the sidecar container to match.")
-	fs.StringVar(&opts.modelServerPort, modelServerPort, opts.modelServerPort,
+	fs.StringVar(&opts.modelServerPort, constants.ModelServerPortFlag, opts.modelServerPort,
 		fmt.Sprintf("the port the model server is listening on (default %s)", defaultModelServerPort))
-	fs.IntVar(&opts.DataParallelSize, dataParallelSize, opts.DataParallelSize, "the model server's data-parallel size")
+	fs.IntVar(&opts.DataParallelSize, constants.DataParallelSizeFlag, opts.DataParallelSize, "the model server's data-parallel size")
 	fs.StringVar(&opts.KVConnector, kvConnector, opts.KVConnector,
 		"the KV protocol between prefiller and decoder. Supported: "+supportedKVConnectorNamesStr)
 	fs.StringVar(&opts.ECConnector, ecConnector, opts.ECConnector,
@@ -663,7 +659,7 @@ func (opts *Options) Validate() error {
 		return fmt.Errorf("--%s: %w", healthPath, err)
 	}
 
-	portFlagName := "--" + modelServerPort
+	portFlagName := "--" + constants.ModelServerPortFlag
 	msPort, err := strconv.Atoi(opts.modelServerPort)
 	if err != nil {
 		return fmt.Errorf("%s must be a valid integer, got %q", portFlagName, opts.modelServerPort)
@@ -858,13 +854,13 @@ func (opts *Options) extractYAMLConfiguration() error {
 // mergeYAMLConfiguration merges provided yamlConfiguration into Options struct,
 // respecting precedence of command-line flags (i.e., YAML values are only applied if corresponding flag was not explicitly set by user)
 func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) error {
-	if cfg.Port != 0 && !opts.isFlagSet(port) {
+	if cfg.Port != 0 && !opts.isFlagSet(constants.PortFlag) {
 		opts.Port = strconv.Itoa(cfg.Port)
 	}
 	if cfg.HealthPath != "" && !opts.isFlagSet(healthPath) {
 		opts.HealthPath = cfg.HealthPath
 	}
-	if cfg.ModelServerPort != 0 && !opts.isFlagSet(modelServerPort) {
+	if cfg.ModelServerPort != 0 && !opts.isFlagSet(constants.ModelServerPortFlag) {
 		opts.modelServerPort = strconv.Itoa(cfg.ModelServerPort)
 	}
 	if cfg.MooncakeBootstrapPort != 0 && !opts.isFlagSet(mooncakeBootstrapPortFlag) {
@@ -876,7 +872,7 @@ func (opts *Options) mergeYAMLConfiguration(cfg yamlConfiguration) error {
 	if cfg.ECMooncakePodIP != "" && !opts.isFlagSet(ecMooncakePodIPFlag) {
 		opts.ECMooncakePodIP = cfg.ECMooncakePodIP
 	}
-	if cfg.DataParallelSize != 0 && !opts.isFlagSet(dataParallelSize) {
+	if cfg.DataParallelSize != 0 && !opts.isFlagSet(constants.DataParallelSizeFlag) {
 		opts.DataParallelSize = cfg.DataParallelSize
 	}
 	if cfg.MaxIdleConnsPerHost != 0 && !opts.isFlagSet(maxIdleConnsPerHost) {
