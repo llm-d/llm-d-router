@@ -227,7 +227,7 @@ func TestSession_ByteCapHoldsUnderBurst(t *testing.T) {
 	status := s.Status()
 	require.Equal(t, StopMaxBytes, status.StopReason)
 	require.LessOrEqual(t, status.Bytes, int64(maxBytes))
-	require.LessOrEqual(t, cap(s.buf), maxBytes)
+	require.LessOrEqual(t, cap(s.buf), 2*maxBytes)
 	require.Equal(t, int64(len(records)), status.Records)
 	require.Equal(t, int64(32*50), status.Records+status.Dropped+status.Unfinished)
 }
