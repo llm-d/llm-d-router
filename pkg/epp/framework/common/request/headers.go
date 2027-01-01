@@ -35,6 +35,20 @@ func GetRequestPath(headers map[string]string) string {
 	return "/v1/completions"
 }
 
+// HeaderValue returns the value of a header, whose key can have any case. name
+// must be in lower case, the case that Envoy sends.
+func HeaderValue(headers map[string]string, name string) (string, bool) {
+	if value, ok := headers[name]; ok {
+		return value, true
+	}
+	for key, value := range headers {
+		if strings.EqualFold(key, name) {
+			return value, true
+		}
+	}
+	return "", false
+}
+
 func stripQuery(path string) string {
 	clean, _, _ := strings.Cut(path, "?")
 	return clean

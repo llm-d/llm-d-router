@@ -1131,6 +1131,9 @@ func TestLazyValuesReplacedBySetters(t *testing.T) {
 	if diff := cmp.Diff([]AnthropicTool{{Name: "set"}}, messages.Tools()); diff != "" {
 		t.Errorf("Tools() mismatch (-want +got):\n%s", diff)
 	}
+	if raw := messages.RawTools(); raw != nil {
+		t.Errorf("RawTools() = %s after WithTools, want nil", raw)
+	}
 }
 
 func TestResponsesRequestHasTools(t *testing.T) {

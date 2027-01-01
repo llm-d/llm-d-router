@@ -863,6 +863,12 @@ func TestSGLangHTTPParser_ParseResponse(t *testing.T) {
 			wantStreamedEvents: 2,
 		},
 		{
+			name:    "json_with_event_stream_in_a_parameter",
+			headers: map[string]string{"content-type": "application/json; note=text/event-stream"},
+			body:    `{"text":"hello","meta_info":{"prompt_tokens":10,"completion_tokens":5}}`,
+			want:    &fwkrequest.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
+		},
+		{
 			name: "empty body",
 			body: "",
 			want: nil,

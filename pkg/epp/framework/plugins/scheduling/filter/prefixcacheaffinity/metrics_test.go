@@ -86,6 +86,12 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 			outcome: OutcomeLoadOverride,
 		},
 		{
+			name:    "full_queue_of_the_sticky_set",
+			config:  Config{AffinityThreshold: 0.80},
+			input:   []fwksched.Endpoint{cappedEndpoint("a", 90, 18, 8, 10, 0.1), cappedEndpoint("b", 10, 0, 0, 0, 0.1)},
+			outcome: outcomeQueueCapOverride,
+		},
+		{
 			name:   "cold_target_guard_keeps_the_sticky_set",
 			config: Config{AffinityThreshold: 0.80, MaxTTFTPenaltyMs: 100, TTFTSource: TTFTSourceLatencyPredictor, MaxColdKVCacheUsage: 0.85},
 			input: []fwksched.Endpoint{
@@ -130,7 +136,7 @@ func TestFilterRecordsDecisionOutcome(t *testing.T) {
 		},
 	}
 
-	allOutcomes := []string{OutcomeSticky, OutcomeNoMatch, OutcomeLoadOverride, outcomeColdTargetGuard, outcomeExploration, outcomeNotApplicable, outcomeMissingSignal}
+	allOutcomes := []string{OutcomeSticky, OutcomeNoMatch, OutcomeLoadOverride, outcomeQueueCapOverride, outcomeColdTargetGuard, outcomeExploration, outcomeNotApplicable, outcomeMissingSignal}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

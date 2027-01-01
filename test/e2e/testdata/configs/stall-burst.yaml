@@ -1,10 +1,13 @@
 # Flow control with the utilization detector's queue limit at half of the
 # engine's waiting queue (the simulators run with --max-waiting-queue-length=10).
+# engine-capacity-extractor reads that cap, and the affinity filter spills a
+# cached prefix to other engines when it is reached.
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 featureGates:
 - flowControl
 plugins:
+- type: engine-capacity-extractor
 - type: approx-prefix-cache-producer
 - type: inflight-load-producer
   parameters:

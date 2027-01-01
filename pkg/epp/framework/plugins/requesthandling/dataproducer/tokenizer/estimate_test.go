@@ -36,6 +36,7 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -383,6 +384,35 @@ func TestEstimateBackend_Conversations(t *testing.T) {
 	assert.Equal(t, referencePack(raw), tp.Prompts[0].TokenIDs)
 }
 
+// producedTokenIDs returns the token IDs that an estimating token-producer
+// attaches to a request with one prompt.
+func producedTokenIDs(t *testing.T, body *fwkrequest.InferenceRequestBody) []uint32 {
+	t.Helper()
+	p, err := PluginFactory("estimate", plugin.StrictDecoder(json.RawMessage(`{"estimate":{}}`)), plugin.NewEppHandle(t.Context(), nil))
+	require.NoError(t, err)
+	req := &fwksched.InferenceRequest{Body: body}
+	require.NoError(t, p.(fwkrh.DataProducer).Produce(t.Context(), req, nil))
+	require.Len(t, body.TokenizedRequest.Prompts, 1)
+	return body.TokenizedRequest.Prompts[0].TokenIDs
+}
+
+// TestEstimateBackend_ConversationsRawItems asserts that the raw items of the
+// payload pack like the decoded ones.
+func TestEstimateBackend_ConversationsRawItems(t *testing.T) {
+	raw := json.RawMessage(`[ {"id": "msg_1", "content": [{"text": "hi", "type": "input_text"}], "role": "user", "type": "message"}, {"type": "reasoning"} ]`)
+	var items []fwkrequest.ConversationItem
+	require.NoError(t, json.Unmarshal(raw, &items))
+	for name, body := range map[string]*fwkrequest.InferenceRequestBody{
+		"raw":     {Conversations: &fwkrequest.ConversationsRequest{}, Payload: fwkrequest.PayloadMap{"items": raw}},
+		"decoded": {Conversations: &fwkrequest.ConversationsRequest{Items: items}, Payload: fwkrequest.PayloadMap{"items": []any{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := producedTokenIDs(t, body)
+			require.Equal(t, referencePack([]byte(`[{"type":"message","role":"user","content":[{"text":"hi","type":"input_text"}]},{"type":"reasoning"}]`)), got)
+		})
+	}
+}
+
 // FuzzTokenPacker asserts that any input, split at any point, packs to the
 // tokens the byte path produces for it whole.
 func FuzzTokenPacker(f *testing.F) {
@@ -537,6 +567,40 @@ func BenchmarkEstimatePromptWithTools(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkEstimateMessagesTools measures estimateBackend.produce on a new
+// /v1/messages request with 40 tool definitions.
+func BenchmarkEstimateMessagesTools(b *testing.B) {
+	definitions := make([]map[string]any, 40)
+	for i := range definitions {
+		definitions[i] = map[string]any{
+			"name":        "tool_" + strconv.Itoa(i),
+			"description": strings.Repeat("fetch matching records from the index. ", 20),
+			"input_schema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":   map[string]any{"type": "string", "description": strings.Repeat("search filter expression. ", 10)},
+					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+					"filters": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []any{"query"},
+			},
+		}
+	}
+	definitions[39]["cache_control"] = map[string]any{"type": "ephemeral"}
+	tools, err := json.Marshal(definitions)
+	require.NoError(b, err)
+	messages := []fwkrequest.AnthropicMessage{{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}}}
+
+	b.SetBytes(int64(len(tools)))
+	b.ReportAllocs()
+	for b.Loop() {
+		body := &fwkrequest.InferenceRequestBody{Messages: (&fwkrequest.MessagesRequest{}).WithRawTools(tools).WithMessages(messages)}
+		if _, err := (estimateBackend{}).produce(b.Context(), body); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -2680,6 +2744,66 @@ func TestEstimateBackend_MessagesToolsAffectPrefix(t *testing.T) {
 	}}))
 	require.NoError(t, err)
 	assert.NotEqual(t, hashTokens(withTools.Prompts[0].TokenIDs), hashTokens(otherTools.Prompts[0].TokenIDs), "different tools lists produced identical tokens")
+}
+
+// TestEstimateBackend_MessagesRawTools asserts that raw tools pack like the
+// decoded ones: the fields of a definition in a fixed order, without the ones
+// that are no part of the prompt.
+func TestEstimateBackend_MessagesRawTools(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tools string
+		want  string
+	}{
+		{
+			name:  "compact",
+			tools: `[{"name":"f","description":"d","input_schema":{"type":"object"}},{"name":"g","strict":false}]`,
+			want:  `[{"name":"f","description":"d","input_schema":{"type":"object"}},{"name":"g","strict":false}]`,
+		},
+		{
+			name:  "cache_breakpoint_and_type",
+			tools: `[{"type":"custom","name":"f","input_schema":{},"cache_control":{"type":"ephemeral"}}]`,
+			want:  `[{"name":"f","input_schema":{}}]`,
+		},
+		{
+			name:  "spaces_and_another_field_order",
+			tools: " [ { \"defer_loading\" : true, \"input_schema\": {\n  \"b\": 1, \"a\": [1, 2]\n}, \"name\": \"f\" } ] ",
+			want:  `[{"name":"f","input_schema":{"b":1,"a":[1,2]},"defer_loading":true}]`,
+		},
+		{
+			name:  "literal_html",
+			tools: `[{"name":"f","description":"a < b & c"}]`,
+			want:  `[{"name":"f","description":"a < b & c"}]`,
+		},
+		{
+			name:  "null_and_empty_fields",
+			tools: `[{"name":"f","description":"","strict":null}]`,
+			want:  `[{"name":"f"}]`,
+		},
+		{
+			name:  "no_known_field",
+			tools: `[{"type":"custom"}]`,
+			want:  `[{}]`,
+		},
+		{
+			name:  "null_element_is_decoded",
+			tools: `[{"name":"f"},null]`,
+			want:  `[{"name":"f"},{"name":""}]`,
+		},
+		{
+			name:  "empty_array",
+			tools: `[]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := producedTokenIDs(t, &fwkrequest.InferenceRequestBody{
+				Messages: (&fwkrequest.MessagesRequest{}).WithRawTools(json.RawMessage(tc.tools)).WithMessages([]fwkrequest.AnthropicMessage{
+					{Role: "user", Content: fwkrequest.AnthropicContent{Raw: "hi"}},
+				}),
+			})
+			require.Equal(t, referencePack([]byte(tc.want+"userhi")), got)
+		})
+	}
 }
 
 // TestEstimateBackend_NonChatNoFeatures asserts non-chat protocols carry no
