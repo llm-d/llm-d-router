@@ -993,6 +993,7 @@ func TestKVEventPrefillCompletion_SharedClientSessionMultimodalPositions(t *test
 	}{{"req-a", promptA, prefillA}, {"req-b", promptB, prefillB}} {
 		req := newStampedRequest(r.id, r.prompt)
 		req.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+		req.Body.TokenizedRequest.Prompts[0].MultiModalFeatures = []reqcommon.MultiModalFeature{{Offset: blockSize, Length: blockSize}}
 		require.NoError(t, producer.PreRequest(ctx, req, pdResult(r.prefill, decode)))
 	}
 
@@ -1088,18 +1089,93 @@ func TestKVEventPrefillCompletion_SharedClientSessionTextThenMultimodalBlock(t *
 	require.Equal(t, float64(2), pendingWatch(name))
 	require.Zero(t, completions(name, signalKVEvent))
 
-	// A final block with one unmasked token still completes the request.
+	// A partly masked final block must not complete a text request either.
 	final := slices.Clone(promptText)
 	for i := blockSize; i < 2*blockSize-1; i++ {
 		final[i] = kvblock.CanonicalMMToken
 	}
 	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", final)))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillTextID))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillMMID))
+	require.Zero(t, completions(name, signalKVEvent))
+
+	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptText)))
 	require.Zero(t, producer.requestTracker.get(prefillTextID))
 	require.Equal(t, int64(1), producer.requestTracker.get(prefillMMID))
 
 	require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", promptMM)))
 	require.Zero(t, producer.requestTracker.get(prefillMMID))
 	require.Zero(t, pendingWatch(name))
+}
+
+func TestKVEventPrefillCompletion_SharedClientSessionPartlyMaskedFinalBlock(t *testing.T) {
+	t.Parallel()
+	const placeholder uint32 = 151655
+	a := seq(100, blockSize)
+	b := seq(300, blockSize)
+	text := slices.Concat(a, b)
+	image := slices.Concat(a, slices.Repeat([]uint32{placeholder}, blockSize-1), b[blockSize-1:])
+	image = append(image, 900)
+	event := slices.Clone(a)
+	event = append(event, slices.Repeat([]uint32{kvblock.CanonicalMMToken}, blockSize-1)...)
+	event = append(event, b[blockSize-1])
+
+	earlier := slices.Clone(text)
+	earlier[0] = kvblock.CanonicalMMToken
+
+	for _, tc := range []struct {
+		name       string
+		maskedWith []reqcommon.MultiModalFeature
+		event      []uint32
+		firstDone  bool
+		secondDone bool
+	}{
+		{name: "missing media spans", event: event, secondDone: true},
+		{name: "partly matching media spans", maskedWith: []reqcommon.MultiModalFeature{{Offset: blockSize, Length: blockSize - 2}}, event: event, secondDone: true},
+		{name: "matching media spans", maskedWith: []reqcommon.MultiModalFeature{{Offset: blockSize, Length: blockSize - 1}}, event: event, firstDone: true},
+		{name: "earlier masked text", event: earlier},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := "kv-shared-partly-masked-" + tc.name
+			producer := newKVEventsProducer(t, name)
+			ctx := t.Context()
+			prefillA := newEventEndpoint("prefill-a", bylabel.RolePrefill, prefillAddress)
+			prefillB := newEventEndpoint("prefill-b", bylabel.RolePrefill, "10.0.0.3")
+			decode := newEventEndpoint("decode-0", bylabel.RoleDecode, decodeAddress)
+
+			first := newStampedRequest("first", text)
+			first.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+			first.Body.TokenizedRequest.Prompts[0].MultiModalFeatures = tc.maskedWith
+			result := pdResult(prefillA, decode)
+			require.NoError(t, producer.PreRequest(ctx, first, result))
+
+			second := newStampedRequest("second", image)
+			second.Body.Payload = fwkrequest.PayloadMap{sessionIDField: "shared"}
+			second.Body.TokenizedRequest.Prompts[0].MultiModalFeatures = []reqcommon.MultiModalFeature{{Offset: blockSize, Length: blockSize - 1}}
+			require.NoError(t, producer.PreRequest(ctx, second, pdResult(prefillB, decode)))
+
+			source := kvevents.EventSource{Endpoint: decodeSource}
+			require.NoError(t, producer.ProcessEvents(ctx, source, storeBatch("shared", tc.event)))
+			check := func(id string, done bool) {
+				t.Helper()
+				want := int64(1)
+				if done {
+					want = 0
+				}
+				require.Equal(t, want, producer.requestTracker.get(id), id)
+			}
+			check(fullEndpointName("prefill-a"), tc.firstDone)
+			check(fullEndpointName("prefill-b"), tc.secondDone)
+
+			if !tc.firstDone {
+				first.SchedulingResult = result
+				producer.ResponseBody(ctx, first, &fwkrh.Response{StartOfStream: true}, nil)
+				check(fullEndpointName("prefill-a"), true)
+				require.Equal(t, float64(1), completions(name, signalFirstByte))
+			}
+		})
+	}
 }
 
 // Unlabeled SGLang media sentinels that fit in uint32 stay literal in the
@@ -1172,7 +1248,14 @@ func TestKVEventPrefillCompletion_SharedClientSessionCanonicalLookahead(t *testi
 	require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("shared", prompt[:pageSize], pageSize, 999)))
 	require.Equal(t, int64(1), producer.requestTracker.get(prefillID), "a different literal lookahead does not complete the request")
 
-	require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("shared", prompt[:pageSize], pageSize, kvblock.CanonicalMMToken)))
+	pending := producer.watch.lookup(decodeSource, "shared")
+	require.Len(t, pending, 1)
+	lookahead := kvblock.CanonicalMMToken
+	require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("shared", prompt[:pageSize], pageSize, lookahead)))
+	require.Equal(t, int64(1), producer.requestTracker.get(prefillID), "a masked lookahead does not match without a media span")
+
+	pending[0].media = []reqcommon.MultiModalFeature{{Offset: pageSize, Length: 1}}
+	require.NoError(t, producer.ProcessEvents(ctx, source, bigramStoreBatch("shared", prompt[:pageSize], pageSize, lookahead)))
 	require.Zero(t, producer.requestTracker.get(prefillID))
 	require.Zero(t, pendingWatch(name))
 	require.Equal(t, float64(1), completions(name, signalKVEvent))

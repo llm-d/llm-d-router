@@ -82,6 +82,8 @@ type pendingPrefill struct {
 	disaggregated bool
 
 	prompt []uint32
+	// media holds the media spans of prompt, indexed like prompt.
+	media []reqcommon.MultiModalFeature
 }
 
 // markStored matches the event's tokens against the prompt tokens ending at its
@@ -111,6 +113,17 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 	// stores a longer prompt that ends in the same tokens. The final block
 	// must itself contain an unmasked token: an intermediate all-image block
 	// can follow matching text without ending the other request's prompt.
+	if !p.ownStamp {
+		compared := tokens[len(tokens)-n:]
+		for i, tok := range compared {
+			if tok == kvblock.CanonicalMMToken && !p.maskedPositionMatches(end-n+i) {
+				return false
+			}
+		}
+		if lookahead != nil && *lookahead == kvblock.CanonicalMMToken && !p.maskedPositionMatches(end) {
+			return false
+		}
+	}
 	if (p.ownStamp || (len(tokens) <= end && eventTokensMatch(p.prompt[end-blockSize:end], tokens[len(tokens)-blockSize:]))) &&
 		eventTokensMatch(p.prompt[end-n:end], tokens[len(tokens)-n:]) &&
 		(lookahead == nil || *lookahead == p.prompt[end] || *lookahead == kvblock.CanonicalMMToken) {
@@ -134,7 +147,8 @@ func (p *pendingPrefill) markStored(tokens []uint32, blockSize int, lookahead *u
 // position by position. Engines report multimodal positions as
 // kvblock.CanonicalMMToken (SGLang masks labeled spans to it and pad sentinels
 // clamp to it), while the prompt holds the model's placeholder ids there, so
-// such a position matches any prompt token. An event whose tokens are all
+// such a position matches a prompt token within its media spans under a shared
+// stamp. An event whose tokens are all
 // canonical carries no position that ties it to one prompt, so under a shared
 // stamp it would match every watched request; it matches none.
 func eventTokensMatch(prompt, event []uint32) bool {
@@ -152,6 +166,21 @@ func eventTokensMatch(prompt, event []uint32) bool {
 		matched = true
 	}
 	return matched
+}
+
+// maskedPositionMatches reports whether a masked event token can match the
+// prompt at index. Under a shared stamp, a masked token only identifies a
+// position within one of the watched prompt's media spans.
+func (p *pendingPrefill) maskedPositionMatches(index int) bool {
+	if p.prompt[index] == kvblock.CanonicalMMToken {
+		return true
+	}
+	for _, span := range p.media {
+		if span.Offset >= 0 && span.Length > 0 && index >= span.Offset && index-span.Offset < span.Length {
+			return true
+		}
+	}
+	return false
 }
 
 // prefillWatch indexes pending requests by event endpoint and stamp, and by
@@ -376,6 +405,9 @@ func (p *InFlightLoadProducer) watchPrefill(ctx context.Context, request *fwksch
 		stamp:     stamp,
 		ownStamp:  ownStamp,
 		prompt:    request.Body.TokenizedRequest.Prompts[0].TokenIDs,
+	}
+	if !ownStamp {
+		pending.media = slices.Clone(request.Body.TokenizedRequest.Prompts[0].MultiModalFeatures)
 	}
 	prefillProfile := result.PrefillProfileName
 	var prefillAddr string
