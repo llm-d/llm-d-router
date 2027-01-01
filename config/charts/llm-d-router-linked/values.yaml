@@ -20,9 +20,10 @@ router:
   #
   # These router.* values configure the engine as in the other charts:
   # router.epp.pluginsConfigFile, pluginsConfig, pluginsCustomConfig,
-  # sharedPlugins, watchConfigFile, crossReplica, parsers, metricsDataSource,
-  # router.coordinator.roles, router.metricsPort, router.monitoring and
-  # router.tracing. router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods
+  # sharedPlugins, watchConfigFile, crossReplica, parsers, propagatePriority,
+  # metricsDataSource, router.coordinator.roles, router.metricsPort,
+  # router.monitoring and router.tracing.
+  # router.clientHTTPAdditionalPaths, router.epp.grpcAllowedMethods
   # and router.epp.bodyFieldsSanitizationPolicy also apply to the front end of
   # the router. router.epp.flags accepts allow-experimental-plugins and
   # feature-gates only.

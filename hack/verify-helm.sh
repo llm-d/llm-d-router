@@ -1422,6 +1422,16 @@ if [ "$("${YQ}" -N 'select(.kind == "PodDisruptionBudget") | .metadata.name' <<<
   echo "router.coordinator.roles.decode.epp did not replace a true value of router.epp with false"
   exit 1
 fi
+for role_prop_case in 'false|{"propagatePriority":false}' 'null|{}'; do
+  role_prop_set="${role_prop_case%%|*}"
+  output=$(render_coordinator "${per_role_flags[@]}" --set router.epp.propagatePriority=true \
+    --set "router.coordinator.roles.decode.epp.propagatePriority=${role_prop_set}") || exit 1
+  role_prop_got=$("${YQ}" -N 'select(.kind == "ConfigMap" and (.metadata.name == "coordinator-validation-prefill-epp" or .metadata.name == "coordinator-validation-decode-epp")) | .metadata.name + "=" + (.data["default-plugins.yaml"] | from_yaml | (.requestHandler // {}) | pick(["propagatePriority"]) | to_json(0))' <<<"${output}" | sort | paste -sd, -)
+  if [ "${role_prop_got}" != "coordinator-validation-decode-epp=${role_prop_case#*|},coordinator-validation-prefill-epp={\"propagatePriority\":true}" ]; then
+    echo "router.coordinator.roles.decode.epp.propagatePriority=${role_prop_set}: got ${role_prop_got}"
+    exit 1
+  fi
+done
 # The base name is cut so that each per-role name has 40 characters or fewer, and the proxy uses the same names.
 output=$(render_coordinator "${per_role_flags[@]}" --set router.fullnameOverride=a-release-name-of-40-characters-abcdefgh) || exit 1
 for role_epp in a-release-name-of-40-characters-prefill-epp a-release-name-of-40-characters-a-decode-epp; do
@@ -1964,6 +1974,7 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
     rh_expect_no_key "${rh_file}" httpAllowedPaths
     rh_expect_no_key "${rh_file}" grpcAllowedMethods
     rh_expect_no_key "${rh_file}" bodyFieldsSanitizationPolicy
+    rh_expect_no_key "${rh_file}" propagatePriority
   done
 
   rh_render --set router.modelServers.protocol=grpc "${rh_values[@]}" > "${rh_out}" || exit 1
@@ -2012,6 +2023,28 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfigFile=payload-agnostic.yaml \
     --set-string 'router.epp.pluginsCustomConfig.payload-agnostic\.yaml=apiVersion: llm-d.ai/v1'
   rh_expect_fail "${rh_custom_config_error}" "${rh_values[@]}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
+
+  for rh_prop in true false; do
+    rh_render --set "router.epp.propagatePriority=${rh_prop}" > "${rh_out}" || exit 1
+    for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+      rh_expect "${rh_file}" propagatePriority "${rh_prop}"
+    done
+    rh_expect_fail "${rh_custom_config_error}" --set "router.epp.propagatePriority=${rh_prop}" --set router.epp.pluginsConfig.kind=EndpointPickerConfig
+    rh_expect_fail "${rh_custom_config_error}" --set "router.epp.propagatePriority=${rh_prop}" --set-string 'router.epp.pluginsCustomConfig.default-plugins\.yaml=apiVersion: llm-d.ai/v1'
+    rh_expect_fail "${rh_custom_config_error}" --set "router.epp.propagatePriority=${rh_prop}" --set router.epp.pluginsConfigFile=custom-plugins.yaml \
+      --set-string 'router.epp.pluginsCustomConfig.custom-plugins\.yaml=apiVersion: llm-d.ai/v1'
+  done
+  rh_render --set router.epp.propagatePriority=true --set router.epp.pluginsConfigFile=payload-agnostic.yaml > "${rh_out}" || exit 1
+  rh_expect payload-agnostic.yaml propagatePriority true
+  rh_render --set router.epp.propagatePriority=null > "${rh_out}" || exit 1
+  for rh_file in default-plugins.yaml payload-agnostic.yaml; do
+    rh_expect_no_key "${rh_file}" propagatePriority
+  done
+  rh_render --set router.epp.propagatePriority=null --set router.epp.pluginsConfig.kind=EndpointPickerConfig > /dev/null || exit 1
+  for rh_bad_prop in "--set-string router.epp.propagatePriority=true" "--set-string router.epp.propagatePriority=false" "--set-string router.epp.propagatePriority=" "--set router.epp.propagatePriority=1"; do
+    # shellcheck disable=SC2086 # rh_bad_prop holds a flag and its value.
+    rh_expect_fail "router.epp.propagatePriority must be a boolean" ${rh_bad_prop}
+  done
 done
 
 echo "Verifying GOMEMLIMIT follows router.epp.resources.limits.memory..."
@@ -3769,10 +3802,12 @@ expect_linked "disaggregated pipeline with render" "$(linked_router_config '.pip
 render_linked disaggregated-tokens "${linked_disaggregated_args[@]}" --set router.linked.renderAddress=http://render:8000 --set router.linked.config.pipeline.worker_format=tokens
 expect_linked "disaggregated pipeline with the tokens-in format" "$(linked_router_config '.pipeline.worker_format + " " + (.pipeline.steps | map(.type + ":" + ((.params.forward_prompt_token_ids // false) | tostring)) | join(","))')" "tokens render:false,prefill:false,decode:false"
 
-render_linked request-handler "${linked_args[@]}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom' --set 'router.epp.grpcAllowedMethods[0]=/vllm.Control/GetModelInfo' --set router.epp.bodyFieldsSanitizationPolicy=reject \
+render_linked request-handler "${linked_args[@]}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom' --set 'router.epp.grpcAllowedMethods[0]=/vllm.Control/GetModelInfo' --set router.epp.bodyFieldsSanitizationPolicy=reject --set router.epp.propagatePriority=true \
   --set 'router.linked.volumes[0].name=certs' --set 'router.linked.volumes[0].secret.secretName=router-certs' --set 'router.linked.volumeMounts[0].name=certs' --set 'router.linked.volumeMounts[0].mountPath=/certs' --set router.modelServers.matchLabels.tier=1
 expect_linked "endpoint selector with a number label" "$(linked_router_config '.epp.endpoint_selector')" "app=llm-instance-gateway,tier=1"
 expect_linked "front end settings of the requestHandler" "$(linked_router_config '.server | (.http_allowed_paths | join(",")) + " " + (.grpc_allowed_methods | join(",")) + " " + .body_fields_sanitization_policy')" "/v1/custom /vllm.Control/GetModelInfo reject"
+expect_linked "propagatePriority in linked EPP config" "$(linked_epp_config '.requestHandler.propagatePriority')" "true"
+expect_linked "server keys with propagatePriority" "$(linked_router_config '.server | keys | join(",")')" "body_fields_sanitization_policy,grpc_allowed_methods,http_allowed_paths,listen_addr,metrics_endpoint_auth,metrics_port,secure_serving"
 expect_linked "volumes" "$("${YQ}" -N 'select(.kind == "Deployment") | .spec.template.spec | (.volumes | map(.name) | join(",")) + " " + (.containers[0].volumeMounts | map(.name + ":" + .mountPath) | join(","))' "${linked_output}")" "config,plugins-config-volume,certs config:/etc/router,plugins-config-volume:/config,certs:/certs"
 
 # A number of a values file is a float64, unlike the int64 of --set.
@@ -3901,6 +3936,8 @@ expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINA
 expect_reject "${linked_chart}" ".Values.router.linked.env must not set COORDINATOR_GATEWAY_ADDRESS" "${linked_args[@]}" --set 'router.linked.env[0].name=COORDINATOR_GATEWAY_ADDRESS' --set 'router.linked.env[0].value=http://gw'
 expect_reject "${linked_chart}" ".Values.router.epp.pluginsConfigFile must name a file of the chart ConfigMap" "${linked_args[@]}" --set router.epp.pluginsConfigFile=missing.yaml
 expect_reject "${linked_chart}" "apply to the built-in EPP configs only" "${linked_args[@]}" -f "${linked_screener_values}" --set 'router.clientHTTPAdditionalPaths[0]=/v1/custom'
+expect_reject "${linked_chart}" "apply to the built-in EPP configs only" "${linked_args[@]}" -f "${linked_screener_values}" --set router.epp.propagatePriority=true
+expect_reject "${linked_chart}" ".Values.router.epp.propagatePriority must be a boolean" "${linked_args[@]}" --set-string router.epp.propagatePriority=true
 expect_reject "${linked_chart}" ".Values.router.linked.podLabels must not set chart-owned label \"llm-d-router-linked\"" "${linked_args[@]}" --set router.linked.podLabels.llm-d-router-linked=x
 expect_reject "${linked_chart}" ".Values.router.epp.bodyFieldsSanitizationPolicy must be one of" "${linked_args[@]}" --set router.epp.bodyFieldsSanitizationPolicy=drop
 expect_reject "${linked_chart}" ".Values.router.linked.config.pipeline.steps has the step type encode" "${linked_disaggregated_args[@]}" --set 'router.linked.config.pipeline.steps[0].type=encode' --set 'router.linked.config.pipeline.steps[1].type=decode'

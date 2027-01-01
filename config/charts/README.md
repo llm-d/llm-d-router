@@ -179,7 +179,7 @@ In the disaggregated mode, the built-in EPP config has one scheduling profile fo
 
 The chart also rejects `gateway`, `server.loopback`, `epp.config_text` and `epp.pool_name`.
 
-The EPP config of the engine comes from the same values as in the other charts: `router.epp.pluginsConfigFile`, `pluginsConfig`, `pluginsCustomConfig`, `sharedPlugins`, `parsers`, `metricsDataSource`, `watchConfigFile` and `crossReplica`. The front end of the router and the engine each check the path, the gRPC method and the body fields of a request. The chart copies the three `requestHandler` settings of the EPP config to the front end, so a custom path, a gRPC method or a sanitization policy needs one setting.
+The EPP config of the engine comes from the same values as in the other charts: `router.epp.pluginsConfigFile`, `pluginsConfig`, `pluginsCustomConfig`, `sharedPlugins`, `parsers`, `propagatePriority`, `metricsDataSource`, `watchConfigFile` and `crossReplica`. The front end of the router and the engine each check the path, the gRPC method and the body fields of a request. The chart copies the three `requestHandler` settings of the EPP config to the front end, so a custom path, a gRPC method or a sanitization policy needs one setting.
 
 `router.linked` configures the router Deployment. The chart does not read `router.epp.image` and `router.epp.resources`: set `router.linked.image` and `router.linked.resources`. The chart rejects these values, which have no effect on `cmd/router`:
 
@@ -524,6 +524,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.parsers` | List of request parser types for EPP. Options: `[openai-parser, anthropic-parser, vllminference-parser, vllmgrpc-parser (deprecated), vllmhttp-parser, sglanggrpc-parser, sglanghttp-parser, systemone-parser, vertexai-parser, passthrough-parser]`. Empty for auto-selection. | `[]` |
 | `router.epp.grpcAllowedMethods` | gRPC methods that a client may call in addition to the methods that a parser claims and the health checks. Each entry is a full method name, such as `/vllm.Control/GetModelInfo`. See [gRPC methods](#grpc-methods). | `[]` |
 | `router.epp.bodyFieldsSanitizationPolicy` | How the EPP handles client copies of router-owned body fields: `strip`, `reject`, or `trustCaller`. Empty keeps the EPP default, `strip`. See [EPP behind a Coordinator](#epp-behind-a-coordinator). | `""` |
+| `router.epp.propagatePriority` | Forward the resolved request priority in the outbound `priority` field and strip client `X-Vllm-Priority` and `X-Override-Priority` headers. Unset keeps the EPP default, `false`. See [Priority propagation](#priority-propagation). | `null` |
 | `router.epp.metricsDataSource.scheme` | Scheme EPP uses to scrape model server metrics (`http` or `https`). | `http` |
 | `router.epp.metricsDataSource.path` | URL path on model server pods that serves Prometheus metrics. | `/metrics` |
 | `router.epp.metricsDataSource.port` | Port override for model server metrics scrapes (1-65535), such as `8000` when inference uses gRPC on `50051`. Unset scrapes each endpoint's inference port. Do not set on multi-port data-parallel pools. | `null` |
@@ -968,7 +969,21 @@ router:
 
 [Caller fields](../../docs/coordinator_architecture.md#caller-fields) describes both modes.
 
-`router.epp.grpcAllowedMethods` and `router.epp.bodyFieldsSanitizationPolicy` apply to the built-in configs, `default-plugins.yaml` and `payload-agnostic.yaml`. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set `requestHandler.grpcAllowedMethods` and `requestHandler.bodyFieldsSanitizationPolicy` in that config. The chart rejects the two values when the selected config is not a built-in config.
+#### Priority propagation
+
+Set `router.epp.propagatePriority: true` to forward the resolved request priority in the outbound `priority` field (overwriting any client-supplied value) and strip client `X-Vllm-Priority` and `X-Override-Priority` headers:
+
+```yaml
+router:
+  epp:
+    propagatePriority: true
+```
+
+Configure priorities with `router.inferenceObjectives`, `--objectives-file` (file discovery or an endpoint selector), or `router.linked.config.epp.objectives_file`, and enable priority scheduling on the model servers (for example `--scheduling-policy priority` on vLLM or `--enable-priority-scheduling` on SGLang). For `openai-parser` and `systemone-parser`, label vLLM pods `llm-d.ai/engine-type=vllm` so the EPP negates the value for vLLM (lower is more urgent).
+
+`openai-parser`, `systemone-parser`, `vllmhttp-parser`, `vllminference-parser`, `sglanghttp-parser`, and `sglanggrpc-parser` rewrite the body; other parsers (including `payload-agnostic.yaml`, which uses `passthrough-parser`) strip the override headers and leave the body unchanged. To prevent clients from bypassing the EPP, see [Restrict access to model server ports](#restrict-access-to-model-server-ports).
+
+`router.epp.grpcAllowedMethods`, `router.epp.bodyFieldsSanitizationPolicy`, and `router.epp.propagatePriority` apply to the built-in configs, `default-plugins.yaml` and `payload-agnostic.yaml`. With `router.epp.pluginsConfig` or `router.epp.pluginsCustomConfig`, set the matching `requestHandler` fields in that config. The chart rejects these values when the selected config is not a built-in config.
 
 #### Restrict access to model server ports
 
@@ -1027,7 +1042,7 @@ A `NetworkPolicy` takes effect only when the network plugin of the cluster enfor
 
 ### 3. InferencePool & InferenceObjectives Configuration
 
-Settings for managing the `InferencePool` Kubernetes resource and optional `InferenceObjective` priority routing rules.
+Settings for managing the `InferencePool` Kubernetes resource and optional `InferenceObjective` priority routing rules. To forward resolved priorities to backend schedulers in built-in EPP configs, see [Priority propagation](#priority-propagation).
 
 > [!IMPORTANT]
 > `inferenceObjectives` can only be configured when `inferencePool.create` is `true`. Creating `InferenceObjectives` without creating an `InferencePool` is not supported and will trigger a chart validation error.

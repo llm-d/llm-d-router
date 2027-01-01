@@ -14,6 +14,9 @@
 requestHandler fields that chart values add to the built-in EPP configs.
 */}}
 {{- define "llm-d-epp.request-handler-settings" -}}
+{{- if kindIs "bool" .Values.router.epp.propagatePriority }}
+propagatePriority: {{ .Values.router.epp.propagatePriority }}
+{{- end }}
 {{- with .Values.router.epp.bodyFieldsSanitizationPolicy }}
 bodyFieldsSanitizationPolicy: {{ . | quote }}
 {{- end }}
