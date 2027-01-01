@@ -70,12 +70,13 @@ var (
 
 	respOptPromptTokenIDs = protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_token_ids")
 	respOptPromptMedia    = protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_media")
+	respOptPromptLogprobs = protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_logprobs")
 
 	// respPerTokenFields add per-token data or prompt media to the reply.
 	respPerTokenFields = []protowire.Number{
 		respOptPromptTokenIDs,
 		respOptPromptMedia,
-		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_logprobs"),
+		respOptPromptLogprobs,
 		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "prompt_candidates"),
 		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "output_logprobs"),
 		protoscan.FieldNum(&vllmpb.ResponseOptions{}, "output_candidates"),
@@ -228,6 +229,7 @@ type Request struct {
 	priority        int32
 
 	perTokenExtras bool
+	promptLogprobs bool
 	responseFields []byte // complete response fields, retained only for decode
 	responseCopied bool
 
@@ -364,6 +366,12 @@ func (r *Request) NumSequences() (uint32, bool) { return r.numSequences, r.hasNu
 // ids, prompt media, logprobs, or candidates. A field present with a zero
 // value counts too.
 func (r *Request) RequestsPerTokenExtras() bool { return r.perTokenExtras }
+
+// SkipsPrefixCache reports whether vLLM computes the whole prompt without
+// reading its prefix cache or loading KV from its KV connector, as it does for
+// kv.bypass_prefix_cache and response.prompt_logprobs. vLLM ignores
+// prompt_candidates when prompt_logprobs is false.
+func (r *Request) SkipsPrefixCache() bool { return r.bypassPrefixCache || r.promptLogprobs }
 
 // Priority returns GenerateRequest.priority and whether the client set it.
 func (r *Request) Priority() (int32, bool) { return r.priority, r.hasPriority }
@@ -599,9 +607,16 @@ func (r *Request) scanResponse(field, body []byte) error {
 	} else {
 		r.responseFields = appendDetached(r.responseFields, field, &r.responseCopied)
 	}
-	return protoscan.ForEachField(body, func(num protowire.Number, _ protowire.Type, _, _ []byte) error {
+	return protoscan.ForEachField(body, func(num protowire.Number, wt protowire.Type, value, _ []byte) error {
 		if slices.Contains(respPerTokenFields, num) {
 			r.perTokenExtras = true
+		}
+		if num == respOptPromptLogprobs {
+			if wt != protowire.VarintType {
+				return ErrMalformed
+			}
+			v, _ := protowire.ConsumeVarint(value)
+			r.promptLogprobs = v != 0
 		}
 		return nil
 	})

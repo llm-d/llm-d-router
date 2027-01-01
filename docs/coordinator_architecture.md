@@ -60,6 +60,7 @@ absorb further processing modes as they are added.
   - [Decode disaggregation deciders](#decode-disaggregation-deciders)
   - [Conditional decode handshake](#conditional-decode-handshake)
   - [KV and EC transfer protocols](#kv-and-ec-transfer-protocols)
+  - [Requests that skip prefill](#requests-that-skip-prefill)
   - [Cross-phase metadata](#cross-phase-metadata)
 - [Coordinator vs. the llm-d-router sidecar model](#coordinator-vs-the-llm-d-router-sidecar-model)
   - [The sidecar model (llm-d-router)](#the-sidecar-model-llm-d-router)
@@ -889,6 +890,14 @@ full media, so every fallback above fails on them. Behind `prefill` they need
 `encode` response alone, so `prefill` and `decode` workers must run a vLLM
 version at least as new as the `encode` workers; during an upgrade, upgrade
 them before `encode`.
+
+### Requests that skip prefill
+
+vLLM does not load KV through its KV connector for a request that asks for prompt
+logprobs or bypasses the prefix cache. On `vllm.Inference` gRPC legs, the `prefill` step
+sends no request when `response.prompt_logprobs` or `kv.bypass_prefix_cache` is set. The
+decode worker computes the whole prompt, and its own cached-token count reaches the client.
+HTTP legs always run `prefill`.
 
 ### Cross-phase metadata
 

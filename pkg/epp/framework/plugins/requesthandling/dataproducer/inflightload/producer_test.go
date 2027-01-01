@@ -2339,6 +2339,42 @@ func TestInFlightLoadProducer_PromptLogprobs(t *testing.T) {
 	}
 }
 
+// A gRPC request keeps its payload as bytes, so the parser reports whether vLLM
+// computes the whole prompt.
+func TestInFlightLoadProducer_GRPCSkipsPrefixCache(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		role   string
+		engine string
+		skips  bool
+		want   int64
+	}{
+		{"plain", bylabel.RoleDecode, "", false, 2048},
+		{"decode", bylabel.RoleDecode, "", true, 32768},
+		{"prefill", bylabel.RolePrefill, "", true, 2048},
+		{"sglang", bylabel.RoleDecode, "sglang", true, 2048},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			producer := newTestProducer(t)
+			producer.addEstimatedOutputTokens = false
+			ep := newStubSchedulingEndpointWithRole("pod", tt.role)
+			ep.metadata.Labels[fwkplugins.EngineTypeLabelKey] = tt.engine
+			ep.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(480, 512, 64))
+			req := makeTokenRequest("r", 32768)
+			req.Body.Payload = fwkrequest.PayloadBytes{}
+			req.Body.SkipsPrefixCache = tt.skips
+			require.NoError(t, producer.Produce(t.Context(), req, []fwksched.Endpoint{ep}))
+			value, ok := ep.Get(producer.uncachedRequestTokensDk)
+			require.True(t, ok)
+			require.Equal(t, tt.want, value.(*attrconcurrency.UncachedRequestTokens).Tokens)
+		})
+	}
+}
+
 // A single-profile request that asks for prompt logprobs is charged its whole
 // prompt at dispatch.
 func TestInFlightLoadProducer_PromptLogprobs_PreRequest(t *testing.T) {

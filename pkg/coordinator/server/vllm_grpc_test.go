@@ -259,7 +259,6 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 				Response:  &vllmpb.ResponseOptions{OutputTokenIds: true, OutputText: proto.Bool(true)},
 				Kv: &vllmpb.KVCacheParameters{
 					CacheSalt:                "tenant-salt",
-					BypassPrefixCache:        true,
 					KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: attackerKV},
 					EcTransferParamsEncoding: &vllmpb.KVCacheParameters_EcTransferParams{EcTransferParams: attackerEC},
 				},
@@ -286,18 +285,16 @@ func TestVLLMGRPC_PrefillDecodeAllKVConnectors(t *testing.T) {
 			require.Equal(t, vllmpb.Inference_Generate_FullMethodName, decodePath)
 
 			// Prefill overrides stopping (max_new_tokens=1, min_new_tokens=0), preserves
-			// cache_salt & bypass_prefix_cache, and strips client transfer params.
+			// cache_salt, and strips client transfer params.
 			require.Equal(t, uint32(1), prefillReq.GetStopping().GetMaxNewTokens())
 			require.Zero(t, prefillReq.GetStopping().GetMinNewTokens())
 			require.Equal(t, "tenant-salt", prefillReq.GetKv().GetCacheSalt())
-			require.True(t, prefillReq.GetKv().GetBypassPrefixCache())
 			require.Nil(t, prefillReq.GetKv().GetEcTransferParams())
 
 			// Decode preserves client stopping (max=64, min=8) and KV cache flags.
 			require.Equal(t, uint32(64), decodeReq.GetStopping().GetMaxNewTokens())
 			require.Equal(t, uint32(8), decodeReq.GetStopping().GetMinNewTokens())
 			require.Equal(t, "tenant-salt", decodeReq.GetKv().GetCacheSalt())
-			require.True(t, decodeReq.GetKv().GetBypassPrefixCache())
 			require.Nil(t, decodeReq.GetKv().GetEcTransferParams())
 
 			// Each leg's request is rebuilt from the wire segments, so the client's
@@ -2987,7 +2984,6 @@ func TestVLLMGRPC_DropsClientKVHintsAcrossLegsAndHMACGateway(t *testing.T) {
 			Stopping:  &vllmpb.StoppingCriteria{MaxNewTokens: 48, MinNewTokens: 6},
 			Kv: &vllmpb.KVCacheParameters{
 				CacheSalt:                "tenant-s",
-				BypassPrefixCache:        true,
 				KvTransferParamsEncoding: &vllmpb.KVCacheParameters_KvTransferParams{KvTransferParams: attackerKV},
 			},
 			KvHints: &vllmpb.KVHintsEnvelope{
@@ -3018,7 +3014,6 @@ func TestVLLMGRPC_DropsClientKVHintsAcrossLegsAndHMACGateway(t *testing.T) {
 			require.Equal(t, []string{"kv.kv_transfer_params"}, leg.eppDetected, "leg %s must carry only coordinator kv_transfer_params", leg.phase)
 			require.Nil(t, leg.workerReq.GetKvHints(), "leg %s must not forward client kv_hints", leg.phase)
 			require.Equal(t, "tenant-s", leg.workerReq.GetKv().GetCacheSalt())
-			require.True(t, leg.workerReq.GetKv().GetBypassPrefixCache())
 		}
 		require.Equal(t, true, got[0].workerReq.GetKv().GetKvTransferParams().AsMap()["do_remote_decode"])
 		require.Equal(t, "10.42.0.19", got[1].workerReq.GetKv().GetKvTransferParams().AsMap()["remote_host"])

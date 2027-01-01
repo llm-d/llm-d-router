@@ -690,6 +690,8 @@ func TestScanGenerateRequestMalformed(t *testing.T) {
 		"media body":              protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType), []byte{0x80}),
 		"media features body": protowire.AppendBytes(protowire.AppendTag(nil, reqMedia, protowire.BytesType),
 			protowire.AppendBytes(protowire.AppendTag(nil, mediaFeatures, protowire.BytesType), []byte{0x80})),
+		"prompt_logprobs bytes": protowire.AppendBytes(protowire.AppendTag(nil, reqResponse, protowire.BytesType),
+			protowire.AppendString(protowire.AppendTag(nil, respOptPromptLogprobs, protowire.BytesType), "x")),
 		"num_sequences bytes": protowire.AppendBytes(protowire.AppendTag(nil, reqSampling, protowire.BytesType), protowire.AppendString(protowire.AppendTag(nil, samplingNumSequences, protowire.BytesType), "x")),
 	}
 	for name, input := range cases {
@@ -2175,6 +2177,49 @@ func TestRequestsPerTokenExtras(t *testing.T) {
 			require.Equal(t, tc.want, req.RequestsPerTokenExtras())
 		})
 	}
+}
+
+func TestSkipsPrefixCache(t *testing.T) {
+	topN := &vllmpb.CandidateTokens{Select: &vllmpb.CandidateTokens_TopN{TopN: 5}}
+	tests := []struct {
+		name string
+		reqs []*vllmpb.GenerateRequest // concatenated on the wire
+		want bool
+	}{
+		{name: "plain", reqs: []*vllmpb.GenerateRequest{{Kv: &vllmpb.KVCacheParameters{CacheSalt: "s"}}}},
+		{name: "bypass_prefix_cache", reqs: []*vllmpb.GenerateRequest{{Kv: &vllmpb.KVCacheParameters{BypassPrefixCache: true}}}, want: true},
+		{name: "prompt_logprobs", reqs: []*vllmpb.GenerateRequest{{Response: &vllmpb.ResponseOptions{PromptLogprobs: true}}}, want: true},
+		{name: "prompt_logprobs_with_candidates", reqs: []*vllmpb.GenerateRequest{{Response: &vllmpb.ResponseOptions{PromptLogprobs: true, PromptCandidates: topN}}}, want: true},
+		{name: "other_per_token_options", reqs: []*vllmpb.GenerateRequest{{Response: &vllmpb.ResponseOptions{
+			PromptTokenIds: true, PromptMedia: true, PromptCandidates: topN, OutputLogprobs: true, OutputCandidates: topN,
+		}}}},
+		{name: "merged_response_options", reqs: []*vllmpb.GenerateRequest{
+			{Response: &vllmpb.ResponseOptions{PromptLogprobs: true}},
+			{Response: &vllmpb.ResponseOptions{OutputTokenIds: true}},
+		}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire []byte
+			for _, r := range tc.reqs {
+				wire = append(wire, mustMarshal(t, r)...)
+			}
+			req, err := ScanGenerateRequest(wire)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, req.SkipsPrefixCache())
+		})
+	}
+}
+
+func TestSkipsPrefixCache_LastPromptLogprobsWins(t *testing.T) {
+	var body []byte
+	for _, v := range []uint64{1, 0} {
+		body = protowire.AppendVarint(protowire.AppendTag(body, respOptPromptLogprobs, protowire.VarintType), v)
+	}
+	req, err := ScanGenerateRequest(protowire.AppendBytes(protowire.AppendTag(nil, reqResponse, protowire.BytesType), body))
+	require.NoError(t, err)
+	require.False(t, req.SkipsPrefixCache())
+	require.True(t, req.RequestsPerTokenExtras())
 }
 
 func TestPreparedPromptMediaItems(t *testing.T) {

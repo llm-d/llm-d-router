@@ -385,6 +385,11 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	if s.kv.Name() == kv.SGLang {
 		return fmt.Errorf("prefill: vLLM gRPC Generate does not support %s connector", kv.SGLang)
 	}
+	if vllmReq.Req.SkipsPrefixCache() {
+		logger.V(logutil.DEFAULT).Info("skipping prefill: decode computes the whole prompt")
+		reqCtx.PrefillSkipped = true
+		return nil
+	}
 
 	opts, err := ecConsumerLegOptions(ctx, logger, reqCtx, s.ec, vllmReq.PreparedPrompt)
 	if err != nil {

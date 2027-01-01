@@ -191,6 +191,11 @@ type InferenceRequestBody struct {
 	// when no content hash or UUID could be extracted into MultiModalFeatures
 	// (for example raw image_data on native generate endpoints).
 	HasMedia bool `json:"-"`
+	// SkipsPrefixCache reports that vLLM computes the whole prompt without
+	// reading its prefix cache or loading KV from its KV connector. Only parsers
+	// that keep Payload as PayloadBytes set it. For a PayloadMap, use
+	// reqcommon.SkipsPrefixCache and reqcommon.SkipsExternalKV.
+	SkipsPrefixCache bool `json:"-"`
 }
 
 // WirePayload is the body used for both rendering and forwarding.

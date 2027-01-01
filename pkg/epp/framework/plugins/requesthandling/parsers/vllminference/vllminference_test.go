@@ -541,6 +541,33 @@ func TestVllmInferenceParser_ParseRequest(t *testing.T) {
 	}
 }
 
+func TestVllmInferenceParser_SkipsPrefixCache(t *testing.T) {
+	tests := []struct {
+		name     string
+		kv       *vllmpb.KVCacheParameters
+		response *vllmpb.ResponseOptions
+		want     bool
+	}{
+		{name: "plain", response: &vllmpb.ResponseOptions{OutputLogprobs: true}},
+		{name: "prompt_logprobs", response: &vllmpb.ResponseOptions{PromptLogprobs: true}, want: true},
+		{name: "bypass_prefix_cache", kv: &vllmpb.KVCacheParameters{BypassPrefixCache: true}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := grpcframe.MarshalProto(&vllmpb.GenerateRequest{
+				Prompt:   &vllmpb.GenerateRequest_Text{Text: "hello"},
+				Kv:       tc.kv,
+				Response: tc.response,
+			})
+			require.NoError(t, err)
+			res, err := NewVllmInferenceParser().ParseRequest(t.Context(), body,
+				map[string]string{":path": vllmpb.Inference_Generate_FullMethodName})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, res.Body.SkipsPrefixCache)
+		})
+	}
+}
+
 func TestVllmInferenceParser_WireEncodingAndOneofMergeRules(t *testing.T) {
 	parser := NewVllmInferenceParser()
 	headers := map[string]string{":path": vllmpb.Inference_Generate_FullMethodName}

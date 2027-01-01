@@ -889,6 +889,9 @@ func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {
 	if request == nil || request.Body == nil {
 		return false
 	}
+	if request.Body.SkipsPrefixCache {
+		return true
+	}
 	payload, ok := request.Body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
 		return false

@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
@@ -686,7 +687,8 @@ func TestDisaggregate_DecodeSkipsExternalKV(t *testing.T) {
 		name               string
 		path               string
 		parsedPath         string
-		payload            fwkrequest.PayloadMap
+		payload            fwkrequest.RequestPayload
+		skipsPrefixCache   bool
 		expectDisaggregate bool
 	}{
 		{
@@ -727,6 +729,18 @@ func TestDisaggregate_DecodeSkipsExternalKV(t *testing.T) {
 			parsedPath: reqcommon.PathChatCompletions,
 			payload:    fwkrequest.PayloadMap{reqcommon.FieldPromptLogprobs: float64(0)},
 		},
+		{
+			name:               "grpc_plain",
+			path:               vllmpb.Inference_Generate_FullMethodName,
+			payload:            fwkrequest.PayloadBytes{},
+			expectDisaggregate: true,
+		},
+		{
+			name:             "grpc_skips_prefix_cache",
+			path:             vllmpb.Inference_Generate_FullMethodName,
+			payload:          fwkrequest.PayloadBytes{},
+			skipsPrefixCache: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -737,6 +751,7 @@ func TestDisaggregate_DecodeSkipsExternalKV(t *testing.T) {
 			req.Headers = map[string]string{":path": tt.path}
 			req.Body.ParsedPath = tt.parsedPath
 			req.Body.Payload = tt.payload
+			req.Body.SkipsPrefixCache = tt.skipsPrefixCache
 
 			assert.Equal(t, tt.expectDisaggregate, decider.disaggregate(ctx, req, makeTestEndpoint(0)))
 		})
