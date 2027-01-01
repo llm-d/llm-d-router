@@ -214,7 +214,7 @@ func TestPublisher_LogsFailuresExceptAtShutdown(t *testing.T) {
 					time.AfterFunc(time.Millisecond, cancel)
 				}
 
-				newTestPublisher(tc.syncer, twoBands(), time.Hour).publishAll(ctx)
+				NewPublisher(tc.syncer, twoBands(), "ns/pool", "pool", time.Hour, time.Second, clock.RealClock{}).publishAll(ctx)
 
 				assert.Equal(t, tc.want, got)
 			})
