@@ -792,6 +792,62 @@ func TestInFlightLoadProducer_EngineLoadCrossReplicaRuntimeIntegration(t *testin
 	})
 }
 
+// TestInFlightLoadProducer_ActiveRequests reads ActiveRequests as
+// endpoint-attribute-filter does, on endpoints wired by the real runtime.
+func TestInFlightLoadProducer_ActiveRequests(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		cfg    Config
+		synced bool
+		peers  float64
+	}{
+		{name: "local"},
+		{name: "synced", synced: true, peers: 3},
+		{name: "synced_with_engine_load", cfg: Config{EngineLoadAttributeKey: testEngineLoadAttrKey}, synced: true, peers: 3},
+		{name: "sync_opted_out", cfg: Config{SyncCrossReplicaState: ptr.To(false)}, synced: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			handle := testutils.NewTestHandle(ctx)
+			p := newEngineLoadTestProducerWithHandle(t, handle, tt.cfg)
+			var syncer datalayer.CrossReplicaSyncer
+			if tt.synced {
+				syncer = &stubPeerSyncer{peerLoad: &attrconcurrency.InFlightLoad{Requests: 3}}
+				handle.SetCrossReplicaSyncer(syncer)
+			}
+			rt := datagraph.NewRuntime(50 * time.Millisecond)
+			require.NoError(t, p.RegisterDependencies(rt))
+			require.NoError(t, rt.Configure(&datagraph.Config{Syncer: syncer}, logr.Discard()))
+			ep := rt.NewEndpoint(ctx, &datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "pod", Namespace: "default"}})
+			defer rt.ReleaseEndpoint(ep)
+
+			key := fwkplugin.NewDataKey("ActiveRequests", "inflight-load-producer")
+			require.Equal(t, attrmetrics.ScalarMetricValue(0), p.Produces()[key])
+			requireActive := func(want float64) {
+				t.Helper()
+				got, ok := attrmetrics.ReadScalarMetricValue(ep.GetAttributes(), key)
+				require.True(t, ok)
+				require.InDelta(t, want, float64(got), 0)
+				require.Equal(t, int64(want), readInFlightLoad(t, ep, p.dk).Requests)
+			}
+
+			requireActive(tt.peers)
+			req, res := makeTokenRequest("req", 600), makePrefillSchedulingResult(ep)
+			require.NoError(t, p.PreRequest(ctx, req, res))
+			requireActive(tt.peers + 1)
+			req.SchedulingResult = res
+			p.ResponseBody(ctx, req, &fwkrh.Response{EndOfStream: true}, nil)
+			requireActive(tt.peers)
+		})
+	}
+}
+
 func TestInFlightLoadProducer_EngineLoadFlapAndMaxAgePruning(t *testing.T) {
 	t.Parallel()
 

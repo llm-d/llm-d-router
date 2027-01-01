@@ -222,6 +222,7 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		tokenEstimator:            NewSimpleTokenEstimator(cfg.MaxEstimatedOutputTokens),
 		addEstimatedOutputTokens:  cfg.AddEstimatedOutputTokens,
 		dk:                        attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(name),
+		activeRequestsDK:          attrconcurrency.ActiveRequestsDataKey.WithNonEmptyProducerName(name),
 		syncDK:                    syncDK,
 		syncStateKey:              datalayer.StateKey(inflightloadconstants.InFlightLoadStateKeyPrefix + name),
 		prefixMatchInfoDK:         attrprefix.PrefixCacheMatchInfoDataKey.WithNonEmptyProducerName(cfg.PrefixMatchInfoProducerName),
@@ -271,6 +272,7 @@ type InFlightLoadProducer struct {
 	addEstimatedOutputTokens bool
 	PluginState              *fwkplugin.PluginState
 	dk                       fwkplugin.DataKey
+	activeRequestsDK         fwkplugin.DataKey
 	// syncDK holds the cross-replica merged raw load when engine-load
 	// reconciliation is enabled, preventing crossReplicaPublisher from
 	// overwriting p.dk while preserving synced counters and stale fallback.
@@ -617,6 +619,18 @@ func (p *InFlightLoadProducer) Extract(ctx context.Context, event datalayer.Endp
 					CompletionsPerSecond: window.rate(now),
 					KVGrowthTokens:       p.kvGrowthTokens(id, now),
 				}
+			},
+		})
+		// Reading through p.dk includes the peers' requests once the runtime
+		// replaces it with the cross-replica value.
+		datalayer.NewSlot[*datalayer.DynamicAttribute](p.activeRequestsDK).Put(attrs, &datalayer.DynamicAttribute{
+			Get: func() datalayer.Cloneable {
+				raw, _ := peekAttribute(attrs, p.dk)
+				load, ok := raw.(*attrconcurrency.InFlightLoad)
+				if !ok || load == nil {
+					return nil
+				}
+				return attrmetrics.ScalarMetricValue(load.Requests)
 			},
 		})
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Injected dynamic attribute into endpoint", "key", p.dk.String(), "endpoint", id)
@@ -1285,6 +1299,7 @@ func scalePromptTokens(tokens int64, scale float64) int64 {
 func (p *InFlightLoadProducer) Produces() map[fwkplugin.DataKey]any {
 	out := map[fwkplugin.DataKey]any{
 		p.dk:                      attrconcurrency.InFlightLoad{},
+		p.activeRequestsDK:        attrmetrics.ScalarMetricValue(0),
 		p.uncachedRequestTokensDk: attrconcurrency.UncachedRequestTokens{},
 	}
 	if p.engineLedger != nil && p.syncCrossReplicaState {

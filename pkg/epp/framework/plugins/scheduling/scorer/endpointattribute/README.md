@@ -21,7 +21,7 @@ The `[min, max]` range comes from the configured normalization strategy:
 
 In both strategies, an endpoint missing the attribute receives score `0.0` (and, for `adaptiveRange`, does not participate in the range computation).
 
-The attribute is expected to be a numeric metric produced by the core metrics extractor (see the [metrics extractor](../../../datalayer/extractor/metrics/README.md)), either a built-in scalar metric (`WaitingQueueSize`, `RunningRequestsSize`, `KVCacheUsagePercent`) or a configured `customMetrics` entry, stored as a `ScalarMetricValue` endpoint attribute.
+The attribute is expected to be a numeric metric produced by the core metrics extractor (see the [metrics extractor](../../../datalayer/extractor/metrics/README.md)), either a built-in scalar metric (`WaitingQueueSize`, `EffectiveWaitingQueueSize`, `RunningRequestsSize`, `KVCacheUsagePercent`) or a configured `customMetrics` entry, stored as a `ScalarMetricValue` endpoint attribute. Set `producer` to read the attribute of another plugin, such as `ActiveRequests` of the [in-flight load producer](../../../requesthandling/dataproducer/inflightload/README.md). If that producer is not running, every endpoint scores `0.0`; this scorer does not make the EPP create it.
 
 ## Scheduling intent
 

@@ -339,6 +339,7 @@ func (e *sharedEndpoint) apply(ext *Extractor, mapping *Mapping, in *scrape) {
 		return
 	}
 	m.ScalarSamples = samples.Result()
+	ext.putEffectiveWaitingQueueSize(e.endpoint, mapping, &m)
 	if in.fetched.After(m.UpdateTime) {
 		m.UpdateTime = in.fetched
 	}
