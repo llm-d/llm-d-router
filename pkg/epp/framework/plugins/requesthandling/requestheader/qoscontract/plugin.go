@@ -244,7 +244,12 @@ func (p *Plugin) estimateCost(request *scheduling.InferenceRequest, cfg TeamConf
 	default:
 		output = p.defaultOut
 	}
-	return prompt, float64(prompt) + p.outputWeight*float64(output)
+	// Each choice reserves its own output.
+	choices := 1.0
+	if request.Body != nil && request.Body.OutputChoiceCount > 1 {
+		choices = float64(request.Body.OutputChoiceCount)
+	}
+	return prompt, float64(prompt) + p.outputWeight*float64(output)*choices
 }
 
 // requestedOutput returns the request's output-token cap, or false when it sets none. The cap can

@@ -376,6 +376,18 @@ func TestRequestHeader_OverDailyCommitDowngradesOneClass(t *testing.T) {
 	assert.Equal(t, 100, servedPriority(next), "the budget resets at the UTC day boundary")
 }
 
+// The output cap applies to each choice, so a request for four choices reserves four caps.
+func TestRequestHeader_ParallelChoicesReserveEachCap(t *testing.T) {
+	p, _ := newTestPlugin(t, func(params *Parameters) {
+		params.Teams[0].MaxConcurrency = 0
+		params.Teams[0].DailyTokens = 500
+	})
+	req := newRequest("team-a", 100, 100)
+	req.Body.OutputChoiceCount = 4
+	require.NoError(t, p.RequestHeader(t.Context(), req))
+	assert.Equal(t, 10, servedPriority(req), "100 + 2*4*100 exceeds the 500 daily commit")
+}
+
 // TestSettlementAcrossMidnight verifies that a reservation made before 00:00 UTC and settled
 // after it does not move the new day's budget. Each request reserves 100 + 2*100 = 300.
 func TestSettlementAcrossMidnight(t *testing.T) {
