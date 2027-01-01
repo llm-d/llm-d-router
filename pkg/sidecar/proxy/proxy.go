@@ -137,6 +137,8 @@ type Config struct {
 	// Independent of SecureServing/CertPath, which apply to the data-plane
 	// listener.
 	MetricsCertDir string
+	// EnableHeldDrain permits explicit admission holds on the metrics listener.
+	EnableHeldDrain bool
 
 	// MooncakeBootstrapPort is the port used to query the Mooncake bootstrap endpoint on prefill pods.
 	MooncakeBootstrapPort int
@@ -282,6 +284,7 @@ type ecConnectorHandler func(http.ResponseWriter, *http.Request, string, []strin
 
 // Server is the reverse proxy server
 type Server struct {
+	drain              *drainGate // shared by all data parallel ranks
 	logger             logr.Logger
 	addr               net.Addr      // the proxy TCP address
 	readyCh            chan struct{} // closed once addr is set and server is listening
@@ -415,6 +418,7 @@ func NewProxy(config Config) *Server {
 		forwardDataParallel:     true,
 		prefillSamplerFn:        rand.IntN,
 		nixlRequestIDFn:         newNIXLV2RequestID,
+		drain:                   &drainGate{},
 	}
 
 	server.setKVConnector()
@@ -486,6 +490,7 @@ func (s *Server) Start(ctx context.Context) error {
 // callers initialize them after setting the clone's serving and decoder addresses.
 func (s *Server) Clone() *Server {
 	return &Server{
+		drain:                   s.drain,
 		addr:                    s.addr,
 		readyCh:                 make(chan struct{}),
 		allowlistValidator:      s.allowlistValidator,
@@ -631,7 +636,7 @@ func (s *Server) createRoutes() http.Handler {
 
 	// Intercept inference requests for disaggregated prefill.
 	registerInferenceRoute := func(routePath string, apiType reqcommon.APIType) {
-		handler := s.disaggregatedPrefillHandler(apiType)
+		handler := s.drain.track(s.disaggregatedPrefillHandler(apiType))
 		mux.HandleFunc("POST "+routePath, handler)
 		mux.HandleFunc("POST "+routePath+"/{$}", func(w http.ResponseWriter, r *http.Request) {
 			r = r.Clone(r.Context())
@@ -660,7 +665,18 @@ func (s *Server) createRoutes() http.Handler {
 
 	s.decoderProxy = s.createDecoderProxyHandler(s.config.DecoderURL, s.config.InsecureSkipVerifyForDecoder)
 
-	mux.Handle("/", s.decoderProxy)
+	if s.config.EnableHeldDrain {
+		// Include decode-only forwards in the barrier. The sidecar's own
+		// health endpoint and the read-only paths remain available.
+		mux.Handle("/", s.drain.track(s.decoderProxy.ServeHTTP))
+		for _, p := range heldDrainReadPaths {
+			if p != hp {
+				mux.Handle("GET "+p, s.decoderProxy)
+			}
+		}
+	} else {
+		mux.Handle("/", s.decoderProxy)
+	}
 
 	return redirectEncodedInferencePath(mux, routing.PDHTTPPaths, grpcPaths)
 }

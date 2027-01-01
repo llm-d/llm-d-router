@@ -9,7 +9,7 @@ This document describes the architecture and request lifecycle for enabling **di
 - **E/PD** (Encode/Prefill-Decode) – offloads multimodal encoding to dedicated workers while a single worker handles prefill and decode.
 - **E/P/D** (Encode/Prefill/Decode) – the full three-stage pipeline where each stage runs on a specialized worker.
 
-> [!NOTE] 
+> [!NOTE]
 > The Encode (E) stage is only relevant for requests with multimodal content (images, video, or audio). For text-only requests, the encode stage is skipped regardless of the configured topology.
 
 > [!WARNING]
@@ -32,14 +32,14 @@ All topologies are driven by the unified `disagg-profile-handler` plugin, which 
 
 ## Key Components
 
-| Component            | Role                                                                         |
-|----------------------|------------------------------------------------------------------------------|
-| **Encode Worker**    | Handles multimodal encoding (images, video, audio) for E/PD and E/P/D       |
+| Component            | Role                                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Encode Worker**    | Handles multimodal encoding (images, video, audio) for E/PD and E/P/D                                         |
 | **Prefill Worker**   | Handles prefill stage using vLLM engine; in EP/D configuration, also handles encoding for multimodal requests |
-| **Decode Worker**    | Handles decode stage and contains the sidecar for coordination               |
-| **Sidecar (Decode)** | Orchestrates communication with encode/prefill workers and manages lifecycle |
-| **Envoy Proxy**      | Accepts OpenAI-style requests and forwards them to EPP                       |
-| **EPP**              | Endpoint Picker, makes scheduling decisions                                  |
+| **Decode Worker**    | Handles decode stage and contains the sidecar for coordination                                                |
+| **Sidecar (Decode)** | Orchestrates communication with encode/prefill workers and manages lifecycle                                  |
+| **Envoy Proxy**      | Accepts OpenAI-style requests and forwards them to EPP                                                        |
+| **EPP**              | Endpoint Picker, makes scheduling decisions                                                                   |
 
 ---
 
@@ -299,6 +299,85 @@ sequenceDiagram
 
 ---
 
+### Draining before the Decode engine stops
+
+vLLM's `--shutdown-timeout` covers only requests the engine has received. A request
+still waiting for prefill in the sidecar is not one of them, so the engine can exit
+first. To prevent that, start the sidecar with `--metrics-port` and have the model
+server's `preStop` hook call `POST /drain` on that port. The call is accepted only
+over loopback. It returns once the sidecar has no active inference request, and new
+inference requests get a 503 while it is open.
+
+```yaml
+terminationGracePeriodSeconds: 200 # >= sleep + --max-time + --shutdown-timeout + buffer
+containers:
+  - name: vllm
+    args: ["--shutdown-timeout=45"] # add to your existing args
+    lifecycle:
+      preStop:
+        exec:
+          command:
+            - /bin/sh
+            - -c
+            # sleep lets the pod leave the InferencePool before requests are rejected
+            - sleep 15; curl -fsS --max-time 110 -X POST http://127.0.0.1:9090/drain
+```
+
+With `--metrics-cert-dir` set, use `curl -k https://...`. The hook needs `curl` in
+the model server image.
+
+The `sleep` narrows the window before the engine stops, and
+`terminationGracePeriodSeconds` leaves time for the drain to finish. Neither removes
+the window: admission reopens when `/drain` returns, so a request arriving before
+vLLM stops can still fail.
+
+If a proxy in the pod forwards to the metrics port over loopback, `/drain` accepts
+a remote caller.
+
+`preStop` also runs when failed liveness or startup probes trigger a restart. If the
+engine hangs with requests open, this hook delays that restart by about 125 seconds
+(`15 + 110`). Set a shorter probe-level `terminationGracePeriodSeconds` to limit the
+delay.
+
+Run the sidecar as a native sidecar (an init container with `restartPolicy: Always`).
+A regular container gets SIGTERM during the `sleep` and closes the metrics port
+before `/drain` is called.
+
+### Hold admission closed during a planned pause
+
+For a controller that must keep a live sidecar closed after draining, set
+`--enable-held-drain` and an explicit `--metrics-port`. Both control endpoints
+accept only loopback callers. Prevent proxies from forwarding to this listener.
+Keep an independent routing fence in place throughout the operation.
+
+1. Remove the Pod from routing. Allocate one fresh, canonical nonzero UUID for
+   this attempt. Save it outside the Pod before sending any request.
+2. Send `POST /drain/hold/{attempt}` to the metrics listener. Wait for 200
+   from every sidecar before pausing an engine. The call closes admission on
+   all local ranks, including decode-only proxy forwards, and waits for active
+   handlers to finish. New calls receive 503. The sidecar's own health check
+   stays available, and `GET` and `HEAD` on `/metrics`, `/v1/loads` and
+   `/v1/models` still reach the engine. So do those on `/health` when
+   `--health-path` is another path; SGLang then generates a token for each one
+   unless `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0`. The drain does not wait
+   for these reads.
+3. If a call is interrupted, keep the Pod isolated and retry with the same
+   UUID. A canceled wait retains the hold. A different owner or concurrent
+   transition returns 409. Do not treat either outcome as a completed drain.
+   To give up instead, release the attempt. Requests may still be running.
+4. Verify engine recovery and rank identity independently, then send
+   `POST /drain/release/{attempt}` for the same attempt. Wait for 200 before
+   re-admission. If the response is lost, retry it: the last released attempt
+   returns 200 until another hold starts. Never reuse an attempt ID; a hold
+   for the last released attempt returns 409.
+
+This state is local to one sidecar process and is lost on restart. A UUID
+correlates operations and grants no authentication. Track Pod and container
+identity separately. Confirm engine idleness and handle outstanding KV
+transfers outside the proxy. The temporary `POST /drain` hook keeps its
+original lifetime and cannot remove a hold. Leave the feature disabled for
+ordinary preStop hooks.
+
 ## Worker Selection Logic
 
 - **Decode Worker**: Prefer longest prefix match / kv-cache utilization (depends on available scorers) and low load
@@ -306,15 +385,16 @@ sequenceDiagram
 - **Encode Worker**: Selected when multimodal content is detected in the request, after the worker that reads its embeddings (the prefill worker, or the decode worker without a prefill stage). `topology-affinity-filter` or `topology-affinity-scorer` in the `encode` profile picks an encode worker close to that worker
 
 > **Skip prefill** when:
+>
 > - Prefix match / kv-cache hit is high
 > - Prompt is very short
 
 > **Skip encode** when:
+>
 > - Request contains no multimodal content (text-only)
 > - Encode decider rejects the request
 
 ---
-
 
 ## Drawbacks & Limitations
 
@@ -349,6 +429,7 @@ The llm-d Router supports integration with external disaggregated encode/prefill
 ### Labeling Convention Flexibility
 
 By default, llm-d uses the label key `llm-d.ai/role` with values:
+
 - `"encode"` → encode-only pods (multimodal encoding)
 - `"prefill"` → prefill-only pods
 - `"decode"` → decode-capable pods
@@ -358,6 +439,7 @@ By default, llm-d uses the label key `llm-d.ai/role` with values:
 - `"encode-prefill-decode"` → pods capable of all three stages
 
 However, external systems may use alternative labels like:
+
 ```yaml
 role: encode
 role: prefill
@@ -503,6 +585,7 @@ schedulingProfiles:
 TODO: add E/P/D diagram
 
 ---
+
 ## Deciders
 
 Deciders are handler plugins responsible for determining whether a disaggregated stage should be executed for a given request.
@@ -523,6 +606,7 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 **SGLang is not supported.** An SGLang decode server cannot prefill locally: it rejects a request that carries no bootstrap room id with HTTP 400. Every request this plugin keeps local, and every `Prefer: if-available` request its gate forwards, reaches the decode server alone and fails. With the default `nonCachedTokens: 0` the decider never selects prefill, so every request fails. Use `always-disagg-pd-decider` with SGLang. The cost is that SGLang deployments run remote prefill and a KV transfer for every request, including short prompts and prompts already cached on the decode worker, which adds latency that a local prefill would avoid.
 
 **How It Works**
+
 - Once a decode pod is selected, the decider checks how many tokens from the incoming prompt have already been sent to this pod
 
 - If the prompt length is shorter than the configured prompt length threshold (promptTokens), the full request runs locally on the decode worker without remote prefill
@@ -532,6 +616,7 @@ Both roles read the same `nonCachedTokens` / `promptTokens` parameters. Declarin
 - If the non-cached suffix is shorter than the threshold, the full request runs locally on the decode worker without remote prefill
 
 **Configuration**
+
 ```yaml
 - type: prefix-based-pd-decider
   parameters:
@@ -580,6 +665,7 @@ The plugin declares `PrefixCacheMatchInfo` and `TokenizedPrompt` as required dep
 Full P/D and E/P/D configurations that combine the decider and gate roles are in [Configuration Examples](#configuration-examples).
 
 #### Always-Disagg PD Decider
+
 The `always-disagg-pd-decider` is a simpler alternative used mainly for testing or benchmarking.
 It always triggers disaggregation, regardless of prefix cache state or prompt characteristics.
 
@@ -706,13 +792,13 @@ The decode sidecar proxy is responsible for coordinating KV cache transfers betw
 
 Specifies which KV transfer protocol the sidecar uses to coordinate prefill/decode disaggregation. This flag corresponds to the vLLM-side `kv_connector` value set in `--kv-transfer-config` on the serving pods, but uses its own naming convention.
 
-| `--kv-connector` value | vLLM `kv_connector` | Description |
-|---|---|---|
-| `nixlv2` (default) | `NixlConnector` | NIXL-based KV transfer using RDMA/GPU-direct |
-| `shared-storage` | `ExampleConnector` (named `SharedStorageConnector` before vllm-project/vllm#30201) | KV transfer via shared filesystem |
-| `sglang` | — | SGLang disaggregation protocol |
-| `mooncake` | `MooncakeConnector` | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA |
-| `offloading` | `OffloadingConnector` | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
+| `--kv-connector` value | vLLM `kv_connector`                                                                | Description                                                                                                          |
+| ---------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `nixlv2` (default)     | `NixlConnector`                                                                    | NIXL-based KV transfer using RDMA/GPU-direct                                                                         |
+| `shared-storage`       | `ExampleConnector` (named `SharedStorageConnector` before vllm-project/vllm#30201) | KV transfer via shared filesystem                                                                                    |
+| `sglang`               | —                                                                                  | SGLang disaggregation protocol                                                                                       |
+| `mooncake`             | `MooncakeConnector`                                                                | [Mooncake](https://github.com/kvcache-ai/Mooncake) KV transfer using RDMA                                            |
+| `offloading`           | `OffloadingConnector`                                                              | KV transfer over the vLLM CPU offloading tier. The decoder pulls KV from the prefiller via the `p2p` secondary tier. |
 
 With `nixlv2` and `mooncake`, `kv_transfer_params` name the KV of one prompt, so the
 sidecar sends a `/v1/completions` request with several prompts to the decoder only.
@@ -894,17 +980,17 @@ The sidecar's serving TLS flags are shared with the EPP and the coordinator and 
 documented in [TLS](tls.md). `--enable-tls` and `--tls-insecure-skip-verify` configure
 the sidecar's outbound connections to the encode, prefill and decode stages.
 
-| Flag | Env var | Values | Default | Description |
-|---|---|---|---|---|
-| `--enable-tls` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Enable TLS for the specified stages. Example: `--enable-tls=prefiller,decoder` |
-| `--tls-insecure-skip-verify` | — | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none | Skip TLS certificate verification for the specified stages. Example: `--tls-insecure-skip-verify=prefiller` |
-| `--enable-prefiller-sampling` | `ENABLE_PREFILLER_SAMPLING` | `true` / `false` | `false` | If true, the prefill instance is selected randomly from the provided prefill host values. |
-| `--prefiller-path-rewrite` | — | `exact:<from>=<to>` or `prefix:<from>=<to>`, repeatable | none | Rewrite the path of prefill requests, for a prefill endpoint behind a proxy that routes only its own paths. `exact` matches only the path `<from>` and replaces it with `<to>`; `prefix` matches `<from>` and every path under it, by path element (`/v1` matches `/v1/chat/completions` but not `/v10`), and replaces that prefix with `<to>`. The types follow the Kubernetes Ingress `pathType`. `<from>` and `<to>` are decoded paths: `<from>` is compared with the request's decoded path and `<to>` is percent-encoded where needed when the request is sent, so write both without percent-encoding (`/` rather than `%2F`); neither may contain `?` or `#`. Rules apply in order and the first match wins, so list specific rules before broader ones; a rule that an earlier one always matches is accepted but never applies. A request no rule matches keeps its path, the query string is kept, and decode requests are unchanged. YAML: `prefiller-path-rewrites: [{type: Exact, from: ..., to: ...}]`. Example: `--prefiller-path-rewrite=exact:/v1/chat/completions=/v1/projects/P/locations/L/endpoints/E/chat/completions`. |
-| `--enable-ssrf-protection` | — | `true` / `false` | `false` | Enable SSRF protection using InferencePool allowlisting. See [SSRF Protection](#ssrf-protection). |
-| `--tracing` | — | `true` / `false` | `false` | Enable OpenTelemetry tracing. See [Sidecar Tracing](#sidecar-tracing). |
-| `--enable-tool-calling-telemetry` | — | `true` / `false` | `false` | Observe tool-calling request fields. Traces and the metrics listener are configured separately. |
-| `--metrics-port` | — | port | `0` (disabled) | Serve Prometheus `/metrics` on this port. See [P/D sidecar metrics](metrics.md#pd-sidecar). |
-| `--health-path` | — | clean path (e.g. `/proxy/health`) | `/health` | HTTP path for the sidecar's own `GET`/`HEAD` health check (`200 OK`). Set a path other than `/health` so `GET`/`HEAD` `/health` passes through to the local decoder model server (update any Kubernetes probes on the sidecar container to match). Do not use a path the model server serves, such as `/metrics`, which the sidecar would then answer instead. The inference paths the sidecar serves are rejected. YAML: `health-path`. |
+| Flag                              | Env var                     | Values                                                          | Default        | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | --------------------------- | --------------------------------------------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--enable-tls`                    | —                           | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none           | Enable TLS for the specified stages. Example: `--enable-tls=prefiller,decoder`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `--tls-insecure-skip-verify`      | —                           | `prefiller`, `decoder`, `encoder` (comma-separated or repeated) | none           | Skip TLS certificate verification for the specified stages. Example: `--tls-insecure-skip-verify=prefiller`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `--enable-prefiller-sampling`     | `ENABLE_PREFILLER_SAMPLING` | `true` / `false`                                                | `false`        | If true, the prefill instance is selected randomly from the provided prefill host values.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `--prefiller-path-rewrite`        | —                           | `exact:<from>=<to>` or `prefix:<from>=<to>`, repeatable         | none           | Rewrite the path of prefill requests, for a prefill endpoint behind a proxy that routes only its own paths. `exact` matches only the path `<from>` and replaces it with `<to>`; `prefix` matches `<from>` and every path under it, by path element (`/v1` matches `/v1/chat/completions` but not `/v10`), and replaces that prefix with `<to>`. The types follow the Kubernetes Ingress `pathType`. `<from>` and `<to>` are decoded paths: `<from>` is compared with the request's decoded path and `<to>` is percent-encoded where needed when the request is sent, so write both without percent-encoding (`/` rather than `%2F`); neither may contain `?` or `#`. Rules apply in order and the first match wins, so list specific rules before broader ones; a rule that an earlier one always matches is accepted but never applies. A request no rule matches keeps its path, the query string is kept, and decode requests are unchanged. YAML: `prefiller-path-rewrites: [{type: Exact, from: ..., to: ...}]`. Example: `--prefiller-path-rewrite=exact:/v1/chat/completions=/v1/projects/P/locations/L/endpoints/E/chat/completions`. |
+| `--enable-ssrf-protection`        | —                           | `true` / `false`                                                | `false`        | Enable SSRF protection using InferencePool allowlisting. See [SSRF Protection](#ssrf-protection).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `--tracing`                       | —                           | `true` / `false`                                                | `false`        | Enable OpenTelemetry tracing. See [Sidecar Tracing](#sidecar-tracing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `--enable-tool-calling-telemetry` | —                           | `true` / `false`                                                | `false`        | Observe tool-calling request fields. Traces and the metrics listener are configured separately.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `--metrics-port`                  | —                           | port                                                            | `0` (disabled) | Serve Prometheus `/metrics` on this port. See [P/D sidecar metrics](metrics.md#pd-sidecar).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `--health-path`                   | —                           | clean path (e.g. `/proxy/health`)                               | `/health`      | HTTP path for the sidecar's own `GET`/`HEAD` health check (`200 OK`). Set a path other than `/health` so `GET`/`HEAD` `/health` passes through to the local decoder model server (update any Kubernetes probes on the sidecar container to match). Do not use a path the model server serves, such as `/metrics`, which the sidecar would then answer instead. The inference paths the sidecar serves are rejected. YAML: `health-path`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 ### Sidecar Tracing
 
@@ -925,15 +1011,15 @@ sampled traces.
 
 The exporter is configured with the standard OpenTelemetry environment variables:
 
-| Env var | Default | Description |
-|---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Plaintext `localhost:4317` (gRPC) or `localhost:4318` (HTTP) | Collector endpoint. The loopback default applies only when no endpoint, insecure, or certificate variable is set. |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `grpc` | `grpc` or `http/protobuf`. |
-| `OTEL_TRACES_EXPORTER` | `otlp` | `otlp`, `console` (pretty-printed spans on stdout), or `none`. |
-| `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`. |
-| `OTEL_TRACES_SAMPLER_ARG` | `0.1` | Sampling ratio in `[0, 1]` for the `traceidratio` samplers. |
-| `OTEL_TRACES_ENABLED_SCOPES` | unset (all scopes) | Comma-separated instrumentation scopes to trace, such as `llm-d-router/pkg/epp/handlers`. Names match exactly and case-sensitively; each package's scope name is its `TracerScope` constant under `pkg/`, such as `pkg/kvcache/constants.go`. Read once at startup. Spans from other scopes are dropped. Their children attach to the nearest enabled ancestor, which can be the remote parent from an incoming `traceparent` header, or start a new trace when there is none. The HTTP server and client spans from `otelhttp` are not filtered. `Tracer()` with no scope uses the default `llm-d-router` scope, as the sidecar NIXL parallel-leg spans do, so list it too to keep those spans. This variable is specific to llm-d-router. |
-| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | — | Override the service name and add resource attributes such as `k8s.pod.name`. |
+| Env var                                                             | Default                                                      | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Plaintext `localhost:4317` (gRPC) or `localhost:4318` (HTTP) | Collector endpoint. The loopback default applies only when no endpoint, insecure, or certificate variable is set.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `grpc`                                                       | `grpc` or `http/protobuf`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `OTEL_TRACES_EXPORTER`                                              | `otlp`                                                       | `otlp`, `console` (pretty-printed spans on stdout), or `none`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `OTEL_TRACES_SAMPLER`                                               | `parentbased_traceidratio`                                   | `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `OTEL_TRACES_SAMPLER_ARG`                                           | `0.1`                                                        | Sampling ratio in `[0, 1]` for the `traceidratio` samplers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `OTEL_TRACES_ENABLED_SCOPES`                                        | unset (all scopes)                                           | Comma-separated instrumentation scopes to trace, such as `llm-d-router/pkg/epp/handlers`. Names match exactly and case-sensitively; each package's scope name is its `TracerScope` constant under `pkg/`, such as `pkg/kvcache/constants.go`. Read once at startup. Spans from other scopes are dropped. Their children attach to the nearest enabled ancestor, which can be the remote parent from an incoming `traceparent` header, or start a new trace when there is none. The HTTP server and client spans from `otelhttp` are not filtered. `Tracer()` with no scope uses the default `llm-d-router` scope, as the sidecar NIXL parallel-leg spans do, so list it too to keep those spans. This variable is specific to llm-d-router. |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`                     | —                                                            | Override the service name and add resource attributes such as `k8s.pod.name`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 ### SSRF Protection
 
@@ -974,12 +1060,12 @@ Enabling the flag requires:
   metadata:
     name: pd-sidecar-ssrf-protection
   rules:
-  - apiGroups: ["inference.networking.k8s.io"]
-    resources: ["inferencepools"]
-    verbs: ["list", "watch"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["list", "watch"]
+    - apiGroups: ["inference.networking.k8s.io"]
+      resources: ["inferencepools"]
+      verbs: ["list", "watch"]
+    - apiGroups: [""]
+      resources: ["pods"]
+      verbs: ["list", "watch"]
   ```
 
   Without the `inferencepools` permissions the sidecar does not start serving.
@@ -1012,19 +1098,19 @@ spec:
       llm-d.ai/role: decode
   policyTypes: ["Ingress"]
   ingress:
-  - from:
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: <gateway namespace>
-      podSelector:
-        matchLabels:
-          <gateway data plane pod label>
-    - podSelector:
-        matchLabels:
-          llm-d-router-gateway: <router release name>
-    ports:
-    - port: 8000
-      protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: <gateway namespace>
+          podSelector:
+            matchLabels:
+              <gateway data plane pod label>
+        - podSelector:
+            matchLabels:
+              llm-d-router-gateway: <router release name>
+      ports:
+        - port: 8000
+          protocol: TCP
 ```
 
 The prefill pods do not call the decode sidecar, so they need no entry. The
@@ -1045,6 +1131,7 @@ sidecar calls the prefill pods and the local engine, and egress stays open.
 ---
 
 ## References
+
 - vLLM: [Disaggregated Prefill](https://docs.vllm.ai/en/latest/features/disagg_prefill/)
 - vLLM: [Encode Prefill Decode Disaggregation Design](https://docs.google.com/document/d/1aed8KtC6XkXtdoV87pWT0a8OJlZ-CpnuLLzmR8l9BAE/edit?tab=t.0#heading=h.9xkkijtnbbje)
 - vLLM: [Disaggregated Encoder](https://docs.vllm.ai/en/latest/features/disagg_encoder/)

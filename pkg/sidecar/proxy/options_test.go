@@ -716,6 +716,18 @@ func TestNewOptionsWithEnvVars(t *testing.T) {
 	}
 }
 
+func TestHeldDrainOption(t *testing.T) {
+	opts, fs := newTestOptions(t)
+	require.False(t, opts.EnableHeldDrain)
+	enabled := true
+	opts.mergeYAMLConfiguration(yamlConfiguration{EnableHeldDrain: &enabled})
+	require.True(t, opts.EnableHeldDrain)
+	require.ErrorContains(t, opts.Validate(), "--metrics-port")
+	require.NoError(t, fs.Parse([]string{"--enable-held-drain=false"}))
+	opts.mergeYAMLConfiguration(yamlConfiguration{EnableHeldDrain: &enabled})
+	require.False(t, opts.EnableHeldDrain)
+}
+
 func TestToolCallingTelemetryOption(t *testing.T) {
 	opts := NewOptions()
 	require.False(t, opts.EnableToolCallingTelemetry)
