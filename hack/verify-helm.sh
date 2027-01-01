@@ -959,17 +959,18 @@ verify_pdb_validation_failure() {
 }
 verify_pdb_render() {
   local chart="$1"
-  shift
+  local min_available="$2"
+  shift 2
   local output
   if ! output=$("${HELM}" template pdb-validation "${SCRIPT_ROOT}/config/charts/${chart}" \
       --namespace pdb-test --set router.modelServers.matchLabels.app=llm-instance-gateway \
       --set router.inferencePool.create=false --set router.epp.podDisruptionBudget.enabled=true \
-      --set router.epp.podDisruptionBudget.minAvailable=1 "$@" 2>&1); then
+      --set router.epp.podDisruptionBudget.minAvailable="${min_available}" "$@" 2>&1); then
     echo "${chart}: PDB rendering failed for $*: ${output}"
     exit 1
   fi
   if ! grep -q "^kind: PodDisruptionBudget$" <<<"${output}" || \
-     ! grep -q "^  minAvailable: 1$" <<<"${output}"; then
+     ! grep -q "^  minAvailable: ${min_available}$" <<<"${output}"; then
     echo "${chart}: PDB missing or incorrect minAvailable for $*: ${output}"
     exit 1
   fi
@@ -981,9 +982,10 @@ verify_pdb_validation_failure "enabled without a disruption field" \
   --set router.epp.haMode=leader-elected --set router.epp.replicas=2 --set router.epp.podDisruptionBudget.enabled=true
 verify_pdb_validation_failure "minAvailable with a single replica" \
   --set router.epp.podDisruptionBudget.enabled=true --set router.epp.podDisruptionBudget.minAvailable=1
-verify_pdb_render llm-d-router-gateway \
+verify_pdb_render llm-d-router-standalone 0 --set router.epp.replicas=1
+verify_pdb_render llm-d-router-gateway 1 \
   --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
-verify_pdb_render llm-d-router-standalone \
+verify_pdb_render llm-d-router-standalone 1 \
   --set router.proxy.mode=service --set router.epp.haMode=priority-routing
 echo "PodDisruptionBudget validation checks passed."
 
