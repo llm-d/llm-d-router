@@ -555,7 +555,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.autoscaling.behavior` | Scaling behavior policies for HPA scale-up and scale-down. | `{}` |
 | `router.epp.autoscaling.metrics` | Custom HPA v2 metrics override; replaces auto-generated CPU and memory metrics. Target percentage fields remain range-validated if defined. | `[]` |
 | `router.epp.extProcPort` | Port used by the EPP listener and its chart-managed gRPC clients. An explicit `router.epp.flags.grpc-port` takes precedence. | `9002` |
-| `router.epp.grpcHealthPort` | Plaintext gRPC port serving EPP liveness, readiness, and drain-aware health checks. | `9003` |
+| `router.epp.grpcHealthPort` | Plaintext gRPC port serving EPP liveness, readiness, and drain-aware health checks. The render fails if `router.epp.flags.grpc-health-port` differs from the port of a deployed EPP. | `9003` |
 | `router.epp.image.registry` | EPP container image registry. | `ghcr.io/llm-d` |
 | `router.epp.image.repository` | EPP container image repository. | `llm-d-router-endpoint-picker` |
 | `router.epp.image.tag` | EPP container image tag. Ignored when `digest` is set. | `main` |

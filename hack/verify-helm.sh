@@ -3684,6 +3684,44 @@ for extra_ports_service in extra-ports-epp extra-ports-epp-backup; do
     --set provider.name=gke --set router.epp.haMode=gke-preferred-backends
 done
 
+echo "Verifying the EPP health port and its flag override..."
+# Usage: verify_health_port <chart> <port> <space-separated EPP deployments> <helm args...>
+verify_health_port() {
+  local chart="$1" port="$2" want="" got name
+  for name in $3; do
+    want+="${name} --grpc-health-port ${port} ${port} ${port} ${port} ${port}"$'\n'
+  done
+  shift 3
+  got="$("${HELM}" template "${SCRIPT_ROOT}/config/charts/${chart}" "$@" | "${YQ}" -N 'select(.kind == "Deployment") | .metadata.name as $name | .spec.template.spec.containers[] | select(.name == "epp") | $name + " " + (.args | join(" ") | [match("--grpc-health-port[ =]*[^ ]*"; "g").string] | join(" ")) + " " + (.ports[] | select(.name == "grpc-health") | .containerPort | tostring) + " " + (.startupProbe.grpc.port | tostring) + " " + (.livenessProbe.grpc.port | tostring) + " " + (.readinessProbe.grpc.port | tostring)' | sort)"
+  if [ "${got}" != "${want%$'\n'}" ]; then
+    printf 'Unexpected EPP health port (%s) for %s, want:\n%sgot:\n%s\n' "${chart}" "$*" "${want}" "${got}"
+    exit 1
+  fi
+}
+health_args=(--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false)
+health_flag=router.epp.flags.grpc-health-port
+verify_health_port llm-d-router-gateway 9003 release-name-epp "${health_args[@]}" --set "${health_flag}=9003"
+verify_health_port llm-d-router-standalone 9555 release-name-epp "${health_args[@]}" --set router.epp.grpcHealthPort=9555 --set-string "${health_flag}= 9555 "
+for unset_flag in null '""'; do
+  verify_health_port llm-d-router-standalone 9003 release-name-epp "${health_args[@]}" --set-json "${health_flag}=${unset_flag}"
+done
+# EPP parses all of these as 9003.
+for flag_port in 0x232b 9_003 021453; do
+  verify_health_port llm-d-router-standalone 9003 release-name-epp "${health_args[@]}" --set-string "${health_flag}=${flag_port}"
+done
+for flag_port in 9555 9003.5 0 '"9003.5"' '"09003"' '"0x232c"'; do
+  expect_reject llm-d-router-standalone "${health_flag} (${flag_port//\"/}) conflicts with router.epp.grpcHealthPort (9003); set" \
+    "${health_args[@]}" --set-json "${health_flag}=${flag_port}"
+done
+expect_reject llm-d-router-gateway "${health_flag} (9003) conflicts with router.epp.grpcHealthPort (9555); set" \
+  "${health_args[@]}" --set router.epp.grpcHealthPort=9555 --set "${health_flag}=9003"
+# No release-level EPP is deployed here, so only the port of each role counts.
+health_role_args=("${coordinator_args[@]}" "${per_role_flags[@]}" --set router.coordinator.roles.decode.epp.grpcHealthPort=9600)
+verify_health_port llm-d-router-standalone 9600 "release-name-decode-epp release-name-prefill-epp" "${health_role_args[@]}" \
+  --set router.coordinator.roles.prefill.epp.grpcHealthPort=9600 --set "${health_flag}=9600"
+expect_reject llm-d-router-standalone "${health_flag} (9601) conflicts with router.epp.grpcHealthPort (9600) for the decode EPP" \
+  "${health_role_args[@]}" --set router.coordinator.roles.prefill.epp.grpcHealthPort=9601 --set "${health_flag}=9601"
+
 echo "Verifying the llm-d-router-linked chart..."
 linked_chart="llm-d-router-linked"
 ${HELM} dependency ${DEP_CMD} "${SCRIPT_ROOT}/config/charts/${linked_chart}" || exit 1

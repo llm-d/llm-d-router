@@ -227,6 +227,17 @@ Parameters: root and serviceName (the OTEL_SERVICE_NAME value).
               - --config-file
               - "/config/{{ .Values.router.epp.pluginsConfigFile }}"
           {{- $grpcHealthPort := .Values.router.epp.grpcHealthPort | default 9003 }}
+          {{- /* The probes use grpcHealthPort, so the flag must not move the listener. int parses 0x232b as EPP does, and a fraction gives 0. */}}
+          {{- $healthFlag := index $eppFlags "grpc-health-port" }}
+          {{- $flagPort := toString $healthFlag | trim }}
+          {{- if not (or (kindIs "invalid" $healthFlag) (eq $flagPort "") (eq (int $flagPort) (int (toString $grpcHealthPort)))) }}
+            {{- $setBy := "" }}
+            {{- with (.Values.router.coordinator | default dict).eppRole }}
+              {{- $setBy = printf " for the %s EPP (router.epp with router.coordinator.roles.%s.epp merged over it)" . . }}
+            {{- end }}
+            {{- fail (printf "router.epp.flags.grpc-health-port (%v) conflicts with router.epp.grpcHealthPort (%v)%s; set grpcHealthPort instead" $healthFlag $grpcHealthPort $setBy) }}
+          {{- end }}
+          {{- $_ := unset $eppFlags "grpc-health-port" }}
               - --grpc-health-port
               - "{{ $grpcHealthPort }}"
           {{- if include "llm-d-router.epp.healthCheckingRequired" . }}
