@@ -28,6 +28,15 @@ const (
 	// EngineCapacityExtractorType is the plugin type identifier for the
 	// engine capacity extractor.
 	EngineCapacityExtractorType = "engine-capacity-extractor"
+
+	// MaxNumSeqsAnnotation overrides the endpoint's MaxNumSeqs limit on a Pod
+	// when limits come from non-CLI sources such as config files or env vars.
+	MaxNumSeqsAnnotation = "llm-d.ai/max-num-seqs"
+
+	// MaxQueuedRequestsAnnotation overrides the endpoint's MaxQueuedRequests
+	// limit on a Pod when limits come from non-CLI sources such as config files
+	// or env vars.
+	MaxQueuedRequestsAnnotation = "llm-d.ai/max-queued-requests"
 )
 
 // EngineCapacityAttributeKey identifies the EngineCapacity attribute stored on

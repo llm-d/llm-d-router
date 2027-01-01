@@ -32,6 +32,7 @@ package enginecapacity
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -44,6 +45,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
 )
@@ -76,6 +78,27 @@ const (
 	// maxWaitingQueueLengthFlag is llm-d-inference-sim's cap on the waiting
 	// queue of one data-parallel rank. Each rank serves on a port of its own.
 	maxWaitingQueueLengthFlag = "--max-waiting-queue-length"
+
+	// maxRunningRequestsFlag is SGLang's cap on concurrent running requests.
+	// With attention data parallelism, SGLang divides it across attention-DP ranks.
+	maxRunningRequestsFlag = "--max-running-requests"
+	// enableDPAttentionFlag enables attention data parallelism in SGLang.
+	enableDPAttentionFlag = "--enable-dp-attention"
+
+	// maxBatchSizeFlag is trtllm-serve's cap on concurrent sequences in a batch.
+	maxBatchSizeFlag = "--max-batch-size"
+)
+
+// Engine type names matching core-metrics-extractor's built-in engine labels.
+const (
+	engineVLLM         = "vllm"
+	engineVLLMOmni     = "vllm-omni"
+	engineSGLang       = "sglang"
+	engineTRTLLMServe  = "trtllm-serve"
+	engineTritonTRTLLM = "triton-tensorrt-llm"
+	engineTriton       = "triton"
+	engineAtom         = "atom"
+	engineTokenSpeed   = "tokenspeed"
 )
 
 // vLLM data-parallel flags, each in its long and short form.
@@ -136,8 +159,9 @@ func (c podCapacity) forEndpoint(ep fwkdl.Endpoint, podEndpoints int) *attrengin
 // EngineCapacityExtractor stamps each endpoint with an EngineCapacity attribute.
 // It registers for both endpoint lifecycle events and Pod k8s notifications.
 type EngineCapacityExtractor struct {
-	typedName fwkplugin.TypedName
-	dk        fwkplugin.DataKey
+	typedName      fwkplugin.TypedName
+	dk             fwkplugin.DataKey
+	engineLabelKey string
 	// slot pins the EngineCapacity value type at construction so a future change
 	// to the declared type surfaces at the assignment boundary, not in
 	// downstream readers.
@@ -155,17 +179,34 @@ type EngineCapacityExtractor struct {
 	capacities map[types.NamespacedName]podCapacity
 }
 
+type extractorParams struct {
+	// EngineLabelKey is the Pod label key used to identify the engine type.
+	// Defaults to llm-d.ai/engine-type.
+	EngineLabelKey string `json:"engineLabelKey,omitempty"`
+}
+
 // Factory is the plugin factory for engine-capacity-extractor.
 func Factory(name string, parameters *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
 	if name == "" {
 		name = attrenginecapacity.EngineCapacityExtractorType
 	}
+	var params extractorParams
+	if parameters != nil {
+		if err := parameters.Decode(&params); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal engine-capacity-extractor config: %w", err)
+		}
+	}
+	engineLabelKey := params.EngineLabelKey
+	if engineLabelKey == "" {
+		engineLabelKey = fwkplugins.EngineTypeLabelKey
+	}
 	return &EngineCapacityExtractor{
-		typedName:  fwkplugin.TypedName{Type: attrenginecapacity.EngineCapacityExtractorType, Name: name},
-		dk:         attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name),
-		slot:       fwkdl.NewSlot[*attrenginecapacity.EngineCapacity](attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name)),
-		endpoints:  make(map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint),
-		capacities: make(map[types.NamespacedName]podCapacity),
+		typedName:      fwkplugin.TypedName{Type: attrenginecapacity.EngineCapacityExtractorType, Name: name},
+		dk:             attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name),
+		engineLabelKey: engineLabelKey,
+		slot:           fwkdl.NewSlot[*attrenginecapacity.EngineCapacity](attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(name)),
+		endpoints:      make(map[types.NamespacedName]map[types.NamespacedName]fwkdl.Endpoint),
+		capacities:     make(map[types.NamespacedName]podCapacity),
 	}, nil
 }
 
@@ -296,7 +337,7 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 		return nil
 	}
 
-	capacity, ok := parsePodEngineCapacity(obj)
+	capacity, ok := parsePodEngineCapacityWithLabel(obj, h.ext.engineLabelKey)
 	if !ok {
 		return nil
 	}
@@ -311,11 +352,20 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 	return nil
 }
 
-// parsePodEngineCapacity extracts the engine's request limits and
-// data-parallel layout from the pod's containers. The first container whose
-// command line sets a limit supplies them all. Reports false when no container
-// sets one.
+// parsePodEngineCapacity extracts the engine's request limits using the
+// default engine-type label key.
 func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) {
+	return parsePodEngineCapacityWithLabel(obj, fwkplugins.EngineTypeLabelKey)
+}
+
+// parsePodEngineCapacityWithLabel extracts the engine's request limits and
+// data-parallel layout from the pod's containers, then applies any explicit Pod
+// annotation overrides. The first container whose command line sets a limit
+// supplies the CLI-derived values. Reports false when neither container flags
+// nor Pod annotations set a limit.
+func parsePodEngineCapacityWithLabel(obj *unstructured.Unstructured, engineLabelKey string) (podCapacity, bool) {
+	engineType := strings.ToLower(strings.TrimSpace(obj.GetLabels()[engineLabelKey]))
+	var capacity podCapacity
 	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
 	for _, c := range containers {
 		container, ok := c.(map[string]any)
@@ -331,47 +381,148 @@ func parsePodEngineCapacity(obj *unstructured.Unstructured) (podCapacity, bool) 
 				}
 			}
 		}
-		var capacity podCapacity
-		if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
-			capacity.hasSeqs = true
-			capacity.engine = *maxNumSeqs
-			capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
-			// vLLM's cap counts the running requests too, so no more than the cap ever run.
-			// A cap of 0 rejects every request.
-			if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil {
-				capacity.engine = min(capacity.engine, *inFlight)
-				capacity.port = min(capacity.port, *inFlight)
-			}
-		}
-		capacity.engineQueue, capacity.portQueue = parseQueueCap(tokens, capacity.port)
-		if capacity != (podCapacity{}) {
-			return capacity, true
+		if parsed := parseContainerCapacity(tokens, engineType); parsed != (podCapacity{}) {
+			capacity = parsed
+			break
 		}
 	}
-	return podCapacity{}, false
+	capacity = applyPodAnnotations(capacity, obj.GetAnnotations())
+	if capacity == (podCapacity{}) {
+		return podCapacity{}, false
+	}
+	return capacity, true
 }
 
-// parseQueueCap returns the requests that can wait on one engine and on the
-// engines behind one API server port before the server rejects the next one,
-// or nil when the command line does not tell. portSeqs is the --max-num-seqs
-// total of the port, or zero when unknown.
-func parseQueueCap(tokens []string, portSeqs int64) (engine, port *int64) {
+// applyPodAnnotations overlays explicit Pod annotation overrides onto the
+// CLI-derived capacity. Each annotation is applied independently.
+func applyPodAnnotations(capacity podCapacity, annotations map[string]string) podCapacity {
+	if seqs := parseNonNegativeAnnotation(annotations, attrenginecapacity.MaxNumSeqsAnnotation); seqs != nil {
+		capacity.hasSeqs = true
+		capacity.engine = *seqs
+		capacity.port = *seqs
+	}
+	if queue := parseNonNegativeAnnotation(annotations, attrenginecapacity.MaxQueuedRequestsAnnotation); queue != nil {
+		capacity.engineQueue = queue
+		capacity.portQueue = queue
+	}
+	return capacity
+}
+
+func parseNonNegativeAnnotation(annotations map[string]string, key string) *int64 {
+	raw, ok := annotations[key]
+	if !ok {
+		return nil
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || parsed < 0 {
+		return nil
+	}
+	return &parsed
+}
+
+// parseContainerCapacity extracts request limits from a single container's
+// normalized command-line tokens, dispatched by engineType.
+func parseContainerCapacity(tokens []string, engineType string) podCapacity {
+	switch engineType {
+	case engineVLLM, engineVLLMOmni:
+		return parseVLLMCapacity(tokens)
+	case engineSGLang:
+		return parseSGLangCapacity(tokens)
+	case engineTRTLLMServe:
+		return parseTRTLLMServeCapacity(tokens)
+	case engineTritonTRTLLM, engineTriton, engineAtom, engineTokenSpeed:
+		// These engines configure capacity via config files or non-CLI sources;
+		// operators supply limits via Pod annotations.
+		return podCapacity{}
+	default:
+		if engineType != "" {
+			return podCapacity{}
+		}
+		return parseFallbackCapacity(tokens)
+	}
+}
+
+func parseVLLMCapacity(tokens []string) podCapacity {
+	var capacity podCapacity
+	if maxNumSeqs := parseMaxNumSeqs(tokens); maxNumSeqs != nil {
+		capacity.hasSeqs = true
+		capacity.engine = *maxNumSeqs
+		capacity.port = saturatingMul(*maxNumSeqs, portEngines(tokens))
+		// vLLM's cap counts the running requests too, so no more than the cap ever run.
+		// A cap of 0 rejects every request.
+		if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil {
+			capacity.engine = min(capacity.engine, *inFlight)
+			capacity.port = min(capacity.port, *inFlight)
+		}
+	}
+	if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil && (capacity.port > 0 || *inFlight == 0) {
+		waiting := max(0, *inFlight-capacity.port)
+		capacity.engineQueue = &waiting
+		capacity.portQueue = &waiting
+	}
+	return capacity
+}
+
+func parseSGLangCapacity(tokens []string) podCapacity {
+	var capacity podCapacity
+	ranks := sglangRanks(tokens)
+	if maxRunning := lastPositiveInt(tokens, maxRunningRequestsFlag); maxRunning != nil {
+		capacity.hasSeqs = true
+		perRank := *maxRunning / sglangAttentionDPDivisor(tokens)
+		capacity.engine = perRank
+		capacity.port = saturatingMul(perRank, ranks)
+	}
 	mode := lastValue(tokens, disaggregationModeFlag)
 	unified := mode == "" || mode == disaggregationModeNull
 	if queued := lastNonNegativeInt(tokens, maxQueuedRequestsFlag); queued != nil && unified {
-		total := saturatingMul(*queued, sglangRanks(tokens))
-		return queued, &total
+		total := saturatingMul(*queued, ranks)
+		capacity.engineQueue = queued
+		capacity.portQueue = &total
 	}
-	if queued := lastNonNegativeInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
-		return queued, queued
+	return capacity
+}
+
+func parseTRTLLMServeCapacity(tokens []string) podCapacity {
+	var capacity podCapacity
+	if maxBatch := lastPositiveInt(tokens, maxBatchSizeFlag); maxBatch != nil {
+		capacity.hasSeqs = true
+		capacity.engine = *maxBatch
+		capacity.port = *maxBatch
 	}
-	// The engines share vLLM's cap, so it bounds the queue of each and of all.
-	// A cap of 0 leaves no room for a waiting request, whatever --max-num-seqs.
-	if inFlight := lastNonNegativeInt(tokens, maxNumQueuedReqsFlag); inFlight != nil && (portSeqs > 0 || *inFlight == 0) {
-		waiting := max(0, *inFlight-portSeqs)
-		return &waiting, &waiting
+	return capacity
+}
+
+func parseFallbackCapacity(tokens []string) podCapacity {
+	capacity := parseVLLMCapacity(tokens)
+	if !capacity.hasSeqs && capacity.engineQueue == nil {
+		if sglang := parseSGLangCapacity(tokens); sglang != (podCapacity{}) {
+			return sglang
+		}
+		if trtllm := parseTRTLLMServeCapacity(tokens); trtllm != (podCapacity{}) {
+			return trtllm
+		}
 	}
-	return nil, nil
+	if capacity.engineQueue == nil {
+		if queued := lastNonNegativeInt(tokens, maxWaitingQueueLengthFlag); queued != nil {
+			capacity.engineQueue = queued
+			capacity.portQueue = queued
+		}
+	}
+	return capacity
+}
+
+// sglangAttentionDPDivisor returns the number of attention data-parallel ranks
+// that split SGLang's --max-running-requests.
+func sglangAttentionDPDivisor(tokens []string) int64 {
+	if attnDP := lastPositiveInt(tokens, sglangAttnDPSizeFlags...); attnDP != nil && *attnDP > 1 {
+		return *attnDP
+	}
+	if lastBool(tokens, enableDPAttentionFlag) {
+		if dp := lastPositiveInt(tokens, sglangDPSizeFlags...); dp != nil {
+			return *dp
+		}
+	}
+	return 1
 }
 
 // sglangRanks returns the number of data-parallel ranks of an SGLang server,
