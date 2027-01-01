@@ -42,6 +42,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
+	p2psourceconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/constants"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/disagg"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/test/utils"
@@ -1267,7 +1268,79 @@ func TestProduce_SpeculativeOnlySource_NoStash(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// Producers without tier data keep the unweighted count.
+func TestPreRequest_PartialBlockBelowFloor(t *testing.T) {
+	p := New("test", Config{MinCachedTokenDelta: 2048})
+	src := endpoint(p, "pod-src", "10.0.0.2", 0)
+	src.Put(p.prefixMatchDataKey, attrprefix.NewPrefixCacheMatchInfo(32, 32, 64).WithCachedTokens(2016))
+	prefill := endpoint(p, "pod-prefill", "10.0.0.1", 0)
+	prefill.Put(p.prefixMatchDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 32, 64).WithCachedTokens(0))
+	req := preRequest(p, "req-partial", nil)
+
+	require.NoError(t, p.Produce(t.Context(), req, []scheduling.Endpoint{src, prefill}))
+	require.NoError(t, p.PreRequest(t.Context(), req, prefillOnly(prefill)))
+
+	assertNoSource(t, req)
+	assertPrefillHeader(t, req, "10.0.0.1", defaultP2PConnectorPort)
+	decision, ok := scheduling.ReadRequestAttribute[attrprefix.P2PSourceDecision](req, p.decisionDataKey)
+	require.True(t, ok)
+	assert.Equal(t, p2psourceconstants.OutcomeBelowFloor, decision.Outcome)
+	assert.Zero(t, decision.PulledTokens)
+}
+
+func TestPreRequest_PartialBlockLead(t *testing.T) {
+	// The batch has three 12-token prompts and two 6-token prompts.
+	match := func(blocks, tokens int) *attrprefix.PrefixCacheMatchInfo {
+		return attrprefix.NewPrefixCacheMatchInfo(blocks, 5, testBlockSize).WithCachedTokens(tokens)
+	}
+	for _, tc := range []struct {
+		name     string
+		local    *attrprefix.PrefixCacheMatchInfo
+		wantLead int
+	}{
+		{"one_short_prompt", match(1, 12), 24},
+		{"explicit_zero", match(1, 0), 36},
+		{"confirmed_blocks_limit", match(2, 24).WithConfirmedCachedBlockCount(1), 20},
+		{"token_estimate_limit", match(2, 12).WithConfirmedCachedBlockCount(1), 24},
+		{"tier_data", match(1, 12).WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 1}), 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := New("test", Config{MinCachedTokenDelta: tc.wantLead})
+			src := endpoint(p, "pod-src", "10.0.0.2", 0)
+			src.Put(p.prefixMatchDataKey, match(3, 36))
+			computing := endpoint(p, "pod-comp", "10.0.0.1", 0)
+			computing.Put(p.prefixMatchDataKey, tc.local)
+			req := preRequest(p, "req-lead", nil)
+
+			require.NoError(t, p.Produce(t.Context(), req, []scheduling.Endpoint{src}))
+			require.NoError(t, p.PreRequest(t.Context(), req, decodeOnly(computing)))
+
+			assertSource(t, req, "10.0.0.2", defaultP2PConnectorPort)
+			decision, ok := scheduling.ReadRequestAttribute[attrprefix.P2PSourceDecision](req, p.decisionDataKey)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantLead, decision.PulledTokens)
+		})
+	}
+}
+
+func TestProduce_PartialBlocksOutsideSamplingBand(t *testing.T) {
+	p := New("test", Config{})
+	// Four 3-token prompts trail two full blocks by 20 tokens, outside the 16-token band.
+	short := endpoint(p, "short", "10.0.0.1", 0)
+	short.Put(p.prefixMatchDataKey, attrprefix.NewPrefixCacheMatchInfo(4, 6, testBlockSize).WithCachedTokens(12))
+	full := endpoint(p, "full", "10.0.0.2", 0)
+	full.Put(p.prefixMatchDataKey, attrprefix.NewPrefixCacheMatchInfo(2, 6, testBlockSize).WithCachedTokens(32))
+
+	// With equal weights, reversing the order exposes either peer if both are eligible.
+	for _, eps := range [][]scheduling.Endpoint{{short, full}, {full, short}} {
+		req := preRequest(p, "req-band", nil)
+		require.NoError(t, p.Produce(t.Context(), req, eps))
+		assert.Equal(t, "10.0.0.2:8080", bestHost(t, p, req))
+		_, hasFloor := readReusablePrefixTokens(req, "test")
+		assert.False(t, hasFloor)
+	}
+}
+
+// Block-only matches fall back to the unweighted count.
 func TestProduce_NoTierData_FallsBackToUnweighted(t *testing.T) {
 	ctx := utils.NewTestContext(t)
 	p := New("test", Config{MinCachedTokenDelta: 1})
