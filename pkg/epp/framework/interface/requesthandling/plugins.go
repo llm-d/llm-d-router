@@ -206,9 +206,10 @@ type TimeoutAwareProducer interface {
 // RequestAbandoned is an optional interface for DataProducer and
 // RequestHeaderProcessor implementations that keep per-request state.
 // The director calls it when HandleRequest exits during or after RequestHeader
-// without successfully completing prepareRequest. This includes flow-control
-// rejections and failures after PreRequest plugins ran. If a target pod was
-// selected, the handler still forces end-of-stream processing after abandonment.
+// without completing dispatch preparation. This includes flow-control
+// rejections and failures after PreRequest plugins ran, such as priority or
+// rank rewrites and repackaging. If a target pod was selected, the handler
+// still forces end-of-stream processing after abandonment.
 type RequestAbandoned interface {
 	// RequestAbandoned releases state for an undispatched request. It must be
 	// safe to call more than once and when no state exists.
