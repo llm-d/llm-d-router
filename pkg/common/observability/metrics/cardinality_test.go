@@ -144,20 +144,57 @@ func TestBoundedLabelBoundWithOverflow(t *testing.T) {
 	}
 }
 
+func TestBoundedLabelStats(t *testing.T) {
+	const invalid = "model\xff"
+	oversized := strings.Repeat("m", MaxLabelValueLength+1)
+	tests := []struct {
+		name   string
+		limit  int
+		values []string
+		want   LabelStats
+	}{
+		{name: "unused", limit: 2, want: LabelStats{Limit: 2}},
+		{name: "folded_by_limit", limit: 1, values: []string{"a", "b", "c", "b"},
+			want: LabelStats{Values: 1, Limit: 1, LimitOverflows: 3}},
+		{name: "pinned_empty_and_admitted", limit: 1, values: []string{"a", "a", "", "pinned"},
+			want: LabelStats{Values: 1, Limit: 1}},
+		{name: "invalid_with_room", limit: 1, values: []string{invalid, oversized},
+			want: LabelStats{Limit: 1, InvalidOverflows: 2}},
+		{name: "invalid_when_full", limit: 1, values: []string{"a", invalid, oversized},
+			want: LabelStats{Values: 1, Limit: 1, InvalidOverflows: 2}},
+		{name: "limit_zero", limit: 0, values: []string{"a", "", "pinned", invalid},
+			want: LabelStats{LimitOverflows: 1, InvalidOverflows: 1}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := NewBoundedLabel(test.limit)
+			b.Pin("pinned")
+			for _, v := range test.values {
+				b.Bound(v)
+			}
+			require.Equal(t, test.want, b.Stats())
+		})
+	}
+}
+
 // Racing admissions near a full cap must report exactly one overflow per folded value, or the
-// overflow counter drifts from the series it describes.
+// overflow counter drifts from the series it describes. Stats read during the race never show a
+// limit overflow under a cap with room.
 func TestBoundedLabelBoundWithOverflowConcurrent(t *testing.T) {
 	const n = 500
 	b := NewBoundedLabel(1)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
+	// Queue the lookups behind the write lock. Releasing it lets the queued readers all see room, so
+	// the folds among them happen at the check under the write lock.
+	b.mu.Lock()
+	var wg, started sync.WaitGroup
+	started.Add(n)
 	var mu sync.Mutex
 	folded, overflows := 0, 0
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			<-start
+			started.Done()
 			got, overflow := b.BoundWithOverflow(fmt.Sprintf("m%d", i))
 			mu.Lock()
 			defer mu.Unlock()
@@ -169,10 +206,17 @@ func TestBoundedLabelBoundWithOverflowConcurrent(t *testing.T) {
 			}
 		}(i)
 	}
-	close(start)
+	started.Wait()
+	b.mu.Unlock()
+	for range n {
+		if stats := b.Stats(); stats.LimitOverflows > 0 {
+			require.Equal(t, stats.Limit, stats.Values)
+		}
+	}
 	wg.Wait()
 	require.Equal(t, n-1, folded)
 	require.Equal(t, n-1, overflows)
+	require.Equal(t, LabelStats{Values: 1, Limit: 1, LimitOverflows: n - 1}, b.Stats())
 }
 
 // The fallback fairness ID stays visible once client IDs fill the cap, unless the

@@ -102,6 +102,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdRequestErrCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDResolvedCounter)
 		metrics.Registry.MustRegister(llmdFairnessIDOverflowCounter)
+		metrics.Registry.MustRegister(labelLimitCollector{})
 		metrics.Registry.MustRegister(llmdRequestOutcomeCounter)
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdTrustedCallerAuthFailuresTotal)

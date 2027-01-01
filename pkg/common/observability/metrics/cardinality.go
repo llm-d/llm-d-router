@@ -50,6 +50,22 @@ type BoundedLabel struct {
 	seen   map[string]struct{}
 	pinned map[string]struct{}
 	limit  int
+
+	limitOverflows   atomic.Uint64
+	invalidOverflows atomic.Uint64
+}
+
+// LabelStats describes how full a BoundedLabel is and how many lookups it has folded to
+// OverflowValue.
+type LabelStats struct {
+	// Values is the number of cap slots in use. A pin takes no slot.
+	Values int
+	Limit  int
+	// LimitOverflows counts lookups folded because the cap was full.
+	LimitOverflows uint64
+	// InvalidOverflows counts lookups of values that are not valid UTF-8 or are longer than
+	// MaxLabelValueLength.
+	InvalidOverflows uint64
 }
 
 // NewBoundedLabel returns a BoundedLabel that admits up to limit distinct
@@ -94,6 +110,7 @@ func (b *BoundedLabel) bound(v string) (value string, overflow, pinned bool) {
 		return v, false, false
 	}
 	if !validLabelValue(v) {
+		b.invalidOverflows.Add(1)
 		return OverflowValue, true, false
 	}
 	b.mu.RLock()
@@ -105,6 +122,7 @@ func (b *BoundedLabel) bound(v string) (value string, overflow, pinned bool) {
 		return v, false, pinned
 	}
 	if full {
+		b.limitOverflows.Add(1)
 		return OverflowValue, true, false
 	}
 
@@ -117,10 +135,27 @@ func (b *BoundedLabel) bound(v string) (value string, overflow, pinned bool) {
 		return v, false, false
 	}
 	if len(b.seen) >= b.limit {
+		b.limitOverflows.Add(1)
 		return OverflowValue, true, false
 	}
 	b.seen[v] = struct{}{}
 	return v, false, false
+}
+
+// Stats returns the current slot usage and overflow counts.
+func (b *BoundedLabel) Stats() LabelStats {
+	// Slots are never freed, so reading the overflow count before the slot count keeps the
+	// result from showing a limit overflow while the cap still has room.
+	limitOverflows := b.limitOverflows.Load()
+	b.mu.RLock()
+	values := len(b.seen)
+	b.mu.RUnlock()
+	return LabelStats{
+		Values:           values,
+		Limit:            b.limit,
+		LimitOverflows:   limitOverflows,
+		InvalidOverflows: b.invalidOverflows.Load(),
+	}
 }
 
 // admitted reports whether v is pinned or holds a cap slot. It admits nothing.
@@ -211,6 +246,12 @@ func BoundFairnessIDWithPinned(fairnessID string) (string, bool) {
 // BoundFairnessID, it never admits the ID.
 func FairnessIDAdmitted(fairnessID string) bool {
 	return fairnessLimiter.Load().admitted(fairnessID)
+}
+
+// FairnessIDLabelStats returns the stats of the limiter installed by the latest
+// SetFairnessIDLabelLimit call, whose counts start at zero.
+func FairnessIDLabelStats() LabelStats {
+	return fairnessLimiter.Load().Stats()
 }
 
 // PinFairnessID keeps an operator-configured fairness ID on its own label value

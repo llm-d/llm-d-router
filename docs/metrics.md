@@ -1111,6 +1111,39 @@ The steps describe a pool that does not derive agent identities and leaves
 `llm_d_epp_fairness_id_overflow_total` increases during a step, the ID may have been counted as
 `other`, and the step is inconclusive.
 
+### Metric label limits
+
+These metrics show how full the `model_name` and `fairness_id` label limits described in
+[Metrics catalog](#metrics-catalog) are, and count the lookups folded to `other`. Every series is
+present from startup.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_metric_label_values` | Gauge | `limiter` | Slots in use. |
+| `llm_d_epp_metric_label_limit` | Gauge | `limiter` | Maximum number of slots. |
+| `llm_d_epp_metric_label_overflow_total` | Counter | `limiter`, `reason` | Label lookups folded to `other`. |
+
+`limiter` is `model_name`, which also covers `target_model_name`, or `fairness_id`. The limit on
+label combinations is not reported.
+
+`reason` is one of:
+
+- `limit`: the value is new and every slot is taken.
+- `invalid`: the value is not valid UTF-8 or is longer than 256 bytes, whether or not slots are free.
+  A long fairness ID is replaced with a 256-byte one when the ID is resolved, so its length counts
+  as `invalid` only on a request that a request-header plugin rejects before that step.
+
+The overflow counter counts label lookups. One request looks up its labels for each metric it
+records, so it can add several. `llm_d_epp_fairness_id_overflow_total` counts requests.
+
+A pinned value takes no slot, unless it took one before it was pinned. Slots are held until the EPP
+restarts, so `llm_d_epp_metric_label_values` does not decrease.
+
+```promql
+# A limit is more than 80% full. The inner filter drops a fairness ID limit of 0.
+llm_d_epp_metric_label_values / (llm_d_epp_metric_label_limit > 0) > 0.8
+```
+
 ### Program-aware fairness
 
 These metrics are owned by the `program-aware-fairness` Flow Control policy. They require the
