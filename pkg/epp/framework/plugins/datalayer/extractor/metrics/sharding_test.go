@@ -50,6 +50,8 @@ func (p *peerList) SelfID() types.NamespacedName {
 	return types.NamespacedName{Namespace: "router", Name: p.self}
 }
 
+func (p *peerList) Ready() <-chan struct{} { return nil }
+
 func (p *peerList) Peers() []fwkdl.PeerMetadata {
 	p.reads++
 	peers := make([]fwkdl.PeerMetadata, 0, len(p.peers))

@@ -286,7 +286,7 @@ func TestCachedTokensCheck(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name          string
-		matchBlocks   int
+		info          *attrprefix.PrefixCacheMatchInfo
 		usage         fwkrequest.Usage
 		wantOutcome   string
 		wantPredicted float64
@@ -294,17 +294,35 @@ func TestCachedTokensCheck(t *testing.T) {
 		wantErrFrac   float64
 	}{
 		// Router predicted 12 of 16 blocks cached; server evicted them.
-		{name: "evicted", matchBlocks: 12, usage: usage(1024, 0), wantOutcome: "over", wantPredicted: 768, wantActual: 0, wantErrFrac: 0.75},
+		{
+			name: "evicted", info: attrprefix.NewPrefixCacheMatchInfo(12, 16, 64),
+			usage: usage(1024, 0), wantOutcome: "over", wantPredicted: 768, wantActual: 0, wantErrFrac: 0.75,
+		},
 		// Block rounding within 64 tokens counts as match.
-		{name: "match", matchBlocks: 12, usage: usage(1024, 752), wantOutcome: "match", wantPredicted: 768, wantActual: 752, wantErrFrac: 16.0 / 1024},
+		{
+			name: "match", info: attrprefix.NewPrefixCacheMatchInfo(12, 16, 64),
+			usage: usage(1024, 752), wantOutcome: "match", wantPredicted: 768, wantActual: 752, wantErrFrac: 16.0 / 1024,
+		},
 		// Server held cached prefix unknown to the router.
-		{name: "unknown hit", matchBlocks: 0, usage: usage(1024, 512), wantOutcome: "under", wantPredicted: 0, wantActual: 512, wantErrFrac: -0.5},
+		{
+			name: "unknown hit", info: attrprefix.NewPrefixCacheMatchInfo(0, 16, 64),
+			usage: usage(1024, 512), wantOutcome: "under", wantPredicted: 0, wantActual: 512, wantErrFrac: -0.5,
+		},
+		// Two 12-token hits and a 1000-token miss span 18 blocks.
+		{
+			name: "partial_prompt_hits", info: attrprefix.NewPrefixCacheMatchInfo(2, 18, 64).WithCachedTokens(24),
+			usage: usage(1024, 16), wantOutcome: "match", wantPredicted: 24, wantActual: 16, wantErrFrac: 8.0 / 1024,
+		},
+		{
+			name: "explicit_zero", info: attrprefix.NewPrefixCacheMatchInfo(2, 16, 64).WithCachedTokens(0),
+			usage: usage(1024, 0), wantOutcome: "match", wantPredicted: 0, wantActual: 0, wantErrFrac: 0,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "cached-check-" + tc.name
 			p, _ := newTTFTProducer(t, name, false, ttftCfg(1000))
 			endpoint := newStubSchedulingEndpoint("ep")
-			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(tc.matchBlocks, 16, 64))
+			endpoint.Put(attrprefix.PrefixCacheMatchInfoDataKey, tc.info)
 			req := dispatch(t, p, "r", 1024, endpoint)
 			p.ResponseBody(context.Background(), req, &fwkrh.Response{StartOfStream: true}, nil)
 			p.ResponseBody(context.Background(), req, &fwkrh.Response{EndOfStream: true, Usage: tc.usage}, nil)

@@ -146,10 +146,15 @@ func recordTTFTTrainingData(
 	}
 }
 
-// predictedLatencyMSPtr returns a pointer for optional predicted_* JSON fields.
+// isValidPredictedLatency reports whether ms is a usable positive finite prediction.
 // Zero or non-finite values mean no usable selected prediction and must be omitted.
+func isValidPredictedLatency(ms float64) bool {
+	return ms > 0 && !math.IsNaN(ms) && !math.IsInf(ms, 0)
+}
+
+// predictedLatencyMSPtr returns a pointer for optional predicted_* JSON fields.
 func predictedLatencyMSPtr(ms float64) *float64 {
-	if ms <= 0 || math.IsNaN(ms) || math.IsInf(ms, 0) {
+	if !isValidPredictedLatency(ms) {
 		return nil
 	}
 	return &ms

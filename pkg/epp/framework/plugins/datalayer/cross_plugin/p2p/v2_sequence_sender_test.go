@@ -138,6 +138,8 @@ type recordingV2Server struct {
 	events      []recordedEvent
 	dropCh      chan struct{}
 	repairCh    chan *v2pb.RepairRequest
+	// blockAfter stops reading once recvCount, the frames other than heartbeats,
+	// reaches it, until releaseRecv is closed. 0 never stops.
 	blockAfter  int
 	releaseRecv chan struct{}
 	recvCount   int
@@ -283,7 +285,9 @@ func (r *recordingV2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncReques
 				}
 			}
 			msg, rerr := stream.Recv()
-			if rerr == nil {
+			// The first heartbeat goes out within maintenanceInterval of the link
+			// coming up, so it can arrive before any data.
+			if rerr == nil && msg.GetHeartbeat() == nil {
 				r.mu.Lock()
 				r.recvCount++
 				r.mu.Unlock()

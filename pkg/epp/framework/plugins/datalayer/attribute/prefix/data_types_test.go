@@ -26,6 +26,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/kvcache"
 )
 
 func TestReusablePrefixTokensDataKeyUsesProducerName(t *testing.T) {
@@ -178,9 +179,10 @@ func TestPrefixCacheMatchInfo_CachedBlocksForTierAndOverflow(t *testing.T) {
 	assert.Empty(t, emptyTier.CachedBlocksByTier())
 
 	inline := NewPrefixCacheMatchInfo(5, 10, 16).WithCachedBlocksByTier(map[string]int{
-		"gpu":              3,
-		"cpu":              2,
-		SpeculativeTierKey: 4,
+		"gpu":               3,
+		"cpu":               2,
+		SpeculativeTierKey:  4,
+		kvcache.NodeCPUTier: 5,
 	})
 	assert.True(t, inline.HasTierData())
 	v, ok := inline.CachedBlocksForTier("gpu")
@@ -189,16 +191,26 @@ func TestPrefixCacheMatchInfo_CachedBlocksForTierAndOverflow(t *testing.T) {
 	v, ok = inline.CachedBlocksForTier("cpu")
 	assert.True(t, ok)
 	assert.Equal(t, 2, v)
+	v, ok = inline.CachedBlocksForTier(kvcache.NodeCPUTier)
+	assert.True(t, ok)
+	assert.Equal(t, 5, v)
 	v, ok = inline.CachedBlocksForTier(SpeculativeTierKey)
 	assert.True(t, ok)
 	assert.Equal(t, 4, v)
 	_, ok = inline.CachedBlocksForTier("storage")
 	assert.False(t, ok)
-	assert.Equal(t, map[string]int{"gpu": 3, "cpu": 2, SpeculativeTierKey: 4}, inline.CachedBlocksByTier())
+	wantInline := map[string]int{"gpu": 3, "cpu": 2, SpeculativeTierKey: 4, kvcache.NodeCPUTier: 5}
+	assert.Equal(t, wantInline, inline.CachedBlocksByTier())
 
 	seenInline := map[string]int{}
 	inline.RangeCachedBlocksByTier(func(tier string, blocks int) { seenInline[tier] = blocks })
-	assert.Equal(t, map[string]int{"gpu": 3, "cpu": 2, SpeculativeTierKey: 4}, seenInline)
+	assert.Equal(t, wantInline, seenInline)
+
+	// The producer reuses one match info across endpoints.
+	next := inline.Clone().(*PrefixCacheMatchInfo).WithCachedBlocksByTier(map[string]int{"cpu": 2})
+	_, ok = next.CachedBlocksForTier(kvcache.NodeCPUTier)
+	assert.False(t, ok)
+	assert.Equal(t, wantInline, inline.CachedBlocksByTier())
 
 	// Passing nil clears prior inline tier state.
 	cleared := inline.Clone().(*PrefixCacheMatchInfo).WithCachedBlocksByTier(nil)
@@ -260,13 +272,35 @@ func TestPrefixCacheMatchInfo_ResetClearsPriorState(t *testing.T) {
 
 func TestPrefixCacheMatchInfo_CloneInlineSingleAlloc(t *testing.T) {
 	info := NewPrefixCacheMatchInfo(5, 10, 16).
-		WithCachedBlocksByTier(map[string]int{"gpu": 3, "cpu": 2}).
+		WithCachedBlocksByTier(map[string]int{"gpu": 3, "cpu": 2, kvcache.NodeCPUTier: 5}).
 		WithMM(MMMatchInfo{MatchBlocks: 1, MatchTokens: 16})
 
 	allocs := testing.AllocsPerRun(100, func() {
 		_ = info.Clone()
 	})
 	assert.Equal(t, float64(1), allocs, "Clone with standard tiers and MM must allocate only the struct")
+}
+
+func BenchmarkPrefixCacheMatchInfoPublish(b *testing.B) {
+	for _, tt := range []struct {
+		name  string
+		tiers map[string]int
+	}{
+		{"private", map[string]int{kvcache.GPUTier: 1, kvcache.CPUTier: 2}},
+		{"shared", map[string]int{kvcache.GPUTier: 1, kvcache.NodeCPUTier: 2}},
+		{"both", map[string]int{kvcache.GPUTier: 1, kvcache.CPUTier: 1, kvcache.NodeCPUTier: 2}},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: fwkdl.ID{Namespace: "default", Name: "pod-0"}}, nil, nil)
+			slot := fwkdl.NewSlot[*PrefixCacheMatchInfo](PrefixCacheMatchInfoDataKey)
+			var info PrefixCacheMatchInfo
+			b.ReportAllocs()
+			for b.Loop() {
+				info.Reset(2, 8, 16).WithCachedBlocksByTier(tt.tiers)
+				slot.Put(ep, &info)
+			}
+		})
+	}
 }
 
 type nonPeekingEndpoint struct {

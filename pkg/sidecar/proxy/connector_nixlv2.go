@@ -114,10 +114,11 @@ type prefillResponse struct {
 }
 
 type httpNIXLSerialLeg struct {
-	s          *Server
-	body       map[string]any
-	apiType    reqcommon.APIType
-	toolFields *toolCallingRequest
+	s            *Server
+	body         map[string]any
+	apiType      reqcommon.APIType
+	toolFields   *toolCallingRequest
+	prefillUsage *prefillUsageHeaders
 }
 
 func (l *httpNIXLSerialLeg) report(ctx context.Context) {
@@ -226,6 +227,13 @@ func (l *httpNIXLSerialLeg) extractPrefill(w http.ResponseWriter, r *http.Reques
 		trace.Info("received prefiller response", fields...)
 	}
 	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
+	if l.streamingEnabled(r) {
+		if len(pKVParams) == 0 {
+			// Empty usage still clears sidecar-owned headers on the decode fallback.
+			pUsage = nil
+		}
+		l.prefillUsage = prefillUsageForAPI(l.apiType, pUsage)
+	}
 	return pKVTransferParams, cachedTokens, createdCacheTokens, true
 }
 
@@ -270,7 +278,9 @@ func (l *httpNIXLSerialLeg) prepareDecode(
 		return nil, nil, nil, 0, false
 	}
 	setRequestBody(dreq, dbody)
-	return decodeResponseWriter,
+	return func(w http.ResponseWriter, cached, created *int, streaming bool) (http.ResponseWriter, func() error) {
+			return decodeResponseWriter(l.prefillUsage.wrap(w), cached, created, streaming)
+		},
 		func(span trace.Span) {
 			l.toolFields.compareValidatedDispatchedForSpan(dbody, span)
 		},
@@ -618,6 +628,7 @@ type httpNIXLParallelLeg struct {
 	pbody      []byte
 	dbody      []byte
 	streaming  bool
+	apiType    reqcommon.APIType
 	toolFields *toolCallingRequest
 }
 
@@ -641,12 +652,17 @@ func (l *httpNIXLParallelLeg) checkPrefill(pw *bufferedResponseWriter) (bool, er
 }
 
 func (l *httpNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Request, uuidStr string, prefillResp *bufferedResponseWriter) (http.ResponseWriter, func() error) {
-	// Rewrite decode's usage with the prefill cache counts, as in serial dispatch.
 	var prefillerResponse prefillResponse
 	if err := json.Unmarshal(prefillResp.bodyBytes(), &prefillerResponse); err != nil {
 		log.FromContext(dreq.Context()).Error(jsonErrorForLog(err), "concurrent-dispatch: failed to parse prefill response", "request_id", uuidStr)
 	}
 	pUsage := prefillerResponse.Usage
+	// Parallel dispatch builds the KV handoff before either request is sent.
+	if l.streaming {
+		if prefillUsage := prefillUsageForAPI(l.apiType, pUsage); prefillUsage != nil {
+			return decodeResponseWriter(prefillUsage.wrap(w), prefillUsage.cachedTokens, prefillUsage.cacheWriteTokens, true)
+		}
+	}
 	pKVParams, _ := prefillerResponse.KVTransferParams.(map[string]any)
 	cachedTokens, createdCacheTokens := prefillCounts(pUsage, pKVParams)
 	return decodeResponseWriter(w, cachedTokens, createdCacheTokens, l.streaming)
@@ -736,6 +752,7 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 		pbody:      pbody,
 		dbody:      dbody,
 		streaming:  streamingEnabled,
+		apiType:    apiType,
 		toolFields: toolFields,
 	})
 }

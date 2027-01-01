@@ -1,0 +1,28 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: prefill-filter
+- type: decode-filter
+- type: endpoint-health-filter
+  parameters:
+    responseFailureThreshold: 2
+    stallDuration: 2s
+    stallMinRequests: 1
+    # Longer than the spec, so that an ejected pod does not come back.
+    ejectionDuration: 5m
+- type: max-score-picker
+- type: always-disagg-pd-decider
+- type: disagg-profile-handler
+  parameters:
+    deciders:
+      prefill: always-disagg-pd-decider
+schedulingProfiles:
+- name: prefill
+  plugins:
+  - pluginRef: prefill-filter
+  - pluginRef: max-score-picker
+- name: decode
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: endpoint-health-filter
+  - pluginRef: max-score-picker

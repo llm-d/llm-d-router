@@ -1159,7 +1159,7 @@ Parameters: root, key, default.
 {{- end -}}
 
 {{- define "llm-d-router.coordinator.port" -}}
-{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "port" "default" 8081) -}}
+{{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "port" "default" 8080) -}}
 {{- end -}}
 
 {{- define "llm-d-router.coordinator.metricsPort" -}}
@@ -1185,6 +1185,15 @@ The engine frontend sidecar (router.coordinator.frontend).
 
 {{- define "llm-d-router.coordinator.frontend.callbackPort" -}}
 {{- include "llm-d-router.coordinator.portValue" (dict "root" . "key" "frontend.callbackPort" "default" 8001) -}}
+{{- end -}}
+
+{{- define "llm-d-router.coordinator.frontend.maxInflight" -}}
+{{- $frontend := (.Values.router.coordinator | default dict).frontend | default dict -}}
+{{- $maxInflight := $frontend.maxInflight | default 0 | toString -}}
+{{- if not (regexMatch "^[0-9]+$" $maxInflight) -}}
+  {{- fail (printf ".Values.router.coordinator.frontend.maxInflight must be a non-negative integer, got %q" $maxInflight) -}}
+{{- end -}}
+{{- $maxInflight -}}
 {{- end -}}
 
 {{/*
@@ -1428,7 +1437,8 @@ defaulting to the render Service when it is enabled.
   {{- $_ = set $server "loopback" (dict
         "engine" (include "llm-d-router.coordinator.frontend.engine" .)
         "frontend_addr" (printf "127.0.0.1:%s" (include "llm-d-router.coordinator.frontend.port" .))
-        "callback_addr" (printf "127.0.0.1:%s" (include "llm-d-router.coordinator.frontend.callbackPort" .))) -}}
+        "callback_addr" (printf "127.0.0.1:%s" (include "llm-d-router.coordinator.frontend.callbackPort" .))
+        "max_inflight" (include "llm-d-router.coordinator.frontend.maxInflight" . | int)) -}}
 {{- end -}}
 {{- $_ = set $cfg "server" $server -}}
 {{- $serviceDomain := printf "%s.svc.%s" .Release.Namespace (.Values.router.clusterDomain | default "cluster.local") -}}
@@ -1572,7 +1582,7 @@ Coordinator frontend validations.
   {{- end -}}
   {{- $server := index ($coord.config | default dict) "server" | default dict -}}
   {{- if hasKey $server "loopback" -}}
-    {{- fail ".Values.router.coordinator.config.server.loopback is set by the chart; use router.coordinator.frontend.engine, port and callbackPort" -}}
+    {{- fail ".Values.router.coordinator.config.server.loopback is set by the chart; use router.coordinator.frontend.engine, port, callbackPort and maxInflight" -}}
   {{- end -}}
   {{- $drain := include "llm-d-router.coordinator.durationSeconds" (list "drain_timeout" $server.drain_timeout "0s") | float64 -}}
   {{- $shutdown := include "llm-d-router.coordinator.durationSeconds" (list "shutdown_timeout" $server.shutdown_timeout "25s") | float64 -}}

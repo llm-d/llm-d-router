@@ -144,9 +144,12 @@ Custom llm-d router trace attributes.
 | `llm_d.kv_cache.index.evict.key_count` | `int` | KV cache index evicted keys count. | `LLMDKVCacheIndexEvictKeyCount` |
 | `llm_d.kv_cache.index.evict.key_type` | `string` | KV cache index evicted key type. | `LLMDKVCacheIndexEvictKeyType` |
 | `llm_d.kv_cache.index.evict.pod_entry_count` | `int` | KV cache index evicted pod entries count. | `LLMDKVCacheIndexEvictPodEntryCount` |
+| `llm_d.kv_cache.index.flush.command_count` | `int` | KV cache index flush commands count. | `LLMDKVCacheIndexFlushCommandCount` |
+| `llm_d.kv_cache.index.flush.failed_command_count` | `int` | KV cache index flush failed commands count. | `LLMDKVCacheIndexFlushFailedCommandCount` |
 | `llm_d.kv_cache.index.freshness.max_age_seconds` | `double` | Age in seconds of the newest applied KV event for the least recently updated candidate pod. | `LLMDKVCacheIndexFreshnessMaxAgeSeconds` |
 | `llm_d.kv_cache.index.freshness.top_pod_age_seconds` | `double` | Age in seconds of the newest applied KV event for the top-scoring pod. | `LLMDKVCacheIndexFreshnessTopPodAgeSeconds` |
 | `llm_d.kv_cache.index.lookup.block_count` | `int` | KV cache index lookup block count. | `LLMDKVCacheIndexLookupBlockCount` |
+| `llm_d.kv_cache.index.resolve.engine_key_count` | `int` | KV cache index resolve engine keys count. | `LLMDKVCacheIndexResolveEngineKeyCount` |
 | `llm_d.kv_cache.index.walk.key_count` | `int` | KV cache index walk key count. | `LLMDKVCacheIndexWalkKeyCount` |
 | `llm_d.kv_cache.index.walk.keys_present` | `int` | KV cache index walk keys present. | `LLMDKVCacheIndexWalkKeysPresent` |
 | `llm_d.kv_cache.lookup.blocks_found` | `int` | KV cache lookup blocks found. | `LLMDKVCacheLookupBlocksFound` |

@@ -44,7 +44,7 @@ func DecodeRequestBodyWithTokenIDs(raw []byte, inspected map[string]struct{}) (m
 
 func decodeRequestBody(raw []byte, inspected map[string]struct{}, keepTokenIDs bool) (map[string]any, error) {
 	var parsed map[string]any
-	storeField := func(k string, v json.RawMessage, _ bool) error {
+	storeField := func(k string, v json.RawMessage, plainASCII bool) error {
 		if parsed == nil {
 			parsed = make(map[string]any, 8)
 		}
@@ -58,6 +58,10 @@ func decodeRequestBody(raw []byte, inspected map[string]struct{}, keepTokenIDs b
 				return nil
 			}
 		}
+		if v[0] == '"' {
+			parsed[k] = DecodeValidJSONString(v, plainASCII)
+			return nil
+		}
 		var decoded any
 		if err := json.Unmarshal(v, &decoded); err != nil {
 			return err
@@ -65,7 +69,9 @@ func decodeRequestBody(raw []byte, inspected map[string]struct{}, keepTokenIDs b
 		parsed[k] = decoded
 		return nil
 	}
-	ok, err := VisitJSONObject(raw, storeField)
+	ok, _, err := VisitJSONObjectNumbers(raw, nil, func(key []byte, v json.RawMessage, plainASCII bool) error {
+		return storeField(InternKey(key), v, plainASCII)
+	})
 	// Fall through to json.Unmarshal on a callback error too. A later duplicate
 	// key can override an inspected value that failed to decode.
 	if ok && err == nil {

@@ -387,6 +387,8 @@ func haRouterConfig() string {
 	// VERBOSE still logs each "Request handled" record and the p2p-syncer
 	// peer events; TRACE would rotate them out of the kubelet log file.
 	cfg := mustReplace(routerConfigFor(coordinatorConfigNIXL), "log_level: 5\n", "log_level: 3\n")
+	// The syncer, peer discovery and rollout screener have Alpha stability.
+	cfg = mustReplace(cfg, "epp:\n", "epp:\n  allow_experimental_plugins: true\n")
 	_, fastDrain, found := strings.Cut(cfg, "  # Recreated per spec")
 	gomega.Expect(found).To(gomega.BeTrue(), "the base config no longer explains its fast drain")
 	fastDrain, _, found = strings.Cut(fastDrain, "  shutdown_timeout: 1s\n")
@@ -983,7 +985,8 @@ type capturedLog struct {
 	pod, role, revision string
 	mu                  *sync.Mutex
 	buf                 bytes.Buffer
-	last                time.Time
+	// last is the time of the last line read, as the kubelet recorded it.
+	last *metav1.Time
 }
 
 func newPodLogCapture() *podLogCapture {
@@ -1005,9 +1008,11 @@ func (l *capturedLog) text() string {
 // follow streams one container log into the capture until ctx ends. With
 // since nil it starts at the beginning of the log. A stream can end, or stop
 // delivering, before ctx does, for example around a log rotation by the
-// kubelet: follow then opens it again from two seconds before the last data it
-// read. The checks look for request ids, so lines read twice do no harm.
-// Following a pod twice does nothing.
+// kubelet: follow then opens it again from the last line it read. It takes the
+// time from that line, because a stream can be seconds behind the log, and
+// opening it from the time of the read would skip lines. The checks look for
+// request ids, so lines read twice do no harm. Following a pod twice does
+// nothing.
 func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container string, since *metav1.Time,
 	role, revision string) error {
 	c.mu.Lock()
@@ -1018,14 +1023,14 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 	c.mu.Unlock()
 	open := func(since *metav1.Time) (io.ReadCloser, error) {
 		return testConfig.KubeCli.CoreV1().Pods(nsName).GetLogs(pod, &corev1.PodLogOptions{
-			Container: container, Follow: true, SinceTime: since,
+			Container: container, Follow: true, SinceTime: since, Timestamps: true,
 		}).Stream(ctx)
 	}
 	stream, err := open(since)
 	if err != nil {
 		return err
 	}
-	captured := &capturedLog{pod: pod, role: role, revision: revision, mu: &c.mu, last: time.Now()}
+	captured := &capturedLog{pod: pod, role: role, revision: revision, mu: &c.mu, last: since}
 	c.mu.Lock()
 	c.pods[pod] = captured
 	c.mu.Unlock()
@@ -1055,7 +1060,9 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 					watchdog.Reset(logStallTimeout)
 					c.mu.Lock()
 					captured.buf.Write(chunk[:n])
-					captured.last = time.Now()
+					if t, ok := lastLineTime(captured.buf.Bytes()); ok {
+						captured.last = &metav1.Time{Time: t}
+					}
 					c.mu.Unlock()
 				}
 			}
@@ -1065,23 +1072,35 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 				return
 			}
 			c.mu.Lock()
-			from := metav1.NewTime(captured.last.Add(-2 * time.Second))
+			from := captured.last
 			c.mu.Unlock()
 			select {
 			case <-stalled:
 				// Quiet logs stall too, for example a router once traffic
 				// stops: reopen without noise.
 			default:
-				ginkgo.GinkgoWriter.Printf("log stream of %s ended (%v), reading again from %s\n",
-					pod, err, from.Format(time.RFC3339Nano))
+				ginkgo.GinkgoWriter.Printf("log stream of %s ended (%v), reading again from %s\n", pod, err, from)
 			}
-			if stream, err = open(&from); err != nil {
+			if stream, err = open(from); err != nil {
 				ginkgo.GinkgoWriter.Printf("log stream of %s not reopened: %v\n", pod, err)
 				return
 			}
 		}
 	}()
 	return nil
+}
+
+// lastLineTime returns the time that the kubelet put before the last complete
+// line of a log read with timestamps.
+func lastLineTime(text []byte) (time.Time, bool) {
+	end := bytes.LastIndexByte(text, '\n')
+	if end < 0 {
+		return time.Time{}, false
+	}
+	line := text[bytes.LastIndexByte(text[:end], '\n')+1 : end]
+	stamp, _, _ := bytes.Cut(line, []byte(" "))
+	t, err := time.Parse(time.RFC3339Nano, string(stamp))
+	return t, err == nil
 }
 
 // podRunning reports whether the container of the pod is running.
