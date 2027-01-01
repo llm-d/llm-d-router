@@ -99,6 +99,9 @@ type FileDiscovery struct {
 	pollInterval time.Duration
 	// pollTick replaces the poll ticker when set; tests send on it to drive polls.
 	pollTick <-chan time.Time
+	// settleInterval is the delay between a file event and the reload. A file
+	// rewritten in place is truncated first and can arrive in several writes.
+	settleInterval time.Duration
 	// lastHash is the hash of the content last read, so an unchanged file is not
 	// reloaded.
 	lastHash [sha256.Size]byte
@@ -145,6 +148,7 @@ func newFileDiscovery(pluginType, name string, parameters *json.Decoder, validat
 		watchFile:       p.WatchFile,
 		validateAddress: validateAddress,
 		pollInterval:    defaultPollInterval,
+		settleInterval:  defaultSettleInterval,
 		endpoints:       make(map[types.NamespacedName]struct{}),
 		ready:           make(chan struct{}),
 	}, nil
@@ -222,6 +226,10 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 		}
 	}
 
+	// settle is nil when no reload is due. Later events do not restart the delay, so a file
+	// that is written constantly still reloads.
+	var settle <-chan time.Time
+
 	logger.Info("watching endpoints file for changes")
 	for {
 		select {
@@ -230,6 +238,9 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 		case <-pollTick:
 			// Re-attach in case the watch was lost, then reload if the content changed.
 			_ = watcher.Add(f.path)
+			reload()
+		case <-settle:
+			settle = nil
 			reload()
 		case event, ok := <-watcher.Events:
 			if !ok {
@@ -242,8 +253,8 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 				// Create event will re-add it.
 				_ = watcher.Add(f.path)
 			}
-			if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Remove) {
-				reload()
+			if settle == nil && (event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Remove)) {
+				settle = time.After(f.settleInterval)
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -257,6 +268,8 @@ func (f *FileDiscovery) Start(ctx context.Context, notifier fwkdl.DiscoveryNotif
 const maxEndpointsFileSize = 1 << 20 // 1 MiB
 
 const defaultPollInterval = 10 * time.Second
+
+const defaultSettleInterval = 20 * time.Millisecond
 
 // load reads the endpoints file and applies it. changed reports whether the content
 // differs from the last read; an unchanged file is skipped.
@@ -278,6 +291,7 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 	if hash == f.lastHash {
 		return false, nil
 	}
+	previousHash := f.lastHash
 	f.lastHash = hash
 
 	jsonData, err := yaml.YAMLToJSON(data)
@@ -288,6 +302,13 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 	var ef EndpointsFile
 	if err := json.Unmarshal(jsonData, &ef); err != nil {
 		return true, fmt.Errorf("unmarshalling %s: %w", f.path, err)
+	}
+	// A writer that truncates the file and then takes time to produce the content leaves it
+	// empty, or with only a comment or "---", for a while. An explicit "endpoints: []" removes
+	// all endpoints.
+	if ef.Endpoints == nil && len(f.endpoints) > 0 {
+		f.lastHash = previousHash
+		return false, fmt.Errorf("endpoints file %s has no endpoints list, keeping the loaded endpoints", f.path)
 	}
 
 	type rankKey struct {
