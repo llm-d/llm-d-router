@@ -871,7 +871,7 @@ func (e *EmbeddingsRequest) setInput(input json.RawMessage) error {
 		e.Messages = conversations
 		return nil
 	}
-	return json.Unmarshal(input, &e.Input)
+	return e.Input.UnmarshalJSON(input)
 }
 
 // EmbeddingsRequestFromEnvelope builds an EmbeddingsRequest from the top-level
