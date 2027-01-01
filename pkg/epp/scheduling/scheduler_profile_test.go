@@ -728,6 +728,33 @@ func TestFilterChainReceivesPreviousOutput(t *testing.T) {
 	}
 }
 
+func TestFilterDrainLogsReceivedEndpointCount(t *testing.T) {
+	var buf bytes.Buffer
+	ctx := log.IntoContext(context.Background(), logutil.NewTestLoggerWithWriter(&buf))
+
+	keepOne := &testPlugin{
+		TypeRes:   "keep-one",
+		FilterRes: []k8stypes.NamespacedName{{Name: "pod1"}},
+	}
+	drain := &testPlugin{TypeRes: "drain"}
+	profile := NewSchedulerProfile().
+		WithFilters(keepOne, drain).
+		WithPicker(&testPlugin{TypeRes: "picker"})
+
+	input := []fwksched.Endpoint{
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod1"}}, nil, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod2"}}, nil, nil),
+		fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod3"}}, nil, nil),
+	}
+
+	if _, err := profile.Run(ctx, &fwksched.InferenceRequest{TargetModel: "test-model"}, input); err == nil {
+		t.Fatal("expected an error when the filters eliminate all endpoints")
+	}
+
+	assert.Contains(t, buf.String(), `"endpointsBefore": 1}`,
+		"log must report the endpoints received by the filter that eliminated the last one")
+}
+
 // orderTrackingFilter records its name into a shared slice when Filter is called.
 type orderTrackingFilter struct {
 	name           string

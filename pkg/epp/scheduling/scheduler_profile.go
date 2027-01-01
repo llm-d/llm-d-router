@@ -234,7 +234,7 @@ func (p *SchedulerProfile) runFilterPlugins(ctx context.Context, logger logr.Log
 				drainedBy = filter
 			}
 			if verboseEnabled {
-				verbose.Info("Filter eliminated all endpoints", "plugin", typedName, "endpointsBefore", len(endpoints))
+				verbose.Info("Filter eliminated all endpoints", "plugin", typedName, "endpointsBefore", candidates)
 			}
 			break
 		}
