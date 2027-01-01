@@ -234,6 +234,13 @@ func TestNIXL_PreparePrefillECParams_UnusableDescriptors(t *testing.T) {
 			wantParams: map[string]any{},
 		},
 		{
+			name: "unavailable descriptor",
+			encResp: map[string]any{
+				"bad": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}, "unavailable": true},
+			},
+			wantParams: map[string]any{},
+		},
+		{
 			name: "unusable descriptors dropped while valid descriptor preserved",
 			encResp: map[string]any{
 				"bad-nil":   nil,
@@ -393,5 +400,27 @@ func TestSharedStorage_NoWireFields(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Errorf("ec-shared-storage should emit no ec_transfer_params, got %v", got)
+	}
+}
+
+// An encoder replica that cannot serve an item does not conflict with one that
+// can: the unavailable entry is dropped before the conflict check.
+func TestNIXL_PreparePrefillECParams_UnavailableDoesNotConflict(t *testing.T) {
+	c, err := Build(NIXL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := &pipeline.RequestContext{}
+	valid := map[string]any{"peer_host": "10.0.0.1", "peer_port": 5501}
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{
+		"h": map[string]any{"modality": "image", "item_indices": []any{0}, "metadata": map[string]any{}, "unavailable": true},
+	})
+	c.MergeEncodeResponse(context.Background(), reqCtx, map[string]any{"h": valid})
+	got, err := c.PreparePrefillECParams(context.Background(), reqCtx)
+	if err != nil {
+		t.Fatalf("PreparePrefillECParams: %v", err)
+	}
+	if want := map[string]any{"h": valid}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

@@ -29,6 +29,9 @@ func TestECDescriptor(t *testing.T) {
 		"image":  desc,
 		"string": "h",
 		"empty":  map[string]any{},
+		// vLLM ECCPUConnector's entry for an encoding it cannot serve.
+		"unavailable": map[string]any{"modality": "image", "item_indices": []any{1}, "metadata": map[string]any{}, "unavailable": true},
+		"available":   map[string]any{"peer_host": "h", "unavailable": false},
 	}
 	cases := []struct {
 		name string
@@ -40,6 +43,8 @@ func TestECDescriptor(t *testing.T) {
 		{name: "missing_key", key: "other"},
 		{name: "non_object", key: "string"},
 		{name: "empty_object", key: "empty"},
+		{name: "unavailable", key: "unavailable"},
+		{name: "unavailable_false", key: "available", want: params["available"].(map[string]any)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

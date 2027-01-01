@@ -850,7 +850,7 @@ embeddings from encode pods to the prefill pod (or decode pod when no prefill st
 
 | Connector | llm-d-router sidecar equivalent | Protocol |
 | :---- | :---- | :---- |
-| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`); the coordinator merges these and forwards them as `ec_transfer_params` on the prefill request, or on the decode request when no prefill step runs. |
+| `ec-nixl` | `ec-nixl` | Encoder registers embeddings in NIXL-mapped memory and returns a per-`mm_hash` descriptor (`peer_host`, `peer_port`, `size_bytes`, `nixl_agent_metadata_b64`); the coordinator merges these and forwards them as `ec_transfer_params` on the prefill request, or on the decode request when no prefill step runs. An entry marked `"unavailable": true`, which vLLM's `ECCPUConnector` sends for an item it cannot serve, counts as no descriptor and is not forwarded. |
 | `ec-shared-storage` | `ec-example` | Encoder writes embeddings to shared storage keyed by `mm_hash`; the prefill pod reads them back; no descriptor on the wire. |
 
 The KV and EC selections are independent. The exact request and response bodies for each

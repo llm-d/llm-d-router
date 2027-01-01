@@ -109,6 +109,11 @@ const (
 	FieldPromptTokenIDs       = "prompt_token_ids"
 	FieldECTransferParams     = "ec_transfer_params"
 	FieldECDescriptorMetadata = "metadata" // ec_transfer_params descriptor field: the item's placeholder metadata
+
+	// FieldECDescriptorUnavailable is the ec_transfer_params descriptor field
+	// that marks an item the producer cannot serve.
+	FieldECDescriptorUnavailable = "unavailable"
+
 	FieldMaxTokens            = "max_tokens"
 	FieldMaxCompletionTokens  = "max_completion_tokens"
 	FieldMaxOutputTokens      = "max_output_tokens" // Used by Responses API

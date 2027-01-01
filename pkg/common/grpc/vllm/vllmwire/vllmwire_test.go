@@ -2247,6 +2247,9 @@ func TestPreparedPromptCoveredByECDescriptors(t *testing.T) {
 	}{
 		{name: "all_items", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc, "b": desc}, want: true},
 		{name: "missing_last_item", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc}},
+		{name: "unavailable_item", bodies: [][]byte{item("a"), item("b")}, params: map[string]any{"a": desc, "b": map[string]any{
+			"modality": "image", "item_indices": []any{1}, "metadata": map[string]any{}, "unavailable": true,
+		}}},
 		{name: "keyed_by_mm_hash", bodies: [][]byte{item("a")}, params: map[string]any{"hash-a": desc}},
 		{name: "empty_identifier", bodies: [][]byte{item("")}, params: map[string]any{"": desc}},
 		{name: "malformed_media", bodies: [][]byte{{0x12, 0x05, 'a'}}, params: map[string]any{"a": desc}},
