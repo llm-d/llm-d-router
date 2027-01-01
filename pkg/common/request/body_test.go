@@ -146,6 +146,12 @@ func TestDecodeRequestBody(t *testing.T) {
 			inspected: map[string]struct{}{"a": {}, "model": {}},
 			want:      map[string]any{"a": []uint32{1, 2}, "model": "ok"},
 		},
+		{
+			name:      "replaced_failure_does_not_hide_another",
+			raw:       `{"stream":1e1000,"model":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"model": {}, "stream": {}},
+			wantErr:   true,
+		},
 		{name: "array body errors", raw: `[1,2]`, wantErr: true},
 		{name: "null body errors", raw: `null`, wantErr: true},
 		{name: "string body errors", raw: `"text"`, wantErr: true},
