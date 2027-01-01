@@ -93,6 +93,8 @@ type FileDiscovery struct {
 	// validateAddress checks an endpoint address. Injected at construction so a
 	// variant can loosen it without load() branching on the plugin type.
 	validateAddress func(string) error
+	// validateLabels, when set, checks an endpoint's labels; an endpoint that fails is skipped.
+	validateLabels func(map[string]string) error
 	// pollInterval is how often the file is re-read while watching, to recover
 	// changes the watch misses, such as the file being moved aside or deleted
 	// and recreated.
@@ -306,6 +308,12 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) (changed bool, er
 		if err := f.validateAddress(e.Address); err != nil {
 			errs = append(errs, fmt.Errorf("endpoint %q: %w", e.Name, err))
 			continue
+		}
+		if f.validateLabels != nil {
+			if err := f.validateLabels(e.Labels); err != nil {
+				errs = append(errs, fmt.Errorf("endpoint %q: %w", e.Name, err))
+				continue
+			}
 		}
 		if portNum, err := strconv.Atoi(e.Port); err != nil || portNum < 1 || portNum > 65535 {
 			errs = append(errs, fmt.Errorf("endpoint %q: invalid port %q", e.Name, e.Port))

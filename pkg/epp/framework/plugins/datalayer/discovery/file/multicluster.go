@@ -21,14 +21,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-// MultiClusterPluginType discovers peer clusters as endpoints for a cluster-scoped EPP.
-const MultiClusterPluginType = "multicluster-file-discovery"
+const (
+	// MultiClusterPluginType discovers peer clusters as endpoints for a cluster-scoped EPP.
+	MultiClusterPluginType = "multicluster-file-discovery"
+	// weightLabel multiplies a cluster's ready pods in the rendezvous filter, which reads the same label.
+	weightLabel = "weight"
+	// maxClusterWeight bounds weightLabel so weight times ready pods stays far from overflow.
+	maxClusterWeight = 1000
+	// minClusterWeight is the smallest nonzero weightLabel, far from underflow.
+	minClusterWeight = 0.001
+)
 
 // MultiClusterFactory builds a file discovery whose endpoints are peer clusters. A
 // cluster is reached by its gateway host, so the address may be a hostname or an IP,
@@ -38,7 +47,22 @@ func MultiClusterFactory(name string, parameters *json.Decoder, _ fwkplugin.Hand
 	if err != nil {
 		return nil, err
 	}
+	fd.validateLabels = validateClusterLabels
 	return &multiClusterFileDiscovery{FileDiscovery: fd}, nil
+}
+
+// validateClusterLabels rejects a weight label that is not 0 or a number from minClusterWeight to
+// maxClusterWeight, so a typo fails the load instead of silently weighing the cluster as 1.
+func validateClusterLabels(labels map[string]string) error {
+	value, ok := labels[weightLabel]
+	if !ok {
+		return nil
+	}
+	w, err := strconv.ParseFloat(value, 64)
+	if err != nil || (w != 0 && !(w >= minClusterWeight && w <= maxClusterWeight)) {
+		return fmt.Errorf("invalid weight label %q: want 0 or a number from %g to %g", value, float64(minClusterWeight), float64(maxClusterWeight))
+	}
+	return nil
 }
 
 // multiClusterFileDiscovery adds cluster-endpoint behavior the stock file discovery does not

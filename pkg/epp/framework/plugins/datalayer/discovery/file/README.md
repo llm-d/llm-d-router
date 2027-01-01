@@ -138,6 +138,8 @@ A peer may serve its pool metrics on a different host or port than its routable 
 
 A `pins` label (comma-separated tenants, matched against `x-llm-d-inference-fairness-id`) sends those tenants to that cluster; see the [rendezvous filter](../../../scheduling/filter/rendezvous/README.md).
 
+A `weight` label (0, or a number from 0.001 to 1000) multiplies the cluster's ready pods in the rendezvous hash, for clusters whose pods differ in capacity. A cluster with any other value is skipped.
+
 ## Endpoint attributes
 
 An entry may declare an `attributes` section: string key/value pairs published on the endpoint as dynamic attributes (resolved on read, so edits to a watched file take effect) and surfaced by the `attributes-producer` extractor for downstream plugins to consume through the framework's declared data dependencies. For example, the `endpoint-header-stamper` PreRequest plugin can prepend such an attribute to the request path, so endpoints behind one shared gateway host are discriminated by path instead of needing a hostname per endpoint:

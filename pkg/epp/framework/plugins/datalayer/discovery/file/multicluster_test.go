@@ -104,6 +104,33 @@ endpoints:
 }
 
 // The stock pod discovery still rejects a hostname.
+func TestValidateClusterLabels(t *testing.T) {
+	for _, value := range []string{"0", "0.001", "1", "2.5", "1000"} {
+		assert.NoError(t, validateClusterLabels(map[string]string{"weight": value}), value)
+	}
+	for _, value := range []string{"", " 2", "2,5", "2.5x", "-1", "0.0001", "1001", "NaN", "+Inf", "1e308"} {
+		assert.Error(t, validateClusterLabels(map[string]string{"weight": value}), value)
+	}
+	assert.NoError(t, validateClusterLabels(nil))
+}
+
+func TestMultiClusterFactory_RejectsBadWeight(t *testing.T) {
+	const yaml = `
+endpoints:
+  - name: typo
+    address: "10.0.0.12"
+    port: "8080"
+    labels: { weight: "2,5" }
+`
+	path := writeTemp(t, yaml)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	p, err := MultiClusterFactory("mc", fwkplugin.StrictDecoder(json.RawMessage(`{"path":"`+path+`"}`)), nil)
+	require.NoError(t, err)
+	assert.ErrorContains(t, p.(fwkdl.EndpointDiscovery).Start(ctx, &recordingNotifier{}), "invalid weight label")
+}
+
 func TestFileDiscovery_StockRejectsHostname(t *testing.T) {
 	path := writeTemp(t, clusterYAML)
 	ctx, cancel := context.WithCancel(context.Background())
