@@ -35,6 +35,12 @@ const (
 	// EncoderEndpointsHeader is the header name used to indicate Encoder workers <ip:port> list
 	EncoderEndpointsHeader = "x-llm-d-encoder-hosts-ports"
 
+	// EncoderCachedItemsHeader tells the sidecar which media items not to send to the
+	// workers in EncoderEndpointsHeader: "<cached>/<total>", where the first <cached> of
+	// the request's <total> media items lie in the prefix cache of the worker that reads
+	// the encoder output. It has no pre-convention alias.
+	EncoderCachedItemsHeader = "x-llm-d-encoder-cached-items"
+
 	// DataParallelEndpointHeader is the header name used to indicate the worker <ip:port> for Data Parallel.
 	// Superseded by native data parallel routing in Istio >= 1.28.1, so it keeps its
 	// pre-convention name rather than gaining a second one to remove.

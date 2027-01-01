@@ -740,6 +740,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 		routing.LegacyKVCacheSourceHeaders[1],
 		routing.PrefillDataParallelRankHeader,
 		routing.EncoderEndpointsHeader,
+		routing.EncoderCachedItemsHeader,
 		routing.DataParallelEndpointHeader,
 		routing.EndpointPinHeader,
 	}
@@ -773,6 +774,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 				routing.PrefillDataParallelRankHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
+				routing.EncoderCachedItemsHeader,
 				routing.DataParallelEndpointHeader,
 				routing.KVCachePrefillHeader,
 				routing.KVCacheSourceHeader,
@@ -796,6 +798,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 			wantRemoved: []string{
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
+				routing.EncoderCachedItemsHeader,
 				routing.DataParallelEndpointHeader,
 				routing.KVCachePrefillHeader,
 				routing.KVCacheSourceHeader,
@@ -813,6 +816,7 @@ func TestSessionBuildRequestHeaderMutations_RemovesUnsetRoutingHeaders(t *testin
 				routing.PrefillDataParallelRankHeader,
 				routing.EncoderEndpointsHeader,
 				routing.LegacyEncoderEndpointsHeader,
+				routing.EncoderCachedItemsHeader,
 				routing.DataParallelEndpointHeader,
 				routing.KVCachePrefillHeader,
 				routing.KVCacheSourceHeader,

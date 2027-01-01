@@ -62,6 +62,12 @@ in the request body as `kv_transfer_params.remote_kv_source`, the form vLLM read
 its header is the signal that the body carries it, so the sidecar reads the body
 only then.
 
+When the worker that reads the encoder output has some of the request's media items
+in its prefix cache, EPP can name them in `x-llm-d-encoder-cached-items`. With `2/3`,
+the sidecar sends only the third of three items to an encode worker. It ignores the
+header when the request has another number of items, for vLLM gRPC requests, and with
+the `ec-mooncake` connector.
+
 When the Prefill Worker serves several data-parallel ranks behind its port (see [Data-parallel ranks behind one port](data-parallel-ranks.md)), EPP also sends
 `x-llm-d-prefiller-data-parallel-rank` with the data-parallel rank it picked on
 the Prefill Worker. The sidecar sends that rank to the Prefill Worker as
@@ -311,6 +317,7 @@ sequenceDiagram
 
 > **Skip encode** when:
 > - Request contains no multimodal content (text-only)
+> - The decode endpoint has every media item in its prefix cache (`prefix-based-encode-decider`)
 > - Encode decider rejects the request
 
 ---
@@ -616,6 +623,20 @@ The `always-disagg-multimodal-decider` triggers encode disaggregation whenever t
 > This plugin accepts no parameters.
 
 It checks for the presence of `image_url`, `audio_url`, `video_url`, or `input_audio` content blocks in the chat-completions request body. If any multimodal content is found, the encode stage is activated.
+
+#### Prefix-Based Encode Decider
+
+The `prefix-based-encode-decider` (Alpha) triggers encode disaggregation only when a media item of the request is not in the prefix cache of the selected decode endpoint. Follow-up questions about an image then skip the encode stage. When only some of the items are cached, EPP names them in the `x-llm-d-encoder-cached-items` header.
+
+**Configuration example:**
+
+```yaml
+- type: prefix-based-encode-decider
+```
+
+- `prefixMatchInfoProducerName` (optional): prefix-cache producer to read. The default is the approximate-prefix producer.
+
+See the [plugin README](../pkg/epp/framework/plugins/scheduling/profilehandler/disagg/README.md#prefixbasedencodedecider) for its limitations.
 
 ---
 
