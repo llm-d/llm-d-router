@@ -42,8 +42,10 @@ type cachedTokensUsageRewriter struct {
 	wroteHeader     bool
 	streaming       bool
 	tailObserved    bool
-	streamBuffer    []byte
-	jsonBuffer      []byte
+	// Between writes, streamBuffer holds the bytes after the last '\n' of the
+	// chunks written so far, so it contains no newline.
+	streamBuffer []byte
+	jsonBuffer   []byte
 }
 
 // maxObserveBytes caps the copy of a passthrough JSON body kept for the
@@ -244,6 +246,11 @@ func (r *cachedTokensUsageRewriter) observeSSEChunk(body []byte) {
 		return
 	}
 	r.streamBuffer = append(r.streamBuffer, body...)
+	// Without a newline in body there is no complete line; returning early
+	// avoids rescanning the buffered tail on every write.
+	if bytes.IndexByte(body, '\n') < 0 {
+		return
+	}
 	for {
 		lineEnd := bytes.IndexByte(r.streamBuffer, '\n')
 		if lineEnd < 0 {
@@ -268,6 +275,12 @@ func (r *cachedTokensUsageRewriter) rewriteSSEChunk(body []byte) []byte {
 		return body
 	}
 	r.streamBuffer = append(r.streamBuffer, body...)
+	// Without a newline in body there is no complete line; returning early
+	// avoids allocating and zeroing a buffer the size of the tail and
+	// rescanning it on every write.
+	if bytes.IndexByte(body, '\n') < 0 {
+		return nil
+	}
 	updated := make([]byte, 0, len(r.streamBuffer))
 	for {
 		lineEnd := bytes.IndexByte(r.streamBuffer, '\n')
