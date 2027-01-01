@@ -92,8 +92,9 @@ func newConfigDebugFile(t *testing.T, parameters string) (Config, func(parameter
 				"  - name: subject\n    type: "+configDebugPluginType+"\n    parameters: "+parameters+"\n"+
 				"  - name: proxied\n    type: metrics-data-source\n    parameters: {\"proxyURL\":\"http://user:s3cr3t@proxy:3128\"}\n", 1)
 		text = strings.Replace(text, "pluginRef: random-picker", "pluginRef: "+picker, 1)
-		require.NoError(t, os.WriteFile(cfgPath+".new", []byte(text), 0o600))
-		require.NoError(t, os.Rename(cfgPath+".new", cfgPath))
+		// Written in place: on macOS, a rename while the watch is being set up
+		// can leave the watcher with only its 30-second poll.
+		require.NoError(t, os.WriteFile(cfgPath, []byte(text), 0o600))
 	}
 	write(parameters, "random-picker")
 	return testConfig(func(c *Config) {
