@@ -22,11 +22,19 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"time"
 
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
+
+// maxUnusedHandoffAge bounds the time after prefill in which decode can run
+// again with the same KV handoff. By default, vLLM keeps KV blocks that no
+// decode worker asked for 30 s long (kv_lease_duration), so half of that is
+// left for the re-run.
+const maxUnusedHandoffAge = 15 * time.Second
 
 // canRerunCall reports whether a failed HTTP call can run again. Only an
 // in-process transport dials the worker pod. Behind a remote gateway, the
@@ -43,6 +51,9 @@ func canRerunCall(gwClient *gateway.Client, reqCtx *pipeline.RequestContext) boo
 //
 // A header timeout does not qualify, since a second attempt can wait as long
 // again.
+//
+// Decode runs again without prefill while no worker can have read the KV blocks
+// (see trackHandoffUse).
 func rerunOnCallFailure(ctx context.Context, gwClient *gateway.Client, step string, reqCtx *pipeline.RequestContext, err error) error {
 	if err == nil || ctx.Err() != nil || !canRerunCall(gwClient, reqCtx) || isHeaderTimeout(err) {
 		return nil
@@ -55,11 +66,25 @@ func rerunOnCallFailure(ctx context.Context, gwClient *gateway.Client, step stri
 	if !ok {
 		return nil
 	}
+	if step == DecodeStepName && time.Since(reqCtx.KVHandoffAt) < maxUnusedHandoffAge {
+		from = DecodeStepName
+	}
 	return &pipeline.StepRerunError{
 		Step:  step,
 		From:  from,
 		Cause: fmt.Errorf("%w: %w", &pipeline.UpstreamError{Step: step}, err),
 	}
+}
+
+// trackHandoffUse returns a context for decode calls that ends the reuse of the
+// KV handoff when a call gets a connection. The error of a failed call cannot
+// tell whether a worker saw the request: with an Idempotency-Key header,
+// net/http sends a request again on a new connection, and a refused dial can
+// then hide that the worker read the first one.
+func trackHandoffUse(ctx context.Context, reqCtx *pipeline.RequestContext) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { reqCtx.KVHandoffAt = time.Time{} },
+	})
 }
 
 // isHeaderTimeout reports whether the wait for the response headers ran out. A
