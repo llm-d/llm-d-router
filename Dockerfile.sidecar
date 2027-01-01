@@ -22,6 +22,7 @@ COPY cmd/pd-sidecar/main.go cmd/cmd.go
 COPY internal internal
 COPY pkg/sidecar pkg/sidecar
 COPY pkg/common pkg/common
+COPY pkg/coordinator/common/sockopt pkg/coordinator/common/sockopt
 COPY version version
 
 # Build

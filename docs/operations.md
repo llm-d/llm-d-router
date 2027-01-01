@@ -639,6 +639,10 @@ In this example, `TCP_USER_TIMEOUT` closes the connection if sent data remains u
 
 These settings do not detect a coordinator that stays reachable and acknowledges data but produces no response. Requests to it wait for the route timeout.
 
+### P/D sidecar connections to remote pods
+
+On Linux, the P/D sidecar sets `TCP_USER_TIMEOUT` to 30s on connections that proxy requests to remote prefill and encoder pods. Linux closes the connection if sent data goes unacknowledged for 30s or a zero receive window blocks pending request data for that long. The sidecar leaves the timeout unset on the local decoder connection.
+
 ### Horizontal Pod Autoscaling (HPA)
 
 EPP supports horizontal pod autoscaling through Kubernetes HorizontalPodAutoscaler (HPA v2). When autoscaling is enabled, Helm omits `spec.replicas` on the EPP Deployment, and the HPA controller manages replica counts.
