@@ -126,7 +126,8 @@ type engineContainer struct {
 }
 
 // onPort returns the index of the engine that listens on the port or has an
-// llm-d sidecar there, or -1.
+// llm-d sidecar there, or -1. A container without limits that listens on the
+// target ends the search.
 func (p podEngines) onPort(port string) int {
 	targets, ok := p.sidecars[port]
 	if !ok {
@@ -136,31 +137,44 @@ func (p podEngines) onPort(port string) int {
 		if i := slices.IndexFunc(p.engines, func(e engineContainer) bool { return slices.Contains(e.ports, target) }); i >= 0 {
 			return i
 		}
+		if slices.Contains(p.otherPorts, target) {
+			return -1
+		}
 	}
 	return -1
 }
 
-// assign returns the index of the engine behind each port, or -1 when the pod
-// spec does not tell. A pod with one engine needs no port: the engine is behind
-// every port, as with one port for each rank or a proxy of another kind in
-// front. The exception is the port of a second container when the engine is
-// reached on its own port. That container can be an engine without limits.
-func (p podEngines) assign(ports []string) []int {
-	assigned := make([]int, len(ports))
+// assign writes the index of the engine behind each port to assigned, or -1
+// when the pod spec does not tell. A pod with one engine needs no port: the
+// engine is behind every port, as with one port for each rank or a proxy of
+// another kind in front. There are two exceptions. An llm-d sidecar whose target
+// is not a port of the engine leads to another container. A second container can
+// be an engine without limits, so its port gets none when the engine is reached
+// on its own port.
+func (p podEngines) assign(ports []string, assigned []int) {
 	reached := false
 	for i, port := range ports {
 		assigned[i] = p.onPort(port)
 		reached = reached || assigned[i] >= 0
 	}
 	if len(p.engines) != 1 {
-		return assigned
+		return
 	}
 	for i, port := range ports {
-		if assigned[i] < 0 && (!reached || !slices.Contains(p.otherPorts, port)) {
+		if assigned[i] >= 0 {
+			continue
+		}
+		if targets, ok := p.sidecars[port]; ok {
+			// The engine can be the target when nothing tells its port.
+			if len(p.engines[0].ports) == 0 && !slices.ContainsFunc(targets, func(target string) bool { return slices.Contains(p.otherPorts, target) }) {
+				assigned[i] = 0
+			}
+			continue
+		}
+		if !reached || !slices.Contains(p.otherPorts, port) {
 			assigned[i] = 0
 		}
 	}
-	return assigned
 }
 
 // podCapacity is the request capacity parsed from the command line of an
@@ -279,7 +293,7 @@ func (e *EngineCapacityExtractor) RegisterDependencies(r fwkdl.Registrar) error 
 // The caller holds mu.
 func (e *EngineCapacityExtractor) stampLocked(pod types.NamespacedName) {
 	engines, ok := e.capacities[pod]
-	if !ok {
+	if !ok || len(e.endpoints[pod]) == 0 {
 		return
 	}
 	endpoints := slices.Collect(maps.Values(e.endpoints[pod]))
@@ -289,7 +303,8 @@ func (e *EngineCapacityExtractor) stampLocked(pod types.NamespacedName) {
 			ports[i] = meta.Port
 		}
 	}
-	assigned := engines.assign(ports)
+	assigned := make([]int, len(endpoints))
+	engines.assign(ports, assigned)
 	perEngine := make([]int, len(engines.engines))
 	for _, engine := range assigned {
 		if engine >= 0 {
@@ -297,9 +312,11 @@ func (e *EngineCapacityExtractor) stampLocked(pod types.NamespacedName) {
 		}
 	}
 	for i, ep := range endpoints {
-		capacity := &attrenginecapacity.EngineCapacity{}
+		var capacity *attrenginecapacity.EngineCapacity
 		if engine := assigned[i]; engine >= 0 {
 			capacity = engines.engines[engine].capacity.forEndpoint(ep, perEngine[engine])
+		} else {
+			capacity = &attrenginecapacity.EngineCapacity{}
 		}
 		e.slot.Put(ep.GetAttributes(), capacity)
 	}
@@ -404,8 +421,8 @@ func (h *podNotificationHandler) Extract(_ context.Context, event fwkdl.Notifica
 // parsePodEngines reads the command line and the ports of the pod's containers.
 func parsePodEngines(obj *unstructured.Unstructured) podEngines {
 	var pod podEngines
-	containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "containers")
-	initContainers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "initContainers")
+	containers := nestedSlice(obj.Object, "spec", "containers")
+	initContainers := nestedSlice(obj.Object, "spec", "initContainers")
 	for i, c := range slices.Concat(containers, initContainers) {
 		container, ok := c.(map[string]any)
 		// A sidecar is an init container that restarts. The others end before the
@@ -416,7 +433,7 @@ func parsePodEngines(obj *unstructured.Unstructured) podEngines {
 		tokens := commandLine(container)
 		ports := containerPorts(container, tokens)
 		if capacity := parseCapacity(tokens); capacity != (podCapacity{}) {
-			if hasRustServer(container) {
+			if capacity.portQueue != capacity.engineQueue && hasRustServer(container) {
 				capacity.portQueue = capacity.engineQueue
 			}
 			pod.engines = append(pod.engines, engineContainer{ports: ports, capacity: capacity})
@@ -436,13 +453,16 @@ func parsePodEngines(obj *unstructured.Unstructured) podEngines {
 	return pod
 }
 
-// addSidecarRanks adds the ports of a data-parallel sidecar. It listens on one
-// port for each rank, counted up from --port, and forwards to the same rank
-// counted up from --model-server-port.
+// addSidecarRanks adds the ports that a sidecar listens on, one for each
+// data-parallel rank. They count up from --port or its default, and the sidecar
+// forwards each to the same rank counted up from --model-server-port.
 func addSidecarRanks(sidecars map[string][]string, tokens []string, target string) {
-	size := lastPositiveInt(tokens, "--"+constants.DataParallelSizeFlag)
-	if size == nil {
-		return
+	ranks := 1
+	if size := lastPositiveInt(tokens, "--"+constants.DataParallelSizeFlag); size != nil {
+		ranks = fwkdl.MaxDataParallelSizeLocal
+		if *size >= 1 && *size < int64(ranks) {
+			ranks = int(*size)
+		}
 	}
 	listen := lastValue(tokens, "--"+constants.PortFlag)
 	if listen == "" {
@@ -456,9 +476,20 @@ func addSidecarRanks(sidecars map[string][]string, tokens []string, target strin
 	if err != nil {
 		return
 	}
-	for rank := range int(min(*size, fwkdl.MaxDataParallelSizeLocal)) {
+	for rank := range ranks {
 		sidecars[strconv.Itoa(first+rank)] = []string{strconv.Itoa(engine + rank), target}
 	}
+}
+
+// nestedSlice returns the slice at the path, or nil. It is not a copy, so the
+// caller must not change it.
+func nestedSlice(obj map[string]any, fields ...string) []any {
+	raw, _, err := unstructured.NestedFieldNoCopy(obj, fields...)
+	if err != nil {
+		return nil
+	}
+	list, _ := raw.([]any)
+	return list
 }
 
 // commandLine returns the tokens of a container's command and args.
@@ -478,9 +509,8 @@ func commandLine(container map[string]any) []string {
 // hasRustServer reports whether the container's env turns SGLang's Rust server
 // on, with the values that SGLang accepts.
 func hasRustServer(container map[string]any) bool {
-	env, _, _ := unstructured.NestedSlice(container, "env")
 	on := false
-	for _, e := range env {
+	for _, e := range nestedSlice(container, "env") {
 		if entry, ok := e.(map[string]any); ok && entry["name"] == rustServerEnv {
 			value, _ := entry["value"].(string)
 			on = slices.Contains([]string{"true", "1", "yes", "y", "on"}, strings.ToLower(value))
@@ -493,8 +523,7 @@ func hasRustServer(container map[string]any) bool {
 // command line.
 func containerPorts(container map[string]any, tokens []string) []string {
 	var ports []string
-	declared, _, _ := unstructured.NestedSlice(container, "ports")
-	for _, d := range declared {
+	for _, d := range nestedSlice(container, "ports") {
 		if entry, ok := d.(map[string]any); ok {
 			if port, ok, _ := unstructured.NestedInt64(entry, "containerPort"); ok {
 				ports = append(ports, strconv.FormatInt(port, 10))
@@ -705,8 +734,7 @@ func nextToken(tokens []string, i int) string {
 
 // isPodReady returns true if the pod's Ready condition is True.
 func isPodReady(obj *unstructured.Unstructured) bool {
-	conditions, _, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
-	for _, c := range conditions {
+	for _, c := range nestedSlice(obj.Object, "status", "conditions") {
 		cond, ok := c.(map[string]any)
 		if !ok {
 			continue

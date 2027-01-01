@@ -258,6 +258,12 @@ func TestParseCapacity(t *testing.T) {
 	}
 }
 
+func TestParsePodEngines_NoContainers(t *testing.T) {
+	if got := parsePodEngines(makePod("worker-4", true)); len(got.engines) != 0 {
+		t.Errorf("expected no engines, got %+v", got)
+	}
+}
+
 // portedContainer is a container with the ports that it declares.
 func portedContainer(args []string, ports ...int64) map[string]any {
 	c := container(nil, args)
@@ -292,9 +298,15 @@ func TestEngineBehindPort(t *testing.T) {
 		{name: "llm_d_sidecar_as_init_container", containers: []map[string]any{portedContainer(prefill, 8100), portedContainer(decode, 8200)}, init: []map[string]any{native}, want: map[string]int64{"8000": 256, "8100": 16}},
 		{name: "data_parallel_sidecar_with_a_container_for_each_rank", containers: []map[string]any{container(nil, append([]string{"--data-parallel-size=2"}, sidecar...)), portedContainer(prefill, 8200), portedContainer(decode, 8201)}, want: map[string]int64{"8000": 16, "8001": 256}},
 		{name: "data_parallel_sidecar_with_ranks_in_one_container", containers: []map[string]any{container(nil, []string{"--model-server-port=8200", "--data-parallel-size=2"}), portedContainer(decode, 8200), portedContainer(prefill, 8100)}, want: map[string]int64{"8000": 256, "8001": 256, "8100": 16}},
+		{name: "data_parallel_sidecar_with_a_rank_without_limits", containers: []map[string]any{container(nil, append([]string{"--data-parallel-size=2"}, sidecar...)), portedContainer(prefill, 8200), portedContainer(nil, 8201)}, want: map[string]int64{"8000": 16, "8001": unknown}},
+		{name: "llm_d_sidecar_on_its_default_port", containers: []map[string]any{container(nil, []string{"--model-server-port=8200"}), portedContainer(prefill, 8100), portedContainer(decode, 8200)}, want: map[string]int64{"8000": 256}},
+		{name: "llm_d_sidecar_of_an_engine_without_ports", containers: []map[string]any{container(nil, sidecar), container(nil, decode)}, want: map[string]int64{"8000": 256}},
+		{name: "llm_d_sidecar_of_a_container_without_limits", containers: []map[string]any{container(nil, sidecar), portedContainer(prefill, 8100), portedContainer(nil, 8200)}, want: map[string]int64{"8000": unknown}},
+		{name: "llm_d_sidecar_of_a_port_that_no_container_declares", containers: []map[string]any{container(nil, sidecar), portedContainer(prefill, 8100), container(nil, nil)}, want: map[string]int64{"8000": unknown}},
 		{name: "other_proxy", containers: []map[string]any{portedContainer(nil, 8443), portedContainer(decode, 8000)}, want: map[string]int64{"8443": 256}},
 		{name: "second_engine_without_limits", containers: []map[string]any{portedContainer(prefill, 8000), portedContainer(nil, 8001)}, want: map[string]int64{"8000": 16, "8001": unknown}},
-		{name: "finished_init_container", containers: []map[string]any{portedContainer(decode, 8000)}, init: []map[string]any{portedContainer(prefill, 8000)}, want: map[string]int64{"8000": 256}},
+		{name: "pool_on_the_port_of_a_container_without_limits", containers: []map[string]any{portedContainer(prefill, 8000), portedContainer(nil, 8001)}, want: map[string]int64{"8001": 16}},
+		{name: "finished_init_container", containers: []map[string]any{container(nil, decode)}, init: []map[string]any{portedContainer(prefill, 8000)}, want: map[string]int64{"8000": 256}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, epH, podH := getHandlers(t)

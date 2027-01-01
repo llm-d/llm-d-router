@@ -33,8 +33,13 @@ The following plugins produce this attribute:
   Behind an llm-d sidecar that is the container on `--model-server-port`, and
   with the sidecar's `--data-parallel-size` the port of each rank. A sidecar that
   does not set `--model-server-port` is not recognized. When the pod spec does
-  not tell the engine of an endpoint, the attribute carries no limits. A pod with
-  one engine container needs no port.
+  not tell the engine of an endpoint, the attribute carries no limits.
+
+  When only one container of the pod sets a limit, every port of the pod gets its
+  limits, also a port that another container declares. There are two exceptions
+  without limits: a port whose llm-d sidecar forwards to another port than the
+  container's, and the port of another container in a pool that also selects a port
+  of the container with the limits.
 
   A rank endpoint (one per rank of a pod with the `llm-d.ai/data-parallel-size-local`
   annotation) gets `--max-num-seqs`. Any other endpoint gets `--max-num-seqs` times the
@@ -59,7 +64,7 @@ The following plugins produce this attribute:
     unless the flag is 0.
   - `llm-d-inference-sim`'s `--max-waiting-queue-length` is used as is.
 
-  An engine whose command line sets neither limit yields no attribute.
+  A pod whose command lines set neither limit yields no attribute.
 
 ## Consumers
 
