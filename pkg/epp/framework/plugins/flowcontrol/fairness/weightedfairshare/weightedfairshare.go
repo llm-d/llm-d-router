@@ -45,6 +45,9 @@ import (
 // WeightedFairShareFairnessPolicyType is the registration type for this policy.
 const WeightedFairShareFairnessPolicyType = "weighted-fair-share-fairness-policy"
 
+// prefillChargeTTL bounds how long a prefill charge waits for the decode phase to complete.
+const prefillChargeTTL = 30 * time.Minute
+
 // Config is the JSON parameters block for the policy.
 type Config struct {
 	IdleTTLSeconds float64 `json:"idleTtlSeconds,omitempty"`
@@ -113,7 +116,7 @@ type weightedFairShare struct {
 	name string
 	cfg  Config
 
-	idleTTL time.Duration // zero turns pruning off
+	idleTTL time.Duration // zero keeps idle flows
 	sweep   time.Duration
 
 	// Keyed by FlowKey, so a tenant's flows at different priorities are accounted separately.
@@ -124,7 +127,10 @@ type weightedFairShare struct {
 	// again gets a new PolicyState, while its flows keep their virtual service until the idle TTL.
 	floors sync.Map // int -> *minVirtualService
 
-	// Unix-nano time of the last idle sweep, run from Pick.
+	// Charges of completed prefill phases whose decode phase has not completed.
+	prefillCharges sync.Map // prefillKey -> prefillCharge
+
+	// Unix-nano time of the last sweep, run from Pick.
 	lastSweep atomic.Int64
 
 	// Per-instance so that several instances can share one registry.
@@ -276,8 +282,46 @@ func (p *weightedFairShare) ResponseBody(
 		return
 	}
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
-	vs := p.stateFor(key).charge(cost/p.weightFor(key), time.Now())
+	now := time.Now()
+	cost = p.settlePhase(request, key, cost, now)
+	vs := p.stateFor(key).charge(cost/p.weightFor(key), now)
 	setFlowGauge(p.vserviceGauge, key, vs)
+}
+
+// prefillKey identifies a client request across its phases. It includes the flow, so a request
+// ID that two tenants share does not move a charge between them.
+type prefillKey struct {
+	flow      flowcontrol.FlowKey
+	requestID string
+}
+
+type prefillCharge struct {
+	cost    float64
+	charged time.Time
+}
+
+// settlePhase returns what to charge for one phase of a request the disaggregation coordinator
+// split. The decode phase reports the whole prompt again, so it is charged only the part of its
+// cost that the prefill phase has not already paid. Phases share the x-request-id header, while
+// InferenceRequest.RequestID is unique to each.
+func (p *weightedFairShare) settlePhase(
+	request *fwksched.InferenceRequest, flow flowcontrol.FlowKey, cost float64, now time.Time,
+) float64 {
+	profile := request.Headers[reqcommon.EPPProfileHeaderKey]
+	requestID := request.Headers[reqcommon.RequestIDHeaderKey]
+	if profile == "" || requestID == "" {
+		return cost
+	}
+	key := prefillKey{flow: flow, requestID: requestID}
+	if profile == fwksched.DefaultPrefillProfile {
+		p.prefillCharges.Store(key, prefillCharge{cost: cost, charged: now})
+		return cost
+	}
+	v, _ := p.prefillCharges.LoadAndDelete(key)
+	if paid, ok := v.(prefillCharge); ok {
+		return max(cost-paid.cost, 0)
+	}
+	return cost
 }
 
 // flowState is one flow's virtual service; lastSeen drives idle pruning.
@@ -342,11 +386,8 @@ func (p *weightedFairShare) weightFor(key flowcontrol.FlowKey) float64 {
 	return p.cfg.DefaultFlowWeight
 }
 
-// maybePrune runs an idle sweep at most once per sweepSeconds.
+// maybePrune runs a sweep at most once per sweepSeconds.
 func (p *weightedFairShare) maybePrune(now time.Time) {
-	if p.idleTTL <= 0 {
-		return
-	}
 	last := p.lastSweep.Load()
 	if last != 0 && now.UnixNano()-last < int64(p.sweep) {
 		return
@@ -357,8 +398,18 @@ func (p *weightedFairShare) maybePrune(now time.Time) {
 	p.prune(now)
 }
 
-// prune drops flows untouched for longer than the idle TTL, with their metric series.
+// prune drops prefill charges past their TTL, and flows untouched for longer than the idle TTL
+// with their metric series.
 func (p *weightedFairShare) prune(now time.Time) {
+	p.prefillCharges.Range(func(key, value any) bool {
+		if c, ok := value.(prefillCharge); !ok || now.Sub(c.charged) > prefillChargeTTL {
+			p.prefillCharges.Delete(key)
+		}
+		return true
+	})
+	if p.idleTTL <= 0 {
+		return
+	}
 	p.state.Range(func(key, value any) bool {
 		st, ok := value.(*flowState)
 		if !ok {

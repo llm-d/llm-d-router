@@ -29,11 +29,11 @@ Both teams send more requests than the pool can serve, so requests queue in the 
 
 ## What it does
 
-1.  **Charging**: When a request completes (`ResponseBody`, at end of stream), its flow's virtual service advances by `cost / weight`, using the configured cost function.
+1.  **Charging**: When a request completes (`ResponseBody`, at end of stream), its flow's virtual service advances by `cost / weight`, using the configured cost function. With the disaggregation coordinator, the decode phase is charged its cost minus what the prefill phase of the same request was charged (see [Unit of Fairness](#unit-of-fairness)).
 2.  **Picking**: `Pick` serves the active flow with the smallest virtual service. Among flows with equal virtual service, the one whose head request has waited longest wins. Head wait does not otherwise affect the ranking.
 3.  **No idle credit**: Each band keeps a minimum virtual service, set to the virtual service of the flow it last picked (the smallest among the flows competing at that pick). Before ranking, any candidate below it is raised to it. A flow that stayed backlogged is already at or ahead of it. A flow that was idle, or is new, rejoins level with the band instead of arriving with credit for the time it was absent, so it cannot take every dispatch in a burst on return. A flow that used capacity while others were idle is not penalized for it afterwards.
 4.  **Weight resolution**: The weight is looked up in the `flowWeights` table by the flow's fairness ID, falling back to `defaultFlowWeight` for any ID the table does not name. Requests carry no weight.
-5.  **Pruning**: Flows idle beyond `idleTtlSeconds` are swept out, at most once per `sweepSeconds`, on the `Pick` path. The policy owns no goroutine. A pruned flow that returns starts at the band's minimum virtual service.
+5.  **Pruning**: Flows idle beyond `idleTtlSeconds` are swept out, at most once per `sweepSeconds`, on the `Pick` path. The same sweep drops prefill charges older than 30 minutes. The policy owns no goroutine. A pruned flow that returns starts at the band's minimum virtual service.
 
 ## Unit of Fairness
 
@@ -47,6 +47,8 @@ cost = costPerRequest + costPerInputToken * promptTokens + costPerOutputToken * 
 
 The default `0 / 1 / 2` weights an output token at twice an input token. The coefficients select which resource the weights divide. With `0 / 0 / 1` cost is completion tokens alone, so weights 7:3 target a 70:30 split of output tokens and prompt processing is free. With `1 / 0 / 0` cost is a flat charge per request, so the same weights target a 70:30 split of requests regardless of their size. Choose the coefficients from the SLO being divided; see [Choosing the cost coefficients](#choosing-the-cost-coefficients).
 
+**A disaggregated request is charged once.** With the disaggregation coordinator, the prefill and decode phases are separate EPP requests, and both report the whole prompt. The prefill phase is charged at its own completion. The decode phase of the same `x-request-id` and flow is then charged only the rest of its cost, so the total matches a request served without remote prefill. This requires one EPP to handle both phases: with one EPP per phase, or when the phases reach different EPP replicas, each EPP charges the phase it handled in full. Encode phases are charged on their own.
+
 **Weights come from operator configuration.** A request carries only its fairness ID, and the weight is resolved against the `flowWeights` table. The router defines no weight header, so a caller cannot influence its own share.
 
 **Virtual service is tracked per flow, and a flow is a fairness ID at one priority.** A team that sends requests at two priorities has two flows, each with its own virtual service. The two are kept apart because bands dispatch in strict priority order: if they were pooled, work the team did in one band would count against it in the other. The weight is looked up by fairness ID only, so both of the team's flows get the same weight.
@@ -56,6 +58,7 @@ The default `0 / 1 / 2` weights an output token at twice an input token. The coe
 *   **Queue state**: Iterates active queues on the `PriorityBandAccessor`, reading each head item and its enqueue time.
 *   **Minimum virtual service**: Reads and advances the band's minimum virtual service, which a flow returning from idle is raised to. The policy keeps it per band priority rather than in the band's `PolicyState`, so like the per-flow virtual service it survives a band that is removed and provisioned again.
 *   **Request fairness ID**: Reads `InferenceRequest.FairnessID` (and `FlowKey.ID`), which the Director resolves from `x-llm-d-inference-fairness-id` (or its deprecated `x-gateway-inference-fairness-id` alias), `TenantKey` set by a `RequestHeaderProcessor`, `agent-lineage` (`derived-root`), `agent-identity`, optional `<tenant>/<program>` composition when `requestHandler.composeFairnessIDs` is enabled, or `default-flow` when absent. No weight is read from the request.
+*   **Phase headers**: `x-llm-d-epp-profile` and `x-request-id`, which the disaggregation coordinator sets on each phase, to match a decode phase with its prefill phase.
 *   **Policy configuration**: the `flowWeights` table and `defaultFlowWeight`, which together resolve every flow's weight.
 *   **Response usage**: `PromptTokens` and `CompletionTokens` from `Response.Usage` at stream completion. A streaming response carries usage only if the request set `stream_options.include_usage`, or the model server forces it (vLLM: `--enable-force-include-usage`). Positive `CompletionTokens` supplies the output token count. Otherwise, positive `Response.StreamedEvents` is used as an output-token estimate, and a missing `PromptTokens` is replaced by the tokenized prompt count. This fallback also applies to streams cut short by a disconnect or error. If the response reports no token counts and no events, as on a path only `passthrough-parser` handles, its size is used instead: `Response.ResponseSizeBytes` at 4 bytes per token, with a minimum of 1 token for a non-empty body, is the output token count, and the prompt is the tokenized prompt count, else `RequestSizeBytes` at 4 bytes per token with the same minimum. Byte counts include JSON framing and binary payloads, so this charge is approximate. When neither usage nor events are reported, a response with an empty body, a non-2xx HTTP status, or a non-zero `grpc-status` is charged only `costPerRequest`. To reject a path no parser claims instead of charging it by size, list `requestHandler.parsers` explicitly without `passthrough-parser`.
 *   **Tokenized prompt**: the prompt token count the token producer stores on `InferenceRequestBody.TokenizedRequest`, read only for a response without usage. With the token producer's `vllm` backend it is the model server's own tokenization; the default `estimate` backend packs 4 bytes of message text into each token and counts no chat-template tokens, so the prompt charge is approximate. The token producer runs after flow control, so this policy cannot request one. A token producer runs when another plugin consumes `TokenizedPrompt`, for example `prefix-cache-scorer` (through `approx-prefix-cache-producer`) or `inflight-load-producer`. Without one, a stream without usage is charged no prompt tokens, and a response charged by size uses the request size.
@@ -78,8 +81,8 @@ The default `0 / 1 / 2` weights an output token at twice an input token. The coe
 | --- | --- | --- |
 | `flowWeights` | `{}` | Weight per fairness ID. Values must be `> 0`; there is no upper bound. Each entry adds one metric label value (see [Observability](#observability)). |
 | `defaultFlowWeight` | `1` | Weight for any fairness ID absent from `flowWeights`, including the default tenant unstamped callers fall into. Must be `> 0`. |
-| `idleTtlSeconds` | `3600` | Idle flows are pruned after this. `0` disables pruning. |
-| `sweepSeconds` | `300` | Minimum interval between idle sweeps. |
+| `idleTtlSeconds` | `3600` | Idle flows are pruned after this. `0` keeps them. |
+| `sweepSeconds` | `300` | Minimum interval between sweeps. |
 | `costPerRequest` | `0` | Flat cost charged per completed request. |
 | `costPerInputToken` | `1` | Cost per prompt token. |
 | `costPerOutputToken` | `2` | Cost per completion token. |

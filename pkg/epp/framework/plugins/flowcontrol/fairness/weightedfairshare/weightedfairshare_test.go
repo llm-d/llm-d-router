@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
@@ -373,6 +374,59 @@ func TestWeight_FromConfigOnly(t *testing.T) {
 
 // Completed cost is divided by weight: 400 tokens at weight 4 is virtual service 100, and the
 // gauge publishes it.
+// completePhase reports one finished phase of a request the coordinator split.
+func completePhase(p *weightedFairShare, id, requestID, profile string, promptTokens, completionTokens int) {
+	req := &fwksched.InferenceRequest{FairnessID: id, Headers: map[string]string{
+		reqcommon.RequestIDHeaderKey:  requestID,
+		reqcommon.EPPProfileHeaderKey: profile,
+	}}
+	resp := &fwkrh.Response{EndOfStream: true}
+	resp.Usage.PromptTokens = promptTokens
+	resp.Usage.CompletionTokens = completionTokens
+	p.ResponseBody(context.Background(), req, resp, nil)
+}
+
+func TestResponseBody_DisaggregatedRequestChargedOnce(t *testing.T) {
+	for name, params := range map[string]string{
+		"default_cost":  "",
+		"output_tokens": `{"costPerInputToken":0,"costPerOutputToken":1}`,
+		"request_count": `{"costPerRequest":1,"costPerInputToken":0,"costPerOutputToken":0}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPolicy(t, params)
+			completePhase(p, "aggregated", "req-1", "decode", 8000, 200)
+			completePhase(p, "disaggregated", "req-2", "prefill", 8000, 1)
+			completePhase(p, "disaggregated", "req-2", "decode", 8000, 200)
+
+			assert.Positive(t, virtualService(p, "aggregated"))
+			assert.InDelta(t, virtualService(p, "aggregated"), virtualService(p, "disaggregated"), 1e-9)
+		})
+	}
+}
+
+func TestResponseBody_PrefillChargeSettlesOneDecode(t *testing.T) {
+	p := newPolicy(t, "")
+	completePhase(p, "team-a", "req-1", "prefill", 100, 1)
+	assert.InDelta(t, 102, virtualService(p, "team-a"), 1e-9, "a prefill is charged before its decode completes")
+
+	completePhase(p, "team-a", "req-2", "decode", 100, 10)
+	assert.InDelta(t, 102+120, virtualService(p, "team-a"), 1e-9, "another request is charged in full")
+	completePhase(p, "team-b", "req-1", "decode", 100, 10)
+	assert.InDelta(t, 120, virtualService(p, "team-b"), 1e-9, "another flow is charged in full")
+
+	completePhase(p, "team-a", "req-1", "decode", 100, 10)
+	assert.InDelta(t, 120+120, virtualService(p, "team-a"), 1e-9)
+	completePhase(p, "team-a", "req-1", "decode", 100, 10)
+	assert.InDelta(t, 120+120+120, virtualService(p, "team-a"), 1e-9, "a prefill charge is used once")
+}
+
+func TestResponseBody_DecodeNeverLowersVirtualService(t *testing.T) {
+	p := newPolicy(t, `{"costPerRequest":1}`)
+	completePhase(p, "team-a", "req-1", "prefill", 100, 1)
+	completePhase(p, "team-a", "req-1", "decode", 0, 0)
+	assert.InDelta(t, 103, virtualService(p, "team-a"), 1e-9)
+}
+
 func TestResponseBody_PublishesVirtualService(t *testing.T) {
 	p := newPolicy(t, `{"flowWeights":{"alpha":4},"costPerOutputToken":0}`)
 
@@ -580,6 +634,22 @@ func TestPrune_DropsIdleFlows(t *testing.T) {
 
 // One instance per priority band is normal, so two instances must register their collectors in
 // one registry without colliding.
+func TestPrune_DropsUnsettledPrefillCharges(t *testing.T) {
+	p := newPolicy(t, `{"idleTtlSeconds":0}`)
+	completePhase(p, "team-a", "req-1", "prefill", 100, 1)
+	pending := func() int {
+		n := 0
+		p.prefillCharges.Range(func(_, _ any) bool { n++; return true })
+		return n
+	}
+
+	p.maybePrune(time.Now())
+	assert.Equal(t, 1, pending())
+	p.maybePrune(time.Now().Add(prefillChargeTTL + time.Minute))
+	assert.Zero(t, pending())
+	assert.InDelta(t, 102, virtualService(p, "team-a"), 1e-9, "a zero idle TTL keeps the flow")
+}
+
 func TestTwoInstances_ShareARegistry(t *testing.T) {
 	handle := fwkplugin.NewEppHandle(context.Background(),
 		func() []types.NamespacedName { return nil }, fwkplugin.WithMetricsRecorder(prometheus.NewRegistry()))
