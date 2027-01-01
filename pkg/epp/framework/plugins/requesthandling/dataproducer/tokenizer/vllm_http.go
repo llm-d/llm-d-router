@@ -385,7 +385,7 @@ type renderResponse struct {
 type renderTokenIDs []uint32
 
 func (t *renderTokenIDs) UnmarshalJSON(data []byte) error {
-	if ids, ok := fwkrequest.ParseCanonicalTokenIDs(data); ok {
+	if ids, ok := reqcommon.ParseCanonicalTokenIDs(data); ok {
 		*t = ids
 		return nil
 	}
