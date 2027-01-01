@@ -31,6 +31,7 @@ import (
 	"time"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/test/profiling/internal/cputime"
 )
 
 func TestMultimodalTopologies(t *testing.T) {
@@ -142,7 +143,7 @@ func BenchmarkMultimodalRequest(b *testing.B) {
 
 		var totalTTFT time.Duration
 		b.ReportAllocs()
-		cpuStart, cpuOK := processCPUTime()
+		cpuStart, cpuOK := cputime.Process()
 		b.ResetTimer()
 
 		for b.Loop() {
@@ -154,7 +155,7 @@ func BenchmarkMultimodalRequest(b *testing.B) {
 		}
 
 		b.StopTimer()
-		cpuEnd, _ := processCPUTime()
+		cpuEnd, _ := cputime.Process()
 
 		if b.N > 0 {
 			b.ReportMetric(float64(totalTTFT.Microseconds())/1000.0/float64(b.N), "ttft-ms/op")
@@ -268,11 +269,11 @@ func benchmarkConcurrent(b *testing.B, h *benchHarness, body []byte, concurrency
 	}
 
 	b.ReportAllocs()
-	cpuStart, cpuOK := processCPUTime()
+	cpuStart, cpuOK := cputime.Process()
 	b.ResetTimer()
 	ttfts, err := runStreamedChats(b.Context(), h, body, b.N, concurrency)
 	b.StopTimer()
-	cpuEnd, _ := processCPUTime()
+	cpuEnd, _ := cputime.Process()
 	if err != nil {
 		b.Fatalf("request failed: %v", err)
 	}

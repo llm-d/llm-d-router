@@ -16,11 +16,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package multimodalbench
+package cputime
 
 import "time"
 
-// processCPUTime reports no CPU time where getrusage is unavailable.
-func processCPUTime() (time.Duration, bool) {
+// Process reports no CPU time where getrusage is unavailable.
+func Process() (time.Duration, bool) {
 	return 0, false
 }
