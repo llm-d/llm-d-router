@@ -1467,7 +1467,8 @@ Sessions keep their version while the split is unchanged, so one EPP keeps their
 - `routes`: a request whose `header` value is in `values` goes to `to`; the first match wins.
 - `percent`: a fixed share per version, summing to at most 100. No `percent`: everyone goes to `default`.
 - A session keeps its version by `session_headers` (default `x-session-id`), else by its conversation up to the
-  first user message. Requests with neither (gRPC, completions, generate) are drawn per request.
+  first user message, without `cache_control` and the `x-anthropic-billing-header` line that Claude Code puts in
+  its system prompt. Requests with neither (gRPC, completions, generate) are drawn per request.
 - A caller can pick its route by setting `routes[].header`: set or strip that header at the gateway. The
   Coordinator strips a client-sent `x-llm-d-epp-version` on every path.
 - Paths without a pipeline (`/v1/embeddings`, `/v1/models`, allowlisted gRPC) are not split: they reach stable.

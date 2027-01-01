@@ -45,11 +45,6 @@ const (
 	blockTypeToolUse  = "tool_use"
 )
 
-const (
-	// Per-request billing hashes must not defeat prefix caching.
-	anthropicBillingHeaderPrefix = "x-anthropic-billing-header"
-)
-
 func anthropicSystemText(ac fwkrequest.AnthropicContent) string {
 	text, _ := anthropicSystemTextChecked(ac)
 	return text
@@ -66,7 +61,7 @@ func anthropicSystemTextChecked(ac fwkrequest.AnthropicContent) (string, bool) {
 			textOnly = false
 			continue
 		}
-		if block.Text != "" && !strings.HasPrefix(block.Text, anthropicBillingHeaderPrefix) {
+		if block.Text != "" && !strings.HasPrefix(block.Text, reqcommon.AnthropicBillingHeaderPrefix) {
 			sb.WriteString(block.Text)
 		}
 	}

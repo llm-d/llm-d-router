@@ -26,8 +26,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 
 	"github.com/cespare/xxhash/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -52,6 +54,10 @@ const (
 	sourceRandom  = "random"
 	sourceSingle  = "single"
 )
+
+// fieldCacheControl marks a cache breakpoint on an Anthropic content block.
+// Clients move it to the newest messages as a conversation grows.
+const fieldCacheControl = "cache_control"
 
 func init() {
 	pipeline.Register(StepName, New)
@@ -166,10 +172,17 @@ func conversationKey(body map[string]any) (uint64, bool) {
 		_, _ = digest.Write([]byte{0})
 		return true
 	}
+	writeContent := func(v any, isSystem bool) bool {
+		content, ok := decodedJSON(v)
+		return ok && write(stableContent(content, isSystem))
+	}
+	if v, ok := body[reqcommon.FieldCacheSalt]; ok && !write(v) {
+		return 0, false
+	}
 	// Anthropic messages put the system prompt beside the messages, and
 	// Responses put instructions beside the input.
-	for _, field := range []string{reqcommon.FieldCacheSalt, "system", reqcommon.FieldInstructions} {
-		if v, ok := body[field]; ok && !write(v) {
+	for _, field := range []string{"system", reqcommon.FieldInstructions} {
+		if v, ok := body[field]; ok && !writeContent(v, true) {
 			return 0, false
 		}
 	}
@@ -192,10 +205,14 @@ func conversationKey(body map[string]any) (uint64, bool) {
 	found := false
 	err := eachItem(items, func(item map[string]json.RawMessage) bool {
 		var role string
-		if json.Unmarshal(item[reqcommon.FieldRole], &role) != nil || !write(role) || !write(item[reqcommon.FieldContent]) {
+		if json.Unmarshal(item[reqcommon.FieldRole], &role) != nil || !write(role) {
 			return false
 		}
-		found = role == reqcommon.RoleUser
+		isUser := role == reqcommon.RoleUser
+		if !writeContent(item[reqcommon.FieldContent], !isUser) {
+			return false
+		}
+		found = isUser
 		return !found
 	})
 	if err != nil || !found {
@@ -219,12 +236,9 @@ func stringValue(v any) (string, bool) {
 // the same whether a turn sends it raw or decoded, with other whitespace or
 // with other escaping (\u00e9, \/, \u003c).
 func compactJSON(v any) ([]byte, bool) {
-	if raw, isRaw := v.(json.RawMessage); isRaw {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		if err := dec.Decode(&v); err != nil {
-			return nil, false
-		}
+	v, ok := decodedJSON(v)
+	if !ok {
+		return nil, false
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -233,6 +247,73 @@ func compactJSON(v any) ([]byte, bool) {
 		return nil, false
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
+}
+
+// decodedJSON returns v, decoded when it is raw.
+func decodedJSON(v any) (any, bool) {
+	raw, isRaw := v.(json.RawMessage)
+	if !isRaw {
+		return v, true
+	}
+	var decoded any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	err := dec.Decode(&decoded)
+	return decoded, err == nil
+}
+
+// stableContent returns decoded content without what a client changes between
+// turns: cache_control, the billing line of a system text, and whether text is
+// a string or text parts. Text-only content becomes one string. It does not
+// modify content.
+func stableContent(content any, isSystem bool) any {
+	stableText := func(text string) string {
+		if isSystem {
+			return reqcommon.StripAnthropicBillingLine(text)
+		}
+		return text
+	}
+	if text, isText := content.(string); isText {
+		return stableText(text)
+	}
+	parts, isArray := content.([]any)
+	if !isArray {
+		return content
+	}
+	var joined strings.Builder
+	textOnly := true
+	stable := make([]any, len(parts))
+	for i, item := range parts {
+		part, isObject := item.(map[string]any)
+		if !isObject {
+			stable[i], textOnly = item, false
+			continue
+		}
+		part = maps.Clone(part)
+		delete(part, fieldCacheControl)
+		if text, isText := partText(part); isText {
+			text = stableText(text)
+			part[reqcommon.FieldText] = text
+			joined.WriteString(text)
+		} else {
+			textOnly = false
+		}
+		stable[i] = part
+	}
+	if textOnly {
+		return joined.String()
+	}
+	return stable
+}
+
+// partText returns the text of a text part of any API.
+func partText(part map[string]any) (string, bool) {
+	switch part[reqcommon.FieldType] {
+	case reqcommon.PartTypeText, reqcommon.PartTypeInputText, reqcommon.PartTypeOutputText:
+		text, ok := part[reqcommon.FieldText].(string)
+		return text, ok
+	}
+	return "", false
 }
 
 // eachItem calls fn on each object of an array, given as json.RawMessage or

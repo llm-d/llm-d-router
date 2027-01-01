@@ -227,6 +227,48 @@ func TestConversationKeyPerAPI(t *testing.T) {
 			`{"model":"m","input":[{"role":"user","content":"5 \u20ac a\/b"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
 			`{"model":"m","input":"5 $ a/b"}`,
 		},
+		"billing_block": {
+			`{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: cch=11111;"},{"type":"text","text":"s"}],"messages":[{"role":"user","content":"task 1"}]}`,
+			`{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: cch=22222;"},{"type":"text","text":"s"}],"messages":[{"role":"user","content":"task 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","system":[{"type":"text","text":"x-anthropic-billing-header: cch=11111;"},{"type":"text","text":"s2"}],"messages":[{"role":"user","content":"task 1"}]}`,
+		},
+		"billing_line_in_system_message": {
+			`{"model":"m","messages":[{"role":"system","content":"x-anthropic-billing-header: cch=11111;\ns"},{"role":"user","content":"task 1"}]}`,
+			`{"model":"m","messages":[{"role":"system","content":"x-anthropic-billing-header: cch=22222;\ns"},{"role":"user","content":"task 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","messages":[{"role":"system","content":"x-anthropic-billing-header: cch=11111;\ns2"},{"role":"user","content":"task 1"}]}`,
+		},
+		"billing_line_in_instructions": {
+			`{"model":"m","instructions":"x-anthropic-billing-header: cch=11111;\ns","input":"task 1"}`,
+			`{"model":"m","instructions":"x-anthropic-billing-header: cch=22222;\ns","input":[{"role":"user","content":"task 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","instructions":"x-anthropic-billing-header: cch=11111;\ns2","input":"task 1"}`,
+		},
+		// Only system text carries the billing line: in a user message it is
+		// text like any other.
+		"billing_line_from_user": {
+			`{"model":"m","messages":[{"role":"user","content":"x-anthropic-billing-header: 1"}]}`,
+			`{"model":"m","messages":[{"role":"user","content":"x-anthropic-billing-header: 1"},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","messages":[{"role":"user","content":"x-anthropic-billing-header: 2"}]}`,
+		},
+		"cache_control_leaves_text": {
+			`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"task 1","cache_control":{"type":"ephemeral"}}]}]}`,
+			`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"task 1"}]},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"text","text":"more","cache_control":{"type":"ephemeral"}}]}]}`,
+			`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"task 2","cache_control":{"type":"ephemeral"}}]}]}`,
+		},
+		"cache_control_leaves_image": {
+			`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"url","url":"http://a"},"cache_control":{"type":"ephemeral"}}]}]}`,
+			`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"url","url":"http://a"}}]},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"url","url":"http://b"},"cache_control":{"type":"ephemeral"}}]}]}`,
+		},
+		"string_then_text_part": {
+			`{"model":"m","messages":[{"role":"user","content":"task 1"}]}`,
+			`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"task 1"}]},{"role":"assistant","content":"ok"},{"role":"user","content":"more"}]}`,
+			`{"model":"m","messages":[{"role":"user","content":"task 2"}]}`,
+		},
+		"responses_string_then_text_part": {
+			`{"model":"m","input":"task 1"}`,
+			`{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"task 1"}]},{"role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"role":"user","content":"more"}]}`,
+			`{"model":"m","input":"task 2"}`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			key := func(body string) uint64 {
