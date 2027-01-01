@@ -268,3 +268,75 @@ from the stored release values rather than carrying one forward into the next up
   {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "llm-d-router.epp.leaderElected" -}}
+{{- if eq (include "llm-d-router.epp.haMode" .) "leader-elected" -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.deploymentStrategyType" -}}
+{{- $epp := (.Values.router | default dict).epp | default dict -}}
+{{- $strategy := $epp.deploymentStrategy | default dict -}}
+{{- if $strategy -}}
+{{- $strategy.type | default "RollingUpdate" | toString -}}
+{{- else if eq (include "llm-d-router.epp.leaderElected" .) "true" -}}
+Recreate
+{{- else -}}
+RollingUpdate
+{{- end -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.notesMultiReplica" -}}
+{{- $raw := .Values.router.epp.replicas | default 1 -}}
+{{- $multi := false -}}
+{{- if or (kindIs "int" $raw) (kindIs "int64" $raw) (kindIs "float64" $raw) (kindIs "string" $raw) -}}
+  {{- $decoded := fromYaml (printf "replicas: %s" (toString $raw)) | default dict -}}
+  {{- if kindIs "map" $decoded -}}
+    {{- $count := index $decoded "replicas" -}}
+    {{- if and (kindIs "float64" $count) (gt $count 1.0) (eq $count (floor $count)) -}}
+      {{- $multi = true -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if $multi }}true{{ end -}}
+{{- end -}}
+
+{{- define "llm-d-router.epp.rolloutNotes" -}}
+{{- $epp := (.Values.router | default dict).epp | default dict -}}
+{{- $stsReplicas := include "llm-d-router.epp.statefulSetReplicas" . -}}
+{{- $strategy := $epp.deploymentStrategy | default dict -}}
+{{- $role := (.Values.router.coordinator | default dict).eppRole | default "" -}}
+{{- $eppPath := ternary (printf "router.coordinator.roles.%s.epp" $role) "router.epp" (not (empty $role)) -}}
+{{- $flagPaths := ternary (printf "%s.flags.ha-enable-leader-election=true or router.epp.flags.ha-enable-leader-election=true" $eppPath) "router.epp.flags.ha-enable-leader-election=true" (not (empty $role)) -}}
+{{- $standalone := eq (include "llm-d-router.isStandaloneChart" .) "true" -}}
+{{- if and $stsReplicas $strategy -}}
+NOTE: {{ $eppPath }}.deploymentStrategy is ignored because {{ ternary (printf "the %s EPP" $role) "EPP" (not (empty $role)) }} is rendered as a StatefulSet ({{ $eppPath }}.haMode {{ include "llm-d-router.epp.haMode" . }}), which uses Kubernetes' default highest-ordinal-first RollingUpdate.
+{{- else if not $stsReplicas -}}
+{{- $leaderElected := eq (include "llm-d-router.epp.leaderElected" .) "true" -}}
+{{- $effectiveType := include "llm-d-router.epp.deploymentStrategyType" . -}}
+{{- $autoscaling := $epp.autoscaling | default dict -}}
+{{- $multiReplica := true -}}
+{{- if not $autoscaling.enabled -}}
+  {{- $multiReplica = eq (include "llm-d-router.epp.notesMultiReplica" .) "true" -}}
+{{- end -}}
+{{- if and (eq $effectiveType "Recreate") $multiReplica -}}
+WARNING: {{ ternary (printf "The %s EPP Deployment" $role) "The EPP Deployment" (not (empty $role)) }} uses update strategy Recreate with multiple replicas (or autoscaling enabled).
+A pod-template rollout terminates all EPP pods before creating replacements, causing an outage during termination and startup; a scale-only change does not roll the pods; FailOpen bypasses EPP scheduling only where a proxy fallback is configured, otherwise no EPP can route requests.
+Switching HA mode or workload kind does not by itself guarantee uninterrupted service.
+Helm shows NOTES only after a successful install or upgrade; helm template omits them and a timed-out upgrade may not display this warning.
+{{- if $leaderElected }}
+Leader-elected standbys stay NotReady, so the Deployment reports Available=False at steady state even while one leader is Ready, and helm --wait times out.
+{{- if $role }}
+For zero-downtime upgrades, use {{ $eppPath }}.haMode: all-active; clear any explicit or inherited Recreate override (remove {{ $eppPath }}.deploymentStrategy or the router.epp.deploymentStrategy it inherits), and remove any conflicting {{ $flagPaths }} setting. To avoid waiting for full pod termination before starting replacements in leader-elected mode, override {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 100% and maxSurge: 0; this permits zero Ready replicas during the rollout, needs schedulable replacement capacity, and still carries a transition risk (maxSurge above 0 also needs surge capacity and cannot lead while the old leader holds the lease). With maxUnavailable: 100%, Helm 3 --wait can succeed before a replacement is Ready. Confirm a Ready endpoint backed by a pod of the new revision and a successful request through it, not just lease ownership or an old Ready endpoint.
+{{- else if $standalone }}
+For zero-downtime upgrades, use {{ $eppPath }}.haMode: all-active or {{ $eppPath }}.haMode: priority-routing (with router.proxy.mode: service and router.proxy.proxyType: envoy; remove {{ $eppPath }}.replicas and size via router.proxy.priorityRouting.primaryReplicas and standbyReplicas), clear any explicit {{ $eppPath }}.deploymentStrategy.type: Recreate override, and remove any conflicting {{ $flagPaths }} setting. To avoid waiting for full pod termination before starting replacements in leader-elected mode, override {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 100% and maxSurge: 0; this permits zero Ready replicas during the rollout, needs schedulable replacement capacity, and still carries a transition risk (maxSurge above 0 also needs surge capacity and cannot lead while the old leader holds the lease). With maxUnavailable: 100%, Helm 3 --wait can succeed before a replacement is Ready. Confirm a Ready endpoint backed by a pod of the new revision and a successful request through it, not just lease ownership or an old Ready endpoint.
+{{- else }}
+For zero-downtime upgrades, use {{ $eppPath }}.haMode: all-active or {{ $eppPath }}.haMode: gke-preferred-backends (with provider.name: gke; remove {{ $eppPath }}.replicas and size via provider.gke.preferredBackends.preferredReplicas and defaultReplicas), clear any explicit {{ $eppPath }}.deploymentStrategy.type: Recreate override, and remove any conflicting {{ $flagPaths }} setting. To avoid waiting for full pod termination before starting replacements in leader-elected mode, override {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 100% and maxSurge: 0; this permits zero Ready replicas during the rollout, needs schedulable replacement capacity, and still carries a transition risk (maxSurge above 0 also needs surge capacity and cannot lead while the old leader holds the lease). With maxUnavailable: 100%, Helm 3 --wait can succeed before a replacement is Ready. Confirm a Ready endpoint backed by a pod of the new revision and a successful request through it, not just lease ownership or an old Ready endpoint.
+{{- end }}
+{{- else }}
+For zero-downtime upgrades, remove the explicit or inherited Recreate override or set {{ $eppPath }}.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1; maxSurge needs schedulable capacity, and switching to all-active also requires removing any conflicting {{ $flagPaths }} setting. Confirm a Ready endpoint backed by a pod of the new revision and a successful request through it, not just lease ownership or an old Ready endpoint.
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

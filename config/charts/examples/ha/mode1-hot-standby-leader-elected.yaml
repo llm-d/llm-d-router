@@ -13,9 +13,9 @@ router:
   epp:
     replicas: 2
     haMode: leader-elected
-    # Allow Helm --wait to succeed while standby replicas report NotReady.
+    # Allow the old leader to stop so the rollout does not stall behind NotReady standbys; this can leave zero Ready replicas until a replacement becomes Ready and acquires the lease.
     deploymentStrategy:
       type: RollingUpdate
       rollingUpdate:
-        maxUnavailable: 1
+        maxUnavailable: 100%
         maxSurge: 0

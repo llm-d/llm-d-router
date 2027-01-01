@@ -39,6 +39,11 @@ render_notes() {
     "${args[@]}" "$@" | "${YQ}" -r '.data.notes' > "${TEMP_DIR}/notes.txt"
 }
 
+render_decoded_replicas() {
+  "${HELM}" template sync-test "${notes_chart}" --show-only templates/test-scalar.yaml \
+    "${args[@]}" "$@" | "${YQ}" -r '.data.decoded' > "${TEMP_DIR}/decoded.txt"
+}
+
 assert_rejected() {
   local message=$1
   shift
@@ -73,13 +78,15 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   for value in 0 f F false FALSE False; do
     render "${active[@]}" --set-string "router.epp.flags.ha-enable-leader-election=${value}"
     diff -u "${TEMP_DIR}/all-active.yaml" "${output}"
+    render --set router.epp.replicas=1 --set-string "router.epp.flags.ha-enable-leader-election=${value}"
+    assert_yaml "${deployment}" '.spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
   done
   for value in 1 t T true TRUE True; do
     render "${leader[@]}" --set-string "router.epp.flags.ha-enable-leader-election=${value}"
     diff -u "${TEMP_DIR}/baseline.yaml" "${output}"
   done
   render --set router.epp.replicas=1
-  assert_yaml "${deployment}" '.spec.strategy.type == "Recreate"'
+  assert_yaml "${deployment}" '.spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
   assert_rejected 'cannot be combined with router.epp.autoscaling.enabled=true' \
     --set router.epp.haMode=leader-elected --set router.epp.autoscaling.enabled=true
   assert_rejected 'ha-enable-leader-election must be a boolean' --set-string router.epp.flags.ha-enable-leader-election=invalid
@@ -127,6 +134,17 @@ data:
   notes: {{ include "test.notes" . | quote }}
 EOF
   } > "${notes_chart}/templates/test-notes.yaml"
+  cat > "${notes_chart}/templates/test-scalar.yaml" <<'EOF'
+{{- $decoded := fromYaml (printf "replicas: %s" (toString (.Values.router.epp.replicas | default 1))) -}}
+{{- $values := dict -}}
+{{- if kindIs "map" $decoded -}}{{- $values = $decoded -}}{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-scalar
+data:
+  decoded: {{ (index $values "replicas") | toJson }}
+EOF
 
   # Helm cannot resolve the dependencies of custom EPP plugins.
   for values_file in "" "${SCRIPT_ROOT}/test/perf/config/router-configs/optimized-baseline.yaml"; do
@@ -147,6 +165,543 @@ EOF
     exit 1
   fi
 
+  assert_no_rollout_notes() {
+    if grep -Eq '^WARNING:|^NOTE: .*\.deploymentStrategy is ignored' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected rollout note in NOTES.txt for $*: $(cat "${TEMP_DIR}/notes.txt")" >&2
+      exit 1
+    fi
+  }
+  assert_rollout_warning() {
+    local noun=$1
+    grep -Fq "WARNING: ${noun} uses update strategy Recreate with multiple replicas (or autoscaling enabled)." "${TEMP_DIR}/notes.txt" || {
+      echo "Missing Recreate warning for ${noun}" >&2
+      exit 1
+    }
+    grep -Fq 'A pod-template rollout terminates all EPP pods before creating replacements, causing an outage during termination and startup; a scale-only change does not roll the pods; FailOpen bypasses EPP scheduling only where a proxy fallback is configured, otherwise no EPP can route requests.' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing outage warning for ${noun}" >&2
+      exit 1
+    }
+    grep -Fq 'Switching HA mode or workload kind does not by itself guarantee uninterrupted service.' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing workload-switch warning for ${noun}" >&2
+      exit 1
+    }
+    grep -Fq 'Helm shows NOTES only after a successful install or upgrade; helm template omits them and a timed-out upgrade may not display this warning.' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing NOTES visibility guidance for ${noun}" >&2
+      exit 1
+    }
+    grep -Fq 'Confirm a Ready endpoint backed by a pod of the new revision and a successful request through it, not just lease ownership or an old Ready endpoint.' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing replacement readiness guidance for ${noun}" >&2
+      exit 1
+    }
+    if grep -Eq '^NOTE: .*\.deploymentStrategy is ignored' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected rollout NOTE in NOTES.txt for ${noun}" >&2
+      exit 1
+    fi
+  }
+  assert_leader_wait_guidance() {
+    local epp_path=$1
+    local flag_paths='router.epp.flags.ha-enable-leader-election=true'
+    if [[ ${epp_path} != router.epp ]]; then
+      flag_paths="${epp_path}.flags.ha-enable-leader-election=true or router.epp.flags.ha-enable-leader-election=true"
+    fi
+    grep -Fq 'Leader-elected standbys stay NotReady, so the Deployment reports Available=False at steady state even while one leader is Ready, and helm --wait times out.' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing leader-elected helm wait note for ${epp_path}" >&2
+      exit 1
+    }
+    grep -Fq "override ${epp_path}.deploymentStrategy to RollingUpdate with maxUnavailable: 100% and maxSurge: 0" "${TEMP_DIR}/notes.txt" || {
+      echo "Missing leader-elected deploymentStrategy guidance for ${epp_path}" >&2
+      exit 1
+    }
+    grep -Fq 'permits zero Ready replicas during the rollout, needs schedulable replacement capacity, and still carries a transition risk' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing zero-ready and transition risk guidance for ${epp_path}" >&2
+      exit 1
+    }
+    grep -Fq 'maxSurge above 0 also needs surge capacity and cannot lead while the old leader holds the lease' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing surge capacity guidance for ${epp_path}" >&2
+      exit 1
+    }
+    grep -Fq 'clear any explicit' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing Recreate override clearing guidance for ${epp_path}" >&2
+      exit 1
+    }
+    grep -Fq "remove any conflicting ${flag_paths} setting" "${TEMP_DIR}/notes.txt" || {
+      echo "Missing conflicting election flag guidance for ${epp_path}" >&2
+      exit 1
+    }
+    grep -Fq 'With maxUnavailable: 100%, Helm 3 --wait can succeed before a replacement is Ready. Confirm a Ready endpoint backed by a pod of the new revision and a successful request through it, not just lease ownership or an old Ready endpoint.' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing Helm wait versus Ready leader guidance for ${epp_path}" >&2
+      exit 1
+    }
+  }
+  assert_rollout_warning_count() {
+    local expected=$1
+    local actual
+    actual=$(grep -Ec '^WARNING: .* uses update strategy Recreate with multiple replicas \(or autoscaling enabled\)\.$' "${TEMP_DIR}/notes.txt" || true)
+    if [[ ${actual} != "${expected}" ]]; then
+      echo "Expected ${expected} rollout warnings in NOTES.txt, got ${actual}: $(cat "${TEMP_DIR}/notes.txt")" >&2
+      exit 1
+    fi
+  }
+
+  render --set router.epp.replicas=1
+  assert_yaml "${deployment}" '.spec.replicas == 1 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
+  render_notes --set router.epp.replicas=1
+  assert_no_rollout_notes "default replicas=1"
+
+  render --set router.epp.replicas=1 --set router.epp.haMode=leader-elected
+  assert_yaml "${deployment}" '.spec.replicas == 1 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.replicas=1 --set router.epp.haMode=leader-elected
+  assert_no_rollout_notes "replicas=1 haMode=leader-elected"
+
+  render --set router.epp.replicas=1 --set router.epp.deploymentStrategy.type=Recreate
+  assert_yaml "${deployment}" '.spec.replicas == 1 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.replicas=1 --set router.epp.deploymentStrategy.type=Recreate
+  assert_no_rollout_notes "replicas=1 explicit Recreate"
+
+  render --set router.epp.haMode=leader-elected --set router.epp.replicas=3
+  assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.haMode=leader-elected --set router.epp.replicas=3
+  assert_rollout_warning "The EPP Deployment"
+  assert_leader_wait_guidance router.epp
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    grep -Fq 'router.epp.haMode: all-active or router.epp.haMode: gke-preferred-backends (with provider.name: gke; remove router.epp.replicas and size via provider.gke.preferredBackends.preferredReplicas and defaultReplicas)' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing supported gateway remediation in gateway NOTES.txt" >&2
+      exit 1
+    }
+    if grep -Fq 'priority-routing' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected priority-routing remediation in gateway NOTES.txt" >&2
+      exit 1
+    fi
+  else
+    grep -Fq 'router.epp.haMode: all-active or router.epp.haMode: priority-routing (with router.proxy.mode: service and router.proxy.proxyType: envoy; remove router.epp.replicas and size via router.proxy.priorityRouting.primaryReplicas and standbyReplicas)' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing supported standalone remediation in standalone NOTES.txt" >&2
+      exit 1
+    }
+    if grep -Fq 'gke-preferred-backends' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected gke-preferred-backends remediation in standalone NOTES.txt" >&2
+      exit 1
+    fi
+  fi
+
+  render --set router.epp.replicas=2 --set router.epp.haMode=leader-elected --set router.epp.deploymentStrategy.type=Recreate
+  assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.replicas=2 --set router.epp.haMode=leader-elected --set router.epp.deploymentStrategy.type=Recreate
+  assert_rollout_warning "The EPP Deployment"
+  assert_leader_wait_guidance router.epp
+
+  render --set router.epp.haMode=leader-elected --set router.epp.replicas=2 --set router.epp.deploymentStrategy.rollingUpdate.maxUnavailable=1
+  assert_yaml "${deployment}" '.spec.replicas == 2 and (.spec.strategy.type // "RollingUpdate") == "RollingUpdate"'
+  render_notes --set router.epp.haMode=leader-elected --set router.epp.replicas=2 --set router.epp.deploymentStrategy.rollingUpdate.maxUnavailable=1
+  assert_no_rollout_notes "deploymentStrategy without type"
+
+  for raw_case in 08:8 2e0:2 0.2e1:2 010:8 +2:2 0x10:16; do
+    replicas_raw=${raw_case%%:*}
+    replicas_effective=${raw_case##*:}
+    render --set router.epp.haMode=leader-elected --set-string "router.epp.replicas=${replicas_raw}"
+    grep -Fq "  replicas: ${replicas_raw}" "${output}" || {
+      echo "Expected raw replicas line for ${replicas_raw}" >&2
+      exit 1
+    }
+    assert_yaml "${deployment}" '.spec.strategy.type == "Recreate"'
+    render_decoded_replicas --set router.epp.haMode=leader-elected --set-string "router.epp.replicas=${replicas_raw}"
+    grep -Fxq "${replicas_effective}" "${TEMP_DIR}/decoded.txt" || {
+      echo "Expected decoded replicas ${replicas_effective} for ${replicas_raw}, got $(cat "${TEMP_DIR}/decoded.txt")" >&2
+      exit 1
+    }
+    render_notes --set router.epp.haMode=leader-elected --set-string "router.epp.replicas=${replicas_raw}"
+    assert_rollout_warning "The EPP Deployment"
+    assert_rollout_warning_count 1
+    assert_leader_wait_guidance router.epp
+
+    render --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set-string "router.epp.replicas=${replicas_raw}"
+    grep -Fq "  replicas: ${replicas_raw}" "${output}" || {
+      echo "Expected raw replicas line for explicit Recreate ${replicas_raw}" >&2
+      exit 1
+    }
+    assert_yaml "${deployment}" '.spec.strategy.type == "Recreate"'
+    render_decoded_replicas --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set-string "router.epp.replicas=${replicas_raw}"
+    grep -Fxq "${replicas_effective}" "${TEMP_DIR}/decoded.txt" || {
+      echo "Expected decoded replicas ${replicas_effective} for explicit Recreate ${replicas_raw}, got $(cat "${TEMP_DIR}/decoded.txt")" >&2
+      exit 1
+    }
+    render_notes --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set-string "router.epp.replicas=${replicas_raw}"
+    assert_rollout_warning "The EPP Deployment"
+    assert_rollout_warning_count 1
+  done
+
+  render --set router.epp.haMode=leader-elected --set router.epp.replicas=0
+  assert_yaml "${deployment}" '.spec.replicas == 1 and .spec.strategy.type == "Recreate"'
+  render_decoded_replicas --set router.epp.haMode=leader-elected --set router.epp.replicas=0
+  grep -Fxq '1' "${TEMP_DIR}/decoded.txt"
+  render_notes --set router.epp.haMode=leader-elected --set router.epp.replicas=0
+  assert_no_rollout_notes "numeric zero replicas"
+  assert_rollout_warning_count 0
+  render --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set router.epp.replicas=0
+  assert_yaml "${deployment}" '.spec.replicas == 1 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set router.epp.replicas=0
+  assert_no_rollout_notes "numeric zero explicit Recreate"
+
+  render --set router.epp.haMode=leader-elected --set-string router.epp.replicas=0
+  assert_yaml "${deployment}" '.spec.replicas == 0 and .spec.strategy.type == "Recreate"'
+  render_decoded_replicas --set router.epp.haMode=leader-elected --set-string router.epp.replicas=0
+  grep -Fxq '0' "${TEMP_DIR}/decoded.txt"
+  render_notes --set router.epp.haMode=leader-elected --set-string router.epp.replicas=0
+  assert_no_rollout_notes "string zero replicas"
+  assert_rollout_warning_count 0
+  render --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set-string router.epp.replicas=0
+  assert_yaml "${deployment}" '.spec.replicas == 0 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set-string router.epp.replicas=0
+  assert_no_rollout_notes "string zero explicit Recreate"
+
+  render --set router.epp.haMode=leader-elected --set router.epp.replicas=1
+  assert_yaml "${deployment}" '.spec.replicas == 1 and .spec.strategy.type == "Recreate"'
+  render_decoded_replicas --set router.epp.haMode=leader-elected --set router.epp.replicas=1
+  grep -Fxq '1' "${TEMP_DIR}/decoded.txt"
+  render_notes --set router.epp.haMode=leader-elected --set router.epp.replicas=1
+  assert_no_rollout_notes "leader-elected singleton"
+  render --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set router.epp.replicas=1
+  assert_yaml "${deployment}" '.spec.replicas == 1 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set router.epp.replicas=1
+  assert_no_rollout_notes "explicit Recreate singleton"
+
+  render --set router.epp.haMode=leader-elected --set-string router.epp.replicas=1e999
+  grep -Fq '  replicas: 1e999' "${output}"
+  render_decoded_replicas --set router.epp.haMode=leader-elected --set-string router.epp.replicas=1e999
+  grep -Fxq '1e999' "${TEMP_DIR}/decoded.txt"
+  render_notes --set router.epp.haMode=leader-elected --set-string router.epp.replicas=1e999
+  assert_no_rollout_notes "overflow leader-elected"
+  assert_rollout_warning_count 0
+  render --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set-string router.epp.replicas=1e999
+  render_notes --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate --set-string router.epp.replicas=1e999
+  assert_no_rollout_notes "overflow explicit Recreate"
+
+  render --set router.epp.replicas=3 --set router.epp.haMode=all-active
+  assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
+  render_notes --set router.epp.replicas=3 --set router.epp.haMode=all-active
+  assert_no_rollout_notes "all-active replicas=3"
+
+  render --set router.epp.replicas=3 --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate
+  assert_yaml "${deployment}" '.spec.replicas == 3 and .spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.replicas=3 --set router.epp.haMode=all-active --set router.epp.deploymentStrategy.type=Recreate
+  assert_rollout_warning "The EPP Deployment"
+  grep -Fq 'For zero-downtime upgrades, remove the explicit or inherited Recreate override or set router.epp.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1; maxSurge needs schedulable capacity, and switching to all-active also requires removing any conflicting router.epp.flags.ha-enable-leader-election=true setting.' "${TEMP_DIR}/notes.txt" || {
+    echo "Missing explicit Recreate remediation in NOTES.txt" >&2
+    exit 1
+  }
+  if grep -Fq 'Leader-elected standbys' "${TEMP_DIR}/notes.txt"; then
+    echo "Unexpected leader-elected guidance in all-active explicit Recreate NOTES.txt" >&2
+    exit 1
+  fi
+
+  render_notes "${sync[@]}" --set router.epp.deploymentStrategy.type=Recreate
+  grep -Eq '^WARNING: Redis configuration alone does not enable shared in-flight load\.$' "${TEMP_DIR}/notes.txt" || {
+    echo "Missing Redis warning line in combined NOTES.txt" >&2
+    exit 1
+  }
+  grep -Fq 'WARNING: The EPP Deployment uses update strategy Recreate with multiple replicas (or autoscaling enabled).' "${TEMP_DIR}/notes.txt" || {
+    echo "Missing Recreate warning line in combined NOTES.txt" >&2
+    exit 1
+  }
+  grep -Fq 'A pod-template rollout terminates all EPP pods before creating replacements, causing an outage during termination and startup; a scale-only change does not roll the pods; FailOpen bypasses EPP scheduling only where a proxy fallback is configured, otherwise no EPP can route requests.' "${TEMP_DIR}/notes.txt" || {
+    echo "Missing outage warning line in combined NOTES.txt" >&2
+    exit 1
+  }
+  if grep -Fq 'Leader-elected standbys' "${TEMP_DIR}/notes.txt" || grep -Fq 'use router.epp.haMode: all-active' "${TEMP_DIR}/notes.txt"; then
+    echo "Unexpected leader-elected guidance in combined active-active NOTES.txt" >&2
+    exit 1
+  fi
+
+  render --set router.epp.haMode=all-active --set router.epp.autoscaling.enabled=true --set router.epp.deploymentStrategy.type=Recreate
+  assert_yaml "${deployment}" '.spec.strategy.type == "Recreate"'
+  render_notes --set router.epp.haMode=all-active --set router.epp.autoscaling.enabled=true --set router.epp.deploymentStrategy.type=Recreate
+  assert_rollout_warning "The EPP Deployment"
+  assert_rollout_warning_count 1
+
+  for ignored_replicas in -1 unused 1.5 08 2e0 1e999; do
+    render --set router.epp.haMode=all-active --set router.epp.autoscaling.enabled=true --set-string "router.epp.replicas=${ignored_replicas}"
+    assert_yaml "${deployment}" 'has("spec") and (.spec | has("replicas") | not)'
+    assert_yaml "${output}" 'select(.kind == "HorizontalPodAutoscaler") | .spec.minReplicas == 1 and .spec.maxReplicas == 5'
+    render_notes --set router.epp.haMode=all-active --set router.epp.autoscaling.enabled=true --set-string "router.epp.replicas=${ignored_replicas}"
+    assert_no_rollout_notes "HPA ignored replicas=${ignored_replicas}"
+    assert_rollout_warning_count 0
+    render_notes --set router.epp.haMode=all-active --set router.epp.autoscaling.enabled=true --set router.epp.deploymentStrategy.type=Recreate --set-string "router.epp.replicas=${ignored_replicas}"
+    assert_rollout_warning "The EPP Deployment"
+    assert_rollout_warning_count 1
+  done
+
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    sts_args=(--set provider.name=gke --set router.epp.haMode=gke-preferred-backends)
+    sts_mode_name=gke-preferred-backends
+  else
+    sts_args=(--set router.inferencePool.create=false --set router.proxy.mode=service --set router.epp.haMode=priority-routing)
+    sts_mode_name=priority-routing
+  fi
+  render "${sts_args[@]}"
+  assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2 and (has("spec") and (.spec | has("strategy") | not) and (.spec | has("updateStrategy") | not))'
+  render_notes "${sts_args[@]}"
+  assert_no_rollout_notes "statefulset default"
+  render "${sts_args[@]}" --set router.epp.deploymentStrategy.type=Recreate
+  assert_yaml "${output}" 'select(.kind == "StatefulSet" and .metadata.name == "sync-test-epp") | .spec.replicas == 2 and (has("spec") and (.spec | has("strategy") | not) and (.spec | has("updateStrategy") | not))'
+  render_notes "${sts_args[@]}" --set router.epp.deploymentStrategy.type=Recreate
+  if grep -Eq '^WARNING:' "${TEMP_DIR}/notes.txt"; then
+    echo "Unexpected warning in NOTES.txt for statefulset explicit Recreate" >&2
+    exit 1
+  fi
+  grep -Fq "NOTE: router.epp.deploymentStrategy is ignored because EPP is rendered as a StatefulSet (router.epp.haMode ${sts_mode_name}), which uses Kubernetes' default highest-ordinal-first RollingUpdate." "${TEMP_DIR}/notes.txt" || {
+    echo "Missing ignored deploymentStrategy NOTE in NOTES.txt for statefulset" >&2
+    exit 1
+  }
+
+  recipe_extra=()
+  if [[ ${chart} == llm-d-router-standalone ]]; then
+    recipe_extra=(--set router.inferencePool.create=false)
+  fi
+  for recipe in mode1-hot-standby-leader-elected.yaml mode2-hot-standby-leader-elected-p2p.yaml; do
+    recipe_path="${SCRIPT_ROOT}/config/charts/examples/ha/${recipe}"
+    render -f "${recipe_path}" ${recipe_extra[@]+"${recipe_extra[@]}"}
+    assert_yaml "${deployment}" '.spec.replicas == 2 and .spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == "100%" and .spec.strategy.rollingUpdate.maxSurge == 0'
+    render_notes -f "${recipe_path}" ${recipe_extra[@]+"${recipe_extra[@]}"}
+    assert_no_rollout_notes "${recipe}"
+  done
+
+  if [[ ${chart} == llm-d-router-standalone ]]; then
+    per_role_args=(
+      --set router.inferencePool.create=false
+      --set router.proxy.mode=service
+      --set router.proxy.failOpen=false
+      --set router.coordinator.enabled=true
+      --set router.epp.flags.allow-experimental-plugins=true
+      --set router.callerAuth.secretName=caller-auth
+      --set router.coordinator.eppTopology=perRole
+    )
+    render "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.coordinator.roles.decode.epp.haMode=leader-elected \
+      --set router.coordinator.roles.decode.epp.replicas=3
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-decode-epp") | .spec.replicas == 3 and .spec.strategy.type == "Recreate"'
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | .spec.replicas == 1 and .spec.strategy.type == "RollingUpdate"'
+    render_notes "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.coordinator.roles.decode.epp.haMode=leader-elected \
+      --set router.coordinator.roles.decode.epp.replicas=3
+    assert_rollout_warning "The decode EPP Deployment"
+    grep -Fq 'For zero-downtime upgrades, use router.coordinator.roles.decode.epp.haMode: all-active;' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing decode role haMode remediation in NOTES.txt" >&2
+      exit 1
+    }
+    assert_leader_wait_guidance router.coordinator.roles.decode.epp
+    if grep -Fq 'WARNING: The prefill EPP Deployment' "${TEMP_DIR}/notes.txt" || grep -Fq 'WARNING: The EPP Deployment' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected prefill or generic Recreate warning in decode perRole NOTES.txt" >&2
+      exit 1
+    fi
+    if grep -Fq 'priority-routing' "${TEMP_DIR}/notes.txt" || grep -Fq 'gke-preferred-backends' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected StatefulSet mode remediation in perRole NOTES.txt" >&2
+      exit 1
+    fi
+
+    render "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.coordinator.roles.prefill.epp.haMode=leader-elected \
+      --set router.coordinator.roles.prefill.epp.replicas=2
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | .spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-decode-epp") | .spec.replicas == 1 and .spec.strategy.type == "RollingUpdate"'
+    render_notes "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.coordinator.roles.prefill.epp.haMode=leader-elected \
+      --set router.coordinator.roles.prefill.epp.replicas=2
+    assert_rollout_warning "The prefill EPP Deployment"
+    grep -Fq 'For zero-downtime upgrades, use router.coordinator.roles.prefill.epp.haMode: all-active;' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing prefill role haMode remediation in NOTES.txt" >&2
+      exit 1
+    }
+    assert_leader_wait_guidance router.coordinator.roles.prefill.epp
+    if grep -Fq 'WARNING: The decode EPP Deployment' "${TEMP_DIR}/notes.txt" || grep -Fq 'WARNING: The EPP Deployment' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected decode or generic Recreate warning in prefill perRole NOTES.txt" >&2
+      exit 1
+    fi
+
+    render_notes "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.coordinator.roles.prefill.epp.haMode=leader-elected \
+      --set router.coordinator.roles.prefill.epp.replicas=2 \
+      --set router.coordinator.roles.prefill.epp.flags.ha-enable-leader-election=true
+    assert_rollout_warning "The prefill EPP Deployment"
+    assert_rollout_warning_count 1
+    assert_leader_wait_guidance router.coordinator.roles.prefill.epp
+
+    render_notes "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.coordinator.roles.prefill.epp.haMode=leader-elected \
+      --set router.coordinator.roles.prefill.epp.replicas=2 \
+      --set router.coordinator.roles.decode.epp.haMode=leader-elected \
+      --set router.coordinator.roles.decode.epp.replicas=3
+    assert_rollout_warning "The prefill EPP Deployment"
+    assert_rollout_warning "The decode EPP Deployment"
+    assert_rollout_warning_count 2
+
+    render_notes "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.coordinator.roles.decode.epp.replicas=3 \
+      --set router.coordinator.roles.decode.epp.deploymentStrategy.type=Recreate
+    assert_rollout_warning "The decode EPP Deployment"
+    assert_rollout_warning_count 1
+    grep -Fq 'For zero-downtime upgrades, remove the explicit or inherited Recreate override or set router.coordinator.roles.decode.epp.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing decode role deploymentStrategy remediation for all-active Recreate in NOTES.txt" >&2
+      exit 1
+    }
+    if grep -Fq 'Leader-elected standbys' "${TEMP_DIR}/notes.txt" || grep -Fq 'WARNING: The prefill EPP Deployment' "${TEMP_DIR}/notes.txt"; then
+      echo "Unexpected leader-elected or prefill guidance in decode all-active Recreate NOTES.txt" >&2
+      exit 1
+    fi
+
+    render "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.epp.replicas=2 \
+      --set router.epp.deploymentStrategy.type=Recreate
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | .spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-decode-epp") | .spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+    render_notes "${per_role_args[@]}" \
+      --set router.epp.haMode=all-active \
+      --set router.epp.replicas=2 \
+      --set router.epp.deploymentStrategy.type=Recreate
+    assert_rollout_warning "The prefill EPP Deployment"
+    assert_rollout_warning "The decode EPP Deployment"
+    assert_rollout_warning_count 2
+    grep -Fq 'set router.coordinator.roles.prefill.epp.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing inherited prefill deploymentStrategy remediation in NOTES.txt" >&2
+      exit 1
+    }
+    grep -Fq 'set router.coordinator.roles.decode.epp.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1' "${TEMP_DIR}/notes.txt" || {
+      echo "Missing inherited decode deploymentStrategy remediation in NOTES.txt" >&2
+      exit 1
+    }
+
+    render "${per_role_args[@]}" \
+      --set router.epp.haMode=leader-elected \
+      --set router.epp.replicas=3 \
+      --set router.coordinator.roles.prefill.epp.haMode=all-active \
+      --set router.coordinator.roles.decode.epp.haMode=all-active
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | .spec.replicas == 3 and .spec.strategy.type == "RollingUpdate"'
+    assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-decode-epp") | .spec.replicas == 3 and .spec.strategy.type == "RollingUpdate"'
+    render_notes "${per_role_args[@]}" \
+      --set router.epp.haMode=leader-elected \
+      --set router.epp.replicas=3 \
+      --set router.coordinator.roles.prefill.epp.haMode=all-active \
+      --set router.coordinator.roles.decode.epp.haMode=all-active
+    assert_no_rollout_notes "perRole all-active override"
+    assert_rollout_warning_count 0
+  fi
+
+  if [[ ${chart} == llm-d-router-gateway ]]; then
+    gateway_per_role_args=(
+      --set router.coordinator.enabled=true
+      --set router.callerAuth.secretName=caller-auth
+      --set router.epp.flags.allow-experimental-plugins=true
+      --set router.coordinator.eppTopology=perRole
+      --set router.coordinator.config.gateway.address=http://my-gateway
+      --set router.inferencePool.failureMode=FailClose
+    )
+    if grep -Fq 'llm-d-router.forEachEPP' "${chart_path}/templates/epp.yaml"; then
+      render "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=all-active \
+        --set router.coordinator.roles.prefill.epp.haMode=leader-elected \
+        --set router.coordinator.roles.prefill.epp.replicas=2
+      assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | .spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+      assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-decode-epp") | .spec.replicas == 1 and .spec.strategy.type == "RollingUpdate"'
+      render_notes "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=all-active \
+        --set router.coordinator.roles.prefill.epp.haMode=leader-elected \
+        --set router.coordinator.roles.prefill.epp.replicas=2
+      assert_rollout_warning "The prefill EPP Deployment"
+      assert_rollout_warning_count 1
+      assert_leader_wait_guidance router.coordinator.roles.prefill.epp
+      grep -Fq 'For zero-downtime upgrades, use router.coordinator.roles.prefill.epp.haMode: all-active;' "${TEMP_DIR}/notes.txt" || {
+        echo "Missing gateway prefill role haMode remediation in NOTES.txt" >&2
+        exit 1
+      }
+      if grep -Fq 'WARNING: The decode EPP Deployment' "${TEMP_DIR}/notes.txt" || grep -Fq 'WARNING: The EPP Deployment' "${TEMP_DIR}/notes.txt"; then
+        echo "Unexpected decode or generic Recreate warning in gateway prefill perRole NOTES.txt" >&2
+        exit 1
+      fi
+      if grep -Fq 'priority-routing' "${TEMP_DIR}/notes.txt" || grep -Fq 'gke-preferred-backends' "${TEMP_DIR}/notes.txt"; then
+        echo "Unsupported gateway perRole remediation in NOTES.txt" >&2
+        exit 1
+      fi
+
+      render "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=leader-elected \
+        --set router.epp.replicas=2 \
+        --set router.coordinator.roles.prefill.epp.haMode=all-active \
+        --set router.coordinator.roles.decode.epp.haMode=all-active
+      assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | .spec.replicas == 2 and .spec.strategy.type == "RollingUpdate"'
+      assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-decode-epp") | .spec.replicas == 2 and .spec.strategy.type == "RollingUpdate"'
+      render_notes "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=leader-elected \
+        --set router.epp.replicas=2 \
+        --set router.coordinator.roles.prefill.epp.haMode=all-active \
+        --set router.coordinator.roles.decode.epp.haMode=all-active
+      assert_no_rollout_notes "gateway perRole root leader-elected overridden by roles"
+      assert_rollout_warning_count 0
+      if grep -Fq 'Leader-elected standbys' "${TEMP_DIR}/notes.txt" || grep -Fq 'gke-preferred-backends' "${TEMP_DIR}/notes.txt"; then
+        echo "Unexpected generic or GKE remediation in gateway perRole override NOTES.txt" >&2
+        exit 1
+      fi
+
+      render "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=all-active \
+        --set router.epp.replicas=2 \
+        --set router.epp.deploymentStrategy.type=Recreate
+      assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | .spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+      assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-decode-epp") | .spec.replicas == 2 and .spec.strategy.type == "Recreate"'
+      render_notes "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=all-active \
+        --set router.epp.replicas=2 \
+        --set router.epp.deploymentStrategy.type=Recreate
+      assert_rollout_warning "The prefill EPP Deployment"
+      assert_rollout_warning "The decode EPP Deployment"
+      assert_rollout_warning_count 2
+      if grep -Fq 'WARNING: The EPP Deployment' "${TEMP_DIR}/notes.txt"; then
+        echo "Unexpected generic Recreate warning in gateway inherited Recreate NOTES.txt" >&2
+        exit 1
+      fi
+      grep -Fq 'For zero-downtime upgrades, remove the explicit or inherited Recreate override or set router.coordinator.roles.prefill.epp.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1' "${TEMP_DIR}/notes.txt" || {
+        echo "Missing gateway inherited prefill deploymentStrategy remediation in NOTES.txt" >&2
+        exit 1
+      }
+      if grep -Fq 'Leader-elected standbys' "${TEMP_DIR}/notes.txt"; then
+        echo "Unexpected leader-elected guidance in gateway inherited Recreate NOTES.txt" >&2
+        exit 1
+      fi
+
+      render "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=all-active \
+        --set router.coordinator.roles.prefill.epp.autoscaling.enabled=true \
+        --set-string router.coordinator.roles.prefill.epp.replicas=unused
+      assert_yaml "${output}" 'select(.kind == "Deployment" and .metadata.name == "sync-test-prefill-epp") | has("spec") and (.spec | has("replicas") | not) and .spec.strategy.type == "RollingUpdate"'
+      assert_yaml "${output}" 'select(.kind == "HorizontalPodAutoscaler" and .metadata.name == "sync-test-prefill-epp") | .spec.scaleTargetRef.name == "sync-test-prefill-epp"'
+      render_notes "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=all-active \
+        --set router.coordinator.roles.prefill.epp.autoscaling.enabled=true \
+        --set-string router.coordinator.roles.prefill.epp.replicas=unused
+      assert_no_rollout_notes "gateway perRole role HPA rolling"
+      assert_rollout_warning_count 0
+      render_notes "${gateway_per_role_args[@]}" \
+        --set router.epp.haMode=all-active \
+        --set router.coordinator.roles.prefill.epp.autoscaling.enabled=true \
+        --set-string router.coordinator.roles.prefill.epp.replicas=unused \
+        --set router.coordinator.roles.prefill.epp.deploymentStrategy.type=Recreate
+      assert_rollout_warning "The prefill EPP Deployment"
+      assert_rollout_warning_count 1
+      grep -Fq 'For zero-downtime upgrades, remove the explicit or inherited Recreate override or set router.coordinator.roles.prefill.epp.deploymentStrategy to RollingUpdate with maxUnavailable: 0 and maxSurge: 1' "${TEMP_DIR}/notes.txt" || {
+        echo "Missing gateway role HPA prefill deploymentStrategy remediation in NOTES.txt" >&2
+        exit 1
+      }
+      if grep -Fq 'WARNING: The decode EPP Deployment' "${TEMP_DIR}/notes.txt"; then
+        echo "Unexpected decode warning in gateway role HPA NOTES.txt" >&2
+        exit 1
+      fi
+    fi
+  fi
   render "${sync[@]}" --set router.epp.autoscaling.enabled=true --set router.epp.autoscaling.minReplicas=2 --set router.epp.autoscaling.maxReplicas=7
   assert_yaml "${deployment}" 'has("spec") and (.spec | has("replicas") | not)'
   assert_yaml "${output}" 'select(.kind == "HorizontalPodAutoscaler") | .spec.minReplicas == 2 and .spec.maxReplicas == 7 and .spec.scaleTargetRef.name == "sync-test-epp"'
@@ -695,6 +1250,9 @@ for mode in default leader single sidecar disabled priority agentgateway p2p-lea
   case "${mode}" in
     default|leader|single|p2p-leader)
       assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-envoy") | .data."envoy.yaml" | from_yaml | .static_resources.clusters[] | select(.name == "ext_proc") | (.connect_timeout == "86400s" and (has("dns_refresh_rate") | not) and (has("ignore_health_on_host_removal") | not) and .load_assignment.endpoints[0].lb_endpoints[0].endpoint.address.socket_address.address == "sync-test-epp.default.svc.cluster.local")'
+      if [[ ${mode} == default || ${mode} == single ]]; then
+        assert_yaml "${deployment}" '.spec.strategy.type == "RollingUpdate" and .spec.strategy.rollingUpdate.maxUnavailable == 0 and .spec.strategy.rollingUpdate.maxSurge == 1'
+      fi
       ;;
     priority|p2p-priority)
       assert_yaml "${output}" 'select(.kind == "Service" and .metadata.name == "sync-test-epp-headless") | (.spec.clusterIP == "None" and .spec.publishNotReadyAddresses == true)'
