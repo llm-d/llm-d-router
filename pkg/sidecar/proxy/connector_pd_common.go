@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
 const (
@@ -213,9 +215,12 @@ func (s *Server) runConcurrentPD(
 			}
 		}()
 		// HTTP success needs only its status unless cache counts must be read
-		// from the prefill usage block. The gRPC path also inspects the finish
-		// frame and trailers.
-		pw := &bufferedResponseWriter{discardSuccess: !isGRPCRequest(prefillReq) && !reportPrefillCachedTokens}
+		// from the prefill usage block or SGLang can report an error in the stream.
+		// The gRPC path also inspects the finish frame and trailers.
+		pw := &bufferedResponseWriter{
+			discardSuccess:  !isGRPCRequest(prefillReq) && !reportPrefillCachedTokens,
+			keepStreamError: streaming && connector == constants.KVConnectorSGLang,
+		}
 		// A prefill timeout also fails decode, which otherwise waits for this
 		// prefill's KV until the engine's own KV-wait timeout.
 		prefillTimedOut, prefillErr := s.servePrefillAttempt(prefillHandler, pw, prefillReq, func(*http.Request) {})
@@ -272,8 +277,9 @@ func (s *Server) runConcurrentPD(
 
 	decodeReq = decodeReq.WithContext(dCtx)
 	decodeWriter, decodeStatus := captureResponseStatus(clientWriter)
+	decodeStreamError := false
 	decodeFailed := func() bool {
-		return decodeStatus.failed() ||
+		return decodeStreamError || decodeStatus.failed() ||
 			(deferred != nil && deferred.responseStarted() && deferred.failed()) ||
 			grpcframe.HasErrorStatus(decodeWriter.Header())
 	}
@@ -346,9 +352,23 @@ func (s *Server) runConcurrentPD(
 	if streaming {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
-		// trailers-only response or in the trailers the writer buffers.
-		decodeError := decodeStatus.statusCode >= http.StatusBadRequest ||
+		// trailers-only response or in the trailers the writer buffers. SGLang
+		// sends an error in the event stream of a 200 instead. Decode has finished
+		// every item of a batch here, so an error with an index counts too.
+		decodeStreamDone := false
+		if connector == constants.KVConnectorSGLang && reqcommon.IsEventStream(decodeStatus.header.Get(reqcommon.HeaderContentType)) {
+			held := bytes.TrimSpace(deferred.heldBody())
+			decodeStreamError = reqcommon.SSEChunkErrorStatus(held) != 0 || reqcommon.SGLangGenerateAbortStatus(held) != 0
+			last, ok := reqcommon.SSEDataPayload(held[bytes.LastIndexByte(held, '\n')+1:])
+			decodeStreamDone = ok && reqcommon.SSEIsDone(last)
+		}
+		decodeError := decodeStreamError || decodeStatus.statusCode >= http.StatusBadRequest ||
 			grpcframe.HasErrorStatus(decodeStatus.header) || grpcframe.HasErrorStatus(decodeWriter.Header())
+		// SGLang decode starts only once it has prefill's KV, so a stream that ends
+		// with [DONE] goes out without waiting for the prefill reply.
+		if decodeStreamDone && !decodeError {
+			deferred.commit(w)
+		}
 		if decodeError && deferred.commit(w) {
 			cancelPrefill()
 		} else if !deferred.responseStarted() {
@@ -450,6 +470,9 @@ type prefillFailedError struct {
 }
 
 func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedResponseWriter, prefillErr error) (bool, *bufferedResponseWriter) {
+	if pw.streamFailed {
+		return true, pw
+	}
 	if errors.Is(prefillErr, errPrefillResponseTooLarge) {
 		log.FromContext(prefillReq.Context()).Error(prefillErr, "concurrent-dispatch prefill response rejected")
 		synth := &bufferedResponseWriter{}

@@ -19,6 +19,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"slices"
@@ -41,6 +42,14 @@ type bufferedResponseWriter struct {
 	bodyLimit      int
 	overflowed     bool
 	discardSuccess bool
+	// keepStreamError makes discardSuccess keep a successful event stream from
+	// the event that reports an SGLang error on, and set streamFailed.
+	keepStreamError bool
+	streamFailed    bool
+	// lineStart is where the unfinished line starts in buffer, and skipLine drops
+	// the rest of a line that did not fit. Only scanStreamError uses them.
+	lineStart int
+	skipLine  bool
 }
 
 func (w *bufferedResponseWriter) Header() http.Header {
@@ -58,6 +67,9 @@ func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
 		return 0, errPrefillResponseTooLarge
 	}
 	if w.discardSuccess && !isHTTPError(w.statusCode) {
+		if w.keepStreamError && reqcommon.IsEventStream(w.Header().Get(reqcommon.HeaderContentType)) {
+			w.scanStreamError(b)
+		}
 		return len(b), nil
 	}
 	if w.bodyLimit > 0 && len(b) > w.bodyLimit-w.buffer.Len() {
@@ -80,6 +92,59 @@ func (w *bufferedResponseWriter) WriteHeader(statusCode int) {
 		w.overflowed = true
 		w.buffer = bytes.Buffer{}
 	}
+}
+
+// scanStreamError reads the stream line by line and drops each event at the blank
+// line that ends it, until a line reports an error. The buffer holds at most one
+// unfinished event before that. A line that takes it over MaxPrefillResponseBytes
+// is dropped unread, with the event so far.
+func (w *bufferedResponseWriter) scanStreamError(b []byte) {
+	for len(b) > 0 && !w.streamFailed {
+		part, rest, ended := bytes.Cut(b, []byte{'\n'})
+		b = rest
+		if !w.skipLine && w.buffer.Len()+len(part) >= reqcommon.MaxPrefillResponseBytes {
+			w.buffer, w.lineStart, w.skipLine = bytes.Buffer{}, 0, true
+		}
+		if !w.skipLine {
+			w.buffer.Write(part)
+		}
+		if !ended {
+			return
+		}
+		if w.skipLine {
+			w.skipLine = false
+			continue
+		}
+		line := bytes.TrimSuffix(w.buffer.Bytes()[w.lineStart:], []byte{'\r'})
+		w.streamFailed = sglangLineFailed(line)
+		if len(line) == 0 {
+			w.buffer.Reset()
+			w.headers.Del("Content-Length")
+		} else {
+			w.buffer.WriteByte('\n')
+		}
+		w.lineStart = w.buffer.Len()
+	}
+	if w.buffer.Len()+len(b) <= reqcommon.MaxPrefillResponseBytes {
+		w.buffer.Write(b)
+	}
+}
+
+// sglangLineFailed reports whether a line of an SGLang event stream ends the
+// request in an error. An error with an index ends one item of a batch, and the
+// others still stream to the end.
+func sglangLineFailed(line []byte) bool {
+	if reqcommon.SGLangGenerateAbortStatus(line) != 0 {
+		return true
+	}
+	payload, ok := reqcommon.SSEDataPayload(line)
+	if !ok || reqcommon.SSEPayloadErrorStatus(payload) == 0 {
+		return false
+	}
+	var item struct {
+		Index *int `json:"index"`
+	}
+	return json.Unmarshal(payload, &item) != nil || item.Index == nil
 }
 
 // bodyBytes returns the buffered body without copying.
@@ -477,6 +542,14 @@ func (w *deferredCommitWriter) failed() bool {
 		return true
 	}
 	return w.headerFlushed && grpcframe.HasErrorStatus(w.dst.Header())
+}
+
+// heldBody returns the output still held back from the client. Call only after
+// the decode goroutine exits so no writes remain in flight.
+func (w *deferredCommitWriter) heldBody() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buffer.Bytes()
 }
 
 // responseStarted reports whether decode's status/headers have reached the

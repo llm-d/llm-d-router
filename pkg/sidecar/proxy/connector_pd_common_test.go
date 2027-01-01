@@ -167,6 +167,44 @@ func TestBufferedPrefillResponseLimit(t *testing.T) {
 	require.Zero(t, n)
 }
 
+func TestBufferedPrefillResponseKeepsStreamError(t *testing.T) {
+	const (
+		token = `data: {"text":"error","meta_info":{"finish_reason":null}}` + "\n\n"
+		fail  = `data: {"error":{"message":"overloaded","code":503}}` + "\n\n"
+		item  = `data: {"error":{"message":"overloaded","code":503},"index":1}` + "\n\n"
+		done  = "data: [DONE]\n\n"
+	)
+	oversized := "data: " + strings.Repeat("x", reqcommon.MaxPrefillResponseBytes)
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	for _, tt := range []struct {
+		name       string
+		writes     []string
+		wantFailed bool
+		wantBody   string
+	}{
+		{name: "success", writes: []string{token, token + done}},
+		{name: "error_after_token", writes: []string{token + fail, done}, wantFailed: true, wantBody: fail + done},
+		{name: "error_split_between_writes", writes: []string{token + fail[:20], fail[20 : len(fail)-1], "\n" + done}, wantFailed: true, wantBody: fail + done},
+		{name: "one_item_of_a_batch", writes: []string{item, token, done}},
+		{name: "error_after_oversized_event", writes: []string{oversized, "\n\n" + fail}, wantFailed: true, wantBody: fail},
+		{name: "error_in_the_write_that_ends_an_oversized_event", writes: []string{oversized[:len(oversized)-10], oversized[:10] + "\n\n" + fail + done}, wantFailed: true, wantBody: fail + done},
+		{name: "crlf", writes: []string{crlf(token) + crlf(fail)[:len(fail)], crlf(fail)[len(fail):]}, wantFailed: true, wantBody: crlf(fail)},
+		{name: "event_field_before_error", writes: []string{token + "event: error\n", fail}, wantFailed: true, wantBody: "event: error\n" + fail},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := &bufferedResponseWriter{discardSuccess: true, keepStreamError: true}
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			for _, chunk := range tt.writes {
+				n, err := w.Write([]byte(chunk))
+				require.NoError(t, err)
+				require.Equal(t, len(chunk), n)
+			}
+			assert.Equal(t, tt.wantFailed, w.streamFailed)
+			assert.Equal(t, tt.wantBody, string(w.bodyBytes()))
+		})
+	}
+}
+
 func TestConcurrentPrefillLimitFailureDiscardsUpstreamResponse(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, reqcommon.PathChatCompletions, nil)
 	upstream := &bufferedResponseWriter{}
@@ -183,15 +221,33 @@ func TestConcurrentPrefillLimitFailureDiscardsUpstreamResponse(t *testing.T) {
 // A prefill error response cancels decode and reaches the client in place of
 // the 502 the decoder proxy writes for a cancelled request.
 func TestRunConcurrentPDRelaysPrefillError(t *testing.T) {
+	const jsonType, streamType = "application/json", "text/event-stream"
 	tests := []struct {
-		status int
-		body   string
+		name        string
+		streaming   bool
+		status      int
+		contentType string
+		body        string
 	}{
-		{http.StatusBadRequest, `{"object":"error","message":"invalid image payload","type":"BadRequestError","param":null,"code":400}`},
-		{http.StatusServiceUnavailable, `{"object":"error","message":"prefill overloaded","type":"ServiceUnavailableError","param":null,"code":503}`},
+		{
+			name: "bad_request", status: http.StatusBadRequest, contentType: jsonType,
+			body: `{"object":"error","message":"invalid image payload","type":"BadRequestError","param":null,"code":400}`,
+		},
+		{
+			name: "service_unavailable", status: http.StatusServiceUnavailable, contentType: jsonType,
+			body: `{"object":"error","message":"prefill overloaded","type":"ServiceUnavailableError","param":null,"code":503}`,
+		},
+		{
+			name: "stream_error_event", streaming: true, status: http.StatusOK, contentType: streamType,
+			body: `data: {"error":{"message":"input too long","type":"invalid_request_error","code":400}}` + "\n\ndata: [DONE]\n\n",
+		},
+		{
+			name: "stream_abort_chunk", streaming: true, status: http.StatusOK, contentType: streamType,
+			body: `data: {"text":"","meta_info":{"finish_reason":{"type":"abort","message":"input too long","status_code":400}}}` + "\n\ndata: [DONE]\n\n",
+		},
 	}
 	for _, tt := range tests {
-		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), concurrentPDTestWait)
 			defer cancel()
 
@@ -203,7 +259,7 @@ func TestRunConcurrentPDRelaysPrefillError(t *testing.T) {
 				case <-r.Context().Done():
 					return
 				}
-				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Type", tt.contentType)
 				w.WriteHeader(tt.status)
 				_, _ = w.Write([]byte(tt.body))
 			}))
@@ -225,12 +281,12 @@ func TestRunConcurrentPDRelaysPrefillError(t *testing.T) {
 			body := []byte(`{"input_ids":[1]}`)
 			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, bytes.NewReader(body)).WithContext(ctx)
 			rec := httptest.NewRecorder()
-			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, false, nil, nil, false)
+			s.runConcurrentPD(rec, req, body, body, prefillURL.Host, constants.KVConnectorSGLang, tt.streaming, nil, nil, false)
 
 			require.NoError(t, ctx.Err(), "decode must be cancelled before the client deadline")
 			assert.Equal(t, tt.status, rec.Code)
-			assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
-			assert.JSONEq(t, tt.body, rec.Body.String())
+			assert.Equal(t, tt.contentType, rec.Header().Get("Content-Type"))
+			assert.Equal(t, tt.body, rec.Body.String())
 		})
 	}
 }
@@ -528,6 +584,69 @@ func TestRunConcurrentPDDecodeFailureCancelsPrefill(t *testing.T) {
 
 	delta := runConcurrentPDAgainst(context.Background(), t, prefill, decoder, nil)
 	assert.Equal(t, stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}, delta)
+}
+
+// SGLang decode finishes a stream only once it has prefill's KV or has failed,
+// so a finished stream does not wait for a prefill reply that stays open. A
+// rejected stream has status 200, and only the error in it charges decode.
+func TestRunConcurrentPDFinishedDecodeStreamDoesNotWaitForPrefill(t *testing.T) {
+	previous := concurrentPrefillGrace
+	concurrentPrefillGrace = 100 * time.Millisecond
+	t.Cleanup(func() { concurrentPrefillGrace = previous })
+
+	const done = "data: [DONE]\n\n"
+	decodeFailed := stageMetrics{prefillCount: 1, decodeCount: 1, decodeErrors: 1}
+	for _, tt := range []struct {
+		name      string
+		body      string
+		wantDelta stageMetrics
+	}{
+		{
+			name:      "error_event",
+			body:      `data: {"error":{"message":"input too long","code":400}}` + "\n\n" + done,
+			wantDelta: decodeFailed,
+		},
+		{
+			name:      "abort_chunk",
+			body:      `data: {"text":"","meta_info":{"finish_reason":{"type":"abort","message":"input too long","status_code":400}}}` + "\n\n" + done,
+			wantDelta: decodeFailed,
+		},
+		{
+			name:      "batch_item_error_event",
+			body:      `data: {"error":{"message":"input too long","code":400},"index":0}` + "\n\n" + done,
+			wantDelta: decodeFailed,
+		},
+		{
+			name:      "success",
+			body:      `data: {"text":"error","meta_info":{"finish_reason":{"type":"stop"}}}` + "\n\n" + done,
+			wantDelta: stageMetrics{prefillCount: 1, decodeCount: 1},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := newHeldPrefill(t)
+			decoderURL, err := url.Parse("http://decoder:8000")
+			require.NoError(t, err)
+			s := NewProxy(Config{Port: "0", DecoderURL: decoderURL})
+			s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				<-prefill.started
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tt.body))
+			})
+
+			body := []byte(`{"input_ids":[1],"stream":true}`)
+			req := httptest.NewRequest(http.MethodPost, reqcommon.PathSGLangGenerate, bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			before := snapshotStageMetrics(t)
+			s.runConcurrentPD(rec, req, body, body, prefill.host(), constants.KVConnectorSGLang, true, nil, nil, false)
+
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, tt.body, rec.Body.String())
+			prefill.requireCancelled(t)
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.Equal(c, tt.wantDelta, snapshotStageMetrics(t).delta(before))
+			}, concurrentPDTestWait, 10*time.Millisecond)
+		})
+	}
 }
 
 // A decode that aborts after sending headers (the reverse proxy panics with
