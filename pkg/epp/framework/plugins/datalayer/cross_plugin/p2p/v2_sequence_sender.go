@@ -306,7 +306,7 @@ func (s *P2PSyncer) setBatchSequencedV2(
 		anySeqDelta = anySeqDelta || (r.sendSeq && r.sendFrom < r.tip)
 		if (hasV2Seq || !needAnySnap) && !prev.registered {
 			prev.registered = true
-			s.cache.LoadOrStore(s.cacheKey(key, r.endpointID), &aggregateCacheEntry{})
+			s.ensureCacheEntry(s.cacheKey(key, r.endpointID))
 		}
 		if needAnySnap {
 			sv := sentByEp[r.endpointID]
@@ -526,7 +526,7 @@ func (s *P2PSyncer) sendSequencedSnapshotsV2(
 			queued++
 		}
 		if err == nil && !cur.registered {
-			s.cache.LoadOrStore(s.cacheKey(key, id), &aggregateCacheEntry{})
+			s.ensureCacheEntry(s.cacheKey(key, id))
 			cur.registered = true
 		}
 	}
@@ -574,15 +574,28 @@ func (s *P2PSyncer) enqueueSequenceMarkersTo(link *peerLink, q *linkQueue) {
 	defer s.sendMu.Unlock()
 	s.outbound.mu.Lock()
 	defer s.outbound.mu.Unlock()
+	total := 0
+	for _, byEp := range s.seqSent {
+		total += len(byEp)
+	}
+	if total == 0 {
+		return
+	}
+	backing := make([]transfer, total)
+	i := 0
 	for key, byEp := range s.seqSent {
+		priority := isPriorityStateKey(key)
 		for id, win := range byEp {
 			if s.isLeaving() {
 				return
 			}
-			q.offer(&transfer{
-				id: s.cacheKey(key, id), kind: transferSequence, priority: isPriorityStateKey(key),
+			job := &backing[i]
+			i++
+			*job = transfer{
+				id: s.cacheKey(key, id), kind: transferSequence, priority: priority,
 				epoch: win.epoch, base: win.base, from: win.tip, tip: win.tip,
-			}, false)
+			}
+			q.offer(job, false)
 		}
 	}
 }
@@ -735,17 +748,6 @@ func (j *transfer) fitSequenceElements(headerSize, batchSize int, end uint64, li
 		next++
 	}
 	return next, j.payloadSize(next), entrySize
-}
-
-func appendSequenceElements(slab []byte, start, end uint64, payloadBytes int, v fwkdl.SequencedValue) ([]byte, [][]byte) {
-	slab = slices.Grow(slab, payloadBytes)
-	elems := make([][]byte, 0, end-start)
-	for gen := start; gen < end; gen++ {
-		offset := len(slab)
-		slab = v.AppendElement(slab, gen)
-		elems = append(elems, slab[offset:len(slab):len(slab)])
-	}
-	return slab, elems
 }
 
 func marshalSequenceBatch(stateKey string, pages []*v2pb.SequencePage) ([]byte, error) {

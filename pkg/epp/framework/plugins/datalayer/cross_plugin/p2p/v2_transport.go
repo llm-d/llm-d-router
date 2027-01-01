@@ -673,22 +673,27 @@ func v2SnapshotFrameSize(snapshotSize int) int {
 	return protowire.SizeTag(2) + protowire.SizeBytes(snapshotSize)
 }
 
-func v2EndpointEntrySize(ev *v2pb.EndpointValue) int {
-	return protowire.SizeTag(2) + protowire.SizeBytes(proto.Size(ev))
+func v2EndpointValueSize(endpointID string, payload []byte) int {
+	size := v2StringFieldSize(endpointID)
+	if len(payload) > 0 {
+		size += protowire.SizeTag(2) + protowire.SizeBytes(len(payload))
+	}
+	return size
+}
+
+func v2EndpointValueEntrySize(endpointID string, payload []byte) int {
+	return protowire.SizeTag(2) + protowire.SizeBytes(v2EndpointValueSize(endpointID, payload))
 }
 
 func validateV2Sizes(key fwkdl.StateKey, values map[string][]byte, limit int, failures map[string]error) {
 	baseSize := v2SnapshotBaseSize(string(key))
 	validKey := utf8.ValidString(string(key))
-	var ev v2pb.EndpointValue
 	for endpointID, data := range values {
 		if !validKey || !utf8.ValidString(endpointID) {
 			failures[endpointID] = fmt.Errorf("p2p-syncer: invalid UTF-8 in snapshot key or endpoint: %w", proto.Error)
 			continue
 		}
-		ev.EndpointId = endpointID
-		ev.Payload = data
-		if singleSize := v2SnapshotFrameSize(baseSize + v2EndpointEntrySize(&ev)); singleSize > limit {
+		if singleSize := v2SnapshotFrameSize(baseSize + v2EndpointValueEntrySize(endpointID, data)); singleSize > limit {
 			failures[endpointID] = fmt.Errorf("p2p-syncer: %w: %d bytes, limit %d", errMessageTooLarge, singleSize, limit)
 		}
 	}

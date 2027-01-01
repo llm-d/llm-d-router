@@ -209,7 +209,8 @@ type P2PSyncer struct {
 	// yet registered a replica, appended in ascending order under recvMu.
 	unidentifiedStreams []uint64
 	// version increments on every peer aggregate transition for CrossReplicaPeerReader.
-	version uint64
+	version     uint64
+	aggReplicas []string
 
 	cache sync.Map
 
@@ -325,6 +326,34 @@ type aggregateCacheEntry struct {
 	value   any // nil when peers == 0
 	peers   int
 	version uint64
+}
+
+type aggregateCacheSlot struct {
+	entry atomic.Pointer[aggregateCacheEntry]
+}
+
+var emptyCacheEntry aggregateCacheEntry
+
+func (s *P2PSyncer) ensureCacheEntry(ck [2]string) {
+	if _, ok := s.cache.Load(ck); ok {
+		return
+	}
+	s.ensureCacheSlot(ck)
+}
+
+func (s *P2PSyncer) ensureCacheSlot(ck [2]string) *aggregateCacheSlot {
+	slot := &aggregateCacheSlot{}
+	slot.entry.Store(&emptyCacheEntry)
+	actual, _ := s.cache.LoadOrStore(ck, slot)
+	return actual.(*aggregateCacheSlot)
+}
+
+func (s *P2PSyncer) loadCacheEntry(ck [2]string) (*aggregateCacheEntry, bool) {
+	cached, ok := s.cache.Load(ck)
+	if !ok {
+		return nil, false
+	}
+	return cached.(*aggregateCacheSlot).entry.Load(), true
 }
 
 // envelope is one message from a replica: values it publishes for one state
@@ -839,7 +868,7 @@ func (s *P2PSyncer) recordSentLocked(key fwkdl.StateKey, values map[string][]byt
 			continue
 		}
 		s.sent[key][endpointID] = &sentValue{data: data, sentAt: now}
-		s.cache.LoadOrStore(s.cacheKey(key, endpointID), &aggregateCacheEntry{})
+		s.ensureCacheEntry(s.cacheKey(key, endpointID))
 		queued++
 	}
 	return queued
@@ -974,25 +1003,24 @@ func (s *P2PSyncer) logQueueFull(link *peerLink, protocol int32) {
 
 func (s *P2PSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, endpointID string) (any, bool, error) {
 	local := spec.Read(endpointID)
-	cached, ok := s.cache.Load(s.cacheKey(spec.StateKey, endpointID))
-	if !ok || cached.(*aggregateCacheEntry).peers == 0 {
+	entry, ok := s.loadCacheEntry(s.cacheKey(spec.StateKey, endpointID))
+	if !ok || entry.peers == 0 {
 		return local, local != nil, nil
 	}
 	if local == nil {
-		return cached.(*aggregateCacheEntry).value, true, nil
+		return entry.value, true, nil
 	}
-	return spec.Aggregate([]any{local, cached.(*aggregateCacheEntry).value}), true, nil
+	return spec.Aggregate([]any{local, entry.value}), true, nil
 }
 
 // PeerSnapshot implements fwkdl.CrossReplicaPeerReader. Incoming peer messages
 // and TTL expiry update the cached aggregate asynchronously. ok is false before
 // the first successful Set or SetBatch for endpointID and after Delete.
 func (s *P2PSyncer) PeerSnapshot(spec fwkdl.CrossReplicaSpec, endpointID string) (any, uint64, bool) {
-	cached, ok := s.cache.Load(s.cacheKey(spec.StateKey, endpointID))
+	entry, ok := s.loadCacheEntry(s.cacheKey(spec.StateKey, endpointID))
 	if !ok {
 		return nil, 0, false
 	}
-	entry := cached.(*aggregateCacheEntry)
 	if entry.peers == 0 {
 		return spec.Aggregate(nil), entry.version, true
 	}
@@ -1046,10 +1074,7 @@ func (s *P2PSyncer) receiveOnly(key fwkdl.StateKey, endpointIDs []string) error 
 	for _, endpointID := range endpointIDs {
 		// Runs every cycle for every endpoint another replica owns, so do not
 		// allocate an entry that already exists.
-		ck := s.cacheKey(key, endpointID)
-		if _, ok := s.cache.Load(ck); !ok {
-			s.cache.LoadOrStore(ck, &aggregateCacheEntry{})
-		}
+		s.ensureCacheEntry(s.cacheKey(key, endpointID))
 		if s.sent[key][endpointID] != nil {
 			delete(s.sent[key], endpointID)
 			removed = append(removed, endpointID)
@@ -1722,29 +1747,118 @@ func (s *P2PSyncer) refreshAggregateLocked(key fwkdl.StateKey, endpointID string
 	}
 	cacheKey := s.cacheKey(key, endpointID)
 	byReplica := s.received[key][endpointID].byReplica
-	var values []any
-	if len(byReplica) > 0 {
-		values = make([]any, 0, len(byReplica))
-		for _, replica := range slices.Sorted(maps.Keys(byReplica)) {
-			if v := byReplica[replica].value; v != nil {
-				values = append(values, v)
+	var entry *aggregateCacheEntry
+	switch len(byReplica) {
+	case 0:
+	case 1:
+		for _, rv := range byReplica {
+			if rv.value != nil {
+				box := struct {
+					entry  aggregateCacheEntry
+					inline [1]any
+				}{inline: [1]any{rv.value}}
+				box.entry.value = ks.aggregate(box.inline[:1:1])
+				box.entry.peers = 1
+				entry = &box.entry
 			}
 		}
+	case 2:
+		var r0, r1 string
+		var v0, v1 any
+		n := 0
+		for replica, rv := range byReplica {
+			if rv.value == nil {
+				continue
+			}
+			if n == 0 {
+				r0, v0 = replica, rv.value
+			} else {
+				r1, v1 = replica, rv.value
+			}
+			n++
+		}
+		switch n {
+		case 1:
+			box := struct {
+				entry  aggregateCacheEntry
+				inline [1]any
+			}{inline: [1]any{v0}}
+			box.entry.value = ks.aggregate(box.inline[:1:1])
+			box.entry.peers = 1
+			entry = &box.entry
+		case 2:
+			if r1 < r0 {
+				v0, v1 = v1, v0
+			}
+			box := struct {
+				entry  aggregateCacheEntry
+				inline [2]any
+			}{inline: [2]any{v0, v1}}
+			box.entry.value = ks.aggregate(box.inline[:2:2])
+			box.entry.peers = 2
+			entry = &box.entry
+		}
+	default:
+		replicas := s.aggReplicas[:0]
+		for replica, rv := range byReplica {
+			if rv.value != nil {
+				replicas = append(replicas, replica)
+			}
+		}
+		switch len(replicas) {
+		case 1:
+			box := struct {
+				entry  aggregateCacheEntry
+				inline [1]any
+			}{inline: [1]any{byReplica[replicas[0]].value}}
+			box.entry.value = ks.aggregate(box.inline[:1:1])
+			box.entry.peers = 1
+			entry = &box.entry
+		case 2:
+			v0, v1 := byReplica[replicas[0]].value, byReplica[replicas[1]].value
+			if replicas[1] < replicas[0] {
+				v0, v1 = v1, v0
+			}
+			box := struct {
+				entry  aggregateCacheEntry
+				inline [2]any
+			}{inline: [2]any{v0, v1}}
+			box.entry.value = ks.aggregate(box.inline[:2:2])
+			box.entry.peers = 2
+			entry = &box.entry
+		default:
+			if len(replicas) > 2 {
+				slices.Sort(replicas)
+				values := make([]any, len(replicas))
+				for i, replica := range replicas {
+					values[i] = byReplica[replica].value
+				}
+				entry = &aggregateCacheEntry{
+					value: ks.aggregate(values[:len(values):len(values)]),
+					peers: len(values),
+				}
+			}
+		}
+		clear(replicas)
+		s.aggReplicas = replicas[:0]
 	}
-	if len(values) == 0 {
-		if cached, ok := s.cache.Load(cacheKey); ok && cached.(*aggregateCacheEntry).peers == 0 {
+	var slot *aggregateCacheSlot
+	if cached, ok := s.cache.Load(cacheKey); ok {
+		slot = cached.(*aggregateCacheSlot)
+	} else {
+		slot = s.ensureCacheSlot(cacheKey)
+	}
+	if entry == nil {
+		if slot.entry.Load().peers == 0 {
 			return
 		}
 		s.version++
-		s.cache.Store(cacheKey, &aggregateCacheEntry{version: s.version})
+		slot.entry.Store(&aggregateCacheEntry{version: s.version})
 		return
 	}
 	s.version++
-	s.cache.Store(cacheKey, &aggregateCacheEntry{
-		value:   ks.aggregate(values),
-		peers:   len(values),
-		version: s.version,
-	})
+	entry.version = s.version
+	slot.entry.Store(entry)
 }
 
 func (s *P2PSyncer) maintain() {
@@ -1771,7 +1885,7 @@ func (s *P2PSyncer) maintain() {
 func (s *P2PSyncer) expire(now time.Time) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	retained := make(map[string]struct{})
+	var retained map[string]struct{}
 	for key, byEndpoint := range s.received {
 		ttl := s.specs[key].ttl
 		for endpointID, ep := range byEndpoint {
@@ -1789,6 +1903,9 @@ func (s *P2PSyncer) expire(now time.Time) {
 					}
 					delete(ep.byReplica, replica)
 				} else if age > s.stateTTL && rv.value != nil {
+					if retained == nil {
+						retained = make(map[string]struct{})
+					}
 					retained[replica] = struct{}{}
 				}
 			}
@@ -2062,15 +2179,13 @@ drain:
 			ttl = ks.ttl
 		}
 		var values map[string][]byte
-		var ev v2pb.EndpointValue
 		for endpointID, sv := range sent {
 			// data is nil for a sequenced window that fits no snapshot frame.
 			if sv.data == nil || now.Sub(sv.sentAt) >= ttl {
 				continue
 			}
 			if q.protocol == linkProtocolV2 {
-				ev.EndpointId, ev.Payload = endpointID, sv.data
-				if v2SnapshotFrameSize(v2SnapshotBaseSize(string(key))+v2EndpointEntrySize(&ev)) <= limit {
+				if v2SnapshotFrameSize(v2SnapshotBaseSize(string(key))+v2EndpointValueEntrySize(endpointID, sv.data)) <= limit {
 					replay = append(replay, &transfer{id: s.cacheKey(key, endpointID), payload: sv.data, priority: isPriorityStateKey(key)})
 				}
 				continue

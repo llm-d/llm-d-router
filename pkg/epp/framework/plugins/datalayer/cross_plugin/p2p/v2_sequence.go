@@ -18,9 +18,7 @@ package p2p
 
 import (
 	"errors"
-	"maps"
 	"math"
-	"slices"
 	"time"
 
 	"google.golang.org/grpc"
@@ -106,33 +104,22 @@ func (s *P2PSyncer) applySequenceBatchV2(
 		return true, nil
 	}
 	byEndpoint := s.ensureReceivedLocked(key)
-	var singleDirty string
-	var dirty map[string]struct{}
+	var ids [16]string
+	changedIDs := ids[:0]
 	var repairs []*v2pb.RepairRange
 	for _, page := range pages {
 		repair, changed := s.applySequencePageLocked(key, replica, protoVal, byEndpoint, page, now)
 		if repair != nil {
 			repairs = append(repairs, repair)
 		}
-		if !changed {
-			continue
-		}
-		ep := page.GetEndpointId()
-		switch {
-		case dirty != nil:
-			dirty[ep] = struct{}{}
-		case singleDirty == "" || singleDirty == ep:
-			singleDirty = ep
-		default:
-			dirty = map[string]struct{}{singleDirty: {}, ep: {}}
+		if changed {
+			changedIDs = append(changedIDs, page.GetEndpointId())
 		}
 	}
-	if dirty != nil {
-		for _, ep := range slices.Sorted(maps.Keys(dirty)) {
-			s.refreshAggregateLocked(key, ep)
-		}
-	} else if singleDirty != "" {
-		s.refreshAggregateLocked(key, singleDirty)
+	if len(changedIDs) == 1 {
+		s.refreshAggregateLocked(key, changedIDs[0])
+	} else if len(changedIDs) > 1 {
+		s.refreshAggregatesLocked(key, changedIDs)
 	}
 	if len(repairs) > 0 {
 		repairs = finalizeRepairsLocked(byEndpoint, replica, repairs)
@@ -251,11 +238,18 @@ func (s *P2PSyncer) applySequencePageLocked(
 			byReplica = make(map[string]*receivedValue)
 			byEndpoint[endpointID] = receivedEndpoint{byReplica: byReplica}
 		}
-		rv = &receivedValue{
-			value:      cur,
-			receivedAt: now,
-			seq:        &sequencedState{epoch: epoch},
+		box := struct {
+			rv  receivedValue
+			seq sequencedState
+		}{
+			rv: receivedValue{
+				value:      cur,
+				receivedAt: now,
+			},
+			seq: sequencedState{epoch: epoch},
 		}
+		box.rv.seq = &box.seq
+		rv = &box.rv
 		byReplica[replica] = rv
 		replaced = false
 		return hadValue

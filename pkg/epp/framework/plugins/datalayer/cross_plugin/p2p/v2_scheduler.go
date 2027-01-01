@@ -19,16 +19,19 @@ package p2p
 import (
 	"cmp"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/crossreplica"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
-	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/p2p/internal/v2pb"
 	inflightloadconstants "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/constants"
 )
 
@@ -101,6 +104,7 @@ type dispatch struct {
 	size                       int
 	jobs                       []*transfer
 	items                      []dispatchItem
+	inlineItem                 [1]dispatchItem
 	delBatch                   *deleteBatch
 	delFrom, delTo             int
 	enc                        *encodedFrame
@@ -378,6 +382,7 @@ func (q *linkQueue) remove(job *transfer) bool {
 
 func (q *linkQueue) completeSnapshot(sent *transfer) {
 	if q.remove(sent) {
+		sent.releaseInputs()
 		return
 	}
 	// Rotate hot replacements behind other waiting entries of the same class.
@@ -484,8 +489,9 @@ func (q *linkQueue) page(job *transfer, limit int, out *outboundScheduler) *disp
 		candidates = lane.entries[lane.head:]
 	}
 	size := v2StringFieldSize(job.id[0])
+	var firstItem dispatchItem
+	hasFirst := false
 	var items []dispatchItem
-	var ev *v2pb.EndpointValue
 	soft := min(limit, seqTargetPageBytes)
 	for _, j := range candidates {
 		if j == nil || j.id[0] != job.id[0] {
@@ -499,31 +505,35 @@ func (q *linkQueue) page(job *transfer, limit int, out *outboundScheduler) *disp
 			continue
 		}
 		if job.kind == transferSnapshot {
-			if ev == nil {
-				ev = &v2pb.EndpointValue{}
-			}
-			ev.EndpointId, ev.Payload = j.id[1], j.payload
-			entry := v2EndpointEntrySize(ev)
+			entry := v2EndpointValueEntrySize(j.id[1], j.payload)
 			n := v2SnapshotFrameSize(size + entry)
 			if n > limit {
 				break
 			}
 			if !job.priority && n > out.remaining {
-				if len(items) == 0 {
+				if !hasFirst {
 					job.needed = n
 					return nil
 				}
 				break
 			}
 			size += entry
-			items = append(items, dispatchItem{job: j, endpointID: j.id[1], data: j.payload})
+			item := dispatchItem{job: j, endpointID: j.id[1], data: j.payload}
+			if !hasFirst {
+				firstItem, hasFirst = item, true
+			} else {
+				if items == nil {
+					items = append(items, firstItem)
+				}
+				items = append(items, item)
+			}
 			continue
 		}
 		header := v2SequencePageHeaderSize(j.id[1], j.epoch, j.base, j.from)
 		end, payload, entry := j.fitSequenceElements(header, size, j.tip, min(soft, limit))
 		if j.from == j.tip {
 			entry = v2SequencePageEntrySize(header)
-		} else if entry == 0 && len(items) == 0 {
+		} else if entry == 0 && !hasFirst {
 			end, payload, entry = j.fitSequenceElements(header, size, j.from+1, limit)
 		}
 		if entry == 0 || v2SequenceFrameSize(size+entry) > limit {
@@ -534,7 +544,15 @@ func (q *linkQueue) page(job *transfer, limit int, out *outboundScheduler) *disp
 			job.needed = v2SequenceFrameSize(size)
 			return nil
 		}
-		items = append(items, dispatchItem{job: j, endpointID: j.id[1], epoch: j.epoch, base: j.base, from: j.from, end: end, payload: payload, val: j.val})
+		item := dispatchItem{job: j, endpointID: j.id[1], epoch: j.epoch, base: j.base, from: j.from, end: end, payload: payload, val: j.val}
+		if !hasFirst {
+			firstItem, hasFirst = item, true
+		} else {
+			if items == nil {
+				items = append(items, firstItem)
+			}
+			items = append(items, item)
+		}
 		limit = soft
 		if !job.priority {
 			limit = min(soft, out.remaining)
@@ -548,7 +566,12 @@ func (q *linkQueue) page(job *transfer, limit int, out *outboundScheduler) *disp
 	} else {
 		size = v2SequenceFrameSize(size)
 	}
-	return &dispatch{primary: job, stateKey: job.id[0], kind: job.kind, priority: job.priority, tip: job.tip, items: items, size: size}
+	p := &dispatch{primary: job, stateKey: job.id[0], kind: job.kind, priority: job.priority, tip: job.tip, items: items, size: size}
+	if items == nil && hasFirst {
+		p.inlineItem[0] = firstItem
+		p.items = p.inlineItem[:1]
+	}
+	return p
 }
 
 func (out *outboundScheduler) refillBudget(now time.Time) {
@@ -608,10 +631,8 @@ func singleFrame(jobs []*transfer) *dispatch {
 	first := jobs[0]
 	size := v2StringFieldSize(first.id[0])
 	if first.kind == transferSnapshot {
-		var ev v2pb.EndpointValue
 		for _, j := range jobs {
-			ev.EndpointId, ev.Payload = j.id[1], j.payload
-			size += v2EndpointEntrySize(&ev)
+			size += v2EndpointValueEntrySize(j.id[1], j.payload)
 			if v2SnapshotFrameSize(size) > maxV2MessageBytes {
 				return nil
 			}
@@ -711,42 +732,150 @@ func (p *dispatch) encode(slab []byte) ([]byte, []byte, error) {
 	return frame, slab, err
 }
 
+func (p *dispatch) sequenceMeta(i int) (endpointID string, epoch, base, from, end uint64, val fwkdl.SequencedValue) {
+	if !p.shared {
+		item := p.items[i]
+		return item.endpointID, item.epoch, item.base, item.from, item.end, item.val
+	}
+	j := p.jobs[i]
+	return j.id[1], j.epoch, j.base, j.from, j.tip, j.val
+}
+
 func (p *dispatch) releaseJobs() {
 	for _, j := range p.jobs {
 		j.releaseInputs()
 	}
 }
 
+func appendProtoString(dst []byte, s string) []byte {
+	if len(s) == 0 {
+		return dst
+	}
+	dst = protowire.AppendTag(dst, 1, protowire.BytesType)
+	return protowire.AppendString(dst, s)
+}
+
+func appendProtoUint64(dst []byte, num protowire.Number, v uint64) []byte {
+	if v == 0 {
+		return dst
+	}
+	dst = protowire.AppendTag(dst, num, protowire.VarintType)
+	return protowire.AppendVarint(dst, v)
+}
+
+func invalidUTF8EncodeError() error {
+	return fmt.Errorf("p2p-syncer: encode v2 message: invalid UTF-8: %w", proto.Error)
+}
+
 func (p *dispatch) marshal(slab []byte) ([]byte, []byte, error) {
+	if !utf8.ValidString(p.stateKey) {
+		return nil, slab, invalidUTF8EncodeError()
+	}
 	n := p.entryCount()
 	if p.kind == transferSnapshot {
-		snap := &v2pb.SnapshotBatch{StateKey: p.stateKey}
 		if p.isDelete {
-			snap.Deleted = p.delBatch.ids[p.delFrom:p.delTo]
-		} else {
-			entries := make([]v2pb.EndpointValue, n)
-			snap.Values = make([]*v2pb.EndpointValue, n)
-			for i := range n {
-				item := p.entry(i)
-				entries[i].EndpointId, entries[i].Payload = item.endpointID, item.data
-				snap.Values[i] = &entries[i]
+			ids := p.delBatch.ids[p.delFrom:p.delTo]
+			snapSize := v2SnapshotBaseSize(p.stateKey)
+			for _, id := range ids {
+				if !utf8.ValidString(id) {
+					return nil, slab, invalidUTF8EncodeError()
+				}
+				snapSize += v2DeletedEntrySize(id)
+			}
+			frame := make([]byte, 0, v2SnapshotFrameSize(snapSize))
+			frame = protowire.AppendTag(frame, 2, protowire.BytesType)
+			frame = protowire.AppendVarint(frame, uint64(snapSize)) //#nosec G115 -- proto wire sizes are non-negative
+			frame = appendProtoString(frame, p.stateKey)
+			for _, id := range ids {
+				frame = protowire.AppendTag(frame, 3, protowire.BytesType)
+				frame = protowire.AppendString(frame, id)
+			}
+			return frame, slab, nil
+		}
+		snapSize := v2SnapshotBaseSize(p.stateKey)
+		for i := range n {
+			item := p.entry(i)
+			if !utf8.ValidString(item.endpointID) {
+				return nil, slab, invalidUTF8EncodeError()
+			}
+			snapSize += v2EndpointValueEntrySize(item.endpointID, item.data)
+		}
+		frame := make([]byte, 0, v2SnapshotFrameSize(snapSize))
+		frame = protowire.AppendTag(frame, 2, protowire.BytesType)
+		frame = protowire.AppendVarint(frame, uint64(snapSize)) //#nosec G115 -- proto wire sizes are non-negative
+		frame = appendProtoString(frame, p.stateKey)
+		for i := range n {
+			item := p.entry(i)
+			evSize := v2EndpointValueSize(item.endpointID, item.data)
+			frame = protowire.AppendTag(frame, 2, protowire.BytesType)
+			frame = protowire.AppendVarint(frame, uint64(evSize)) //#nosec G115 -- proto wire sizes are non-negative
+			frame = appendProtoString(frame, item.endpointID)
+			if len(item.data) > 0 {
+				frame = protowire.AppendTag(frame, 2, protowire.BytesType)
+				frame = protowire.AppendBytes(frame, item.data)
 			}
 		}
-		frame, err := proto.Marshal(&v2pb.SyncRequest{Body: &v2pb.SyncRequest_Snapshot{Snapshot: snap}})
-		return frame, slab, err
+		return frame, slab, nil
 	}
-	pages := make([]*v2pb.SequencePage, n)
-	entries := make([]v2pb.SequencePage, n)
+
 	slab = slab[:0]
+	totalPayload := 0
 	for i := range n {
-		item := p.entry(i)
-		page := &entries[i]
-		page.EndpointId, page.Epoch, page.Base, page.Start = item.endpointID, item.epoch, item.base, item.from
-		slab, page.Elements = appendSequenceElements(slab, item.from, item.end, item.payload, item.val)
-		pages[i] = page
+		if p.shared {
+			j := p.jobs[i]
+			totalPayload += j.payloadSize(j.tip)
+		} else {
+			totalPayload += p.items[i].payload
+		}
 	}
-	frame, err := marshalSequenceBatch(p.stateKey, pages)
-	return frame, slab[:0], err
+	slab = slices.Grow(slab, totalPayload)
+
+	var elemLensBuf [64]int
+	elemLens := elemLensBuf[:0]
+	var pageSizesBuf [16]int
+	pageSizes := pageSizesBuf[:0]
+	batchSize := v2StringFieldSize(p.stateKey)
+	for i := range n {
+		endpointID, epoch, base, from, end, val := p.sequenceMeta(i)
+		if !utf8.ValidString(endpointID) {
+			return nil, slab[:0], invalidUTF8EncodeError()
+		}
+		pageSize := v2SequencePageHeaderSize(endpointID, epoch, base, from)
+		for gen := from; gen < end; gen++ {
+			offset := len(slab)
+			slab = val.AppendElement(slab, gen)
+			elemLen := len(slab) - offset
+			elemLens = append(elemLens, elemLen)
+			pageSize += v2SequenceElemSize(elemLen)
+		}
+		pageSizes = append(pageSizes, pageSize)
+		batchSize += v2SequencePageEntrySize(pageSize)
+	}
+
+	frame := make([]byte, 0, v2SequenceFrameSize(batchSize))
+	frame = protowire.AppendTag(frame, 4, protowire.BytesType)
+	frame = protowire.AppendVarint(frame, uint64(batchSize)) //#nosec G115 -- proto wire sizes are non-negative
+	frame = appendProtoString(frame, p.stateKey)
+	elemIdx := 0
+	slabOff := 0
+	for i := range n {
+		endpointID, epoch, base, from, end, _ := p.sequenceMeta(i)
+		pageSize := pageSizes[i]
+		frame = protowire.AppendTag(frame, 2, protowire.BytesType)
+		frame = protowire.AppendVarint(frame, uint64(pageSize)) //#nosec G115 -- proto wire sizes are non-negative
+		frame = appendProtoString(frame, endpointID)
+		frame = appendProtoUint64(frame, 2, epoch)
+		frame = appendProtoUint64(frame, 3, base)
+		frame = appendProtoUint64(frame, 4, from)
+		for gen := from; gen < end; gen++ {
+			elemLen := elemLens[elemIdx]
+			elemIdx++
+			frame = protowire.AppendTag(frame, 5, protowire.BytesType)
+			frame = protowire.AppendBytes(frame, slab[slabOff:slabOff+elemLen])
+			slabOff += elemLen
+		}
+	}
+	return frame, slab[:0], nil
 }
 
 func (q *linkQueue) grant(limit int, out *outboundScheduler, rt *repairTracker) *dispatch {
@@ -878,7 +1007,7 @@ func (s *P2PSyncer) scheduleBatch(now time.Time, mode int32, jobs []*transfer, w
 		}
 		job := p.primary
 		if p.size == 0 || p.size > limit || !p.isDelete && p.entryCount() == 0 {
-			q.remove(job)
+			q.retire(job)
 			q.compact()
 			if job.kind == transferRepair && rt != nil {
 				wake = append(wake, repairWake{tracker: rt, failed: job})
@@ -1015,6 +1144,8 @@ func (s *P2PSyncer) complete(link *peerLink, q *linkQueue, p *dispatch, confirme
 			// A newer marker can advance the tip without carrying any sizes.
 			if cur.from < cur.tip || item.end < cur.tip || cur.base > item.base {
 				q.offer(cur, false)
+			} else {
+				cur.releaseInputs()
 			}
 		}
 	}
@@ -1043,7 +1174,7 @@ func (s *P2PSyncer) abortBadDispatch(link *peerLink, q *linkQueue, p *dispatch, 
 	if refunded {
 		out.remaining += p.size
 	}
-	q.remove(p.primary)
+	q.retire(p.primary)
 	q.compact()
 	reschedule := !q.isEmpty() || !now.Before(out.refill) || refunded
 	out.mu.Unlock()
@@ -1114,10 +1245,15 @@ func (s *P2PSyncer) promoteRepairs(link *peerLink, q *linkQueue, t *repairTracke
 			q.compact()
 		}
 		if valid {
-			q.offer(&transfer{
-				id: id, kind: transferRepair, epoch: w.epoch, base: w.base, tip: w.tip,
-				from: max(w.base, e.next), requested: e.next, val: w.value, elemSizes: w.elemSizes,
-			}, false)
+			from := max(w.base, e.next)
+			if r := q.repair; r != nil && r.id == id && r.epoch == w.epoch && r.base == w.base && r.tip == w.tip && r.from == from && r.requested == e.next && from < w.tip && r.sizeBase() <= w.base && len(r.elemSizes) == len(w.elemSizes) {
+				r.val, r.elemSizes, r.needed = w.value, w.elemSizes, 0
+			} else {
+				q.offer(&transfer{
+					id: id, kind: transferRepair, epoch: w.epoch, base: w.base, tip: w.tip,
+					from: from, requested: e.next, val: w.value, elemSizes: w.elemSizes,
+				}, false)
+			}
 		} else {
 			t.advanceLocked(rk, e.epoch, e.next, 0, 0, 0, false, now, s.refreshInterval)
 			if len(t.queue) == 0 {

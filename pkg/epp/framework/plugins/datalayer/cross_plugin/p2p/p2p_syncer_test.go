@@ -1585,8 +1585,8 @@ func TestBatchOverMessageLimitIsSplitAndFailsOnlyValuesThatDoNotFit(t *testing.T
 		require.Len(t, failures, 1)
 		require.ErrorContains(t, failures["x/big"], "exceeds")
 		for _, endpointID := range endpointIDs {
-			cached, ok := b.syncer.cache.Load(b.syncer.cacheKey(spec.StateKey, endpointID))
-			if !ok || cached.(*aggregateCacheEntry).peers == 0 {
+			cached, ok := b.syncer.loadCacheEntry(b.syncer.cacheKey(spec.StateKey, endpointID))
+			if !ok || cached.peers == 0 {
 				return false
 			}
 		}
@@ -2664,5 +2664,79 @@ func TestMaxEntriesPerKeyPeaksAtOneMessage(t *testing.T) {
 			assert.Regexp(t, fmt.Sprintf(`"evicted"=%d\b`, sent-limit+limit/16), strings.Join(logged, "\n"))
 			assert.Len(t, r.syncer.received[testStateKey], limit-limit/16)
 		})
+	}
+}
+
+type retainingNode struct {
+	ID    string
+	Parts []any
+}
+
+func (n *retainingNode) Clone() fwkdl.Cloneable {
+	return &retainingNode{ID: n.ID, Parts: slices.Clone(n.Parts)}
+}
+
+func TestAggregateOwnershipAndConcurrentRead(t *testing.T) {
+	s, _ := newSequenceTestSyncer(t, time.Minute, time.Second)
+	spec := fwkdl.CrossReplicaSpec{
+		StateKey:  "tree",
+		Read:      func(string) fwkdl.Cloneable { return &retainingNode{ID: "local"} },
+		Aggregate: func(values []any) any { return &retainingNode{Parts: values} },
+	}
+	require.Empty(t, s.SetBatch(t.Context(), spec, []string{"ep", "other", "x", "y"}, time.Second))
+	encodeLeaf := func(id string) []byte {
+		raw, err := crossreplica.EncodeValue(&retainingNode{ID: id})
+		require.NoError(t, err)
+		return raw
+	}
+	apply := func(peer, endpointID string) {
+		s.applySnapshotV2(spec.StateKey, peer, peer,
+			[]*v2pb.EndpointValue{{EndpointId: endpointID, Payload: encodeLeaf(peer)}}, nil, 0, time.Now())
+	}
+
+	steps := []struct {
+		peer string
+		want []string
+	}{
+		{peer: "c", want: []string{"c"}},
+		{peer: "a", want: []string{"a", "c"}},
+		{peer: "b", want: []string{"a", "b", "c"}},
+	}
+	retained := make([]*retainingNode, len(steps))
+	for i, step := range steps {
+		apply(step.peer, "ep")
+		got, _, ok := s.PeerSnapshot(spec, "ep")
+		require.True(t, ok)
+		node := got.(*retainingNode)
+		retained[i] = node
+		require.Len(t, node.Parts, len(step.want))
+		require.Equal(t, len(node.Parts), cap(node.Parts))
+		apply("other-"+step.peer, "other")
+		for j, wantID := range step.want {
+			leaf, ok := node.Parts[j].(*retainingNode)
+			require.True(t, ok, "step %d part %d has type %T", i, j, node.Parts[j])
+			require.Equal(t, wantID, leaf.ID)
+		}
+	}
+	for i, step := range steps {
+		for j, wantID := range step.want {
+			leaf, ok := retained[i].Parts[j].(*retainingNode)
+			require.True(t, ok, "retained step %d part %d has type %T", i, j, retained[i].Parts[j])
+			require.Equal(t, wantID, leaf.ID)
+		}
+	}
+
+	for _, peer := range []string{"c", "a", "b"} {
+		apply(peer, "x")
+		snapshot, _, ok := s.PeerSnapshot(spec, "x")
+		require.True(t, ok)
+		result := make(chan any, 1)
+		go func() {
+			result <- snapshot.(*retainingNode).Parts[0]
+		}()
+		apply(peer, "y")
+		part, ok := (<-result).(*retainingNode)
+		require.True(t, ok)
+		require.NotEmpty(t, part.ID)
 	}
 }
