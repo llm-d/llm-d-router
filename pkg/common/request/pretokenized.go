@@ -31,6 +31,9 @@ type MultiModalFeature struct {
 	Offset int
 	// Length is the number of placeholder tokens this item occupies.
 	Length int
+	// DurationSeconds is the clip length, in seconds, that the token producer
+	// resolved for an uploaded audio item. Zero when it was not resolved.
+	DurationSeconds float64
 }
 
 // PromptTokens bundles the token IDs and multimodal features for a single
