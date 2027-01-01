@@ -580,7 +580,7 @@ func (s *ReplaceMediaURLsStep) download(ctx context.Context, rawURL string, moda
 	resp, err := s.client.Do(req)
 	call.Done(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("%w: %w", &pipeline.UpstreamError{Step: ReplaceMediaURLsStepName}, err)
 	}
 	defer resp.Body.Close()
 
