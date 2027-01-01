@@ -287,10 +287,12 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	// Both checks verify a proof over the wire body and share its digest. The
 	// digest stays local, because the session drops RawBody before it ends.
 	bodyDigest := reqcommon.NewBodyDigest(reqCtx.Request.RawBody)
-	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody, bodyDigest); err != nil {
+	callerAuth := callerAuthCheck{digest: bodyDigest}
+	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody, &callerAuth); err != nil {
 		return reqCtx, err
 	}
 	d.sanitizeRoutingHeaders(ctx, reqCtx, bodyDigest)
+	ctx = d.markDecodeContinuation(ctx, reqCtx, &callerAuth)
 
 	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
@@ -608,7 +610,7 @@ func (d *Director) callerTrusted(reqCtx *RequestContext) bool {
 // kv.ec_transfer_params_json, and kv_hints on vllm.Inference, and bootstrap_host,
 // bootstrap_port, bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank on
 // sglang.api.v1.
-func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
+func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, callerAuth *callerAuthCheck) error {
 	if d.callerTrusted(reqCtx) {
 		return nil
 	}
@@ -616,17 +618,17 @@ func (d *Director) sanitizeClientFields(ctx context.Context, reqCtx *RequestCont
 	policy := d.requestControlPlugins.BodyFieldsSanitizationPolicy()
 	route, ok := externalTextRouteName(body)
 	if !ok {
-		return d.dropTransferParams(ctx, reqCtx, body, bodyDigest)
+		return d.dropTransferParams(ctx, reqCtx, body, callerAuth)
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body, bodyDigest)
+		return d.rejectHTTPBodyFields(ctx, reqCtx, route, body, callerAuth)
 	}
 	found := reqcommon.FindExternalTextFields(payload)
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, callerAuth)
 	if trusted {
 		return nil
 	}
@@ -705,25 +707,78 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 	}
 }
 
+// callerAuthCheck is the x-llm-d-trusted-caller-auth check of one request.
+// HandleRequest keeps it on its stack and passes it to every check of the
+// request's protected body fields and of its continuation mark, so the proof
+// is verified, and a failure counted, at most once per request.
+type callerAuthCheck struct {
+	digest  *reqcommon.BodyDigest
+	done    bool
+	trusted bool
+	err     error
+}
+
 // verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
 // profile and unmodified wire body when trustedCallerAuth is configured and the
 // caller did not mark the body as unsanitized passthrough traffic. It runs only
 // after protected fields are detected so clean client requests pay no HMAC cost.
-func (d *Director) verifyTrustedCaller(reqCtx *RequestContext, bodyDigest *reqcommon.BodyDigest) (bool, error) {
+// The first check records its outcome in callerAuth, and later checks of the
+// same request return it without verifying or counting a failure again.
+func (d *Director) verifyTrustedCaller(reqCtx *RequestContext, callerAuth *callerAuthCheck) (bool, error) {
 	auth := d.requestControlPlugins.TrustedCallerAuth()
 	if auth == nil || hasUnsanitizedBodyHeader(reqCtx.Request.Headers) {
 		return false, nil
 	}
+	if callerAuth.done {
+		return callerAuth.trusted, callerAuth.err
+	}
 	err := auth.VerifyDigest(
 		reqCtx.Request.Headers[reqcommon.TrustedCallerAuthHeaderKey],
 		reqCtx.Request.Headers[reqcommon.EPPProfileHeaderKey],
-		bodyDigest,
+		callerAuth.digest,
 	)
 	if err != nil {
 		metrics.RecordTrustedCallerAuthFailure(metrics.TrustedCallerAuthCheckBodyFields, trustedCallerAuthFailureReason(err))
-		return false, err
 	}
-	return true, nil
+	callerAuth.done, callerAuth.trusted, callerAuth.err = true, err == nil, err
+	return callerAuth.trusted, err
+}
+
+// decodeContinuationKey marks, in the context HandleRequest passes to
+// admission, a request that markDecodeContinuation accepted. A context value
+// rather than a RequestContext field keeps every Session within its size class
+// (TestSessionSize). The key is unexported, so only this package sets it.
+type decodeContinuationKey struct{}
+
+// isDecodeContinuation reports whether ctx carries a decode continuation that
+// markDecodeContinuation accepted.
+func isDecodeContinuation(ctx context.Context) bool {
+	marked, _ := ctx.Value(decodeContinuationKey{}).(bool)
+	return marked
+}
+
+// markDecodeContinuation returns ctx marked as a decode continuation when a
+// trusted caller sent routing.DecodeContinuationHeader with the value "true",
+// and ctx unchanged otherwise. It removes the header either way. A trusted
+// caller is one callerTrusted accepts, or one whose
+// x-llm-d-trusted-caller-auth verifies; the header is ignored on passthrough
+// traffic (x-llm-d-unsanitized-body: true).
+func (d *Director) markDecodeContinuation(ctx context.Context, reqCtx *RequestContext, callerAuth *callerAuthCheck) context.Context {
+	headers := reqCtx.Request.Headers
+	value, ok := headers[routing.DecodeContinuationHeader]
+	if !ok {
+		return ctx
+	}
+	delete(headers, routing.DecodeContinuationHeader)
+	if !strings.EqualFold(strings.TrimSpace(value), "true") {
+		return ctx
+	}
+	if !d.callerTrusted(reqCtx) {
+		if trusted, _ := d.verifyTrustedCaller(reqCtx, callerAuth); !trusted {
+			return ctx
+		}
+	}
+	return context.WithValue(ctx, decodeContinuationKey{}, true)
 }
 
 func trustedCallerAuthFailureReason(err error) string {
@@ -864,7 +919,7 @@ type httpBodyCarrier interface {
 // the director strips fields from a PayloadMap only. It therefore rejects the
 // request under both strip and reject unless the request carries a valid
 // trusted caller signature.
-func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestContext, route string, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
+func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestContext, route string, body *fwkrequest.InferenceRequestBody, callerAuth *callerAuthCheck) error {
 	payload, ok := body.Payload.(fwkrequest.PayloadProto)
 	if !ok {
 		return nil
@@ -884,7 +939,7 @@ func (d *Director) rejectHTTPBodyFields(ctx context.Context, reqCtx *RequestCont
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, callerAuth)
 	if trusted {
 		return nil
 	}
@@ -933,19 +988,19 @@ func hasUnsanitizedBodyHeader(headers map[string]string) bool {
 // Coordinator, the EPP plugins, and the sidecar may write them. The fields are
 // dropped and never rejected, as in the Coordinator. A payload that is not a
 // map goes to the parser when it implements TransferFieldsDropper.
-func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
+func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, callerAuth *callerAuthCheck) error {
 	if body == nil || body.RenderRequest {
 		return nil
 	}
 	payload, ok := body.Payload.(fwkrequest.PayloadMap)
 	if !ok {
-		return d.dropWireTransferFields(ctx, reqCtx, body, bodyDigest)
+		return d.dropWireTransferFields(ctx, reqCtx, body, callerAuth)
 	}
 	found := reqcommon.FindTransferParams(payload)
 	if len(found) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, callerAuth)
 	if trusted {
 		return nil
 	}
@@ -960,7 +1015,7 @@ func (d *Director) dropTransferParams(ctx context.Context, reqCtx *RequestContex
 
 // dropWireTransferFields removes the client's transfer fields from a native
 // gRPC generate request through the parser that owns its wire format.
-func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, bodyDigest *reqcommon.BodyDigest) error {
+func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody, callerAuth *callerAuthCheck) error {
 	dropper, ok := reqCtx.Parser.(fwkrh.TransferFieldsDropper)
 	if !ok {
 		return nil
@@ -981,7 +1036,7 @@ func (d *Director) dropWireTransferFields(ctx context.Context, reqCtx *RequestCo
 	if len(dropped) == 0 {
 		return nil
 	}
-	trusted, authErr := d.verifyTrustedCaller(reqCtx, bodyDigest)
+	trusted, authErr := d.verifyTrustedCaller(reqCtx, callerAuth)
 	if trusted {
 		return nil
 	}

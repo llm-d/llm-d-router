@@ -91,6 +91,13 @@ const (
 	// on. The endpoint-pin-screener keeps only that endpoint.
 	EndpointPinHeader = "x-llm-d-pin-host-port"
 
+	// DecodeContinuationHeader marks, with the value "true", a decode call that
+	// pulls KV a prefill worker holds for it: prefill already ran and the
+	// handoff is one-shot. EPP honors it only from a trusted caller, and with
+	// flowControl.decodeContinuationBypass admits the call without queuing. It
+	// never reaches a model server.
+	DecodeContinuationHeader = "x-llm-d-decode-continuation"
+
 	// FailedStageHeader is the response header the sidecar's disaggregated
 	// handler sets on every response it writes, to the name of the stage that
 	// failed (StageEncode, StagePrefill, or StageDecode). When no stage failed

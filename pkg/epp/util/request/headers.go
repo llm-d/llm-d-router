@@ -93,6 +93,13 @@ var (
 		routing.EndpointPinHeader,
 	)
 
+	// AdmissionHeaders mark a request for flow-control admission. They stay on
+	// the request on ingress, where the Director honors them only from a
+	// trusted caller, and are never forwarded upstream.
+	AdmissionHeaders = sets.New(
+		routing.DecodeContinuationHeader,
+	)
+
 	// CallerAuthHeaders carry per-hop caller authentication tokens verified by
 	// EPP. They stay on the request on ingress for verification and are always
 	// removed before forwarding upstream, even when ForwardInputControlHeaders
@@ -117,6 +124,7 @@ var (
 	// systemOwnedHeaders is the precomputed union checked by IsSystemOwnedHeader.
 	systemOwnedHeaders = InputControlHeaders.
 				Union(ScreeningHeaders).
+				Union(AdmissionHeaders).
 				Union(CallerAuthHeaders).
 				Union(OutputInjectionHeaders).
 				Union(ProtocolHeaders)

@@ -714,6 +714,15 @@ var (
 		[]string{"outcome", "priority", "inference_pool"},
 	)
 
+	llmdFlowControlDecodeContinuationsBypassedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_decode_continuations_bypassed_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of decode continuations admitted without queuing.", compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "model_name"},
+	)
+
 	llmdFlowControlResumedRequestQueueDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

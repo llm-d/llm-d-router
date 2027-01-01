@@ -107,7 +107,8 @@ func initAdmissionControl(
 	}
 
 	fc := fccontroller.NewFlowController(ctx, poolName, eppConfig.FlowControlConfig.Controller, deps)
-	return requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates),
+	return requestcontrol.NewFlowControlAdmissionController(fc, poolName, endpointCandidates).
+			WithDecodeContinuationBypass(eppConfig.FlowControlConfig.Controller.DecodeContinuationBypass),
 		registry,
 		requestEvictor,
 		fc.StartCrossReplicaPublisher,
