@@ -159,8 +159,9 @@ func TestValidRequestID(t *testing.T) {
 		{"empty", "", false},
 		{"too_long", strings.Repeat("a", 129), false},
 		{"space", "req 1", false},
-		{"underscore", "req_1", false},
+		{"underscore", "resp_0f8fad5b-d9cb-469f-a165-70867728950e", true},
 		{"punctuation", "req!1", false},
+		{"dot_segments", "..", false},
 		{"non_ascii", "r\u00e9q-1", false},
 		{"trailing_newline", "req-1\n", false},
 	} {

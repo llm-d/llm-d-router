@@ -230,8 +230,8 @@ func (s *Step) Execute(ctx context.Context, reqCtx *pipeline.RequestContext) err
 	}
 	// The result key joins tenant and id with ":", so a ":" in the tenant
 	// would alias another (tenant, id) pair's key and leak results across
-	// tenants. The request id is server-validated to alphanumerics and
-	// dashes, so it cannot collide.
+	// tenants. The request id is server-validated to alphanumerics, dashes
+	// and underscores, so it cannot collide.
 	tenant := reqCtx.OriginalHeaders.Get(s.cfg.TenantHeader)
 	if tenant == "" {
 		tenant = defaultAsyncTenant

@@ -186,7 +186,8 @@ const maxRequestIDLen = 128
 
 // ValidRequestID reports whether a client-supplied x-request-id may appear in
 // error responses and on responses to the client, which keeps attacker-controlled
-// content out of them: alphanumerics and dashes, at most maxRequestIDLen bytes.
+// content out of them: alphanumerics, dashes and underscores, at most
+// maxRequestIDLen bytes.
 // The check runs on every request, so it walks the bytes rather than taking a
 // matcher from regexp's pool.
 func ValidRequestID(id string) bool {
@@ -195,7 +196,7 @@ func ValidRequestID(id string) bool {
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
 			continue
 		}
 		return false

@@ -878,7 +878,7 @@ func TestAsyncBrokerRoutes(t *testing.T) {
 	}
 
 	// Unknown id: gone.
-	rec := do(http.MethodGet, "/v1/requests/nope", "team-a")
+	rec := do(http.MethodGet, "/v1/requests/resp_0f8fad5b-d9cb-469f-a165-70867728950e", "team-a")
 	assert.Equal(t, http.StatusGone, rec.Code)
 
 	// Pending: active token exists, no result yet.
