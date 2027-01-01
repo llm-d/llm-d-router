@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -135,8 +136,8 @@ func BenchmarkProduce(b *testing.B) {
 // BenchmarkProduceCrossSync compares Produce cost with cross-replica merge
 // disabled, enabled with an empty peer window, enabled with a steady-state
 // peer window already folded into peerMerged (the common hot-path case), and
-// enabled with a churn window whose digest changes every round while its
-// prompt keys stay the same.
+// enabled with a changing window. Both churn cases reorder prompts, and
+// syncOnContentChange also replaces one peer prompt.
 func BenchmarkProduceCrossSync(b *testing.B) {
 	const (
 		numPods         = 96
@@ -146,14 +147,19 @@ func BenchmarkProduceCrossSync(b *testing.B) {
 	syncOn := true
 	syncOff := false
 
+	churnCfg := defaultConfig
+	churnCfg.SyncCrossReplicaState = &syncOn
+	churnCfg.AutoTune = false
+	churnCfg.BlockSizeTokens = benchBlockSize
+
 	type mode struct {
 		name   string
 		cfg    config
 		handle plugin.Handle
 		peers  bool
-		// churn alternates two orderings of the same prompts, so the digest
-		// changes each round and no prompt is new.
-		churn bool
+
+		churn         bool
+		changeContent bool
 	}
 	modes := []mode{
 		{
@@ -190,18 +196,8 @@ func BenchmarkProduceCrossSync(b *testing.B) {
 			handle: testHandleWithSyncer(),
 			peers:  true,
 		},
-		{
-			name: "syncOnChurn",
-			cfg: func() config {
-				c := defaultConfig
-				c.SyncCrossReplicaState = &syncOn
-				c.AutoTune = false
-				c.BlockSizeTokens = benchBlockSize
-				return c
-			}(),
-			handle: testHandleWithSyncer(),
-			churn:  true,
-		},
+		{name: "syncOnChurn", cfg: churnCfg, handle: testHandleWithSyncer(), churn: true},
+		{name: "syncOnContentChange", cfg: churnCfg, handle: testHandleWithSyncer(), churn: true, changeContent: true},
 	}
 
 	for _, m := range modes {
@@ -222,7 +218,7 @@ func BenchmarkProduceCrossSync(b *testing.B) {
 			}
 			var churnSets [2][]*attrprefix.PrefixHashSet
 			if m.churn {
-				churnSets = attachChurnWindows(endpoints, p, peerPrompts, hashesPerPrompt)
+				churnSets = attachChurnWindows(endpoints, p, peerPrompts, hashesPerPrompt, m.changeContent)
 				for i, ep := range endpoints {
 					ep.Put(p.syncHashDK, churnSets[0][i])
 				}
@@ -323,10 +319,8 @@ func attachPeerWindow(endpoints []fwksched.Endpoint, p *dataProducer, prompts, h
 	}
 }
 
-// attachChurnWindows records prompts local prompts per endpoint and returns two
-// sync attributes per endpoint. Both hold those prompts plus one peer prompt,
-// in different orders, so the prompt keys match and the digests differ.
-func attachChurnWindows(endpoints []fwksched.Endpoint, p *dataProducer, prompts, hashesPerPrompt int) [2][]*attrprefix.PrefixHashSet {
+// Move the peer prompt from last to first so both cases invalidate the digest.
+func attachChurnWindows(endpoints []fwksched.Endpoint, p *dataProducer, prompts, hashesPerPrompt int, changeContent bool) [2][]*attrprefix.PrefixHashSet {
 	var sets [2][]*attrprefix.PrefixHashSet
 	for i, ep := range endpoints {
 		id := ep.GetMetadata().ID.String()
@@ -344,9 +338,91 @@ func attachChurnWindows(endpoints []fwksched.Endpoint, p *dataProducer, prompts,
 			peer[k] = uint64(i+1)<<32 | 0xffff<<16 | uint64(k+1)
 		}
 		forward := append(append([][]uint64{}, local...), peer)
+		if changeContent {
+			peer = slices.Clone(peer)
+			for k := range peer {
+				peer[k] ^= 1 << 63
+			}
+		}
 		reverse := append([][]uint64{peer}, local...)
 		sets[0] = append(sets[0], &attrprefix.PrefixHashSet{Prompts: forward})
 		sets[1] = append(sets[1], &attrprefix.PrefixHashSet{Prompts: reverse})
 	}
 	return sets
+}
+
+func BenchmarkPeerImport(b *testing.B) {
+	for _, shape := range []struct{ prompts, hashes int }{{defaultLRUCapacityPerServer, 1}, {3906, 8}, {125, 250}, {1000, 500}, {62500, 8}} {
+		b.Run(fmt.Sprintf("prompts=%d_hashes_per_prompt=%d", shape.prompts, shape.hashes), func(b *testing.B) {
+			cfg := defaultConfig
+			cfg.AutoTune = false
+			cfg.BlockSizeTokens = benchBlockSize
+			cfg.MaxSyncedTokens = shape.prompts * shape.hashes * benchBlockSize
+			id := importPodID.String()
+			rng := rand.New(rand.NewPCG(1, 2))
+			window := newRecentWindow(syncedHashBudget(cfg))
+			peer := newRecentWindow(syncedHashBudget(cfg))
+			record := func(w *recentWindow) {
+				hashes := make([]blockHash, shape.hashes)
+				for i := range hashes {
+					hashes[i] = blockHash(rng.Uint64())
+				}
+				w.record(id, hashes)
+			}
+			for range shape.prompts {
+				record(window)
+				record(peer)
+			}
+			first := peer.sequenced(id)
+			record(peer)
+			slide := peer.sequenced(id)
+			for range shape.prompts {
+				record(peer)
+			}
+			local := window.sequenced(id)
+			reversed := local.Clone().(*attrprefix.PrefixHashSet)
+			slices.Reverse(reversed.Prompts)
+			mixed := func(count int) (*attrprefix.PrefixHashSet, *attrprefix.PrefixHashSet) {
+				initial := slide.Clone().(*attrprefix.PrefixHashSet)
+				copy(initial.Prompts[:count], local.Prompts)
+				updated := initial.Clone().(*attrprefix.PrefixHashSet)
+				updated.Prompts[shape.prompts-1] = first.Prompts[0]
+				return initial, updated
+			}
+			half, halfNext := mixed(shape.prompts / 2)
+			sparse, sparseNext := mixed(shape.prompts - 1)
+			require.Len(b, first.Prompts, shape.prompts)
+			require.Len(b, slide.Prompts, shape.prompts)
+			// Alternate prepared snapshots so each import sees a changed window.
+			for _, tc := range []struct {
+				name             string
+				initial, updated *attrprefix.PrefixHashSet
+			}{
+				{"one_changed", first, slide},
+				{"replace_all", first, peer.sequenced(id)},
+				{"local_overlap", local, reversed},
+				{"half_overlap", half, halfNext},
+				{"one_nonlocal", sparse, sparseNext},
+			} {
+				b.Run(tc.name, func(b *testing.B) {
+					h := testHandleWithSyncer()
+					h.SetCrossReplicaSyncer(stubPeerReaderSyncer{})
+					producer, err := newDataProducer(b.Context(), ApproxPrefixCachePluginType, cfg, h)
+					require.NoError(b, err)
+					registerImportEndpoint(b, producer)
+					producer.recent = window
+					ctx := b.Context()
+					require.NoError(b, producer.ImportCrossReplica(ctx, id, tc.initial))
+					next, prev := tc.updated, tc.initial
+					b.ReportAllocs()
+					for b.Loop() {
+						if err := producer.ImportCrossReplica(ctx, id, next); err != nil {
+							b.Fatal(err)
+						}
+						next, prev = prev, next
+					}
+				})
+			}
+		})
+	}
 }

@@ -356,9 +356,9 @@ func peerMergedSize(t *testing.T, producer *dataProducer, endpointID string) int
 	v, ok := producer.peerMerged.Load(endpointID)
 	require.True(t, ok, "expected peerMerged entry for %s", endpointID)
 	s := v.(*mergedKeySet)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.keys)
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+	return len(s.imported.prompts) + len(s.imported.singles)
 }
 
 func TestMergeRemoteHashesSkipsUnchangedDigest(t *testing.T) {
