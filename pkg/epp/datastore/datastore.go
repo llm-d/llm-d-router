@@ -332,6 +332,7 @@ func (ds *datastore) ModelRewriteGetAll() []*v1alpha2.InferenceModelRewrite {
 // /// Pods/endpoints APIs ///
 // TODO: add a flag for callers to specify the staleness threshold for metrics.
 // ref: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/1046#discussion_r2246351694
+// PodList returns a fresh slice on every call, so the caller may modify it.
 func (ds *datastore) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
 	snapshot := ds.podsSnapshotCurrent()
 	res := make([]fwkdl.Endpoint, 0, len(snapshot))

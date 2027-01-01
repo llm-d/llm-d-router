@@ -35,7 +35,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/config/loader"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
-	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	k8sdiscovery "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/discovery/k8s"
@@ -466,8 +465,10 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 	scheduler, reloadable := NewRuntimeScheduler(cfg.WatchConfigFile,
 		scheduling.NewSchedulerWithConfig(eppConfig.SchedulerConfig).WithDecisionRecorder(o.decisionRecorder))
 
-	endpointCandidates := contracts.EndpointCandidates(requestcontrol.NewDatastoreEndpointCandidates(da.datastore,
-		requestcontrol.WithDisableEndpointSubsetFilter(cfg.DisableEndpointSubsetFilter)))
+	endpointCandidates := requestcontrol.NewDatastoreEndpointCandidates(da.datastore,
+		requestcontrol.WithDisableEndpointSubsetFilter(cfg.DisableEndpointSubsetFilter))
+	// Admission leaves out endpoints no new request can reach, such as a rollout revision missing a role.
+	admissionCandidates := requestcontrol.ServedEndpointCandidates(endpointCandidates, handle.GetAllPlugins())
 	admissionController, bandControlPlane, requestEvictor, startCrossReplicaPublisher, err := initAdmissionControl(
 		ctx,
 		cfg.RefreshMetricsInterval,
@@ -476,7 +477,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*Engine, error) {
 		eppConfig,
 		handle,
 		cfg.AllowExperimentalPlugins,
-		endpointCandidates,
+		admissionCandidates,
 		da.gknn.Name,
 		da.gknn.NamespacedName.String(),
 		logger,

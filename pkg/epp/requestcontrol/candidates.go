@@ -29,6 +29,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
@@ -163,4 +164,40 @@ func (d *DatastoreEndpointCandidates) Locate(ctx context.Context, requestMetadat
 		"filteredCount", len(podFilteredList))
 
 	return podFilteredList
+}
+
+// servedEndpointsFilter is a plugin, such as the DisaggregatedSet rollout screener, that knows which endpoints
+// no new request can reach.
+type servedEndpointsFilter interface {
+	// ServedEndpoints may compact endpoints in place and return a prefix of it.
+	ServedEndpoints(endpoints []fwkdl.Endpoint) []fwkdl.Endpoint
+}
+
+type servedEndpointCandidates struct {
+	contracts.EndpointCandidates
+	filters []servedEndpointsFilter
+}
+
+// ServedEndpointCandidates wraps candidates for admission so saturation leaves out the endpoints a plugin never
+// routes new requests to. The director keeps the unwrapped candidates, since a forwarded revision can still reach them.
+// It takes the datastore candidates because their Locate returns a fresh slice, which the filters compact in place.
+func ServedEndpointCandidates(candidates *DatastoreEndpointCandidates, plugins []plugin.Plugin) contracts.EndpointCandidates {
+	var filters []servedEndpointsFilter
+	for _, p := range plugins {
+		if f, ok := p.(servedEndpointsFilter); ok {
+			filters = append(filters, f)
+		}
+	}
+	if len(filters) == 0 {
+		return candidates
+	}
+	return &servedEndpointCandidates{EndpointCandidates: candidates, filters: filters}
+}
+
+func (s *servedEndpointCandidates) Locate(ctx context.Context, requestMetadata map[string]any) []fwkdl.Endpoint {
+	endpoints := s.EndpointCandidates.Locate(ctx, requestMetadata)
+	for _, f := range s.filters {
+		endpoints = f.ServedEndpoints(endpoints)
+	}
+	return endpoints
 }
