@@ -219,6 +219,7 @@ func InstantiateAndConfigure(
 		BodyFieldsSanitizationPolicy: sanitizationPolicy.Effective(),
 		TrustedCallerAuth:            trustedCallerAuth,
 		DataProducerPhases:           dataProducerPhases,
+		SerializeSchedulingProducers: append([]string(nil), rawConfig.RequestHandler.SerializeSchedulingProducers...),
 	}, nil
 }
 

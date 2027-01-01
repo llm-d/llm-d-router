@@ -534,6 +534,14 @@ type RequestHandlerConfig struct {
 	// uses, because every producer of a key that a screener or a listed
 	// producer consumes runs before screeners.
 	DataProducers []DataProducerConfig `json:"dataProducers,omitempty"`
+
+	// +optional
+	// SerializeSchedulingProducers names DataProducer plugin instances (such as
+	// an inflight-load-producer) whose scheduling-phase Produce, admission,
+	// scheduling, and PreRequest commit run atomically under a per-EPP
+	// scheduling lock. Producers not listed (and any TimeoutAwareProducer)
+	// remain concurrent outside the lock. Off by default (empty).
+	SerializeSchedulingProducers []string `json:"serializeSchedulingProducers,omitempty"`
 }
 
 func (rhc *RequestHandlerConfig) String() string {
@@ -578,6 +586,9 @@ func (rhc *RequestHandlerConfig) String() string {
 			producerStrs[i] = rhc.DataProducers[i].String()
 		}
 		parts = append(parts, fmt.Sprintf("DataProducers: [%s]", strings.Join(producerStrs, ", ")))
+	}
+	if len(rhc.SerializeSchedulingProducers) > 0 {
+		parts = append(parts, fmt.Sprintf("SerializeSchedulingProducers: [%s]", strings.Join(rhc.SerializeSchedulingProducers, ", ")))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }

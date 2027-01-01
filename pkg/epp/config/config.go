@@ -62,6 +62,11 @@ type Config struct {
 	// requestHandler.dataProducers, keyed by plugin name, in
 	// DataProducerPhaseRequestHandling. Producers not listed are absent.
 	DataProducerPhases map[string]fwkrh.DataProducerPhase
+	// SerializeSchedulingProducers mirrors
+	// requestHandler.serializeSchedulingProducers: plugin instance names whose
+	// scheduling-phase Produce -> Admit -> Schedule -> PreRequest commit run
+	// atomically under the Director's scheduling lock.
+	SerializeSchedulingProducers []string
 }
 
 func (c *Config) String() string {
