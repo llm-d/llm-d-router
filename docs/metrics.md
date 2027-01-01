@@ -1289,6 +1289,17 @@ This Alpha plugin records revision-match failures and revision-gating state.
 *   **Actionability:** Track this alongside rollout progress to confirm traffic shifts toward the
     new revision at the rate expected for the configured gating mode.
 
+#### `llm_d_epp_disaggregatedset_unscreened_revisions`
+
+*   **Type:** Gauge
+*   **Labels:**
+    *   `disaggregatedset`: the `disaggregatedset.x-k8s.io/name` label of the endpoints
+*   **Description:** Revisions of this `DisaggregatedSet` among the pool's endpoints. Exported only
+    by an EPP that has no `disaggregatedset-rollout-screener`. Refreshed every
+    `--refresh-prometheus-metrics-interval`.
+*   **Actionability:** Above `1`, a rollout is running and requests can pair prefill and decode Pods
+    of different revisions. Configure the screener on this EPP before the next rollout.
+
 ### Prefix-cache-aware admitter
 
 The `prefix-cache-aware-admitter` plugin registers these metrics when it is configured. They are Alpha.

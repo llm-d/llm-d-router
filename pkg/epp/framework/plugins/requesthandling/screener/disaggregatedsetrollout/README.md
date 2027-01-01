@@ -798,3 +798,8 @@ never silently substitutes another revision or crosses revisions.
 
 The share gauge, the overflow counter, and the selection counter remove a
 revision's series when that revision disappears from the observed Pod set.
+
+An EPP without this plugin exports `llm_d_epp_disaggregatedset_unscreened_revisions`:
+the number of revisions of each `DisaggregatedSet` among its endpoints. Above `1`, a
+request can pair Pods of different revisions. The EPP also logs this at the start of a
+rollout, and logs once that the plugin is missing when it first sees endpoints of a set.

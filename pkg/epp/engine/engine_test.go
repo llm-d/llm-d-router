@@ -18,9 +18,11 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -40,6 +42,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol/parsing"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
@@ -172,6 +175,80 @@ func TestEngineStart_RefreshIntervalAndStalenessThreshold(t *testing.T) {
 			{elapsed: 30 * time.Second, fresh: 0},
 		}, ds.records)
 	})
+}
+
+// rolloutDatastore holds endpoints of two revisions of one DisaggregatedSet.
+type rolloutDatastore struct {
+	datastore.Datastore
+	set string
+}
+
+func (d *rolloutDatastore) PoolGet() (*datalayer.EndpointPool, error) {
+	return datalayer.NewEndpointPool("default", "pool"), nil
+}
+
+func (d *rolloutDatastore) PodList(func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
+	endpoints := make([]fwkdl.Endpoint, 0, 2)
+	for _, revision := range []string{"a", "b"} {
+		endpoints = append(endpoints, fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Labels: map[string]string{
+			disaggregatedsetrollout.DefaultSetNameLabel:  d.set,
+			disaggregatedsetrollout.DefaultRevisionLabel: revision,
+		}}, fwkdl.NewMetrics()))
+	}
+	return endpoints
+}
+
+// The engine watches its pool for DisaggregatedSet rollouts only when no
+// disaggregatedset-rollout-screener is configured.
+//
+// Start sets process-wide metric state, so the test is not parallel.
+func TestEngineStart_WatchesRolloutsWithoutAScreener(t *testing.T) {
+	const parameters = `{"scope":{"labelSelector":"app=my-model"},"revisionGating":{"mode":"sum","requiredRoles":["prefill","decode"]}}`
+	for name, configured := range map[string]bool{"no_screener": false, "screener": true} {
+		t.Run(name, func(t *testing.T) {
+			ds := &rolloutDatastore{set: "engine-" + name}
+			synctest.Test(t, func(t *testing.T) {
+				handle := fwkplugin.NewEppHandle(t.Context(), nil)
+				if configured {
+					screener, err := disaggregatedsetrollout.Factory("screener", json.NewDecoder(strings.NewReader(parameters)), handle)
+					require.NoError(t, err)
+					handle.AddPlugin("screener", screener)
+				}
+				eng := NewWithDependencies(Dependencies{
+					Config:       Config{RefreshPrometheusMetricsInterval: time.Second, MetricsStalenessThreshold: time.Second},
+					Datastore:    ds,
+					PluginHandle: handle,
+					Logger:       logr.Discard(),
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() { done <- eng.Start(ctx) }()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				cancel()
+				require.NoError(t, <-done)
+			})
+
+			families, err := ctrlmetrics.Registry.Gather()
+			require.NoError(t, err)
+			var revisions []float64
+			for _, family := range families {
+				if family.GetName() != "llm_d_epp_disaggregatedset_unscreened_revisions" {
+					continue
+				}
+				for _, metric := range family.GetMetric() {
+					if metric.GetLabel()[0].GetValue() == ds.set {
+						revisions = append(revisions, metric.GetGauge().GetValue())
+					}
+				}
+			}
+			if configured {
+				assert.Empty(t, revisions)
+			} else {
+				assert.Equal(t, []float64{2}, revisions)
+			}
+		})
+	}
 }
 
 func TestEngine_NewWithDependenciesAndSession(t *testing.T) {
