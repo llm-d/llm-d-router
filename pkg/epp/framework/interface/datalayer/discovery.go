@@ -31,9 +31,21 @@ type DiscoveryEndpointStore interface {
 	EndpointDelete(id types.NamespacedName)
 }
 
+// EndpointUpserter reports registration errors to discovery plugins that retry delivery.
+type EndpointUpserter interface {
+	TryUpsertEndpoint(ctx context.Context, meta *EndpointMetadata) error
+}
+
 // NewDiscoveryNotifier wraps a DiscoveryEndpointStore as a DiscoveryNotifier.
 func NewDiscoveryNotifier(store DiscoveryEndpointStore) DiscoveryNotifier {
-	return &discoveryNotifier{store: store}
+	n := &discoveryNotifier{store: store}
+	if upserter, ok := store.(EndpointUpserter); ok {
+		return struct {
+			DiscoveryNotifier
+			EndpointUpserter
+		}{n, upserter}
+	}
+	return n
 }
 
 type discoveryNotifier struct {
