@@ -416,7 +416,12 @@ func BenchmarkEvictionDynamics(b *testing.B) {
 		b.Run(sc.name(), func(b *testing.B) {
 			agg := &scenarioAgg{}
 			for range b.N {
-				agg.add(runScenario(b, sc))
+				res := runScenario(b, sc)
+				// The pool starts full, so the first dispatch requires an eviction.
+				if !sc.evictionOff && res.evictConfirmed == 0 {
+					b.Errorf("no eviction confirmed in %s", res.elapsed)
+				}
+				agg.add(res)
 			}
 			agg.report(b, sc.name())
 		})
