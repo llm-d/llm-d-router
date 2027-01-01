@@ -124,11 +124,11 @@ func hasContentParts(body map[string]any) bool {
 	}
 }
 
-// idsForwardedIn reports whether the leg's body carries the rendered token IDs,
+// idsForwardedIn reports whether the leg's body carries the prompt's token IDs,
 // so the worker should not render at all: the generate route by definition,
-// completions when the step put the IDs in as the prompt, and the chat-shaped
-// routes when kv_transfer_params.prompt_token_ids is set (vLLM reuses it on
-// text requests). It reads the body rather than the route so the label follows
+// completions when the prompt holds IDs from the step or from the client, and the
+// chat-shaped routes when kv_transfer_params.prompt_token_ids is set (vLLM reuses
+// it on text requests). It reads the body rather than the route so the label follows
 // whatever a step sends.
 func idsForwardedIn(body map[string]any, apiType reqcommon.APIType) bool {
 	switch apiType {

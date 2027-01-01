@@ -467,6 +467,89 @@ func (d *attributingDirector) HandleRequest(_ context.Context, reqCtx *requestco
 	return reqCtx, d.err
 }
 
+type panickingDirector struct {
+	mockDirector
+	panicOnRequest     bool
+	panicOnResponseEnd bool
+	budget             *engine.RequestBodyBudget
+	usedAtRequestPanic int64
+}
+
+func (d *panickingDirector) HandleRequest(ctx context.Context, reqCtx *requestcontrol.RequestContext, body *fwkrequest.InferenceRequestBody) (*requestcontrol.RequestContext, error) {
+	if d.panicOnRequest {
+		if d.budget != nil {
+			d.usedAtRequestPanic = d.budget.UsedBytes()
+		}
+		panic("director request boom")
+	}
+	return d.mockDirector.HandleRequest(ctx, reqCtx, body)
+}
+
+func (d *panickingDirector) HandleResponseBody(_ context.Context, reqCtx *requestcontrol.RequestContext, endOfStream bool) *requestcontrol.RequestContext {
+	if d.panicOnResponseEnd && endOfStream {
+		panic("director response boom")
+	}
+	return reqCtx
+}
+
+func TestProcessRecordsFailedOutcomeOnPanic(t *testing.T) {
+	tests := []struct {
+		name     string
+		reqs     []*extProcPb.ProcessingRequest
+		director *panickingDirector
+	}{
+		{
+			name:     "during_request",
+			reqs:     outcomeRequest("/v1/completions", outcomeTestBody),
+			director: &panickingDirector{panicOnRequest: true},
+		},
+		{
+			name:     "after_response_complete",
+			reqs:     append(outcomeRequest("/v1/completions", outcomeTestBody), outcomeResponse("200")...),
+			director: &panickingDirector{panicOnResponseEnd: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eppmetrics.Register()
+			eppmetrics.Reset()
+			t.Cleanup(eppmetrics.Reset)
+
+			exporter := tracetest.NewInMemoryExporter()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+			useTracerProvider(t, provider)
+			t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+			srv := &replayProcessServer{
+				ctx:  logutil.NewTestLoggerIntoContext(context.Background()),
+				reqs: tt.reqs,
+			}
+			server := newBudgetTestServer(tt.director, int64(len(outcomeTestBody)))
+			tt.director.budget = server.requestBodyBudget
+
+			// Process does not recover panics itself; it records Internal before Session.Close unwinds.
+			require.Panics(t, func() { _ = server.Process(srv) })
+			if tt.director.panicOnRequest {
+				require.EqualValues(t, len(outcomeTestBody), tt.director.usedAtRequestPanic)
+			}
+			require.Zero(t, server.requestBodyBudget.UsedBytes())
+
+			require.Equal(t, map[[2]string]float64{{"failed", errcommon.Internal}: 1}, requestOutcomes(t))
+			require.InDelta(t, 1.0, requestErrorCount(t, errcommon.Internal), 1e-9)
+
+			var requestSpans tracetest.SpanStubs
+			for _, span := range exporter.GetSpans() {
+				if span.Name == "request" {
+					requestSpans = append(requestSpans, span)
+				}
+			}
+			require.Len(t, requestSpans, 1)
+			require.Equal(t, otelcodes.Error, requestSpans[0].Status.Code)
+		})
+	}
+}
+
 // requestOutcomes returns llm_d_epp_request_outcome_total keyed by {outcome, reason}.
 func requestOutcomes(t *testing.T) map[[2]string]float64 {
 	t.Helper()

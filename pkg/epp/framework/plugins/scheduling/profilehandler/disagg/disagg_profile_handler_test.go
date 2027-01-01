@@ -178,11 +178,13 @@ func handleWithDeciders(ctx context.Context) plugin.Handle {
 
 type mockEncodeDecider struct {
 	allow bool
+	asked []scheduling.Endpoint
 }
 
 func (m *mockEncodeDecider) TypedName() plugin.TypedName { return plugin.TypedName{} }
 
-func (m *mockEncodeDecider) disaggregate(_ context.Context, _ *scheduling.InferenceRequest, _ scheduling.Endpoint) bool {
+func (m *mockEncodeDecider) disaggregate(_ context.Context, _ *scheduling.InferenceRequest, endpoint scheduling.Endpoint) bool {
+	m.asked = append(m.asked, endpoint)
 	return m.allow
 }
 
@@ -1230,13 +1232,13 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			want:            []string{},
 		},
 		{
-			name:            "multimodal → run encode next",
+			name:            "multimodal_high_uncached_tokens_runs_prefill_before_encode",
 			req:             multimodalLong,
 			nonCachedTokens: 1,
 			results: map[string]*scheduling.ProfileRunResult{
 				defaultDecodeProfile: makeProfileRunResult("pod1"),
 			},
-			want: []string{defaultEncodeProfile},
+			want: []string{DefaultPrefillProfile},
 		},
 		{
 			name:            "text-only, high uncached tokens → skip encode, run prefill",
@@ -1257,24 +1259,34 @@ func TestHandler_Pick_EPD_Full(t *testing.T) {
 			want: []string{},
 		},
 		{
-			name:            "encode failed → fall through, run prefill",
-			req:             multimodalLong,
-			nonCachedTokens: 1, cachedTokens: 0,
+			name:            "multimodal_short_prompt_skips_prefill",
+			req:             withPrompt(chatRequest(true, false, false), "hello world"),
+			nonCachedTokens: 4,
 			results: map[string]*scheduling.ProfileRunResult{
 				defaultDecodeProfile: makeProfileRunResult("pod1"),
-				defaultEncodeProfile: nil,
 			},
-			want: []string{DefaultPrefillProfile},
+			want: []string{defaultEncodeProfile},
 		},
 		{
-			name:            "encode done → run prefill",
+			name:            "prefill_done_runs_encode",
 			req:             multimodalLong,
 			nonCachedTokens: 1, cachedTokens: 0,
 			results: map[string]*scheduling.ProfileRunResult{
-				defaultDecodeProfile: makeProfileRunResult("pod1"),
-				defaultEncodeProfile: makeProfileRunResult("pod2"),
+				defaultDecodeProfile:  makeProfileRunResult("pod1"),
+				DefaultPrefillProfile: makeProfileRunResult("pod2"),
 			},
-			want: []string{DefaultPrefillProfile},
+			want: []string{defaultEncodeProfile},
+		},
+		{
+			name:            "encode_failed_is_done",
+			req:             multimodalLong,
+			nonCachedTokens: 1, cachedTokens: 0,
+			results: map[string]*scheduling.ProfileRunResult{
+				defaultDecodeProfile:  makeProfileRunResult("pod1"),
+				DefaultPrefillProfile: makeProfileRunResult("pod2"),
+				defaultEncodeProfile:  nil,
+			},
+			want: []string{},
 		},
 		{
 			name:            "all three done → done",
@@ -1330,8 +1342,8 @@ func TestHandler_Pick_EPD_Full_EncodeDecider(t *testing.T) {
 		allow    bool
 		wantNext []string // expected next profile from Pick (encode not yet run)
 	}{
-		{"decider approves → run encode next", true, []string{defaultEncodeProfile}},
-		{"decider rejects → skip encode, run prefill next", false, []string{DefaultPrefillProfile}},
+		{"decider_approves_runs_encode", true, []string{defaultEncodeProfile}},
+		{"decider_rejects_skips_encode", false, []string{}},
 	}
 
 	for _, tt := range tests {
@@ -1345,7 +1357,8 @@ func TestHandler_Pick_EPD_Full_EncodeDecider(t *testing.T) {
 			)
 
 			results := map[string]*scheduling.ProfileRunResult{
-				defaultDecodeProfile: makeProfileRunResult("pod1"),
+				defaultDecodeProfile:  makeProfileRunResult("pod1"),
+				DefaultPrefillProfile: makeProfileRunResult("pod2"),
 			}
 
 			inputTokens := len(testLongPrompt) / averageCharactersPerToken
@@ -2031,32 +2044,33 @@ func TestHandler_Pick_PrefillFirst_EPD_Full(t *testing.T) {
 			want:           []string{DefaultPrefillProfile},
 		},
 		{
-			name:          "prefill done, multimodal → run encode next",
+			name:          "prefill_done_multimodal_runs_decode_before_encode",
 			req:           multimodalReq,
 			encodeDecider: NewAlwaysDisaggEncodeDecider(),
 			profileResults: map[string]*scheduling.ProfileRunResult{
 				DefaultPrefillProfile: makeProfileRunResult("pod1"),
+			},
+			want: []string{defaultDecodeProfile},
+		},
+		{
+			name:          "prefill_and_decode_done_multimodal_runs_encode",
+			req:           multimodalReq,
+			encodeDecider: NewAlwaysDisaggEncodeDecider(),
+			profileResults: map[string]*scheduling.ProfileRunResult{
+				DefaultPrefillProfile: makeProfileRunResult("pod1"),
+				defaultDecodeProfile:  makeProfileRunResult("pod2"),
 			},
 			want: []string{defaultEncodeProfile},
 		},
 		{
-			name:          "prefill done, text-only → skip encode, run decode",
+			name:          "prefill_and_decode_done_text_only_skips_encode",
 			req:           textReq,
 			encodeDecider: NewAlwaysDisaggEncodeDecider(),
 			profileResults: map[string]*scheduling.ProfileRunResult{
 				DefaultPrefillProfile: makeProfileRunResult("pod1"),
+				defaultDecodeProfile:  makeProfileRunResult("pod2"),
 			},
-			want: []string{defaultDecodeProfile},
-		},
-		{
-			name:          "prefill done, encode done → run decode",
-			req:           multimodalReq,
-			encodeDecider: NewAlwaysDisaggEncodeDecider(),
-			profileResults: map[string]*scheduling.ProfileRunResult{
-				DefaultPrefillProfile: makeProfileRunResult("pod1"),
-				defaultEncodeProfile:  makeProfileRunResult("pod2"),
-			},
-			want: []string{defaultDecodeProfile},
+			want: []string{},
 		},
 		{
 			name:          "all three done → done",
@@ -2070,13 +2084,13 @@ func TestHandler_Pick_PrefillFirst_EPD_Full(t *testing.T) {
 			want: []string{},
 		},
 		{
-			name:          "prefill failed, multimodal → run encode next",
+			name:          "prefill_failed_multimodal_runs_decode",
 			req:           multimodalReq,
 			encodeDecider: NewAlwaysDisaggEncodeDecider(),
 			profileResults: map[string]*scheduling.ProfileRunResult{
 				DefaultPrefillProfile: nil,
 			},
-			want: []string{defaultEncodeProfile},
+			want: []string{defaultDecodeProfile},
 		},
 	}
 
@@ -2159,17 +2173,111 @@ func TestHandler_Pick_PrefillFirst_CustomProfiles(t *testing.T) {
 	got := h.Pick(ctx, req, profiles, map[string]*scheduling.ProfileRunResult{})
 	assert.ElementsMatch(t, []string{customPrefillProfile}, profileNames(got))
 
-	// Stage 2: prefill done, multimodal → run encode
+	// Stage 2: prefill done → run decode
 	results := map[string]*scheduling.ProfileRunResult{
 		customPrefillProfile: makeProfileRunResult("pod1"),
 	}
 	got = h.Pick(ctx, req, profiles, results)
-	assert.ElementsMatch(t, []string{customEncodeProfile}, profileNames(got))
-
-	// Stage 3: prefill done, encode done → run decode
-	results[customEncodeProfile] = makeProfileRunResult("pod2")
-	got = h.Pick(ctx, req, profiles, results)
 	assert.ElementsMatch(t, []string{customDecodeProfile}, profileNames(got))
+
+	// Stage 3: decode done, multimodal → run encode
+	results[customDecodeProfile] = makeProfileRunResult("pod2")
+	got = h.Pick(ctx, req, profiles, results)
+	assert.ElementsMatch(t, []string{customEncodeProfile}, profileNames(got))
+}
+
+// The encode profile runs last in both stage orders, so its decider and its plugins
+// see the endpoint that reads the encoder output.
+func TestHandler_Pick_Encode_PublishesReader(t *testing.T) {
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+		defaultEncodeProfile:  &mockProfile{},
+	}
+	embeddings := func() *scheduling.InferenceRequest {
+		req := chatRequest(true, false, false)
+		req.Headers = map[string]string{":path": "/v1/embeddings"}
+		return req
+	}
+	busyDecider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 1, PrefillBusyTokens: 1000})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name       string
+		stageOrder StageOrder
+		pdDecider  deciderPlugin
+		req        *scheduling.InferenceRequest
+		wantOrder  []string
+		wantReader string
+	}{
+		{"decode_first_with_prefill", StageOrderDecodeFirst, newAlwaysDisaggPDDecider(), chatRequest(true, false, false),
+			[]string{defaultDecodeProfile, DefaultPrefillProfile, defaultEncodeProfile}, DefaultPrefillProfile},
+		{"decode_first_prefill_declined", StageOrderDecodeFirst, &mockPDDecider{allow: false}, chatRequest(true, false, false),
+			[]string{defaultDecodeProfile, defaultEncodeProfile}, defaultDecodeProfile},
+		{"decode_first_prefill_busy", StageOrderDecodeFirst, busyDecider, withPrompt(chatRequest(true, false, false), testLongPrompt),
+			[]string{defaultDecodeProfile, DefaultPrefillProfile, defaultEncodeProfile}, defaultDecodeProfile},
+		{"prefill_first", StageOrderPrefillFirst, nil, chatRequest(true, false, false),
+			[]string{DefaultPrefillProfile, defaultDecodeProfile, defaultEncodeProfile}, DefaultPrefillProfile},
+		{"prefill_first_without_pd_route", StageOrderPrefillFirst, nil, embeddings(),
+			[]string{defaultDecodeProfile, defaultEncodeProfile}, defaultDecodeProfile},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			encodeDecider := &mockEncodeDecider{allow: true}
+			h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, defaultEncodeProfile,
+				tt.pdDecider, encodeDecider).WithStageOrder(tt.stageOrder)
+
+			results := map[string]*scheduling.ProfileRunResult{}
+			var order []string
+			for next := h.Pick(ctx, tt.req, profiles, results); len(next) > 0; next = h.Pick(ctx, tt.req, profiles, results) {
+				name := profileNames(next)[0]
+				order = append(order, name)
+				if name == defaultEncodeProfile {
+					peer, ok := scheduling.ReadRequestAttribute[scheduling.Endpoint](tt.req, PeerEndpointAttributeKey)
+					require.True(t, ok)
+					assert.Equal(t, tt.wantReader, peer.GetMetadata().ID.Name)
+				}
+				results[name] = makeProfileRunResult(name)
+				results[name].TargetEndpoints[0].Put(attrconcurrency.InFlightLoadDataKey, inFlight(1000))
+				injectPrefixCache(results, 0, len(testLongPrompt)/averageCharactersPerToken)
+			}
+			assert.Equal(t, tt.wantOrder, order)
+			require.Len(t, encodeDecider.asked, 1)
+			assert.Equal(t, tt.wantReader, encodeDecider.asked[0].GetMetadata().ID.Name)
+		})
+	}
+}
+
+// A prefill endpoint that gets busy while the encode profile runs still prefills the
+// request: the encode endpoint was picked for it.
+func TestHandler_Pick_Encode_PrefillPickIsFinal(t *testing.T) {
+	ctx := t.Context()
+	decider, err := NewPrefixBasedPDDecider(PrefixBasedPDDeciderConfig{NonCachedTokens: 1, PrefillBusyTokens: 1000})
+	require.NoError(t, err)
+	h := NewDisaggProfileHandler(defaultDecodeProfile, DefaultPrefillProfile, defaultEncodeProfile, decider, NewAlwaysDisaggEncodeDecider())
+	profiles := map[string]scheduling.SchedulerProfile{
+		defaultDecodeProfile:  &mockProfile{},
+		DefaultPrefillProfile: &mockProfile{},
+		defaultEncodeProfile:  &mockProfile{},
+	}
+	req := withPrompt(chatRequest(true, false, false), testLongPrompt)
+	results := map[string]*scheduling.ProfileRunResult{
+		defaultDecodeProfile:  makeProfileRunResult("decode"),
+		DefaultPrefillProfile: makeProfileRunResult("prefill"),
+	}
+	injectPrefixCache(results, 0, len(testLongPrompt)/averageCharactersPerToken)
+	prefillEndpoint := results[DefaultPrefillProfile].TargetEndpoints[0]
+	prefillEndpoint.Put(attrconcurrency.InFlightLoadDataKey, inFlight(999))
+	require.Equal(t, []string{defaultEncodeProfile}, profileNames(h.Pick(ctx, req, profiles, results)))
+
+	results[defaultEncodeProfile] = makeProfileRunResult("encode")
+	prefillEndpoint.Put(attrconcurrency.InFlightLoadDataKey, inFlight(1000))
+	require.Empty(t, h.Pick(ctx, req, profiles, results))
+
+	res, err := h.ProcessResults(ctx, req, results)
+	require.NoError(t, err)
+	assert.Contains(t, res.ProfileResults, DefaultPrefillProfile)
 }
 
 func TestHandler_ProcessResults_PrefillFirst(t *testing.T) {

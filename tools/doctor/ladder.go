@@ -169,8 +169,8 @@ func checkComparable(records []capture.Record) error {
 	var first *capture.Record
 	for i := range records {
 		r := &records[i]
-		if r.SchemaVersion != capture.SchemaVersion {
-			return fmt.Errorf("request %s: schema version %d, this tool reads %d", r.RequestID, r.SchemaVersion, capture.SchemaVersion)
+		if err := checkVersion(r); err != nil {
+			return err
 		}
 		if r.Endpoint == "" || len(r.BlockHashes) == 0 {
 			continue // skipped by computeLadder, so its hash metadata may be unset
@@ -187,6 +187,14 @@ func checkComparable(records []capture.Record) error {
 		if r.BlockSize < 1 {
 			return fmt.Errorf("request %s: block size %d", r.RequestID, r.BlockSize)
 		}
+	}
+	return nil
+}
+
+// checkVersion rejects a record of another schema version.
+func checkVersion(r *capture.Record) error {
+	if r.SchemaVersion != capture.SchemaVersion {
+		return fmt.Errorf("request %s: schema version %d, this tool reads %d", r.RequestID, r.SchemaVersion, capture.SchemaVersion)
 	}
 	return nil
 }

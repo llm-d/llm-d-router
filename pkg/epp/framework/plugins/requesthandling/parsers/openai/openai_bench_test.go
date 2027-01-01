@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -213,6 +214,44 @@ func BenchmarkOpenAIParser_Responses(b *testing.B) {
 					}
 					b.ReportMetric(float64(len(wl.body))/1024, "body-KiB")
 				})
+			}
+		})
+	}
+}
+
+// BenchmarkOpenAIParser_PromptAndInput measures /v1/completions and /v1/embeddings
+// parsing of 32K tokens as one text, as token IDs, and as a batch of texts.
+func BenchmarkOpenAIParser_PromptAndInput(b *testing.B) {
+	const tokens = 32 * 1024
+	const sentence = "The quick brown fox jumps over the lazy dog. "
+	text := strings.Repeat(sentence, tokens*openaibench.BytesPerToken/len(sentence))
+	ids := make([]int, tokens)
+	for i := range ids {
+		ids[i] = 1000 + 3*i
+	}
+	parser := NewOpenAIParser()
+	for _, wl := range []struct {
+		name, path, field string
+		value             any
+	}{
+		{"Completions/Text", "/v1/completions", "prompt", text},
+		{"Completions/TokenIDs", "/v1/completions", "prompt", ids},
+		{"Embeddings/Text", "/v1/embeddings", "input", text},
+		{"Embeddings/TokenIDs", "/v1/embeddings", "input", ids},
+		{"Embeddings/Batch64", "/v1/embeddings", "input", slices.Repeat([]string{text[:len(text)/64]}, 64)},
+	} {
+		b.Run(wl.name, func(b *testing.B) {
+			body, err := json.Marshal(map[string]any{"model": "m", wl.field: wl.value})
+			if err != nil {
+				b.Fatal(err)
+			}
+			headers := map[string]string{":path": wl.path}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				if benchmarkChatParseResult, err = parser.ParseRequest(b.Context(), body, headers); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

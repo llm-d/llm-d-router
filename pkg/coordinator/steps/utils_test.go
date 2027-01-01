@@ -252,9 +252,11 @@ func TestExtractTokenIDs(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "valid", input: []any{float64(1), float64(2345), float64(6789)}, want: []uint32{1, 2345, 6789}},
+		{name: "uint32", input: []uint32{1, 2345, 6789}, want: []uint32{1, 2345, 6789}},
 		{name: "nil", input: nil, wantErr: true},
 		{name: "not_array", input: "hello", wantErr: true},
 		{name: "empty_array", input: []any{}, wantErr: true},
+		{name: "empty_uint32", input: []uint32{}, wantErr: true},
 		{name: "negative_token", input: []any{float64(-1)}, wantErr: true},
 		{name: "non_integer_token", input: []any{float64(1.5)}, wantErr: true},
 		{name: "overflow_float_token", input: []any{float64(1e19)}, wantErr: true},

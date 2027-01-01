@@ -57,11 +57,11 @@ const (
 type StageOrder string
 
 const (
-	// StageOrderDecodeFirst runs Decode -> Encode -> Prefill (default).
+	// StageOrderDecodeFirst runs Decode -> Prefill -> Encode (default).
 	// Decode runs first; PD decider inspects the picked decode endpoint to determine if prefill is needed.
 	StageOrderDecodeFirst StageOrder = "decode-first"
 
-	// StageOrderPrefillFirst runs Prefill -> Encode -> Decode.
+	// StageOrderPrefillFirst runs Prefill -> Decode -> Encode.
 	// Prefill runs first; decode endpoint can use topology affinity against the picked prefill endpoint.
 	StageOrderPrefillFirst StageOrder = "prefill-first"
 )
@@ -82,6 +82,8 @@ func ParseStageOrder(s string) (StageOrder, error) {
 // handler publishes the endpoint selected in an earlier scheduling phase
 // (the decode pick in decode-first mode, or the prefill pick in prefill-first mode),
 // for plugins in a later profile to compare against (e.g. topology affinity).
+// For the encode profile it is the endpoint that reads the encoder output: the
+// prefill pick, or the decode pick when no prefill stage runs.
 // The value is an Endpoint.
 var PeerEndpointAttributeKey = plugin.NewDataKey("peer-endpoint", DisaggProfileHandlerType)
 
@@ -244,8 +246,8 @@ var (
 //   - Prefill (P): schedules a prefill pod for KV-cache disaggregation
 //   - Decode  (D): schedules the decode pod
 //
-// In decode-first mode (default), stages run: decode → encode → prefill.
-// In prefill-first mode, stages run: prefill → encode → decode.
+// In decode-first mode (default), stages run: decode → prefill → encode.
+// In prefill-first mode, stages run: prefill → decode → encode.
 //
 // All four handler types (D, P/D, E/PD, E/P/D) share this single implementation;
 // active stages are selected by setting encodeProfile / prefillProfile.
@@ -361,8 +363,8 @@ func newDisaggProfileHandler(handlerType, decodeProfile, prefillProfile, encodeP
 }
 
 // Pick implements scheduling.ProfileHandler.
-// In decode-first mode (default), stages run: decode → encode (optional) → prefill (optional).
-// In prefill-first mode, stages run: prefill (optional) → encode (optional) → decode.
+// In decode-first mode (default), stages run: decode → prefill (optional) → encode (optional).
+// In prefill-first mode, stages run: prefill (optional) → decode → encode (optional).
 // Returns the next profile to execute, or an empty map when all stages are done.
 func (h *Handler) Pick(ctx context.Context, request *scheduling.InferenceRequest, profiles map[string]scheduling.SchedulerProfile,
 	profileResults map[string]*scheduling.ProfileRunResult) map[string]scheduling.SchedulerProfile {
@@ -414,21 +416,11 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 		return map[string]scheduling.SchedulerProfile{}
 	}
 
-	// ── Stage 2: Encode (optional) ─────────────────────────────────────────
-	if _, hasEncodeProfile := profiles[h.encodeProfile]; hasEncodeProfile {
-		if _, executed := profileResults[h.encodeProfile]; !executed {
-			if h.encodeDecider != nil && h.encodeDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
-				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_encode"))
-				return map[string]scheduling.SchedulerProfile{h.encodeProfile: profiles[h.encodeProfile]}
-			}
-			// Decider rejected encode - mark as evaluated so we don't re-run the decider.
-			profileResults[h.encodeProfile] = nil
-			span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("skip_encode"))
-		}
-	}
-
-	// ── Stage 3: Prefill (optional) ────────────────────────────────────────
-	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile {
+	// ── Stage 2: Prefill (optional) ────────────────────────────────────────
+	// The encode stage comes after this one. Once it ran, the prefill pick is
+	// final and the PD decider is not asked again.
+	_, encodeExecuted := profileResults[h.encodeProfile]
+	if _, hasPrefillProfile := profiles[h.prefillProfile]; hasPrefillProfile && !encodeExecuted {
 		prefillRes, executed := profileResults[h.prefillProfile]
 		if !executed {
 			if h.pdDecider != nil && hasPDRoute(request) && h.pdDecider.disaggregate(ctx, request, decodeRes.TargetEndpoints[0]) {
@@ -445,9 +437,7 @@ func (h *Handler) pickDecodeFirst(ctx context.Context, span trace.Span, request 
 		}
 	}
 
-	// ── All stages done: record routing decision ───────────────────────────
-	h.recordDecision(span, request, profileResults)
-	return map[string]scheduling.SchedulerProfile{}
+	return h.pickEncode(ctx, span, request, profiles, profileResults)
 }
 
 // declinePrefill records that the PD decider chose decode-only: the nil result
@@ -462,7 +452,7 @@ func (h *Handler) declinePrefill(span trace.Span, request *scheduling.InferenceR
 func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request *scheduling.InferenceRequest,
 	profiles map[string]scheduling.SchedulerProfile, profileResults map[string]*scheduling.ProfileRunResult,
 ) map[string]scheduling.SchedulerProfile {
-	// If decode has already run, we are done.
+	// If decode has already run, only the encode stage is left.
 	if _, decodeExecuted := profileResults[h.decodeProfile]; decodeExecuted {
 		decodeRes := profileResults[h.decodeProfile]
 		if decodeRes == nil || len(decodeRes.TargetEndpoints) == 0 {
@@ -473,8 +463,7 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 			return map[string]scheduling.SchedulerProfile{}
 		}
 
-		h.recordDecision(span, request, profileResults)
-		return map[string]scheduling.SchedulerProfile{}
+		return h.pickEncode(ctx, span, request, profiles, profileResults)
 	}
 
 	// ── Stage 1: Prefill (optional) ────────────────────────────────────────
@@ -487,20 +476,7 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 		}
 	}
 
-	// ── Stage 2: Encode (optional) ─────────────────────────────────────────
-	if _, hasEncodeProfile := profiles[h.encodeProfile]; hasEncodeProfile {
-		if _, executed := profileResults[h.encodeProfile]; !executed {
-			if h.encodeDecider != nil && h.encodeDecider.disaggregate(ctx, request, nil) {
-				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_encode"))
-				return map[string]scheduling.SchedulerProfile{h.encodeProfile: profiles[h.encodeProfile]}
-			}
-			// Decider rejected encode - mark as evaluated so we don't re-run.
-			profileResults[h.encodeProfile] = nil
-			span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("skip_encode"))
-		}
-	}
-
-	// ── Stage 3: Decode (mandatory) ────────────────────────────────────────
+	// ── Stage 2: Decode (mandatory) ────────────────────────────────────────
 	decodeProfile, ok := profiles[h.decodeProfile]
 	if !ok {
 		span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("error_missing_decode_profile"))
@@ -515,6 +491,38 @@ func (h *Handler) pickPrefillFirst(ctx context.Context, span trace.Span, request
 
 	span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_decode"))
 	return map[string]scheduling.SchedulerProfile{h.decodeProfile: decodeProfile}
+}
+
+// pickEncode returns the encode profile if that stage still has to run, and
+// otherwise records the routing decision. Encode (optional) is the last stage in
+// both orders, because only then the endpoint that reads the encoder output is
+// known: the prefill pick, or the decode pick when no prefill stage runs.
+func (h *Handler) pickEncode(ctx context.Context, span trace.Span, request *scheduling.InferenceRequest,
+	profiles map[string]scheduling.SchedulerProfile, profileResults map[string]*scheduling.ProfileRunResult,
+) map[string]scheduling.SchedulerProfile {
+	if encodeProfile, hasEncodeProfile := profiles[h.encodeProfile]; hasEncodeProfile {
+		if _, executed := profileResults[h.encodeProfile]; !executed {
+			readerRes := profileResults[h.prefillProfile]
+			if readerRes == nil || len(readerRes.TargetEndpoints) == 0 {
+				readerRes = profileResults[h.decodeProfile]
+			}
+			reader := readerRes.TargetEndpoints[0]
+			if h.encodeDecider != nil && h.encodeDecider.disaggregate(ctx, request, reader) {
+				// Publish the reader so plugins in the encode profile (e.g.
+				// topology affinity) can compare candidates against it.
+				request.PutAttribute(PeerEndpointAttributeKey, reader)
+				span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("run_encode"))
+				return map[string]scheduling.SchedulerProfile{h.encodeProfile: encodeProfile}
+			}
+			// Decider rejected encode - mark as evaluated so we don't re-run the decider.
+			profileResults[h.encodeProfile] = nil
+			span.SetAttributes(semconv.LLMDEPPProfileHandlerDecision("skip_encode"))
+		}
+	}
+
+	// ── All stages done: record routing decision ───────────────────────────
+	h.recordDecision(span, request, profileResults)
+	return map[string]scheduling.SchedulerProfile{}
 }
 
 // hasPDRoute reports whether the request targets a route served with

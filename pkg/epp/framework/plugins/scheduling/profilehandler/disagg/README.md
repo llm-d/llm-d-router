@@ -31,9 +31,11 @@ Orchestrates up to three scheduling stages per request — decode (always), and 
 Runs each scheduling stage in sequence and assembles the final result from all stages that ran.
 
 1. Run the decode profile (always).
-2. If an encode decider is configured and approves the request, run the encode profile.
-3. If a prefill decider is configured and approves the request, run the prefill profile.
+2. If a prefill decider is configured and approves the request, run the prefill profile.
+3. If an encode decider is configured and approves the request, run the encode profile.
 4. Return the assembled scheduling result with decode as the primary profile.
+
+With `stageOrder: prefill-first`, the prefill profile runs before the decode profile. The encode profile runs last in both orders, so that the endpoint that reads the encoder output is known when it runs: the prefill endpoint, or the decode endpoint when no prefill stage runs. The handler publishes that endpoint to the encode profile as the `peer-endpoint` request attribute. With [`topology-affinity-filter`](../../filter/topologyaffinity/README.md) or [`topology-affinity-scorer`](../../scorer/topologyaffinity/README.md) in the encode profile, the encode endpoint is picked close to it.
 
 The prefill profile runs only for a request whose path is one of the inference API paths the sidecar serves (see [Inference API Routing](../../../../../../../docs/api-routing.md)). The sidecar forwards any other request, such as `/v1/embeddings`, to its decoder, so the handler schedules it decode-only in either stage order without consulting the prefill decider.
 
@@ -50,7 +52,7 @@ The handler is invoked repeatedly by the framework until all stages are complete
 ##### Parameters
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `stageOrder` | `string` | No | `"decode-first"` | Order of the stages: `decode-first` runs decode, then encode, then prefill, and the prefill decider inspects the picked decode endpoint. `prefill-first` runs prefill, then encode, then decode, runs prefill for every request on a P/D route when the prefill profile is configured (other routes run decode only), and does not accept a prefill decider. |
+| `stageOrder` | `string` | No | `"decode-first"` | Order of the stages: `decode-first` runs decode, then prefill, then encode, and the prefill decider inspects the picked decode endpoint. `prefill-first` runs prefill, then decode, then encode, runs prefill for every request on a P/D route when the prefill profile is configured (other routes run decode only), and does not accept a prefill decider. |
 | `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. An explicit name must match a configured scheduling profile. |
 | `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. An explicit name must match a configured scheduling profile. |
 | `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. An explicit name must match a configured scheduling profile. |

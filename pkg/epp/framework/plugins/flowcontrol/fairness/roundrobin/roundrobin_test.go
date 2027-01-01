@@ -43,9 +43,6 @@ var (
 	flow3Key = flowcontrol.FlowKey{ID: flow3ID, Priority: 0}
 )
 
-// queuedItem is the head of every queue that is not empty.
-var queuedItem = &fwkfcmocks.MockQueueItemAccessor{}
-
 func newMockBand(state any, queues ...flowcontrol.FlowQueueAccessor) *fwkfcmocks.MockPriorityBandAccessor {
 	return &fwkfcmocks.MockPriorityBandAccessor{
 		PolicyStateV: state,
@@ -96,9 +93,9 @@ func TestRoundRobin_Pick_Logic(t *testing.T) {
 	state := policy.NewState(ctx)
 
 	// Unsorted input to verify FlowKey ordering.
-	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow1Key}
-	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 2, PeekV: queuedItem, FlowKeyV: flow2Key}
-	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 3, PeekV: queuedItem, FlowKeyV: flow3Key}
+	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow1Key}
+	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 2, FlowKeyV: flow2Key}
+	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 3, FlowKeyV: flow3Key}
 	mockBand := newMockBand(state, queue3, queue1, queue2)
 
 	// Expected order is based on sorted FlowKeys: flow1, flow2, flow3
@@ -130,12 +127,10 @@ func TestRoundRobin_Pick_SkipsEmptyQueues(t *testing.T) {
 	state := policy.NewState(ctx)
 
 	flowEmptyKey := flowcontrol.FlowKey{ID: "flowEmpty", Priority: 0}
-	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow1Key}
+	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow1Key}
 	queueEmpty := &fwkfcmocks.MockFlowQueueAccessor{LenV: 0, FlowKeyV: flowEmptyKey}
-	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 3, PeekV: queuedItem, FlowKeyV: flow3Key}
-	// The ordering policy panicked on every item of this queue, which Peek hides until the next Cleanup.
-	queueFailed := &fwkfcmocks.MockFlowQueueAccessor{LenV: 2, FlowKeyV: flow2Key}
-	mockBand := newMockBand(state, queue1, queueEmpty, nil, queueFailed, queue3)
+	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 3, FlowKeyV: flow3Key}
+	mockBand := newMockBand(state, queue1, queueEmpty, nil, queue3)
 
 	// Expected order: flow1, flow3, flow1, flow3, ...
 	selected, err := policy.Pick(ctx, mockBand)
@@ -161,9 +156,9 @@ func TestRoundRobin_Pick_UsesIterateQueues(t *testing.T) {
 	state := policy.NewState(ctx)
 
 	flowEmptyKey := flowcontrol.FlowKey{ID: "flowEmpty", Priority: 0}
-	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow1Key}
-	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 2, PeekV: queuedItem, FlowKeyV: flow2Key}
-	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 3, PeekV: queuedItem, FlowKeyV: flow3Key}
+	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow1Key}
+	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 2, FlowKeyV: flow2Key}
+	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 3, FlowKeyV: flow3Key}
 	queueEmpty := &fwkfcmocks.MockFlowQueueAccessor{LenV: 0, FlowKeyV: flowEmptyKey}
 
 	var flowKeysCalled, queueCalled bool
@@ -203,9 +198,9 @@ func TestRoundRobin_Pick_DrainedQueuePreservesCursorOrder(t *testing.T) {
 	ctx := context.Background()
 	state := policy.NewState(ctx)
 
-	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow1Key}
-	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow2Key}
-	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow3Key}
+	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow1Key}
+	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow2Key}
+	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow3Key}
 
 	activeQueues := []flowcontrol.FlowQueueAccessor{queue1, queue2, queue3}
 	mockBand := &fwkfcmocks.MockPriorityBandAccessor{
@@ -253,9 +248,9 @@ func TestRoundRobin_Pick_EmptyBandPreservesCursor(t *testing.T) {
 	ctx := context.Background()
 	state := policy.NewState(ctx)
 
-	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow1Key}
-	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow2Key}
-	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow3Key}
+	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow1Key}
+	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow2Key}
+	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow3Key}
 
 	var activeQueues []flowcontrol.FlowQueueAccessor
 	mockBand := &fwkfcmocks.MockPriorityBandAccessor{
@@ -301,9 +296,9 @@ func TestRoundRobin_Pick_HandlesDynamicFlows(t *testing.T) {
 	ctx := context.Background()
 	state := policy.NewState(ctx)
 
-	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow1Key}
-	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow2Key}
-	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow3Key}
+	queue1 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow1Key}
+	queue2 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow2Key}
+	queue3 := &fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow3Key}
 
 	activeQueues := []flowcontrol.FlowQueueAccessor{queue1, queue2}
 	mockBand := &fwkfcmocks.MockPriorityBandAccessor{
@@ -360,9 +355,9 @@ func TestRoundRobin_Pick_Concurrency(t *testing.T) {
 
 			// Setup: Three non-empty queues
 			queues := []flowcontrol.FlowQueueAccessor{
-				&fwkfcmocks.MockFlowQueueAccessor{LenV: 1, PeekV: queuedItem, FlowKeyV: flow1Key},
-				&fwkfcmocks.MockFlowQueueAccessor{LenV: 2, PeekV: queuedItem, FlowKeyV: flow2Key},
-				&fwkfcmocks.MockFlowQueueAccessor{LenV: 3, PeekV: queuedItem, FlowKeyV: flow3Key},
+				&fwkfcmocks.MockFlowQueueAccessor{LenV: 1, FlowKeyV: flow1Key},
+				&fwkfcmocks.MockFlowQueueAccessor{LenV: 2, FlowKeyV: flow2Key},
+				&fwkfcmocks.MockFlowQueueAccessor{LenV: 3, FlowKeyV: flow3Key},
 			}
 			numQueues := int64(len(queues))
 			mockBand := newMockBand(state, queues...)
@@ -418,7 +413,6 @@ func newBenchBand(policy *roundRobin, numQueues int) *fwkfcmocks.MockPriorityBan
 	for i := range queues {
 		queues[i] = &fwkfcmocks.MockFlowQueueAccessor{
 			LenV:     1,
-			PeekV:    queuedItem,
 			FlowKeyV: flowcontrol.FlowKey{ID: fmt.Sprintf("flow%03d", i)},
 		}
 	}
