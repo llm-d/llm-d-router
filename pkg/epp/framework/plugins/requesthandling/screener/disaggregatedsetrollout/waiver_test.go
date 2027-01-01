@@ -18,7 +18,6 @@ package disaggregatedsetrollout
 
 import (
 	"cmp"
-	"context"
 	"maps"
 	"slices"
 	"testing"
@@ -396,7 +395,7 @@ func TestScreenerWaiverFailsClosed(t *testing.T) {
 
 func TestScreenerWaiverRestoresRole(t *testing.T) {
 	logged := []string{}
-	ctx := log.IntoContext(context.Background(), funcr.New(func(_, args string) {
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
 		logged = append(logged, args)
 	}, funcr.Options{}))
 	config := waiverConfig("", "", nil)
