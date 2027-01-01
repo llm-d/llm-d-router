@@ -341,10 +341,6 @@ there. No `InferencePool` is needed and the `InferenceObjective` and
 priorities and `InferenceModelRewrite` rules are inactive. Parameters, readiness handling and RBAC are described in the
 [plugin README](../pkg/epp/framework/plugins/datalayer/discovery/endpointslice/README.md).
 
-The Helm chart cannot deploy this plugin yet: it always renders `--pool-name`
-or `--endpoint-selector`, and its Role grants only `pods`. Chart support is
-tracked in [#5154](https://github.com/llm-d/llm-d-router/issues/5154).
-
 ---
 
 ## File Discovery plugin

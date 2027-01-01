@@ -1,5 +1,6 @@
 {{- define "llm-d-router.rbac" -}}
 {{- $monitoringProviderName := include "llm-d-router.monitoring.provider.name" . | lower -}}
+{{- $k8sDiscovery := include "llm-d-router.epp.endpointDiscovery.kubernetesPlugin" . | fromYaml -}}
 {{- if .Values.router.monitoring.prometheus.auth.enabled }}
 ---
 kind: ClusterRole
@@ -67,6 +68,35 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ printf "%s-sa" (include "llm-d-router.name" .) }}
+{{- if $k8sDiscovery.type }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "llm-d-router.epp.endpointDiscovery.rbacName" . }}
+  namespace: {{ $k8sDiscovery.namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+rules:
+{{- /* A notification source lists and watches the objects it delivers to the plugin. */}}
+- apiGroups: {{ toJson $k8sDiscovery.apiGroups }}
+  resources: {{ toJson $k8sDiscovery.resources }}
+  verbs: ["get", "watch", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "llm-d-router.epp.endpointDiscovery.rbacName" . }}
+  namespace: {{ $k8sDiscovery.namespace }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "llm-d-router.name" . }}
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "llm-d-router.epp.endpointDiscovery.rbacName" . }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
