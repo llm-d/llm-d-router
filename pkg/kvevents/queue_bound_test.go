@@ -765,6 +765,7 @@ func TestQueueBound_RefusedEmptyBatchDoesNotRebuildThePod(t *testing.T) {
 	idle.sendEmpty(t, 2, 3)
 	idle.requireReceived(t, 4)
 	release()
+	requireQueueDepth(t, 0)
 
 	idle.store(t, 4)
 	idle.requireHeld(t, 100, 101, 104)
