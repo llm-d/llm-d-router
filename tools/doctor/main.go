@@ -17,6 +17,7 @@ limitations under the License.
 // Command doctor analyzes router profiler captures offline.
 //
 //	doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
+//	doctor counterfactual [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
 //
 // analyze merges the captures of all router replicas in time order and prints
 // the prefix-cache hit-rate ladder: the reuse the workload allows, what the
@@ -25,6 +26,16 @@ limitations under the License.
 // rates the router predicted and the engines reported. It replays one
 // scheduling profile, since each profile picks from its own endpoints; a
 // capture with several profiles, such as prefill and decode, needs --profile.
+//
+// counterfactual replays the scorer scores that captures record for the
+// decisions of max-score pickers. For each profile and scorer it prints the
+// share of picks that change when the scorer's weight is scaled to 0x, 0.5x
+// and 2x, and when every other scorer's weight is 0, with the range of
+// factors over which 95% of picks stay the same. A scorer is dead when no
+// pick changes at any factor from 0x to 2x, and dominant when no pick changes
+// with every other scorer at 0. The scores of later requests stay as
+// recorded after a flip, so the shares measure how sensitive the picks are
+// to a weight; they do not predict the hit rate under a new weight.
 package main
 
 import (
@@ -42,7 +53,9 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
-const usage = "usage: doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]"
+const usage = `usage:
+  doctor analyze --fleet-kv-blocks N [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]
+  doctor counterfactual [--profile NAME] CAPTURE.ndjson [CAPTURE.ndjson ...]`
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
@@ -52,14 +65,23 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] != "analyze" {
-		return errors.New(usage)
+	if len(args) > 0 {
+		switch args[0] {
+		case "analyze":
+			return analyze(args[1:], out)
+		case "counterfactual":
+			return counterfactual(args[1:], out)
+		}
 	}
+	return errors.New(usage)
+}
+
+func analyze(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fleetBlocks := fs.Int("fleet-kv-blocks", 0, "KV-cache blocks across the profile's endpoints, in the capture's block size")
 	profile := fs.String("profile", "", "scheduling profile to replay; required when the captures hold more than one")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w\n%s", err, usage)
 	}
 	if fs.NArg() == 0 || *fleetBlocks < 1 {
