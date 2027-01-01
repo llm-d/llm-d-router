@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -100,6 +101,97 @@ func TestEqualScoreDistribution_WithLowerScoredCandidates(t *testing.T) {
 	if picks["pod0"] != 40 || picks["pod1"] != 40 {
 		t.Errorf("Routing imbalance between equal top-scoring endpoints: got pod0=%d, pod1=%d, want 40 each",
 			picks["pod0"], picks["pod1"])
+	}
+}
+
+func scoredPods(scores []float64) []*fwksched.ScoredEndpoint {
+	scored := make([]*fwksched.ScoredEndpoint, len(scores))
+	for i, score := range scores {
+		ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+			ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod%d", i)},
+		}, nil, nil)
+		scored[i] = &fwksched.ScoredEndpoint{Endpoint: ep, Score: score}
+	}
+	return scored
+}
+
+func TestEqualScoreDistribution_AlternatingTiers(t *testing.T) {
+	// Two prefixes hit disjoint pairs in the same pool. With three targets,
+	// each pair also competes for the last slot on the other prefix's requests.
+	a := []float64{1, 0, 0, 1}
+	b := []float64{0, 1, 1, 0}
+	requests := []struct {
+		scores []float64
+		want   []string
+	}{
+		{a, []string{"pod0", "pod3", "pod1"}},
+		// Both new tiers start at the pool's second position.
+		{b, []string{"pod2", "pod1", "pod3"}},
+		// A different pool with the same tied pairs has its own rotation.
+		{[]float64{1, 0.5, 0.5, 1, 0}, []string{"pod0", "pod3", "pod1"}},
+		{a, []string{"pod3", "pod0", "pod2"}},
+		{b, []string{"pod1", "pod2", "pod0"}},
+	}
+
+	for _, limit := range []int{1, 3} {
+		picker := NewMaxScorePicker(limit)
+		for i, req := range requests {
+			scored := scoredPods(req.scores)
+			got := make([]string, 0, limit)
+			for _, ep := range picker.Pick(t.Context(), scored).TargetEndpoints {
+				got = append(got, ep.GetMetadata().ID.Name)
+			}
+			if diff := cmp.Diff(req.want[:limit], got); diff != "" {
+				t.Errorf("limit %d, request %d (-want +got):\n%s", limit, i, diff)
+			}
+		}
+	}
+}
+
+func TestEqualScoreDistribution_OneOffTies(t *testing.T) {
+	const numPods = 8
+	picker := NewMaxScorePicker(1)
+	picks := make(map[string]int)
+
+	// Each pair ties for first place exactly once in the same pool.
+	for i := range numPods {
+		for j := i + 1; j < numPods; j++ {
+			scores := make([]float64, numPods)
+			scores[i], scores[j] = 1, 1
+			winner := picker.Pick(t.Context(), scoredPods(scores)).TargetEndpoints[0]
+			picks[winner.GetMetadata().ID.Name]++
+		}
+	}
+
+	// The 28 first choices should split into three or four per pod.
+	for i := range numPods {
+		name := fmt.Sprintf("pod%d", i)
+		if n := picks[name]; n < 3 || n > 4 {
+			t.Fatalf("%s won %d times, want 3 or 4; picks=%v", name, n, picks)
+		}
+	}
+}
+
+func TestEqualScoreDistribution_ActiveTieAtCapacity(t *testing.T) {
+	picker := NewMaxScorePicker(1)
+	pick := func(pool string) string {
+		scored := make([]*fwksched.ScoredEndpoint, 2)
+		for i := range scored {
+			ep := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+				ID: k8stypes.NamespacedName{Namespace: pool, Name: fmt.Sprintf("pod%d", i)},
+			}, nil, nil)
+			scored[i] = &fwksched.ScoredEndpoint{Endpoint: ep}
+		}
+		return picker.Pick(t.Context(), scored).TargetEndpoints[0].GetMetadata().ID.Name
+	}
+
+	for i := range maxTieCounters - 1 {
+		pick(fmt.Sprintf("pool%d", i))
+	}
+	first := pick("active")
+	pick("new")
+	if got := pick("active"); got == first {
+		t.Errorf("active pool picked %s twice across eviction", got)
 	}
 }
 
@@ -214,7 +306,7 @@ func TestEqualScoreDistribution_MultiEndpointsTieStraddlingCutoff(t *testing.T) 
 
 func TestEqualScoreDistribution_MultipleTieTiers(t *testing.T) {
 	// Verifies that when a single pick call contains multiple tie groups of size > 1,
-	// each group rotates independently across requests without locking the shared counter.
+	// each group rotates independently across requests.
 	numPods := 5
 	endpoints := make([]fwksched.Endpoint, numPods)
 	for i := range numPods {
@@ -370,24 +462,23 @@ func TestPickMaxScorePicker(t *testing.T) {
 }
 
 func BenchmarkMaxScorePicker_Pick(b *testing.B) {
-	numPods := 8
-	endpoints := make([]fwksched.Endpoint, numPods)
-	for i := 0; i < numPods; i++ {
-		endpoints[i] = fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
-			ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod%d", i)},
-		}, nil, nil)
-	}
-
-	picker := NewMaxScorePicker(1)
-	ctx := context.Background()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		scored := make([]*fwksched.ScoredEndpoint, numPods)
-		for j := 0; j < numPods; j++ {
-			scored[j] = &fwksched.ScoredEndpoint{Endpoint: endpoints[j], Score: float64(j * 10)}
-		}
-		_ = picker.Pick(ctx, scored)
+	for _, tc := range []struct {
+		name   string
+		scores []float64
+	}{
+		{"distinct", []float64{0, 10, 20, 30, 40, 50, 60, 70}},
+		{"top_tie", []float64{0, 10, 20, 30, 40, 50, 70, 70}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			picker := NewMaxScorePicker(1)
+			input := scoredPods(tc.scores)
+			ctx := logr.NewContext(b.Context(), logr.Discard())
+			scored := make([]*fwksched.ScoredEndpoint, len(input))
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(scored, input)
+				picker.Pick(ctx, scored)
+			}
+		})
 	}
 }
