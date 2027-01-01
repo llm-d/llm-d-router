@@ -39,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/ec"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/connectors/kv"
@@ -3250,11 +3251,13 @@ func TestForceStream_MidStreamErrorSpentHandoff_ForwardsEnvelope(t *testing.T) {
 // the Content-Length matches the rewritten body.
 func TestForceStream_PrefillCacheCounts(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		path       string
-		body       map[string]any
-		frames     []string
+		name   string
+		path   string
+		body   map[string]any
+		frames []string
+		// detailsKey is empty when the counts are in the usage block itself.
 		detailsKey string
+		cachedKey  string
 		createdKey string
 		cached     int
 		created    int
@@ -3272,6 +3275,7 @@ func TestForceStream_PrefillCacheCounts(t *testing.T) {
 				`{"id":"c","model":"m","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101,"prompt_tokens_details":{"cached_tokens":96,"created_cache_tokens":960}}}`,
 			},
 			detailsKey: "prompt_tokens_details",
+			cachedKey:  "cached_tokens",
 			createdKey: "created_cache_tokens",
 			// One digit against the upstream 96 and 960, so a Content-Length
 			// computed before the rewrite cannot match the rewritten body by
@@ -3288,9 +3292,29 @@ func TestForceStream_PrefillCacheCounts(t *testing.T) {
 				`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":100,"output_tokens":1,"total_tokens":101,"input_tokens_details":{"cached_tokens":96,"cache_write_tokens":960}}}}`,
 			},
 			detailsKey: "input_tokens_details",
+			cachedKey:  "cached_tokens",
 			createdKey: "cache_write_tokens",
 			cached:     32,
 			created:    128,
+		},
+		{
+			name: "messages",
+			path: reqcommon.PathMessages,
+			body: map[string]any{
+				"model": "m", "stream": false, "max_tokens": 16,
+				"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+			},
+			frames: []string{
+				`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","usage":{"input_tokens":4,"output_tokens":0,"cache_read_input_tokens":96}}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":4,"output_tokens":1,"cache_read_input_tokens":96}}`,
+				`{"type":"message_stop"}`,
+			},
+			cachedKey:  "cache_read_input_tokens",
+			createdKey: "cache_creation_input_tokens",
+			cached:     32,
+			created:    64,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3318,9 +3342,16 @@ func TestForceStream_PrefillCacheCounts(t *testing.T) {
 			require.Equal(t, strconv.Itoa(len(respBody)), result.Header.Get("Content-Length"))
 			var got map[string]any
 			require.NoError(t, json.Unmarshal(respBody, &got))
-			details := got["usage"].(map[string]any)[tc.detailsKey].(map[string]any)
-			require.EqualValues(t, prefillCached, details["cached_tokens"], "the forced reply reports the prefill cache-hit count")
-			require.EqualValues(t, prefillCreated, details[tc.createdKey], "the forced reply reports the prefill cache-write count")
+			block := got["usage"].(map[string]any)
+			counts := block
+			if tc.detailsKey != "" {
+				counts = block[tc.detailsKey].(map[string]any)
+			}
+			require.EqualValues(t, prefillCached, counts[tc.cachedKey], "the forced reply reports the prefill cache-hit count")
+			require.EqualValues(t, prefillCreated, counts[tc.createdKey], "the forced reply reports the prefill cache-write count")
+			promptTokens, ok := usage.PromptTokens(block)
+			require.True(t, ok)
+			require.Equal(t, 100, promptTokens, "the counts do not change the prompt length")
 			require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 		})
 	}

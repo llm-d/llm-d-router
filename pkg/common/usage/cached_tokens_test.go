@@ -105,11 +105,11 @@ func TestReplaceCachedTokens(t *testing.T) {
 			want: `{"usage":{"input_tokens":64,"input_tokens_details":{"cached_tokens":7},"total_tokens":68}}`,
 		},
 		{
-			// The Messages API carries its own cache counts and defines neither
-			// details object, so the block is left as it came.
+			// The Messages API reports the cached tokens beside input_tokens,
+			// which excludes them, so the difference moves to input_tokens.
 			name: "messages usage",
 			body: `{"usage":{"cache_read_input_tokens":500,"input_tokens":64,"output_tokens":4}}`,
-			want: `{"usage":{"cache_read_input_tokens":500,"input_tokens":64,"output_tokens":4}}`,
+			want: `{"usage":{"cache_read_input_tokens":7,"input_tokens":557,"output_tokens":4}}`,
 		},
 		{
 			// A Messages block without the cache fields still follows the
@@ -117,12 +117,31 @@ func TestReplaceCachedTokens(t *testing.T) {
 			// object is added to it.
 			name: "messages usage without cache counts",
 			body: `{"usage":{"input_tokens":64,"output_tokens":4}}`,
-			want: `{"usage":{"input_tokens":64,"output_tokens":4}}`,
+			want: `{"usage":{"cache_read_input_tokens":7,"input_tokens":57,"output_tokens":4}}`,
 		},
 		{
 			name: "messages usage with cache creation",
 			body: `{"usage":{"input_tokens":64,"cache_creation_input_tokens":4608,"output_tokens":4}}`,
-			want: `{"usage":{"input_tokens":64,"cache_creation_input_tokens":4608,"output_tokens":4}}`,
+			want: `{"usage":{"cache_creation_input_tokens":4608,"cache_read_input_tokens":7,"input_tokens":57,"output_tokens":4}}`,
+		},
+		{
+			name: "messages_prompt_shorter_than_the_count",
+			body: `{"usage":{"input_tokens":5,"output_tokens":4}}`,
+			want: `{"usage":{"input_tokens":5,"output_tokens":4}}`,
+		},
+		{
+			name: "streamed_messages_events",
+			body: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":318}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":0,\"output_tokens\":4,\"cache_read_input_tokens\":318}}\n\n",
+			want: "event: message_start\ndata: {\"message\":{\"id\":\"msg_1\",\"usage\":{\"cache_read_input_tokens\":7,\"input_tokens\":311,\"output_tokens\":0}},\"type\":\"message_start\"}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_read_input_tokens\":7,\"input_tokens\":311,\"output_tokens\":4}}\n\n",
+		},
+		{
+			// A message_delta may report output_tokens alone; it has no prompt
+			// to split.
+			name: "streamed_messages_delta_without_input_tokens",
+			body: "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n",
+			want: "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n",
 		},
 		{
 			name: "streamed usage frame",
@@ -243,8 +262,14 @@ func TestCachedTokens(t *testing.T) {
 			wantOK: true,
 		},
 		{
-			name:  "messages cache counts",
-			block: map[string]any{"cache_read_input_tokens": float64(49), "input_tokens": float64(64)},
+			name:   "messages cache counts",
+			block:  map[string]any{"cache_read_input_tokens": float64(49), "input_tokens": float64(64)},
+			want:   49,
+			wantOK: true,
+		},
+		{
+			name:  "messages_usage_without_a_cache_read_count",
+			block: map[string]any{"cache_creation_input_tokens": float64(4608), "input_tokens": float64(64)},
 		},
 	}
 
@@ -997,8 +1022,14 @@ func TestCreatedCacheTokens(t *testing.T) {
 			wantOK: true,
 		},
 		{
-			name:  "messages cache counts",
-			block: map[string]any{"cache_creation_input_tokens": float64(4608), "input_tokens": float64(64)},
+			name:   "messages cache counts",
+			block:  map[string]any{"cache_creation_input_tokens": float64(4608), "input_tokens": float64(64)},
+			want:   4608,
+			wantOK: true,
+		},
+		{
+			name:  "messages_usage_without_a_cache_creation_count",
+			block: map[string]any{"cache_read_input_tokens": float64(49), "input_tokens": float64(64)},
 		},
 	}
 
@@ -1053,13 +1084,13 @@ func TestResponseWriter_RewritesCreatedCacheTokens(t *testing.T) {
 			// Messages schema: it never reports total_tokens, so no details
 			// object is added to it.
 			name: "messages usage without cache counts",
-			body: `{"usage":{"input_tokens":64,"output_tokens":4}}`,
-			want: `{"usage":{"input_tokens":64,"output_tokens":4}}`,
+			body: `{"usage":{"input_tokens":5000,"output_tokens":4}}`,
+			want: `{"usage":{"cache_creation_input_tokens":4608,"input_tokens":392,"output_tokens":4}}`,
 		},
 		{
 			name: "messages usage with cache creation",
-			body: `{"usage":{"input_tokens":64,"cache_creation_input_tokens":4608,"output_tokens":4}}`,
-			want: `{"usage":{"input_tokens":64,"cache_creation_input_tokens":4608,"output_tokens":4}}`,
+			body: `{"usage":{"input_tokens":4992,"cache_creation_input_tokens":8,"cache_read_input_tokens":0,"output_tokens":4}}`,
+			want: `{"usage":{"cache_creation_input_tokens":4608,"cache_read_input_tokens":0,"input_tokens":392,"output_tokens":4}}`,
 		},
 	}
 
@@ -1202,11 +1233,32 @@ func TestOptionsApply(t *testing.T) {
 			wantSeen:  `{"prompt_tokens":10}`,
 		},
 		{
-			name:      "leaves_messages_schema_alone",
-			block:     `{"input_tokens":5,"cache_read_input_tokens":2}`,
+			name:        "rewrites_messages_counts_within_the_prompt",
+			block:       `{"input_tokens":5,"cache_read_input_tokens":20}`,
+			cached:      &cached,
+			created:     &created,
+			wantChanged: true,
+			wantBlock:   `{"cache_creation_input_tokens":9,"cache_read_input_tokens":4,"input_tokens":12}`,
+			wantSeen:    `{"cache_read_input_tokens":20,"input_tokens":5}`,
+		},
+		{
+			// The new read count does not fit beside the old write count, so
+			// the two have to be written together.
+			name:        "rewrites_both_messages_counts_in_one_step",
+			block:       `{"input_tokens":0,"cache_creation_input_tokens":13}`,
+			cached:      &cached,
+			created:     &created,
+			wantChanged: true,
+			wantBlock:   `{"cache_creation_input_tokens":9,"cache_read_input_tokens":4,"input_tokens":0}`,
+			wantSeen:    `{"cache_creation_input_tokens":13,"input_tokens":0}`,
+		},
+		{
+			name:      "keeps_matching_messages_counts",
+			block:     `{"input_tokens":5,"cache_read_input_tokens":4,"cache_creation_input_tokens":9}`,
 			cached:    &cached,
-			wantBlock: `{"cache_read_input_tokens":2,"input_tokens":5}`,
-			wantSeen:  `{"cache_read_input_tokens":2,"input_tokens":5}`,
+			created:   &created,
+			wantBlock: `{"cache_creation_input_tokens":9,"cache_read_input_tokens":4,"input_tokens":5}`,
+			wantSeen:  `{"cache_creation_input_tokens":9,"cache_read_input_tokens":4,"input_tokens":5}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

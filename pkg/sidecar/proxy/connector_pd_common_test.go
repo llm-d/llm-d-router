@@ -19,6 +19,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +39,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
 )
 
@@ -748,5 +750,111 @@ func TestConcurrentPDNonStreamingUsageHoldWriteFailure(t *testing.T) {
 			decodeSpan := newSpanTree(t, spans.Ended()).span(t, "decode")
 			require.Equal(t, otelcodes.Error, decodeSpan.Status().Code)
 		})
+	}
+}
+
+// TestMessagesReportsPrefillCacheCounts covers the usage of /v1/messages, whose
+// cache counts are split from input_tokens. Decode counts the KV it loads as
+// its own cache reads, so the client must see the prefill counts, in a JSON
+// reply and in both streamed events that carry usage.
+func TestMessagesReportsPrefillCacheCounts(t *testing.T) {
+	const (
+		prefillHost  = "prefill:8000"
+		decodeUsage  = `{"input_tokens":0,"output_tokens":4,"cache_read_input_tokens":318,"cache_creation_input_tokens":0}`
+		readUsage    = `{"input_tokens":302,"output_tokens":1,"cache_read_input_tokens":16}`
+		readAndWrite = `{"input_tokens":62,"output_tokens":1,"cache_read_input_tokens":16,"cache_creation_input_tokens":240}`
+	)
+	readWant := map[string]any{"input_tokens": 302.0, "output_tokens": 4.0, "cache_read_input_tokens": 16.0, "cache_creation_input_tokens": 0.0}
+	readAndWriteWant := map[string]any{"input_tokens": 62.0, "output_tokens": 4.0, "cache_read_input_tokens": 16.0, "cache_creation_input_tokens": 240.0}
+
+	for _, tc := range []struct {
+		connector    string
+		handle       func(s *Server, w http.ResponseWriter, r *http.Request)
+		prefillUsage string
+		want         map[string]any
+	}{
+		{
+			connector: constants.KVConnectorNIXLV2,
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request) {
+				s.handleNIXLV2(w, r, prefillHost, p2pRouting{}, reqcommon.APITypeMessages)
+			},
+			prefillUsage: readAndWrite,
+			want:         readAndWriteWant,
+		},
+		{
+			connector: constants.KVConnectorSharedStorage,
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request) {
+				s.handleSharedStorage(w, r, prefillHost, reqcommon.APITypeMessages)
+			},
+			prefillUsage: readAndWrite,
+			want:         readAndWriteWant,
+		},
+		{
+			connector: constants.KVConnectorOffloading,
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request) {
+				s.handleP2P(w, r, prefillHost, p2pRouting{prefill: &p2pPeer{host: "prefill", port: p2pConnectorPort}}, reqcommon.APITypeMessages)
+			},
+			prefillUsage: readAndWrite,
+			want:         readAndWriteWant,
+		},
+		{
+			connector: constants.KVConnectorMooncake,
+			handle: func(s *Server, w http.ResponseWriter, r *http.Request) {
+				s.mooncakeEngineIDs.Add(prefillHost, map[string]string{"0": "engine"})
+				s.handleMooncake(w, r, prefillHost, p2pRouting{}, reqcommon.APITypeMessages)
+			},
+			prefillUsage: readUsage,
+			want:         readWant,
+		},
+	} {
+		for _, streaming := range []bool{false, true} {
+			t.Run(tc.connector+"/streaming="+strconv.FormatBool(streaming), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s := NewProxy(Config{DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}, KVConnector: tc.connector})
+					s.prefillerProxies.Add(prefillHost, statusHandler(http.StatusOK,
+						`{"kv_transfer_params":{"remote_block_ids":[1]},"usage":`+tc.prefillUsage+`}`))
+					s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						// Mooncake runs prefill concurrently and applies its counts
+						// only once it is done.
+						synctest.Wait()
+						if !streaming {
+							w.Header().Set("Content-Type", reqcommon.ContentTypeJSON)
+							_, _ = io.WriteString(w, `{"type":"message","usage":`+decodeUsage+`}`)
+							return
+						}
+						w.Header().Set("Content-Type", eventStreamContentType)
+						_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":"+decodeUsage+"}}\n\n"+
+							"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":"+decodeUsage+"}\n\n"+
+							"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+					})
+
+					body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":` + strconv.FormatBool(streaming) + `}`
+					rec := httptest.NewRecorder()
+					tc.handle(s, rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, reqcommon.PathMessages, strings.NewReader(body)))
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+					documents := []string{rec.Body.String()}
+					wantBlocks := 1
+					if streaming {
+						documents = strings.Split(rec.Body.String(), "\n")
+						wantBlocks = 2
+					}
+					var blocks []map[string]any
+					for _, document := range documents {
+						var event map[string]any
+						if json.Unmarshal([]byte(strings.TrimPrefix(document, reqcommon.SSEDataPrefix)), &event) != nil {
+							continue
+						}
+						if block, ok := usage.UsageBlock(event); ok {
+							blocks = append(blocks, block)
+						}
+					}
+					require.Len(t, blocks, wantBlocks, rec.Body.String())
+					for _, block := range blocks {
+						require.Equal(t, tc.want, block)
+					}
+				})
+			})
+		}
 	}
 }

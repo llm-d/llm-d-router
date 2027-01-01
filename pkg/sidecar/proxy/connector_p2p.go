@@ -307,9 +307,9 @@ func (l *httpSequentialPDLeg) serveDecode(decodeCtx context.Context, decodeWrite
 // prefillCacheCounts returns the cached-token and cache-write counts of a
 // prefill response's usage block, nil when the body has no usage block, does
 // not decode, or carries no count. A count was measured only when the
-// details object carries a number: vLLM without
-// --enable-prompt-tokens-details sends no details however many tokens were
-// cached, and the decode response is then relayed unchanged.
+// block carries a number: vLLM without --enable-prompt-tokens-details sends
+// none however many tokens were cached, and the decode response is then
+// relayed unchanged.
 func prefillCacheCounts(logger logr.Logger, body []byte) (cachedTokens, createdCacheTokens *int) {
 	var response struct {
 		Usage any `json:"usage"`
