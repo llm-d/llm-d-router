@@ -20,6 +20,7 @@ package concurrency
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -124,6 +125,15 @@ type apiConfig struct {
 	// Defaults to 0 if unset.
 	ExpectedReplicas *int `json:"expectedReplicas,omitempty"`
 
+	// CountQueuedRequestsOf names an EPP deployment, as the namespace/name it publishes priority
+	// band demand under. The requests in its flow control queues, and the ones it dispatched and
+	// has not placed yet, count toward this detector's request saturation. It is for an EPP that
+	// gates on endpoints another EPP schedules, such as a prefill EPP that gates on decode. It
+	// needs flowControl.crossReplica on both EPPs. The scheduling filter does not read it.
+	//
+	// Unset counts no other deployment.
+	CountQueuedRequestsOf string `json:"countQueuedRequestsOf,omitempty"`
+
 	// EndpointOverrides sets MaxConcurrency and MaxTokenConcurrency for endpoints whose pod
 	// labels match a selector, so a pool that mixes hardware classes can give each class its
 	// own capacity. Entries are evaluated in order and the first match applies; endpoints
@@ -204,6 +214,8 @@ type config struct {
 	dynamicBudget          bool
 	budgetOversubscription float64
 	expectedReplicas       int
+	// countQueuedRequestsOf is the deployment whose waiting requests count; empty for none.
+	countQueuedRequestsOf string
 }
 
 // endpointOverride is a resolved EndpointOverrides entry. A nil limit is not set by the
@@ -264,6 +276,7 @@ func buildConfig(apiCfg *apiConfig) (*config, error) {
 		dynamicBudget:               ptr.Deref(safeCfg.DynamicBudget, false),
 		budgetOversubscription:      *safeCfg.BudgetOversubscription,
 		expectedReplicas:            ptr.Deref(safeCfg.ExpectedReplicas, 0),
+		countQueuedRequestsOf:       safeCfg.CountQueuedRequestsOf,
 	}, nil
 }
 
@@ -313,6 +326,19 @@ func validateConfig(cfg *apiConfig) error {
 	mode := ptr.Deref(cfg.ConcurrencyMode, defaultConcurrencyMode)
 	if ptr.Deref(cfg.DynamicBudget, false) && mode == modeTokens {
 		errs = append(errs, fmt.Errorf("dynamicBudget has no effect in %q mode because token capacity is not divided", mode))
+	}
+	if deployment := cfg.CountQueuedRequestsOf; deployment != "" {
+		if namespace, name, ok := strings.Cut(deployment, "/"); !ok || namespace == "" || name == "" || strings.Contains(name, "/") {
+			errs = append(errs, fmt.Errorf("countQueuedRequestsOf must be namespace/name, got %q", deployment))
+		}
+		if mode == modeTokens {
+			errs = append(errs, fmt.Errorf("countQueuedRequestsOf has no effect in %q mode because it counts requests", mode))
+		}
+		// dynamicBudget compares this replica's own requests with its share of the capacity, and
+		// the waiting requests belong to all replicas.
+		if ptr.Deref(cfg.DynamicBudget, false) {
+			errs = append(errs, errors.New("countQueuedRequestsOf cannot be combined with dynamicBudget"))
+		}
 	}
 
 	if cfg.ConcurrencyMode != nil {

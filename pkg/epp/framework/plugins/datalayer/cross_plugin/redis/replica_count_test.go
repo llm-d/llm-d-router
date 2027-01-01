@@ -23,6 +23,11 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/clock"
+
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/crossreplica"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 )
 
 func TestActiveReplicas(t *testing.T) {
@@ -128,4 +133,48 @@ func TestActiveReplicasExcludesDrainingPeer(t *testing.T) {
 	require.NoError(t, peer.delete(ctx, testStateKey, testEndpointID))
 	require.Empty(t, server.HGet(hashKey, "epp-b"))
 	require.Empty(t, server.HGet(hashKey, drainingPrefix+"epp-b"), "delete must remove the draining marker")
+}
+
+// queuedBand is a flow registry stand-in with one priority band that holds this many requests.
+type queuedBand uint64
+
+func (queuedBand) AllOrderedPriorityLevels() []int { return []int{80} }
+
+func (b queuedBand) CapacitySnapshot(int) (contracts.CapacitySnapshot, error) {
+	return contracts.CapacitySnapshot{Band: contracts.CapacityDimension{Len: uint64(b)}}, nil
+}
+
+func TestActiveReplicasExcludesReadersOfBandDemand(t *testing.T) {
+	server := miniredis.RunT(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncers := map[string]*RedisSyncer{}
+	var demands []flowcontrol.DeploymentDemand
+	for _, replica := range []string{"decode-a", "decode-b", "prefill-a", "prefill-b", "prefill-c"} {
+		syncer, _ := newTestSyncer(t, server, replica)
+		syncers[replica] = syncer
+		deployment := replica[:len(replica)-2]
+		publisher := crossreplica.NewPublisher(syncer, queuedBand(3), "ns/"+deployment, deployment,
+			10*time.Millisecond, time.Second, clock.RealClock{})
+		if deployment == "prefill" {
+			demands = append(demands, publisher.DeploymentDemand("ns/decode"))
+		}
+		go publisher.Run(ctx)
+	}
+
+	for _, demand := range demands {
+		require.Eventually(t, func() bool {
+			waiting, ok := demand.WaitingRequests()
+			return ok && waiting == 6
+		}, 5*time.Second, 10*time.Millisecond, "both decode replicas reach the prefill deployment")
+	}
+	for replica, want := range map[string]int{"decode-a": 2, "decode-b": 2, "prefill-a": 3, "prefill-b": 3, "prefill-c": 3} {
+		require.Eventually(t, func() bool {
+			count, ok := syncers[replica].ActiveReplicas()
+			return ok && count == want
+		}, 5*time.Second, 10*time.Millisecond, "%s counts its own deployment only", replica)
+	}
+	fields, err := server.HKeys(syncers["decode-a"].hashKey(crossreplica.PriorityBandDemandStateKeyPrefix+"ns/decode", "80"))
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"decode-a", "decode-b"}, fields)
 }

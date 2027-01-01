@@ -319,6 +319,26 @@ type PeerDemandConsumer interface {
 	SetPeerDemand(PeerDemand)
 }
 
+// DeploymentDemand reports the requests waiting in the flow control layer of another EPP deployment.
+//
+// Conformance: Implementations MUST be goroutine-safe and MUST NOT block: WaitingRequests is called from the
+// dispatch cycle.
+type DeploymentDemand interface {
+	// WaitingRequests returns the requests in the queues of the deployment, in any band, and the ones it released
+	// from a queue that are not on an endpoint yet. ok is false when no current view of the deployment exists.
+	WaitingRequests() (waiting uint64, ok bool)
+}
+
+// DeploymentDemandConsumer is an optional interface for a SaturationDetector that counts the requests waiting in
+// another EPP deployment, for example in the decode EPP when it gates the dispatch of the prefill EPP. When
+// flowControl.crossReplica publishes band demand, the FlowController calls SetDeploymentDemand once for each
+// deployment, before the first dispatch cycle.
+type DeploymentDemandConsumer interface {
+	// DemandDeployments returns the deployments to read, as the namespace/name they publish band demand under.
+	DemandDeployments() []string
+	SetDeploymentDemand(deployment string, demand DeploymentDemand)
+}
+
 // BandSelectionParameters carries the inputs of a single Rank call.
 //
 // Every field is owned by the framework and valid only for the duration of the call: implementations MUST NOT

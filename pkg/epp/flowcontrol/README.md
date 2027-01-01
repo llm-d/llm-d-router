@@ -273,7 +273,10 @@ counts peer dispatching requests as reservations against pool concurrency capaci
 [`utilization-detector`](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
 counts them as reservations in its queue estimate. Queues,
 per-replica queue capacity limits, and intra-band fairness accounting remain per replica as
-described above. Publish outcomes and staleness are reported under the state key by the
+described above. With `countQueuedRequestsOf`, `concurrency-detector` also reads the band demand of
+another EPP deployment, so a prefill EPP can
+[count the requests queued in the decode EPP](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md#requests-queued-in-another-epp).
+Publish outcomes and staleness are reported under the state key by the
 [cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
 
 ### Per-team QoS classes

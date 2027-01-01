@@ -51,9 +51,13 @@ type peerDemandSnapshot struct {
 	at          time.Time
 	queued      map[int]uint64
 	dispatching uint64
+	waiting     uint64
 }
 
-var _ flowcontrol.PeerDemand = &peerDemandView{}
+var (
+	_ flowcontrol.PeerDemand       = &peerDemandView{}
+	_ flowcontrol.DeploymentDemand = &peerDemandView{}
+)
 
 func newPeerDemandView(
 	syncer fwkdl.CrossReplicaSyncer,
@@ -80,7 +84,7 @@ func newPeerDemandView(
 func (v *peerDemandView) refresh(ctx context.Context) error {
 	priorities := v.registry.AllOrderedPriorityLevels()
 	queued := make(map[int]uint64, len(priorities))
-	var dispatching uint64
+	var dispatching, waiting uint64
 	for _, priority := range priorities {
 		value, ok, err := v.syncer.Get(ctx, v.spec, strconv.Itoa(priority))
 		if err != nil {
@@ -89,9 +93,10 @@ func (v *peerDemandView) refresh(ctx context.Context) error {
 		if d, isDemand := value.(*bandDemand); ok && isDemand {
 			queued[priority] = saturatingAdd(d.Requests, d.Dispatching)
 			dispatching = saturatingAdd(dispatching, d.Dispatching)
+			waiting = saturatingAdd(waiting, queued[priority])
 		}
 	}
-	v.current.Store(&peerDemandSnapshot{at: v.clock.Now(), queued: queued, dispatching: dispatching})
+	v.current.Store(&peerDemandSnapshot{at: v.clock.Now(), queued: queued, dispatching: dispatching, waiting: waiting})
 	// Every band is recorded, so a band the peers stopped reporting reads 0.
 	for _, priority := range priorities {
 		metrics.RecordFlowControlPeerQueuedRequests(strconv.Itoa(priority), v.scope, float64(queued[priority]))
@@ -115,6 +120,15 @@ func (v *peerDemandView) DispatchingRequests() (uint64, bool) {
 		return 0, false
 	}
 	return s.dispatching, true
+}
+
+// WaitingRequests implements flowcontrol.DeploymentDemand.
+func (v *peerDemandView) WaitingRequests() (uint64, bool) {
+	s := v.current.Load()
+	if s == nil || v.clock.Since(s.at) > v.maxAge {
+		return 0, false
+	}
+	return s.waiting, true
 }
 
 // SyncInterval implements flowcontrol.PeerDemand.
