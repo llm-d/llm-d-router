@@ -75,9 +75,6 @@ func TestSSEReassemble_Chat(t *testing.T) {
 	require.EqualValues(t, 7, usage["total_tokens"])
 }
 
-// TestDeltaHasUnfoldableField checks the whitelist: role and content fold, so only
-// another key with a non-null value is unfoldable; a null-valued optional does not
-// count (SDKs serialize an absent field that way).
 func TestDeltaHasUnfoldableField(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -89,8 +86,10 @@ func TestDeltaHasUnfoldableField(t *testing.T) {
 		{"content only", map[string]any{"content": "hi"}, false},
 		{"role and content", map[string]any{"role": "assistant", "content": "hi"}, false},
 		{"null tool_calls ignored", map[string]any{"content": "hi", "tool_calls": nil}, false},
-		{"reasoning", map[string]any{"reasoning": "let me think"}, true},
-		{"reasoning_content (older vLLM)", map[string]any{"reasoning_content": "let me think"}, true},
+		{"reasoning", map[string]any{"reasoning": "let me think"}, false},
+		{"reasoning_content", map[string]any{"reasoning_content": "let me think"}, false},
+		{"non_string_reasoning", map[string]any{"reasoning": []any{"think"}}, true},
+		{"non_string_reasoning_content", map[string]any{"reasoning_content": true}, true},
 		{"tool_calls", map[string]any{"content": "", "tool_calls": []any{map[string]any{}}}, true},
 		{"refusal", map[string]any{"refusal": "no"}, true},
 		{"annotations", map[string]any{"content": "x", "annotations": []any{}}, true},
@@ -102,16 +101,13 @@ func TestDeltaHasUnfoldableField(t *testing.T) {
 	}
 }
 
-// TestSSEReassemble_FlagsLossyDelta verifies the reassembler flags a chat delta
-// carrying a field beyond role and content (here reasoning, a server-side
-// default), so the scan can fall back rather than drop it.
 func TestSSEReassemble_FlagsLossyDelta(t *testing.T) {
 	r := newSSEReassembler(sseShapeChat, 0)
 	r.add(frame(t, `{"choices":[{"index":0,"delta":{"role":"assistant"}}]}`))
 	require.False(t, r.lossyFrame, "a role-only delta is not lossy")
 
-	r.add(frame(t, `{"choices":[{"index":0,"delta":{"reasoning":"let me think"}}]}`))
-	require.True(t, r.lossyFrame, "a reasoning delta must flag the reply lossy")
+	r.add(frame(t, `{"choices":[{"index":0,"delta":{"reasoning":"let me think","refusal":"no"}}]}`))
+	require.True(t, r.lossyFrame, "a refusal alongside reasoning must flag the reply lossy")
 }
 
 // TestSSEReassemble_IgnoresMalformedFrameParts verifies the reassembler skips a
@@ -342,6 +338,7 @@ func TestSSEReassemble_TextDefaultsObject(t *testing.T) {
 
 func TestSSEReassemble_MultipleChoices(t *testing.T) {
 	r := newSSEReassembler(sseShapeChat, 0)
+	r.add(frame(t, `{"choices":[{"index":1,"delta":{"reasoning":"second"}},{"index":0,"delta":{"reasoning":"first"}}]}`))
 	r.add(frame(t, `{"id":"c","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"A"}},{"index":1,"delta":{"role":"assistant","content":"B"}}]}`))
 	r.add(frame(t, `{"choices":[{"index":1,"delta":{"content":"b"},"finish_reason":"stop"},{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]}`))
 
@@ -356,6 +353,8 @@ func TestSSEReassemble_MultipleChoices(t *testing.T) {
 	}
 	require.Equal(t, "Aa", byIndex[0]["message"].(map[string]any)["content"])
 	require.Equal(t, "Bb", byIndex[1]["message"].(map[string]any)["content"])
+	require.Equal(t, "first", byIndex[0]["message"].(map[string]any)["reasoning"])
+	require.Equal(t, "second", byIndex[1]["message"].(map[string]any)["reasoning"])
 }
 
 // Choices must come out ordered by index regardless of the order the frames
@@ -380,6 +379,22 @@ func TestSSEReassemble_BufferedBytesTracksContent(t *testing.T) {
 	require.EqualValues(t, forceStreamPerChoiceOverheadBytes+5, r.bufferedBytes())
 	r.add(frame(t, `{"choices":[{"index":0,"text":"!"}]}`))
 	require.EqualValues(t, forceStreamPerChoiceOverheadBytes+6, r.bufferedBytes())
+}
+
+func TestSSEReassemble_ReasoningBytes(t *testing.T) {
+	for _, field := range []string{"reasoning", "reasoning_content"} {
+		t.Run(field, func(t *testing.T) {
+			r := newSSEReassembler(sseShapeChat, 1)
+			r.add(frame(t, fmt.Sprintf(`{"choices":[{"delta":{%q:"one"}}]}`, field)))
+			r.add(frame(t, fmt.Sprintf(`{"choices":[{"delta":{%q:" two","content":"answer"}}]}`, field)))
+			want := forceStreamPerChoiceOverheadBytes + len("one two") + len("answer")
+			require.EqualValues(t, want, r.bufferedBytes())
+
+			newReplyStream(r).drain(true)
+			require.EqualValues(t, forceStreamPerChoiceOverheadBytes, r.bufferedBytes())
+			require.EqualValues(t, want, r.relayedBytes())
+		})
+	}
 }
 
 func TestShapeForAPIType(t *testing.T) {
@@ -736,6 +751,39 @@ func TestEncodeReply(t *testing.T) {
 			want: `{"choices":[{"index":0,"logprobs":null,"message":{"content":"\u003cb\u003e\"Hi\" \u0026 bye\n","role":"assistant"},"finish_reason":"stop","stop_reason":null}],"created":100,"id":"cmpl-1","model":"m","object":"chat.completion","system_fingerprint":"fp","usage":{"completion_tokens":2,"prompt_tokens":5,"total_tokens":7}}`,
 		},
 		{
+			name:       "chat_reasoning",
+			shape:      sseShapeChat,
+			maxChoices: 1,
+			frames: []string{
+				`{"choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":null}}]}`,
+				`{"choices":[{"index":0,"delta":{"reasoning":"a < "}}]}`,
+				`{"choices":[{"index":0,"delta":{"content":"yes"}}]}`,
+				`{"choices":[{"index":0,"delta":{"reasoning":"b","content":"!"},"finish_reason":"stop"}]}`,
+			},
+			want: `{"choices":[{"index":0,"logprobs":null,"message":{"reasoning":"a \u003c b","content":"yes!","role":"assistant"},"finish_reason":"stop","stop_reason":null}],"object":"chat.completion"}`,
+		},
+		{
+			name:       "chat_reasoning_only",
+			shape:      sseShapeChat,
+			maxChoices: 1,
+			frames: []string{
+				`{"choices":[{"delta":{"role":"assistant","content":"","reasoning":""}}]}`,
+				`{"choices":[{"delta":{"reasoning":"think"},"finish_reason":"length"}]}`,
+			},
+			want: `{"choices":[{"index":0,"logprobs":null,"message":{"reasoning":"think","content":null,"role":"assistant"},"finish_reason":"length","stop_reason":null}],"object":"chat.completion"}`,
+		},
+		{
+			name:       "chat_late_reasoning_content",
+			shape:      sseShapeChat,
+			maxChoices: 1,
+			frames: []string{
+				`{"choices":[{"delta":{"content":"yes","reasoning":null}}]}`,
+				`{"choices":[{"delta":{"reasoning_content":"a "}}]}`,
+				`{"choices":[{"delta":{"reasoning_content":"b"},"finish_reason":"stop"}]}`,
+			},
+			want: `{"choices":[{"index":0,"logprobs":null,"message":{"content":"yes","reasoning_content":"a b","role":"assistant"},"finish_reason":"stop","stop_reason":null}],"object":"chat.completion"}`,
+		},
+		{
 			name:       "chat_multiple_choices",
 			shape:      sseShapeChat,
 			maxChoices: 2,
@@ -892,4 +940,17 @@ func TestReplyStream_DrainReleasesContent(t *testing.T) {
 
 	stream.drain(false)
 	require.EqualValues(t, forceStreamPerChoiceOverheadBytes, stream.r.bufferedBytes())
+}
+
+func TestReplyStream_DrainReleasesReasoning(t *testing.T) {
+	stream := newReplyStream(newSSEReassembler(sseShapeChat, 1))
+	stream.r.add(frame(t, `{"choices":[{"delta":{"role":"assistant","content":""}}]}`))
+	stream.drain(false)
+	require.Empty(t, stream.take())
+
+	stream.r.add(frame(t, `{"choices":[{"delta":{"reasoning_content":"think"}}]}`))
+	stream.drain(false)
+	require.Contains(t, string(stream.take()), `"reasoning_content":"think`)
+	require.EqualValues(t, forceStreamPerChoiceOverheadBytes, stream.r.bufferedBytes())
+	require.EqualValues(t, forceStreamPerChoiceOverheadBytes+len("think"), stream.r.relayedBytes())
 }

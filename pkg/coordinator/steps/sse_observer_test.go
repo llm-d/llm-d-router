@@ -419,7 +419,7 @@ func TestForceStream_SSEObserver(t *testing.T) {
 
 	t.Run("fallback_to_passthrough_does_not_carry_forced_observer", func(t *testing.T) {
 		lossyStream := strings.Join([]string{
-			`data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"llama-3","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"secret"}}]}`,
+			`data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"llama-3","choices":[{"index":0,"delta":{"role":"assistant","refusal":"no"}}]}`,
 			``,
 			`data: [DONE]`,
 			``,
