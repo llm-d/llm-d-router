@@ -150,46 +150,6 @@ var _ = Describe("Mooncake Connector", func() {
 		<-testInfo.stoppedCh
 	})
 
-	It("should strip min_tokens from the prefill request and restore it in decode", func() {
-		proxyBaseAddr := testInfo.startProxy()
-
-		body := chatCompletionsRequestBodyWithMinCap
-		req, err := http.NewRequest(http.MethodPost, proxyBaseAddr+reqcommon.PathChatCompletions, bytes.NewReader([]byte(body)))
-		Expect(err).ToNot(HaveOccurred())
-
-		prefillHostPort := testInfo.prefillBackend.URL[len("http://"):]
-		req.Header.Add(routing.PrefillEndpointHeader, prefillHostPort)
-
-		resp, err := http.DefaultClient.Do(req)
-		Expect(err).ToNot(HaveOccurred())
-		if resp.StatusCode != 200 {
-			bp, _ := io.ReadAll(resp.Body)
-			Fail(string(bp))
-		}
-
-		Eventually(func() int {
-			return len(testInfo.prefillHandler.GetCompletionRequests())
-		}).Should(Equal(1))
-
-		preq := testInfo.prefillHandler.GetCompletionRequests()[0]
-		Expect(preq[reqcommon.FieldMaxTokens]).To(BeNumerically("==", 1))
-		Expect(preq).ToNot(HaveKey(reqcommon.FieldMinTokens))
-
-		Expect(testInfo.decodeHandler.RequestCount.Load()).To(BeNumerically("==", 1))
-		dreq := testInfo.decodeHandler.GetCompletionRequests()[0]
-		Expect(dreq).To(HaveKeyWithValue(reqcommon.FieldMinTokens, BeNumerically("==", 5)))
-
-		testInfo.cancelFn()
-		<-testInfo.stoppedCh
-	})
-
-	It("should cap sampling_params in the prefill request and restore originals in decode", func() {
-		expectGenerateRequestTokenLimits(testInfo)
-
-		testInfo.cancelFn()
-		<-testInfo.stoppedCh
-	})
-
 	It("should not panic when prefill response is slower than decode response", func() {
 		// Stop previously injected servers
 		testInfo.decodeBackend.Close()
@@ -446,6 +406,87 @@ func (fx *mooncakeEngineMapTest) statusOrDefault(stage *atomic.Int32) int {
 		return code
 	}
 	return http.StatusOK
+}
+
+// vLLM's MooncakeConnector hands KV over only when prefill ends on length.
+func TestMooncakePrefillEndsOnLength(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		path        string
+		api         reqcommon.APIType
+		body        string
+		wantPrefill string
+	}{
+		{
+			name:        "chat_completions",
+			path:        reqcommon.PathChatCompletions,
+			api:         reqcommon.APITypeChatCompletions,
+			body:        `{"model":"m","messages":[],"max_tokens":50,"min_tokens":5,"stop_token_ids":[7],"stop":["end"]}`,
+			wantPrefill: `{"model":"m","messages":[],"max_tokens":1,"max_completion_tokens":1,"min_tokens":1,"stop":["end"],"stream":false}`,
+		},
+		{
+			name:        "completions",
+			path:        reqcommon.PathCompletions,
+			api:         reqcommon.APITypeCompletions,
+			body:        `{"model":"m","prompt":"hi","max_tokens":50,"stop_token_ids":[7]}`,
+			wantPrefill: `{"model":"m","prompt":"hi","max_tokens":1,"min_tokens":1,"stream":false}`,
+		},
+		{
+			name:        "responses",
+			path:        reqcommon.PathResponses,
+			api:         reqcommon.APITypeResponses,
+			body:        `{"model":"m","input":"hi","max_output_tokens":50,"stop_token_ids":[7]}`,
+			wantPrefill: `{"model":"m","input":"hi","max_output_tokens":1,"min_tokens":1,"stream":false,"store":false}`,
+		},
+		{
+			name:        "messages",
+			path:        reqcommon.PathMessages,
+			api:         reqcommon.APITypeMessages,
+			body:        `{"model":"m","messages":[],"max_tokens":50}`,
+			wantPrefill: `{"model":"m","messages":[],"max_tokens":1,"min_tokens":1,"stream":false}`,
+		},
+		{
+			name:        "vllm_generate",
+			path:        reqcommon.PathVLLMGenerate,
+			api:         reqcommon.APITypeVLLMGenerate,
+			body:        `{"model":"m","token_ids":[1,2],"sampling_params":{"max_tokens":100,"min_tokens":5,"stop_token_ids":[7]}}`,
+			wantPrefill: `{"model":"m","token_ids":[1,2],"sampling_params":{"max_tokens":1,"min_tokens":1},"stream":false}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const prefillHost = "prefill:8000"
+			s := NewProxy(Config{DecoderURL: &url.URL{Scheme: "http", Host: "decode:8000"}, KVConnector: constants.KVConnectorMooncake})
+			s.mooncakeEngineIDs.Add(prefillHost, map[string]string{"0": "engine"})
+			prefill, decode := make(chan []byte, 1), make(chan []byte, 1)
+			capture := func(got chan<- []byte) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					got <- body
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{}`)
+				})
+			}
+			s.prefillerProxies.Add(prefillHost, capture(prefill))
+			s.decoderProxy = capture(decode)
+
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, strings.NewReader(tc.body))
+			s.handleMooncake(httptest.NewRecorder(), withContextLogger(s, r), prefillHost, p2pRouting{}, tc.api)
+
+			require.JSONEq(t, tc.wantPrefill, withoutKVTransferParams(t, <-prefill))
+			require.JSONEq(t, tc.body, withoutKVTransferParams(t, <-decode))
+		})
+	}
+}
+
+func withoutKVTransferParams(t *testing.T, raw []byte) string {
+	t.Helper()
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(raw, &body))
+	require.Contains(t, body, reqcommon.FieldKVTransferParams)
+	delete(body, reqcommon.FieldKVTransferParams)
+	out, err := json.Marshal(body)
+	require.NoError(t, err)
+	return string(out)
 }
 
 func TestMooncakePrefillCachedTokens(t *testing.T) {

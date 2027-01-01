@@ -803,6 +803,19 @@ func TestFrameSegmentsLegOptionsMatchProto(t *testing.T) {
 			},
 		},
 		{
+			name: "prefill_leg_ends_on_length",
+			base: orig,
+			opts: LegOptions{CapSingleToken: true, EndOnLength: true},
+			want: func(r *vllmpb.GenerateRequest) {
+				r.Stopping.MaxNewTokens = 1
+				r.Stopping.MinNewTokens = 1
+				r.Stopping.StopTokenIds = nil
+				r.Response = nil
+				r.Kv.KvTransferParamsEncoding = nil
+				r.Kv.EcTransferParamsEncoding = nil
+			},
+		},
+		{
 			name: "decode leg with no stopping and no kv emits neither",
 			base: &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_Text{Text: "hi"}},
 			opts: LegOptions{},
