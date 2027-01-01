@@ -180,18 +180,31 @@ func (p *Responder) Screen(ctx context.Context, request *fwksched.InferenceReque
 	}
 }
 
-// peekModels returns a read-only view for the duration of Screen.
+// The list returned by Peek is shared. Callers must not modify or retain it.
+type modelPeeker interface {
+	Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
+}
+
+// Keep the scheduling endpoint type to avoid an interface conversion per candidate in Screen.
 func peekModels(endpoint fwksched.Endpoint) (attrmodels.ModelDataCollection, bool) {
-	type peeker interface {
-		Peek(fwkplugin.DataKey) (fwkdl.Cloneable, bool)
-	}
-	p, ok := endpoint.(peeker)
+	p, ok := endpoint.(modelPeeker)
 	if !ok {
 		return fwkdl.ReadAttribute[attrmodels.ModelDataCollection](endpoint, attrmodels.ModelsAttributeKey)
 	}
 	raw, found := p.Peek(attrmodels.ModelsAttributeKey)
 	models, ok := raw.(attrmodels.ModelDataCollection)
 	return models, found && ok
+}
+
+func modelsForAggregation(attrs fwkdl.AttributeMap) (attrmodels.ModelDataCollection, bool) {
+	p, ok := attrs.(modelPeeker)
+	if !ok {
+		return fwkdl.ReadAttribute[attrmodels.ModelDataCollection](attrs, attrmodels.ModelsAttributeKey)
+	}
+	raw, found := p.Peek(attrmodels.ModelsAttributeKey)
+	models, ok := raw.(attrmodels.ModelDataCollection)
+	// Peek preserves a dynamic attribute's typed nil list. Clone returns nil for it.
+	return models, found && ok && models != nil
 }
 
 // Respond answers GET /v1/models and declines everything else.
@@ -249,7 +262,7 @@ func aggregate(endpoints []fwkdl.Endpoint) (json.RawMessage, int, error) {
 	collected := 0 // endpoints that have reported their model list at least once
 
 	for _, ep := range ordered {
-		c, ok := fwkdl.ReadAttribute[attrmodels.ModelDataCollection](ep.GetAttributes(), attrmodels.ModelsAttributeKey)
+		c, ok := modelsForAggregation(ep.GetAttributes())
 		if !ok {
 			continue // registered but not scraped yet; do not count it
 		}
