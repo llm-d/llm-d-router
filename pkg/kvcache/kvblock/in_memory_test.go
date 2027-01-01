@@ -218,6 +218,27 @@ func TestInMemoryIndexDefaultPodCacheSize(t *testing.T) {
 	assert.ElementsMatch(t, entries[1:], found[keys[0]])
 }
 
+// A dropped holder of a shared prefix is treated as cold, so the default must
+// hold every endpoint and tier of a common fleet size.
+func TestInMemoryIndexDefaultHoldsSharedPrefixOfFleet(t *testing.T) {
+	ctx := t.Context()
+	index, err := NewInMemoryIndex(nil)
+	require.NoError(t, err)
+	var holders []PodEntry
+	keys := []BlockHash{1}
+	for i := range 64 {
+		for _, tier := range []string{"gpu", "cpu"} {
+			holder := PodEntry{PodIdentifier: fmt.Sprintf("10.0.0.%d:8000", i), DeviceTier: tier}
+			require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{holder}))
+			holders = append(holders, holder)
+		}
+	}
+
+	found, err := index.Lookup(ctx, keys, nil)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, holders, found[keys[0]])
+}
+
 // TestInMemoryIndexPodCacheOverflow checks which entry a request key at
 // PodCacheSize gives up for a new one. initial fills the key, least recent
 // first.
