@@ -406,7 +406,7 @@ func TestPDSchedule_BusyPrefillEndpoint(t *testing.T) {
 					Labels: map[string]string{bylabel.RoleLabel: role},
 				}, &fwkdl.Metrics{KVCacheUsagePercent: kvUsage, UpdateTime: scrapedAt, ScalarSamples: samples.Result()})
 				require.NoError(t, producer.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: endpoint}))
-				endpoint.GetAttributes().Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(0, 400, 1))
+				fwkdl.NewSlot[*attrprefix.PrefixCacheMatchInfo](attrprefix.PrefixCacheMatchInfoDataKey).Put(endpoint.GetAttributes(), attrprefix.NewPrefixCacheMatchInfo(0, 400, 1))
 				return fwksched.NewEndpoint(endpoint.GetMetadata(), endpoint.GetMetrics(), endpoint.GetAttributes())
 			}
 			endpoints := []fwksched.Endpoint{newEndpoint(bylabel.RolePrefill, 0), newEndpoint(bylabel.RoleDecode, tt.decodeKV)}

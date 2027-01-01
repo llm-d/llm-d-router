@@ -123,7 +123,7 @@ func TestEndpointAttributeScorerFactory(t *testing.T) {
 
 func newEndpointWithValue(value float64) fwksched.Endpoint {
 	attrs := fwkdl.NewAttributes()
-	attrs.Put(attrmetrics.ScalarMetricDataKey(testAttributeKey), attrmetrics.ScalarMetricValue(value))
+	fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(testAttributeKey)).Put(attrs, attrmetrics.ScalarMetricValue(value))
 	return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{}, attrs)
 }
 

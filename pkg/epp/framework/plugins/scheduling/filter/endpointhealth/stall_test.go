@@ -849,7 +849,7 @@ func TestSilentStallStrikesExpireAndAreBounded(t *testing.T) {
 
 		// Mark podA poll-unhealthy and confirm further silent timeouts are ignored.
 		attrs := fwkdl.NewAttributes()
-		attrs.Put(fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType), failing(3, clock.now().Add(-time.Minute)))
+		fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType)).Put(attrs, failing(3, clock.now().Add(-time.Minute)))
 		f.Filter(t.Context(), nil, []fwksched.Endpoint{
 			fwksched.NewEndpoint(podA, fwkdl.NewMetrics(), attrs),
 			endpointAt("b", podB.Address),
@@ -1129,7 +1129,7 @@ func TestPollRecoveryClearsWaitingRequests(t *testing.T) {
 	polled := func(status *fwkdl.PollStatus) fwksched.Endpoint {
 		attrs := fwkdl.NewAttributes()
 		if status != nil {
-			attrs.Put(fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType), status)
+			fwkdl.NewSlot[*fwkdl.PollStatus](fwkdl.PollStatusDataKey(sourcemetrics.MetricsDataSourceType)).Put(attrs, status)
 		}
 		return fwksched.NewEndpoint(podA, fwkdl.NewMetrics(), attrs)
 	}

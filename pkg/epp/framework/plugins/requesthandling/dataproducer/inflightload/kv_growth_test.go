@@ -269,7 +269,7 @@ func TestInFlightLoadProducer_KVGrowthCountsChoicesAndUncachedPrompt(t *testing.
 	ep := newModelServerWithRole("ep", bylabel.RoleDecode)
 	require.NoError(t, p.Extract(ctx, datalayer.EndpointEvent{Type: datalayer.EventAddOrUpdate, Endpoint: ep}))
 	// The endpoint has cached 3 of the 4 blocks of each 16-token prompt, so a request holds 4 tokens.
-	ep.GetAttributes().Put(attrprefix.PrefixCacheMatchInfoDataKey, attrprefix.NewPrefixCacheMatchInfo(3, 4, 4))
+	datalayer.NewSlot[*attrprefix.PrefixCacheMatchInfo](attrprefix.PrefixCacheMatchInfoDataKey).Put(ep.GetAttributes(), attrprefix.NewPrefixCacheMatchInfo(3, 4, 4))
 
 	choices := makeKVGrowthRequest("req-choices", 16, 10)
 	choices.Headers = map[string]string{":path": "/v1/chat/completions"}

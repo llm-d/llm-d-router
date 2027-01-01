@@ -28,7 +28,7 @@ import (
 func TestEffectiveWaitingQueueSize(t *testing.T) {
 	withDeferred := func(deferred float64) fwkdl.AttributeMap {
 		attrs := fwkdl.NewAttributes()
-		attrs.Put(plugin.NewDataKey("DeferredQueueSize", "core-metrics-extractor"), ScalarMetricValue(deferred))
+		fwkdl.NewSlot[ScalarMetricValue](plugin.NewDataKey("DeferredQueueSize", "core-metrics-extractor")).Put(attrs, ScalarMetricValue(deferred))
 		return attrs
 	}
 	tests := []struct {

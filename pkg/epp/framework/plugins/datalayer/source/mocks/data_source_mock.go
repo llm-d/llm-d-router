@@ -98,9 +98,9 @@ func (fds *MetricsDataSource) Dispatch(_ context.Context, ep fwkdl.Endpoint) err
 		}
 		ep.UpdateMetrics(clone)
 		attrs := ep.GetAttributes()
-		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey), attrmetrics.ScalarMetricValue(float64(clone.WaitingQueueSize)))
-		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.RunningRequestsSizeKey), attrmetrics.ScalarMetricValue(float64(clone.RunningRequestsSize)))
-		attrs.Put(attrmetrics.ScalarMetricDataKey(extractormetrics.KVCacheUsagePercentKey), attrmetrics.ScalarMetricValue(clone.KVCacheUsagePercent))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(extractormetrics.WaitingQueueSizeKey)).Put(attrs, attrmetrics.ScalarMetricValue(float64(clone.WaitingQueueSize)))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(extractormetrics.RunningRequestsSizeKey)).Put(attrs, attrmetrics.ScalarMetricValue(float64(clone.RunningRequestsSize)))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey(extractormetrics.KVCacheUsagePercentKey)).Put(attrs, attrmetrics.ScalarMetricValue(clone.KVCacheUsagePercent))
 	}
 	return nil
 }

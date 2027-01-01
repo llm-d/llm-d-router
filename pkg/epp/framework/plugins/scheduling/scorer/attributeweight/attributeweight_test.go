@@ -125,7 +125,7 @@ func TestConsumesCategoryAndScore(t *testing.T) {
 	newEndpoint := func(name string, value *string) fwksched.Endpoint {
 		attrs := fwkdl.NewAttributes()
 		if value != nil {
-			attrs.Put(key, attrstring.Value(*value))
+			fwkdl.NewSlot[attrstring.Value](key).Put(attrs, attrstring.Value(*value))
 		}
 		return fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: name}}, nil, attrs)
 	}

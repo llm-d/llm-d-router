@@ -2120,7 +2120,8 @@ func TestCustomMetricRejectsNonScalarFamilies(t *testing.T) {
 					input := fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: families, Endpoint: ep}
 					for _, seeded := range []bool{false, true} {
 						if seeded {
-							ep.GetAttributes().Put(attrmetrics.ScalarMetricDataKey("latency"), attrmetrics.ScalarMetricValue(7))
+							slot := fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.ScalarMetricDataKey("latency"))
+							slot.Put(ep.GetAttributes(), attrmetrics.ScalarMetricValue(7))
 						}
 						err := extractor.Extract(t.Context(), input)
 						if optional {

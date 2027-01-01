@@ -567,7 +567,7 @@ func TestNixlHealthPDDecider_StaleCounterRead(t *testing.T) {
 			live := fwkdl.NewAttributes()
 			endpoint := func() scheduling.Endpoint { return scheduling.NewEndpointFromSnapshot(meta, fwkdl.NewMetrics(), live) }
 			scrape := func(value float64) {
-				live.Put(attrmetrics.NixlFailedTransfersDataKey, attrmetrics.ScalarMetricValue(value))
+				fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.NixlFailedTransfersDataKey).Put(live, attrmetrics.ScalarMetricValue(value))
 			}
 			req := completionsRequest(testLongPrompt)
 			scrape(1000)

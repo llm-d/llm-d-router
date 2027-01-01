@@ -39,7 +39,7 @@ const testProfile = "default"
 func newSchedEndpoint(id string, inflight *int64) fwksched.Endpoint {
 	attr := fwkdl.NewAttributes()
 	if inflight != nil {
-		attr.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: *inflight})
+		fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(attr, &attrconcurrency.InFlightLoad{Requests: *inflight})
 	}
 	meta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: id, Namespace: "default"}}
 	return fwksched.NewEndpoint(meta, nil, attr)

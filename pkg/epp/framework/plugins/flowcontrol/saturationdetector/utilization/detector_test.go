@@ -504,7 +504,7 @@ func TestDetector_Saturation_LogsTerms(t *testing.T) {
 		e := makePodMetric(name, queueDepth, kvUsage, now)
 		e.GetMetrics().CacheBlockSize = 16
 		e.GetMetrics().CacheNumBlocks = 100
-		e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{KVGrowthTokens: growthTokens})
+		fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(e.GetAttributes(), &attrconcurrency.InFlightLoad{KVGrowthTokens: growthTokens})
 		return e
 	}
 
@@ -780,7 +780,7 @@ func TestDetector_Saturation_TermLogDisabledKeepsInterval(t *testing.T) {
 // would inject, under the key the detector reads for a default (unnamed)
 // producer.
 func withInFlightLoad(e fwkdl.Endpoint, requests int64) fwkdl.Endpoint {
-	e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: requests})
+	fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(e.GetAttributes(), &attrconcurrency.InFlightLoad{Requests: requests})
 	return e
 }
 
@@ -919,7 +919,7 @@ func TestDetector_Saturation_KVGrowth(t *testing.T) {
 			metrics.CacheNumBlocks = tc.numBlocks
 			metrics.UpdateTime = baseTime
 			e := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "pod1", Namespace: "ns1"}}, metrics)
-			e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &tc.load)
+			fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(e.GetAttributes(), &tc.load)
 			require.InDelta(t, tc.want, detector.Saturation(t.Context(), []fwkdl.Endpoint{e}), 1e-9)
 		})
 	}
@@ -939,7 +939,7 @@ func TestDetector_Saturation_KVGrowthWithoutCapacityIsLogged(t *testing.T) {
 		e := makePodMetric("pod1", 0, 0.5, time.Now())
 		e.GetMetrics().CacheBlockSize = 16
 		e.GetMetrics().CacheNumBlocks = numBlocks
-		e.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{KVGrowthTokens: growth})
+		fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(e.GetAttributes(), &attrconcurrency.InFlightLoad{KVGrowthTokens: growth})
 		return []fwkdl.Endpoint{e}
 	}
 
@@ -1099,7 +1099,7 @@ func TestDetector_Saturation_DispatchReservationProjectedKV(t *testing.T) {
 	growing := makePodMetric("growing", 0, 0.5, now)
 	growing.GetMetrics().CacheBlockSize = 16
 	growing.GetMetrics().CacheNumBlocks = 100
-	growing.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{KVGrowthTokens: 1120})
+	fwkdl.NewSlot[*attrconcurrency.InFlightLoad](attrconcurrency.InFlightLoadDataKey).Put(growing.GetAttributes(), &attrconcurrency.InFlightLoad{KVGrowthTokens: 1120})
 	pool := []fwkdl.Endpoint{growing, makePodMetric("queue", 4, 0, now)}
 	targets := []fwksched.Endpoint{
 		fwksched.NewEndpoint(pool[0].GetMetadata(), pool[0].GetMetrics(), pool[0].GetAttributes()),
@@ -1125,7 +1125,7 @@ func TestDetector_Saturation_DispatchReservationHandoff(t *testing.T) {
 	pod := makePodMetric("pod", 0, 0, time.Now())
 	pool := []fwkdl.Endpoint{pod}
 	// Finish PreRequest after the endpoint read has sampled the old in-flight count.
-	pod.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable {
+	fwkdl.NewSlot[*fwkdl.DynamicAttribute](attrconcurrency.InFlightLoadDataKey).Put(pod.GetAttributes(), &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable {
 		withInFlightLoad(pod, 1)
 		require.True(t, d.ReleaseDispatch("a"))
 		return &attrconcurrency.InFlightLoad{}

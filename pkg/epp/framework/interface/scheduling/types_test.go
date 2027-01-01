@@ -79,7 +79,7 @@ func TestNewEndpoint_CopiesInputs(t *testing.T) {
 	meta := newTestMetadata("pod-a")
 	metrics := newTestMetrics()
 	attr := fwkdl.NewAttributes()
-	attr.Put(testKeyK, cloneableString("value"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(attr, cloneableString("value"))
 
 	ep := NewEndpoint(meta, metrics, attr)
 	assert.NotNil(t, ep)
@@ -98,7 +98,7 @@ func TestNewEndpoint_CopiesInputs(t *testing.T) {
 	assert.Equal(t, cloneableString("value"), v)
 
 	// mutating original attributes must not affect endpoint created via NewEndpoint
-	attr.Put(testKeyK, cloneableString("mutated"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(attr, cloneableString("mutated"))
 	v, ok = ep.Get(testKeyK)
 	assert.True(t, ok)
 	assert.Equal(t, cloneableString("value"), v)
@@ -106,7 +106,7 @@ func TestNewEndpoint_CopiesInputs(t *testing.T) {
 
 func TestNewEndpointFromSnapshot_CopyOnWriteAttributes(t *testing.T) {
 	base := fwkdl.NewAttributes()
-	base.Put(testKeyK, cloneableString("shared"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(base, cloneableString("shared"))
 
 	ep1 := NewEndpointFromSnapshot(newTestMetadata("pod-1"), newTestMetrics(), base)
 	ep2 := NewEndpointFromSnapshot(newTestMetadata("pod-1"), newTestMetrics(), base)
@@ -179,7 +179,7 @@ func TestEndpoint_StringContainsFields(t *testing.T) {
 
 func TestEndpoint_Clone(t *testing.T) {
 	attr := fwkdl.NewAttributes()
-	attr.Put(testKeyK, cloneableString("v"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(attr, cloneableString("v"))
 	ep := NewEndpoint(newTestMetadata("pod-d"), newTestMetrics(), attr)
 
 	cloned := ep.Clone()
@@ -190,9 +190,9 @@ func TestEndpoint_Clone(t *testing.T) {
 
 func TestEndpointComparer_Equal(t *testing.T) {
 	attrA := fwkdl.NewAttributes()
-	attrA.Put(testKeyK, cloneableString("v"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(attrA, cloneableString("v"))
 	attrB := fwkdl.NewAttributes()
-	attrB.Put(testKeyK, cloneableString("v"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(attrB, cloneableString("v"))
 
 	a := NewEndpoint(newTestMetadata("pod"), newTestMetrics(), attrA)
 	b := NewEndpoint(newTestMetadata("pod"), newTestMetrics(), attrB)
@@ -217,10 +217,10 @@ func TestEndpointComparer_DifferByMetrics(t *testing.T) {
 
 func TestEndpointComparer_DifferByAttributeKeys(t *testing.T) {
 	attrA := fwkdl.NewAttributes()
-	attrA.Put(testKeyK1, cloneableString("v"))
+	fwkdl.NewSlot[cloneableString](testKeyK1).Put(attrA, cloneableString("v"))
 	attrB := fwkdl.NewAttributes()
-	attrB.Put(testKeyK1, cloneableString("v"))
-	attrB.Put(testKeyExtra, cloneableString("x"))
+	fwkdl.NewSlot[cloneableString](testKeyK1).Put(attrB, cloneableString("v"))
+	fwkdl.NewSlot[cloneableString](testKeyExtra).Put(attrB, cloneableString("x"))
 
 	a := NewEndpoint(newTestMetadata("pod"), newTestMetrics(), attrA)
 	b := NewEndpoint(newTestMetadata("pod"), newTestMetrics(), attrB)
@@ -230,9 +230,9 @@ func TestEndpointComparer_DifferByAttributeKeys(t *testing.T) {
 
 func TestEndpointComparer_DifferByAttributeValues(t *testing.T) {
 	attrA := fwkdl.NewAttributes()
-	attrA.Put(testKeyK, cloneableString("v1"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(attrA, cloneableString("v1"))
 	attrB := fwkdl.NewAttributes()
-	attrB.Put(testKeyK, cloneableString("v2"))
+	fwkdl.NewSlot[cloneableString](testKeyK).Put(attrB, cloneableString("v2"))
 
 	a := NewEndpoint(newTestMetadata("pod"), newTestMetrics(), attrA)
 	b := NewEndpoint(newTestMetadata("pod"), newTestMetrics(), attrB)

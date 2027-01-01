@@ -340,7 +340,7 @@ func (ep *recordingEndpoint) GetAttributes() fwkdl.AttributeMap { return ep }
 
 func (ep *recordingEndpoint) Put(key fwkplugin.DataKey, value fwkdl.Cloneable) {
 	ep.writes++
-	ep.AttributeMap.Put(key, value)
+	fwkdl.NewRawSlot(key).Put(ep.AttributeMap, value)
 }
 
 func TestExtractorUnchangedScrapeFreshness(t *testing.T) {

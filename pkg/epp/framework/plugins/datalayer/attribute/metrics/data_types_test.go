@@ -120,7 +120,7 @@ func TestReadScalarMetricValue_PeekAndFallback(t *testing.T) {
 			t.Parallel()
 
 			base := fwkdl.NewAttributes()
-			base.Put(key, ScalarMetricValue(42.5))
+			fwkdl.NewSlot[ScalarMetricValue](key).Put(base, ScalarMetricValue(42.5))
 			counting := &countingPeekAttrs{AttributeMap: base}
 
 			var attrs fwkdl.AttributeMap = counting
@@ -154,7 +154,7 @@ func TestReadScalarMetricValue_AbsentAndWrongType(t *testing.T) {
 
 			attrs := fwkdl.NewAttributes()
 			if tc.value != nil {
-				attrs.Put(key, tc.value)
+				fwkdl.NewRawSlot(key).Put(attrs, tc.value)
 			}
 			got, ok := ReadScalarMetricValue(attrs, key)
 			assert.False(t, ok)

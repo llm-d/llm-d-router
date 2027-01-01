@@ -109,3 +109,29 @@ func TestSlotDataKey(t *testing.T) {
 	s := NewSlot[*slotDummy](dk)
 	assert.Equal(t, dk, s.DataKey())
 }
+
+// readOnlyMap is an AttributeMap with no write method.
+type readOnlyMap struct{}
+
+func (readOnlyMap) Get(plugin.DataKey) (Cloneable, bool) { return nil, false }
+func (readOnlyMap) Keys() []plugin.DataKey               { return nil }
+func (readOnlyMap) Clone() AttributeMap                  { return readOnlyMap{} }
+
+func TestSlotPut_UnwritableMapDrops(t *testing.T) {
+	s := NewSlot[*slotDummy](plugin.NewDataKey("slot-unwritable", "test"))
+	assert.False(t, s.Put(readOnlyMap{}, &slotDummy{Value: "v"}))
+}
+
+func TestRawSlotPut(t *testing.T) {
+	dk := plugin.NewDataKey("raw-slot", "test")
+	s := NewRawSlot(dk)
+	m := NewAttributes()
+
+	assert.False(t, s.Put(m, nil), "nil value should not be stored")
+	assert.False(t, s.Put(readOnlyMap{}, &slotDummy{Value: "v"}), "an unwritable map should not accept the value")
+	assert.True(t, s.Put(m, &slotDummy{Value: "v"}))
+
+	got, present := m.Get(dk)
+	assert.True(t, present)
+	assert.Equal(t, "v", got.(*slotDummy).Value)
+}

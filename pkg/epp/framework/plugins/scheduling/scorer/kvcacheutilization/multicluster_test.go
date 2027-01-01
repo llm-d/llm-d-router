@@ -48,7 +48,7 @@ func TestMultiClusterScorer_Score(t *testing.T) {
 	newEP := func(util float64, set bool) fwksched.Endpoint {
 		attr := fwkdl.NewAttributes()
 		if set {
-			attr.Put(attrmetrics.MultiClusterKVCacheUtilizationDataKey, attrmetrics.ScalarMetricValue(util))
+			fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterKVCacheUtilizationDataKey).Put(attr, attrmetrics.ScalarMetricValue(util))
 		}
 		return fwksched.NewEndpoint(nil, nil, attr)
 	}
@@ -86,8 +86,8 @@ func TestMultiClusterScorer_Score(t *testing.T) {
 func TestMultiClusterScorer_NoReadyEndpoints(t *testing.T) {
 	newEP := func(util, ready float64) fwksched.Endpoint {
 		attr := fwkdl.NewAttributes()
-		attr.Put(attrmetrics.MultiClusterKVCacheUtilizationDataKey, attrmetrics.ScalarMetricValue(util))
-		attr.Put(attrmetrics.MultiClusterReadyEndpointsDataKey, attrmetrics.ScalarMetricValue(ready))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterKVCacheUtilizationDataKey).Put(attr, attrmetrics.ScalarMetricValue(util))
+		fwkdl.NewSlot[attrmetrics.ScalarMetricValue](attrmetrics.MultiClusterReadyEndpointsDataKey).Put(attr, attrmetrics.ScalarMetricValue(ready))
 		return fwksched.NewEndpoint(nil, nil, attr)
 	}
 	empty, busy, unreported := newEP(0, 0), newEP(0.5, 3), newEP(0.4, -1)

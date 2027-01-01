@@ -22,20 +22,41 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
 
-// attributeWriter is the minimal contract Slot.Put needs: anything that can
-// store a Cloneable value under a DataKey. Both datalayer.AttributeMap
-// and scheduling.Endpoint satisfy it, so Slot works on both stores without
-// a GetAttributes indirection.
-type attributeWriter interface {
+// publicPutter is a store with its own write method, such as
+// scheduling.Endpoint, whose Put may confine the write to a plugin's declared
+// keys.
+type publicPutter interface {
 	Put(plugin.DataKey, Cloneable)
 }
 
+// rawPutter is implemented by the AttributeMaps of this package.
+type rawPutter interface {
+	putRaw(plugin.DataKey, Cloneable)
+}
+
+// writeAttribute stores val under dk. A store with a public Put is written
+// through it so any scope check it applies still runs. It reports false when
+// m has no way to be written.
+func writeAttribute(m AttributeMap, dk plugin.DataKey, val Cloneable) bool {
+	switch w := m.(type) {
+	case publicPutter:
+		w.Put(dk, val)
+	case rawPutter:
+		w.putRaw(dk, val)
+	default:
+		log.Log.V(logging.DEBUG).Info("attribute write: store is not writable, dropping value",
+			"key", dk.String(), "storeType", reflect.TypeOf(m))
+		return false
+	}
+	return true
+}
+
 // Slot is a typed write handle for a single DataKey. The declared value type
-// is captured once at construction, so Put writes through a single interface
-// assertion. No reflect on the hot path.
+// is captured once at construction, so Put needs no reflect to check it.
 //
 // One producer owns one Slot per DataKey it writes. NewSlot[T] pins the type
 // at compile time; a producer that builds Slot[*Foo] but holds a *Bar value
@@ -73,12 +94,13 @@ func (s *Slot[T]) Type() reflect.Type {
 // map, slice, channel, or func val is dropped (the underlying store's nil
 // check does not catch typed nils because the interface still carries the
 // type); for value-type Ts there is no nil state and the value is stored
-// unconditionally.
+// unconditionally. Put returns false when the value is dropped or w cannot be
+// written.
 //
 // The kind switch keeps reflect off the hot path for the common value-type
 // case; the reflect call only fires for Ts where nil is possible, and the
 // cost is a single IsNil probe.
-func (s *Slot[T]) Put(w attributeWriter, val T) bool {
+func (s *Slot[T]) Put(w AttributeMap, val T) bool {
 	rv := reflect.ValueOf(val)
 	switch rv.Kind() {
 	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func: //nolint:govet // inline
@@ -86,14 +108,13 @@ func (s *Slot[T]) Put(w attributeWriter, val T) bool {
 			return false
 		}
 	}
-	w.Put(s.dk, val)
-	return true
+	return writeAttribute(w, s.dk, val)
 }
 
 // PutAny is the same as Put but accepts an interface value, for the small
 // number of call sites that hold values as `any`. It type-asserts to T using
 // the same rules as Put. Use Put when the caller already has a T.
-func (s *Slot[T]) PutAny(w attributeWriter, val any) bool {
+func (s *Slot[T]) PutAny(w AttributeMap, val any) bool {
 	if val == nil {
 		return false
 	}
@@ -106,11 +127,35 @@ func (s *Slot[T]) PutAny(w attributeWriter, val any) bool {
 		)
 		return false
 	}
-	w.Put(s.dk, typed)
-	return true
+	return writeAttribute(w, s.dk, typed)
 }
 
 // String renders the slot for logs and error messages.
 func (s *Slot[T]) String() string {
 	return fmt.Sprintf("Slot[%s @ %s]", s.valueType, s.dk.String())
+}
+
+// RawSlot is a write handle for a DataKey whose value type is only known at
+// runtime, such as a copy of an attribute read back as a Cloneable. Prefer
+// Slot[T] whenever the type can be named at compile time.
+type RawSlot struct {
+	dk plugin.DataKey
+}
+
+// NewRawSlot returns a RawSlot bound to dk.
+func NewRawSlot(dk plugin.DataKey) *RawSlot {
+	return &RawSlot{dk: dk}
+}
+
+// DataKey returns the key this slot writes to.
+func (s *RawSlot) DataKey() plugin.DataKey {
+	return s.dk
+}
+
+// Put writes val to w under this slot's key. A nil val is dropped.
+func (s *RawSlot) Put(w AttributeMap, val Cloneable) bool {
+	if val == nil {
+		return false
+	}
+	return writeAttribute(w, s.dk, val)
 }
