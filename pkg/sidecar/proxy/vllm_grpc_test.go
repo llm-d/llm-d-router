@@ -1474,30 +1474,38 @@ func TestVLLMGRPCMooncakeExpandedMediaGetsNoUUID(t *testing.T) {
 	reported, err := structpb.NewStruct(map[string]any{keys[0]: encoder, keys[1]: encoder})
 	require.NoError(t, err)
 
-	s := NewProxy(Config{
-		DecoderURL:      &url.URL{Host: "decode:8000"},
+	encoderSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{
+		Respond: func(grpctest.VLLMCall) ([]*vllmpb.GenerateResponse, error) {
+			return []*vllmpb.GenerateResponse{{
+				PromptInfo: &vllmpb.PromptInfo{TokenIds: prepared.GetTokenIds().GetIds(), Media: prepared.Media},
+				Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
+					FinishReason: vllmpb.FinishInfo_LENGTH, EcTransferParams: reported,
+				}},
+			}}, nil
+		},
+	})
+	decodeSrv := grpctest.NewVLLMUpstream(t, grpctest.VLLMUpstreamOptions{})
+	decodeURL, err := url.Parse(decodeSrv.URL())
+	require.NoError(t, err)
+	sidecar := newVLLMGRPCClient(t, startCustomSidecar(t, Config{
+		Port:            "0",
+		DecoderURL:      decodeURL,
 		KVConnector:     constants.KVConnectorNIXLV2,
 		ECConnector:     constants.ECConnectorMooncake,
 		ECMooncakePodIP: "10.0.0.3",
 		ECMooncakePort:  29777,
-	})
-	var enc, decode vllmpb.GenerateRequest
-	s.encoderProxies.Add("encoder:8000", captureVLLMLeg(t, &enc,
-		&vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{TokenIds: prepared.GetTokenIds().GetIds(), Media: prepared.Media}},
-		&vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
-			FinishReason: vllmpb.FinishInfo_LENGTH, EcTransferParams: reported,
-		}}},
-	))
-	s.decoderProxy = captureVLLMLeg(t, &decode, grpctest.DefaultVLLMResponse())
+	}, nil))
+	ctx := metadata.AppendToOutgoingContext(t.Context(), routing.EncoderEndpointsHeader, encoderSrv.Addr())
+	_, err = sidecar.Generate(ctx, client)
+	require.NoError(t, err)
 
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, vllmpb.Inference_Generate_FullMethodName, bytes.NewReader(grpctest.Frame(t, client)))
-	w := httptest.NewRecorder()
-	s.handleECConnector(w, r, "", []string{"encoder:8000"}, p2pRouting{}, reqcommon.APITypeVLLMGenerate)
-	require.Equal(t, http.StatusOK, w.Code)
-
-	raw.Uuid = uuid
-	require.Empty(t, cmp.Diff([]*vllmpb.MediaItem{expanded, raw}, enc.GetMedia(), protocmp.Transform()))
-	requireMooncakeTransfers(t, decode.GetKv().GetEcTransferParams(), keys, &enc)
+	require.Len(t, encoderSrv.Calls(), 1)
+	require.Len(t, decodeSrv.Calls(), 1)
+	encode := encoderSrv.Calls()[0].Request
+	withUUID := proto.CloneOf(raw)
+	withUUID.Uuid = uuid
+	require.Empty(t, cmp.Diff([]*vllmpb.MediaItem{expanded, withUUID}, encode.GetMedia(), protocmp.Transform()))
+	requireMooncakeTransfers(t, decodeSrv.Calls()[0].Request.GetKv().GetEcTransferParams(), keys, encode)
 }
 
 func requireMooncakeTransfers(t *testing.T, params *structpb.Struct, keys []string, encoders ...*vllmpb.GenerateRequest) {
