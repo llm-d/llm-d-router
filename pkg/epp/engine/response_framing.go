@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/binary"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -32,6 +33,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // maxSSELineBytes caps one buffered SSE line. It is above the tool-calling 1 MiB event cap
@@ -455,6 +457,73 @@ func (r *modelNameRewriter) replace(body, from, to []byte) ([]byte, bool) {
 		}
 		idx = start + rel
 	}
+}
+
+const (
+	// heldResponseBytes is the size up to which the session returns a response
+	// that is not streamed in one piece, at its end.
+	heldResponseBytes = 64 << 10
+
+	// maxBufferedResponseBytes caps the bytes the session buffers of a response
+	// that is not streamed.
+	maxBufferedResponseBytes = DefaultMaxRequestBodySize
+)
+
+// recordResponseProcessing adds the time since start to the response processing
+// time. The first bytes of a response that was held count from its headers.
+func (s *Session) recordResponseProcessing(start time.Time, held bool) {
+	if held && !s.responseHeadersReceivedAt.IsZero() {
+		s.responseProcessingDuration = time.Since(s.responseHeadersReceivedAt)
+		return
+	}
+	s.responseProcessingDuration += time.Since(start)
+}
+
+// forwardOversizedResponse returns the bytes of a response that exceeds
+// maxBufferedResponseBytes as they arrive, without buffering them. The adapter
+// has passed the response status on by then, so the session cannot answer with
+// an error. The model name is still rewritten. The parser sees no body, and the
+// usage of a JSON body is salvaged.
+func (s *Session) forwardOversizedResponse(ctx context.Context, chunk []byte, endOfStream bool) []byte {
+	start := time.Now()
+	first := s.ResponseSize == 0
+	held := first && len(s.respBody) <= heldResponseBytes
+	if first {
+		metrics.RecordOversizedResponse()
+		log.FromContext(ctx).V(logutil.DEFAULT).Info("forwarding an oversized response without parsing it", "limit", maxBufferedResponseBytes)
+		if ct := s.Response.Headers[reqcommon.HeaderContentType]; ct == "" || isModelNameRewritableContentType(ct) {
+			s.sseSalvage = newUsageSalvager(s.Parser)
+		}
+	}
+	if len(s.respBody) > 0 {
+		if held {
+			chunk = append(s.respBody, chunk...)
+		} else {
+			s.ResponseSize += len(s.respBody)
+			if s.sseSalvage != nil {
+				s.sseSalvage.feed(s.respBody)
+			}
+		}
+		s.respBody = nil
+	}
+	s.ResponseSize += len(chunk)
+	s.observeToolCallingResponse(chunk, endOfStream, false)
+	if s.sseSalvage != nil {
+		s.sseSalvage.feed(chunk)
+	}
+	if endOfStream {
+		s.responseComplete = true
+		s.ResponseCompleteTimestamp = start
+		s.FirstTokenTimestamp = start
+		if s.sseSalvage != nil {
+			s.salvagedUsage = s.sseSalvage.finish()
+			s.sseSalvage = nil
+		}
+		s.handleResponseBodyAt(ctx, nil, true, start)
+	}
+	out := s.rewriteStreamedModelName(chunk, endOfStream)
+	s.recordResponseProcessing(start, held)
+	return out
 }
 
 const (

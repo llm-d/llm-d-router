@@ -125,6 +125,16 @@ func (detector *ResponseDetector) DetectionIncomplete() bool {
 	return detector != nil && detector.detectionIncomplete
 }
 
+// Discard drops buffered response data and marks detection incomplete, for a
+// body the caller stops buffering.
+func (detector *ResponseDetector) Discard() {
+	if detector == nil || detector.finished {
+		return
+	}
+	detector.discardSSEEvent()
+	detector.finished = true
+}
+
 // Close clears buffered response data and prevents further observation.
 // Process calls it when the response lifecycle ends, including cancellation
 // or errors before the stream reaches end-of-stream.

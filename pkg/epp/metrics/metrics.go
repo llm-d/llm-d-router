@@ -63,6 +63,11 @@ func RecordRequestBodyBudgetRejection() {
 	llmdRequestBodyBudgetRejections.Inc()
 }
 
+// RecordOversizedResponse counts a response over the session's buffer limit.
+func RecordOversizedResponse() {
+	llmdOversizedResponses.Inc()
+}
+
 // RegisterOptions carries the parts of the EPP configuration that change how
 // collectors are built rather than how they are observed. The zero value keeps
 // every default.
@@ -109,6 +114,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdRequestSizes)
 		metrics.Registry.MustRegister(llmdRequestBodyBufferedBytes)
 		metrics.Registry.MustRegister(llmdRequestBodyBudgetRejections)
+		metrics.Registry.MustRegister(llmdOversizedResponses)
 		metrics.Registry.MustRegister(llmdResponseSizes)
 		metrics.Registry.MustRegister(llmdInputTokens)
 		metrics.Registry.MustRegister(llmdOutputTokens)

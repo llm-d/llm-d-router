@@ -106,6 +106,10 @@ func TestRequestBodyBudgetMetrics(t *testing.T) {
 	before := promtestutil.ToFloat64(llmdRequestBodyBudgetRejections)
 	RecordRequestBodyBudgetRejection()
 	require.Equal(t, before+1, promtestutil.ToFloat64(llmdRequestBodyBudgetRejections))
+
+	before = promtestutil.ToFloat64(llmdOversizedResponses)
+	RecordOversizedResponse()
+	require.Equal(t, before+1, promtestutil.ToFloat64(llmdOversizedResponses))
 }
 
 func TestRecordRequestCounterandSizes(t *testing.T) {

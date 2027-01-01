@@ -21,6 +21,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +38,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/eviction"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -136,6 +138,88 @@ func TestResponseBody_Modes(t *testing.T) {
 			assert.Empty(t, cause)
 		})
 	}
+}
+
+// A JSON response too large for the session to hold back reaches the caller
+// while the pod is still sending it, with or without a model name rewrite.
+func TestResponseBody_LargeBufferReachesCaller(t *testing.T) {
+	const head = `{"model":"pod-model","data":["`
+	errUnfinished := errors.New("the pod did not end the body")
+	tests := []struct {
+		name   string
+		target string
+		size   int
+		want   string
+	}{
+		{name: "rewrite", target: "pod-model", size: 128 << 10, want: `{"model":"client-model","data":["`},
+		{name: "unchanged", size: 128 << 10, want: head},
+		{name: "oversized_rewrite", target: "pod-model", size: 2 * engine.DefaultMaxRequestBodySize, want: `{"model":"client-model","data":["`},
+		{name: "oversized_unchanged", size: 2 * engine.DefaultMaxRequestBodySize, want: head},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := podFunc(func(req *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {reqcommon.ContentTypeJSON}},
+					Body: io.NopCloser(io.MultiReader(
+						strings.NewReader(head),
+						strings.NewReader(strings.Repeat("x", tc.size)),
+						iotest.ErrReader(errUnfinished),
+					)),
+				}, nil
+			})
+			d := &director{pod: podEndpoint(t, "127.0.0.1:8000"), target: tc.target}
+			if tc.target != "" {
+				d.incoming = "client-model"
+			}
+			rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod})
+
+			resp, err := rt.RoundTrip(newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody))
+			require.NoError(t, err)
+			got := make([]byte, len(tc.want)+1)
+			_, err = io.ReadFull(resp.Body, got)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want+"x", string(got))
+
+			rest, err := io.Copy(io.Discard, resp.Body)
+			require.ErrorIs(t, err, errUnfinished)
+			assert.Equal(t, int64(tc.size-1), rest)
+			require.NoError(t, resp.Body.Close())
+			ends, cause := d.ended()
+			assert.Equal(t, 1, ends)
+			assert.Equal(t, fwkrh.TerminationCauseError, cause)
+		})
+	}
+}
+
+// A prefill reply over the limit of gateway.Client fails there after that many
+// bytes were read from the pod, also when the engine rewrites the model name.
+func TestResponseBody_GatewayLimitStopsThePodRead(t *testing.T) {
+	const head = `{"model":"pod-model","kv_transfer_params":"`
+	podBody := strings.NewReader(head + strings.Repeat("x", 8*reqcommon.MaxPrefillResponseBytes))
+	size := podBody.Len()
+	pod := podFunc(func(req *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {reqcommon.ContentTypeJSON}},
+			Body:       io.NopCloser(podBody),
+		}, nil
+	})
+	d := &director{pod: podEndpoint(t, "127.0.0.1:8000"), incoming: "client-model", target: "pod-model"}
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: pod})
+	client := gateway.NewWithRoundTripper(rt, "http://router")
+
+	resp, err := client.Post(t.Context(), chatPath, chatBody, map[string]string{reqcommon.EPPProfileHeaderKey: gateway.PhasePrefill})
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, resp.Body)
+	var limit *http.MaxBytesError
+	require.ErrorAs(t, err, &limit)
+	require.NoError(t, resp.Body.Close())
+
+	assert.LessOrEqual(t, size-podBody.Len(), reqcommon.MaxPrefillResponseBytes+(1<<20))
 }
 
 func TestResponseBody_GRPCTrailers(t *testing.T) {
