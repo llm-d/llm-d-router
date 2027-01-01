@@ -101,6 +101,11 @@ const (
 	fieldCreated           = "created"
 	fieldSystemFingerprint = "system_fingerprint"
 	fieldRequestID         = "request_id"
+	// fieldOutputMode names what a generate reply's choices carry; vLLM sets it
+	// on every stream chunk. fieldWeightVersions lists the weight versions a
+	// generate choice was sampled with, set on the choice's last chunk.
+	fieldOutputMode     = "output_mode"
+	fieldWeightVersions = "weight_versions"
 	// fieldMetrics is the per-request metrics object vLLM sets on the final
 	// include_usage chunk, and on the non-streaming reply, when the server runs
 	// with --enable-per-request-metrics or speculative decoding.
@@ -111,12 +116,12 @@ var (
 	foldedChoiceKeys = map[sseShape]map[string]bool{
 		sseShapeChat:     {reqcommon.FieldIndex: true, reqcommon.FieldDelta: true, reqcommon.FieldFinishReason: true, fieldChoiceStopReason: true},
 		sseShapeText:     {reqcommon.FieldIndex: true, reqcommon.FieldText: true, reqcommon.FieldFinishReason: true, fieldChoiceStopReason: true},
-		sseShapeGenerate: {reqcommon.FieldIndex: true, fieldTokenIDs: true, reqcommon.FieldFinishReason: true, fieldChoiceStopReason: true},
+		sseShapeGenerate: {reqcommon.FieldIndex: true, fieldTokenIDs: true, reqcommon.FieldFinishReason: true, fieldChoiceStopReason: true, fieldWeightVersions: true},
 	}
 	foldedFrameKeys = map[sseShape]map[string]bool{
 		sseShapeChat:     {fieldID: true, fieldObject: true, fieldCreated: true, reqcommon.FieldModel: true, fieldSystemFingerprint: true, reqcommon.FieldChoices: true, reqcommon.FieldUsage: true, fieldMetrics: true},
 		sseShapeText:     {fieldID: true, fieldObject: true, fieldCreated: true, reqcommon.FieldModel: true, fieldSystemFingerprint: true, reqcommon.FieldChoices: true, reqcommon.FieldUsage: true, fieldMetrics: true},
-		sseShapeGenerate: {fieldRequestID: true, reqcommon.FieldChoices: true, reqcommon.FieldUsage: true, fieldMetrics: true},
+		sseShapeGenerate: {fieldRequestID: true, fieldOutputMode: true, reqcommon.FieldChoices: true, reqcommon.FieldUsage: true, fieldMetrics: true},
 	}
 )
 
@@ -164,6 +169,8 @@ type sseChoice struct {
 	finishReason any
 	hasFinish    bool
 	stopReason   any
+	// weightVersions is kept whole: vLLM sends it once, on the last chunk.
+	weightVersions any
 }
 
 func (c *sseChoice) hasContent() bool {
@@ -177,12 +184,13 @@ func (c *sseChoice) hasContent() bool {
 // separate, and merges the usage block the include_usage trailing frame carries.
 //
 // Only the fields a non-streaming reply needs are folded: text content or token
-// ids, role, finish_reason, stop_reason, and usage. Anything else a stream
-// carries is not reassembled: a chat delta's tool_calls, function_call and
-// reasoning, any choice's logprobs, token ids returned alongside text, and
-// per-choice or per-reply extras such as routed_experts and prompt_token_ids. The
-// decode step leaves force-streaming off for a request that declares such a field
-// (see forceStreamLossy); one the request does not declare is caught on the frame
+// ids, role, finish_reason, stop_reason, usage, and a generate reply's
+// output_mode and weight_versions. Anything else a stream carries is not
+// reassembled: a chat delta's tool_calls, function_call and reasoning, any
+// choice's logprobs, token ids returned alongside text, and per-choice or
+// per-reply extras such as routed_experts and prompt_token_ids. The decode step
+// leaves force-streaming off for a request that declares such a field (see
+// forceStreamLossy); one the request does not declare is caught on the frame
 // instead (lossyFrame), and both take the pass-through, which preserves it.
 type sseReassembler struct {
 	shape sseShape
@@ -196,6 +204,7 @@ type sseReassembler struct {
 	object            string
 	systemFingerprint string
 	requestID         string
+	outputMode        string
 	created           any
 	hasCreated        bool
 
@@ -373,12 +382,17 @@ func (r *sseReassembler) addMessages(frame map[string]any) {
 // captureMeta records the envelope fields the first chunk to carry each one
 // provides. object is skipped: the reassembled object is fixed per shape, not
 // the chunk's chat.completion.chunk. The generate shape carries none of these
-// and folds a request_id instead.
+// and folds a request_id and an output_mode instead.
 func (r *sseReassembler) captureMeta(frame map[string]any) {
 	if r.shape == sseShapeGenerate {
 		if r.requestID == "" {
 			if id, ok := frame[fieldRequestID].(string); ok {
 				r.requestID = id
+			}
+		}
+		if r.outputMode == "" {
+			if mode, ok := frame[fieldOutputMode].(string); ok {
+				r.outputMode = mode
 			}
 		}
 		return
@@ -479,6 +493,13 @@ func (r *sseReassembler) foldChoice(choice map[string]any) {
 			// per-request ceiling just as the text shape does.
 			r.contentBytes += int64(len(ids)) * forceStreamBytesPerToken
 		}
+		if v := choice[fieldWeightVersions]; v != nil {
+			acc.weightVersions = v
+			// Half of the choice's overhead holds vLLM's usual single span. Each
+			// weight update during the generation adds a span, so a longer list is
+			// charged for the rest.
+			r.contentBytes += max(0, encodedSize(v)-forceStreamPerChoiceOverheadBytes/2)
+		}
 	case sseShapeText:
 		if text, ok := choice[reqcommon.FieldText].(string); ok {
 			acc.content.WriteString(text)
@@ -555,10 +576,10 @@ func encodedSize(v any) int64 {
 // bufferedBytes is the running size estimate the per-request ceiling bounds: the
 // decoded text held so far for the chat, text, and responses shapes, the
 // per-token estimate (len(ids) * forceStreamBytesPerToken) for the generate
-// shape, the per-choice envelope overhead of each choice kept (see choice), and
-// the retained usage fields (see mergeUsage). The top-level envelope
-// encodeReply adds is covered by the reservation's fixed overhead, so it is not
-// counted here.
+// shape, the per-choice envelope overhead of each choice kept (see choice), a
+// long weight_versions list (see foldChoice), and the retained usage fields (see
+// mergeUsage). The top-level envelope encodeReply adds is covered by the
+// reservation's fixed overhead, so it is not counted here.
 func (r *sseReassembler) bufferedBytes() int64 {
 	return r.contentBytes
 }
@@ -782,6 +803,9 @@ func (r *sseReassembler) encodeChoiceTail(e *replyEncoder, c *sseChoice) {
 	}
 	e.field(reqcommon.FieldFinishReason, c.finishReason)
 	e.field(fieldChoiceStopReason, c.stopReason)
+	if c.weightVersions != nil {
+		e.field(fieldWeightVersions, c.weightVersions)
+	}
 	e.raw("}")
 }
 
@@ -853,16 +877,20 @@ func (r *sseReassembler) terminated() bool {
 
 // encodeEnvelope writes the top-level fields that follow choices. The chat and
 // text shapes share the OpenAI envelope (id, model, object, ...). The generate
-// shape instead carries request_id, prompt_logprobs, and kv_transfer_params, and
-// no object; kv_transfer_params is null in the terminal decode reply, since the
-// remote handoff it would carry is consumed before the client-facing reply.
-// vLLM's non-streaming generate reply also carries model and created, which its
-// stream does not, so the forced reply omits them.
+// shape instead carries request_id, prompt_logprobs, kv_transfer_params, and the
+// output_mode the stream names, and no object; kv_transfer_params is null in the
+// terminal decode reply, since the remote handoff it would carry is consumed
+// before the client-facing reply. vLLM's non-streaming generate reply also
+// carries model and created, which its stream does not, so the forced reply
+// omits them.
 func (r *sseReassembler) encodeEnvelope(e *replyEncoder) {
 	if r.shape == sseShapeGenerate {
 		e.field(reqcommon.FieldKVTransferParams, nil)
 		if r.metrics != nil {
 			e.field(fieldMetrics, r.metrics)
+		}
+		if r.outputMode != "" {
+			e.field(fieldOutputMode, r.outputMode)
 		}
 		e.field(reqcommon.FieldPromptLogprobs, nil)
 		if r.requestID != "" {

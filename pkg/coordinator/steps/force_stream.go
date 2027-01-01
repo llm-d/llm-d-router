@@ -69,8 +69,9 @@ const (
 	// regardless of the exact per-id width.
 	forceStreamBytesPerToken = 16
 	// forceStreamPerChoiceOverheadBytes covers one choice's JSON envelope (its
-	// index, finish_reason, and message or text keys) so a request asking for
-	// many short completions still reserves enough for their structure.
+	// index, finish_reason, and message or text keys, and the usual one-span
+	// weight_versions of a generate choice) so a request asking for many short
+	// completions still reserves enough for their structure.
 	forceStreamPerChoiceOverheadBytes = 256
 	// forceStreamBaseOverheadBytes covers the top-level envelope shared by every
 	// reply: id, model, created, object, and the usage block.
@@ -704,9 +705,10 @@ const thinkingTypeDisabled = "disabled"
 // only text content blocks, so a request declaring tools or turning thinking on
 // takes the pass-through to keep its tool_use or thinking blocks (a server-side
 // block the request does not declare is caught on the frame instead). The generate
-// shape folds only token ids and finish reasons, so it is lossy when
-// sampling_params requests logprobs or prompt_logprobs. The responses shape emits
-// the upstream object verbatim, keeping those fields, so it is not lossy.
+// shape folds no logprobs and no text, so it is lossy when sampling_params
+// requests logprobs or prompt_logprobs, or output_mode requests text. The
+// responses shape emits the upstream object verbatim, keeping those fields, so it
+// is not lossy.
 func forceStreamLossy(shape sseShape, body map[string]any) bool {
 	if shape == sseShapeMessages {
 		if tools, ok := reqcommon.FieldValue(body, reqcommon.FieldTools); ok {
@@ -722,18 +724,23 @@ func forceStreamLossy(shape sseShape, body map[string]any) bool {
 		return false
 	}
 	if shape == sseShapeGenerate {
-		// The generate fold keeps only token ids and finish reasons, so a
-		// sampling_params asking for logprobs, prompt_logprobs or
-		// prompt_logprob_token_ids takes the pass-through to keep them; vLLM
-		// also rejects prompt_logprob_token_ids with stream=true. vLLM leaves both unset (null) by default;
-		// any value, including 0, requests at least the chosen token's logprob,
-		// and -1 requests the whole vocabulary.
+		// The generate fold keeps no logprobs, so a sampling_params asking for
+		// logprobs, prompt_logprobs or prompt_logprob_token_ids takes the
+		// pass-through to keep them; vLLM also rejects prompt_logprob_token_ids
+		// with stream=true. vLLM leaves both unset (null) by default; any value,
+		// including 0, requests at least the chosen token's logprob, and -1
+		// requests the whole vocabulary.
 		if sp, ok := body[reqcommon.FieldSamplingParams].(map[string]any); ok {
 			for _, field := range []string{reqcommon.FieldLogprobs, reqcommon.FieldPromptLogprobs, reqcommon.FieldPromptLogprobTokenIDs} {
 				if _, set := reqcommon.FieldValue(sp, field); set {
 					return true
 				}
 			}
+		}
+		// An output_mode other than tokens adds text to every choice, which the
+		// fold does not keep.
+		if mode, set := reqcommon.FieldValue(body, fieldOutputMode); set && mode != pipeline.GenerateOutputModeTokens {
+			return true
 		}
 		// The top-level return_token_ids adds the prompt's token ids and
 		// multimodal placeholders to the reply, which the fold does not keep.

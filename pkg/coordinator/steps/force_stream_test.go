@@ -1218,6 +1218,7 @@ func TestForceStream_LossyRequest_PassThrough(t *testing.T) {
 		{"chat enable_thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}},
 		{"chat thinking", reqcommon.PathChatCompletions, map[string]any{"chat_template_kwargs": map[string]any{"thinking": true}}},
 		{"chat reasoning_effort", reqcommon.PathChatCompletions, map[string]any{"reasoning_effort": "high"}},
+		{"generate_output_mode_text", reqcommon.PathVLLMGenerate, map[string]any{"output_mode": "text"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2069,6 +2070,124 @@ func TestForceStream_LossyFrameSpentHandoff_Recomputes(t *testing.T) {
 	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultFallbackLossyFrame), 1e-9)
 	require.InDelta(t, 0.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
 	require.InDelta(t, 0.0, forceStreamGauge(t, reg), 1e-9, "reservation released after the fallback")
+}
+
+// TestForceStream_GenerateKeepsHandoff covers the chunks vLLM 0.32 and later
+// stream for /inference/v1/generate: each names the output_mode, and the last one
+// of a choice carries its weight_versions. The forced attempt serves the reply,
+// since a fallback would run the request again without the spent handoff.
+func TestForceStream_GenerateKeepsHandoff(t *testing.T) {
+	var calls []spentHandoffCall
+	server := spentHandoffServer(t, sse(
+		`{"request_id":"g","usage":null,"output_mode":"tokens","choices":[{"index":0,"finish_reason":null,"stop_reason":null,"token_ids":[28715],"routed_experts":null,"sampling_mask":null,"weight_versions":null,"logprobs":null}]}`,
+		`{"request_id":"g","usage":null,"output_mode":"tokens","choices":[{"index":0,"finish_reason":"length","stop_reason":null,"token_ids":[314],"routed_experts":null,"sampling_mask":null,"weight_versions":[{"version":"default","start":0,"end":2}],"logprobs":null}]}`,
+		`{"request_id":"g","usage":{"prompt_tokens":3,"total_tokens":5,"completion_tokens":2},"output_mode":"tokens","choices":[]}`,
+		"[DONE]"), `{}`, &calls)
+	defer server.Close()
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, coordmetrics.Register(reg))
+	coordmetrics.Reset()
+	gwClient := gateway.New(config.GatewayConfig{Address: server.URL})
+	step, err := newForcedDecodeStep(t, gwClient, "1GiB", "1GiB", map[string]any{ParamKVConnector: kv.NIXL})
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, step.Execute(t.Context(), &pipeline.RequestContext{
+		RequestID:    "req-generate-handoff",
+		OriginalPath: reqcommon.PathVLLMGenerate,
+		Model:        "m",
+		KVTransferParams: map[string]any{
+			reqcommon.FieldRemoteBlockIDs: []any{1, 2},
+			reqcommon.FieldRemoteEngineID: "prefill-pod-a",
+		},
+		Body: map[string]any{
+			"model": "m", "stream": false,
+			"token_ids":       []any{1, 2, 3},
+			"output_mode":     "tokens",
+			"sampling_params": map[string]any{"max_tokens": 2},
+		},
+		ResponseWriter: recorder,
+	}))
+
+	require.Len(t, calls, 1, "the decode pod runs the request once")
+	require.True(t, calls[0].hasKV, "the call that serves the reply carries the handoff")
+	require.Equal(t, `{"choices":[{"index":0,"logprobs":null,"token_ids":[28715,314],"finish_reason":"length","stop_reason":null,`+
+		`"weight_versions":[{"end":2,"start":0,"version":"default"}]}],"kv_transfer_params":null,"output_mode":"tokens",`+
+		`"prompt_logprobs":null,"request_id":"g","usage":{"completion_tokens":2,"prompt_tokens":3,"total_tokens":5}}`, recorder.Body.String())
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+}
+
+// TestForceStream_GenerateWeightVersionsFitReservation covers a reply with many
+// choices that all run to the token limit and carry weight_versions. The
+// per-choice overhead covers the field, so the reply stays within its reservation
+// and the forced attempt serves it.
+func TestForceStream_GenerateWeightVersionsFitReservation(t *testing.T) {
+	const choices = 64
+	frames := make([]string, 0, 2*choices+2)
+	for i := range choices {
+		frames = append(frames,
+			fmt.Sprintf(`{"request_id":"g","output_mode":"tokens","choices":[{"index":%d,"token_ids":[1,2]}]}`, i),
+			fmt.Sprintf(`{"request_id":"g","output_mode":"tokens","choices":[{"index":%d,"token_ids":[3,4],"finish_reason":"length","weight_versions":[{"version":"default","start":0,"end":4}]}]}`, i))
+	}
+	frames = append(frames, `{"request_id":"g","output_mode":"tokens","choices":[],"usage":{"prompt_tokens":3,"total_tokens":259,"completion_tokens":256}}`, "[DONE]")
+	var calls atomic.Int32
+	upstream := deliveryUpstream(t, sse(frames...), `{}`, &calls)
+	step, reg := newForceStreamStep(t, upstream.URL, "1GiB")
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, step.Execute(t.Context(), &pipeline.RequestContext{
+		RequestID:        "req-generate-choices",
+		OriginalPath:     reqcommon.PathVLLMGenerate,
+		Model:            "m",
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "m", "stream": false,
+			"token_ids":       []any{1, 2, 3},
+			"sampling_params": map[string]any{"max_tokens": 4, "n": choices},
+		},
+		ResponseWriter: recorder,
+	}))
+
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultForced), 1e-9)
+	require.EqualValues(t, 1, calls.Load(), "the forced attempt serves the reply")
+	require.Equal(t, choices, strings.Count(recorder.Body.String(), `"weight_versions":[{"end":4,"start":0,"version":"default"}]`))
+}
+
+// TestForceStream_GenerateLongWeightVersionsTripCeiling covers weight_versions
+// lists that grew past the per-choice overhead with many weight updates. Every
+// chunk is within the frame limit, but together the lists count against the
+// reservation, so the reply falls back instead of holding more than it reserved.
+func TestForceStream_GenerateLongWeightVersionsTripCeiling(t *testing.T) {
+	const choices = 8
+	const passthroughReply = `{"request_id":"g","choices":[{"index":0,"token_ids":[1,2]}]}`
+	spans := strings.Repeat(`{"version":"default","start":0,"end":1},`, 19) + `{"version":"default","start":1,"end":2}`
+	frames := make([]string, 0, choices+1)
+	for i := range choices {
+		frames = append(frames, fmt.Sprintf(
+			`{"request_id":"g","output_mode":"tokens","choices":[{"index":%d,"token_ids":[1,2],"finish_reason":"length","weight_versions":[%s]}]}`, i, spans))
+	}
+	var calls atomic.Int32
+	upstream := deliveryUpstream(t, sse(append(frames, "[DONE]")...), passthroughReply, &calls)
+	step, reg := newForceStreamStep(t, upstream.URL, "1GiB")
+
+	recorder := httptest.NewRecorder()
+	require.NoError(t, step.Execute(t.Context(), &pipeline.RequestContext{
+		RequestID:        "req-generate-spans",
+		OriginalPath:     reqcommon.PathVLLMGenerate,
+		Model:            "m",
+		KVTransferParams: map[string]any{},
+		Body: map[string]any{
+			"model": "m", "stream": false,
+			"token_ids":       []any{1, 2, 3},
+			"sampling_params": map[string]any{"max_tokens": 2, "n": choices},
+		},
+		ResponseWriter: recorder,
+	}))
+
+	require.InDelta(t, 1.0, forceStreamCount(t, reg, coordmetrics.ForceStreamResultErrorCeiling), 1e-9)
+	require.EqualValues(t, 2, calls.Load(), "a forced attempt, then the pass-through")
+	require.JSONEq(t, passthroughReply, recorder.Body.String())
 }
 
 // TestForceStream_SGLang_SkippedBeforeAttempt covers the kv-sglang connector. An
@@ -3689,6 +3808,17 @@ func TestForceStreamDelivery_SameReply(t *testing.T) {
 				[]string{`{"request_id":"g","choices":[{"index":0,"token_ids":[576,9396]}]}`},
 				`{"request_id":"g","choices":[{"index":0,"token_ids":[`+tokenIDs+","+tokenIDs+","+tokenIDs+","+tokenIDs+`]}]}`,
 				`{"request_id":"g","choices":[{"index":0,"token_ids":[374],"finish_reason":"length"}]}`,
+				"[DONE]"),
+		},
+		{
+			name:        "generate_output_mode",
+			path:        reqcommon.PathVLLMGenerate,
+			incremental: true,
+			body:        map[string]any{"model": "m", "stream": false, "token_ids": []any{1, 2, 3}},
+			stream: fillStream(
+				[]string{`{"request_id":"g","output_mode":"tokens","choices":[{"index":0,"token_ids":[576,9396]}]}`},
+				`{"request_id":"g","output_mode":"tokens","choices":[{"index":0,"token_ids":[`+tokenIDs+","+tokenIDs+","+tokenIDs+","+tokenIDs+`]}]}`,
+				`{"request_id":"g","output_mode":"tokens","choices":[{"index":0,"token_ids":[374],"finish_reason":"length","weight_versions":[{"version":"v2","start":0,"end":3}]}]}`,
 				"[DONE]"),
 		},
 		{
