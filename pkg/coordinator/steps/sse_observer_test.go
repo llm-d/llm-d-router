@@ -317,6 +317,17 @@ func TestForceStream_SSEObserver(t *testing.T) {
 		}, snap.Usage)
 	})
 
+	t.Run("responses_top_level_usage", func(t *testing.T) {
+		stream := sse(`{"type":"response.completed","response":{"id":"r"},"usage":{"input_tokens":12,"output_tokens":3}}`)
+		obs := usage.NewSSEResponseObserver()
+		r := newSSEReassembler(sseShapeResponses, 1)
+		require.NoError(t, scanForcedResponse(strings.NewReader(stream), r, forceStreamSizes{ceiling: 1 << 20}, nil, obs))
+
+		snap := obs.Snapshot()
+		require.Equal(t, 1, snap.StreamedEvents)
+		require.Equal(t, usage.Tokens{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15}, snap.Usage)
+	})
+
 	t.Run("messages_events_populate_usage", func(t *testing.T) {
 		stream := strings.Join([]string{
 			`event: message_start`,

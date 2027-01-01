@@ -280,8 +280,9 @@ func (r *sseReassembler) add(frame map[string]any) {
 // with no terminal event never sets responseObject, so scanForcedResponse treats it
 // as truncated and falls back rather than emitting a reply with no status.
 func (r *sseReassembler) addResponses(frame map[string]any) {
-	switch frame[reqcommon.FieldType] {
-	case responseEventOutputTextDelta:
+	event, _ := frame[reqcommon.FieldType].(string)
+	switch {
+	case event == responseEventOutputTextDelta:
 		// A terminal event already captured the final object; a later delta is
 		// redundant, so ignore it rather than regrow the buffer and risk re-tripping
 		// the ceiling on a reply the pod completed.
@@ -291,7 +292,7 @@ func (r *sseReassembler) addResponses(frame map[string]any) {
 		if delta, ok := frame[fieldDelta].(string); ok {
 			r.contentBytes += int64(len(delta))
 		}
-	case reqcommon.ResponsesEventCompleted, reqcommon.ResponsesEventIncomplete, reqcommon.ResponsesEventFailed:
+	case reqcommon.IsResponsesTerminalEvent(event):
 		if resp, ok := frame[fieldResponse].(map[string]any); ok {
 			r.responseObject = resp
 		}
@@ -628,7 +629,8 @@ func (s *replyStream) drain(final bool) {
 	switch r.shape {
 	case sseShapeResponses:
 		if final {
-			s.e.value(r.responseObject)
+			// The terminal object contains validated raw fields and a mutable usage block.
+			s.e.buf, s.e.err = reqcommon.MarshalRequestBody(r.responseObject)
 		}
 	case sseShapeMessages:
 		hasText := r.messageText.Len() > 0
