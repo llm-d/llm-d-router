@@ -24,12 +24,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	eppRunner "github.com/llm-d/llm-d-router/cmd/epp/runner"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
@@ -163,9 +165,15 @@ dataLayer:
 	names := make([]string, 0, len(list.Items))
 	for _, item := range list.Items {
 		names = append(names, item.GetNamespace()+"/"+item.GetName())
+		assert.Empty(t, item.GetManagedFields(), "cached EndpointSlice keeps managedFields")
 	}
 	sort.Strings(names)
 	require.Equal(t, []string{namespace + "/model-server-d0"}, names)
+
+	require.NotEmpty(t, pod.ManagedFields, "the API server sets managedFields")
+	cached := &corev1.Pod{}
+	require.NoError(t, mgr.GetCache().Get(ctx, client.ObjectKeyFromObject(pod), cached))
+	assert.Empty(t, cached.ManagedFields, "cached Pod keeps managedFields")
 
 	// Changes flow through the same path.
 	require.NoError(t, k8s.Create(ctx, modelSlice("model-server-d1", namespace, "model-server", "d1", "2001:db8::21")))
