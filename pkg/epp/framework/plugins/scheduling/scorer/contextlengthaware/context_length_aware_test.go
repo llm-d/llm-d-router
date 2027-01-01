@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -487,6 +488,18 @@ func TestIncludeMaxOutputTokensFilter(t *testing.T) {
 			}, 200),
 			expected: []string{"long"},
 		},
+		{
+			name:     "negative_output_cap_is_ignored",
+			include:  true,
+			request:  withMaxOutputTokens(createPromptsRequest(200), -150),
+			expected: []string{"long"},
+		},
+		{
+			name:     "overflowing_output_cap_saturates_instead_of_wrapping",
+			include:  true,
+			request:  withMaxOutputTokens(createPromptsRequest(2048), 9223372036854774784),
+			expected: []string{},
+		},
 	}
 
 	for _, tt := range tests {
@@ -512,6 +525,30 @@ func TestIncludeMaxOutputTokensScore(t *testing.T) {
 
 	scores := plugin.Score(ctx, withMaxOutputTokens(createHundredTokenRequest(), 100), endpoints)
 	assert.Greater(t, scores[endpoints[1]], scores[endpoints[0]])
+}
+
+func TestIncludeMaxOutputTokensOverflowScore(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	endpoints := []scheduling.Endpoint{
+		createEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "small"},
+			"10.0.0.1", map[string]string{DefaultContextLengthLabel: "0-2048"}),
+		createEndpoint(k8stypes.NamespacedName{Namespace: "default", Name: "large"},
+			"10.0.0.2", map[string]string{DefaultContextLengthLabel: "2049-8192"}),
+	}
+	plugin := NewContextLengthAware("ctx-aware", &contextLengthAwareParameters{
+		Label:                  DefaultContextLengthLabel,
+		IncludeMaxOutputTokens: true,
+	})
+
+	req := withMaxOutputTokens(createPromptsRequest(2048), 9223372036854774784)
+	assert.Equal(t, math.MaxInt, plugin.getContextLength(req))
+
+	scores := plugin.Score(ctx, req, endpoints)
+	assert.Greater(t, scores[endpoints[0]], 0.0, "small pod fallback score must be positive")
+	assert.Less(t, scores[endpoints[0]], 0.3, "small pod fallback score must stay below in-range threshold")
+	assert.Greater(t, scores[endpoints[1]], 0.0, "large pod fallback score must be positive")
+	assert.Less(t, scores[endpoints[1]], 0.3, "large pod fallback score must stay below in-range threshold")
+	assert.Greater(t, scores[endpoints[1]], scores[endpoints[0]], "overflow fallback must prefer largest-context pod")
 }
 
 func TestContextLengthAwareFilter(t *testing.T) {
@@ -701,6 +738,12 @@ func TestCalculateRangeScoreFallback(t *testing.T) {
 		assert.Greater(t, wideInRange, 0.3, "in-range score must be strictly above 0.3")
 		assert.Less(t, outOfRange, 0.3, "out-of-range score must be strictly below 0.3")
 		assert.Greater(t, wideInRange, outOfRange, "in-range must beat out-of-range")
+	})
+
+	t.Run("extreme_negative_context_length_no_overflow", func(t *testing.T) {
+		score := calculateRangeScore(math.MinInt, contextRange{min: 2048, max: 8192})
+		assert.Greater(t, score, 0.0)
+		assert.Less(t, score, 0.3)
 	})
 }
 
