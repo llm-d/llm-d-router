@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -94,6 +95,10 @@ func NewPluginState(ctx context.Context, opts ...PluginStateOption) *PluginState
 // Note: PluginState uses a sync.Map to back the storage, because it is thread safe.
 // It's aimed to optimize for the "write once and read many times" scenarios.
 type PluginState struct {
+	// Delete must detach the request map and its timestamp together. Shard the
+	// locks so a delete does not block every request using the plugin.
+	requestLocks [64]sync.RWMutex
+
 	// key: RequestID, value: sync.Map[StateKey]StateData
 	storage sync.Map
 	// key: RequestID, value: time.Time
@@ -105,9 +110,17 @@ type PluginState struct {
 	cleanupInterval    time.Duration
 }
 
+func (s *PluginState) requestLock(requestID string) *sync.RWMutex {
+	return &s.requestLocks[xxhash.Sum64String(requestID)%uint64(len(s.requestLocks))]
+}
+
 // Read retrieves data with the given "key" in the context of "requestID" from PluginState.
 // If the key is not present, ErrNotFound is returned.
 func (s *PluginState) Read(requestID string, key StateKey) (StateData, error) {
+	mu := s.requestLock(requestID)
+	mu.RLock()
+	defer mu.RUnlock()
+
 	stateMap, ok := s.storage.Load(requestID)
 	if !ok {
 		return nil, ErrNotFound
@@ -125,6 +138,10 @@ func (s *PluginState) Read(requestID string, key StateKey) (StateData, error) {
 // Write stores the given "val" in PluginState with the given "key" in the context of the given "requestID".
 // Note: overwriting an existing key does NOT trigger OnEvicted on the displaced value.
 func (s *PluginState) Write(requestID string, key StateKey, val StateData) {
+	mu := s.requestLock(requestID)
+	mu.RLock()
+	defer mu.RUnlock()
+
 	s.requestToLastAccessTime.Store(requestID, time.Now())
 	// LoadOrStore applies only to the per-request map. It prevents concurrent
 	// first writes from creating competing maps and losing one writer's keys.
@@ -138,6 +155,10 @@ func (s *PluginState) Write(requestID string, key StateKey, val StateData) {
 // or stores and returns val when no data exists. The boolean reports whether
 // the returned data was already present.
 func (s *PluginState) ReadOrWrite(requestID string, key StateKey, val StateData) (actual StateData, existed bool) {
+	mu := s.requestLock(requestID)
+	mu.RLock()
+	defer mu.RUnlock()
+
 	s.requestToLastAccessTime.Store(requestID, time.Now())
 	// The outer operation chooses one per-request map. The inner operation then
 	// chooses one value for key, so concurrent callers all observe the same winner.
@@ -153,9 +174,13 @@ func (s *PluginState) ReadOrWrite(requestID string, key StateKey, val StateData)
 // per key, so it does not fire OnEvicted on entries that were concurrently
 // removed by a racing DeleteKey (or another Delete) on the same requestID.
 func (s *PluginState) Delete(requestID string) {
+	mu := s.requestLock(requestID)
+	mu.Lock()
 	s.requestToLastAccessTime.Delete(requestID)
 	s.requestLiveness.Delete(requestID)
 	val, ok := s.storage.LoadAndDelete(requestID)
+	mu.Unlock() // OnEvicted can call back into PluginState.
+
 	if !ok {
 		return
 	}

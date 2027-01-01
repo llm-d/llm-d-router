@@ -495,3 +495,46 @@ func TestPluginState_DeleteKey(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "val2", val2.(*pluginTestData).value)
 }
+
+func TestPluginState_ConcurrentWriteAndDelete(t *testing.T) {
+	for _, method := range []string{"write", "read_or_write"} {
+		t.Run(method, func(t *testing.T) {
+			state := NewPluginState(t.Context())
+			for i := range 512 {
+				id := fmt.Sprintf("request-%d", i)
+				state.Write(id, "old", &pluginTestData{})
+				data := &evictableTestData{}
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					<-start
+					state.Delete(id)
+				})
+				wg.Go(func() {
+					<-start
+					if method == "write" {
+						state.Write(id, "new", data)
+					} else {
+						state.ReadOrWrite(id, "new", data)
+					}
+				})
+				close(start)
+				wg.Wait()
+
+				_, indexed := state.LastAccessTime(id) // Read refreshes the timestamp.
+				got, err := state.Read(id, "new")
+				if err == nil {
+					if !indexed {
+						t.Fatalf("%s: stored value has no last access time", id)
+					}
+					assert.Same(t, data, got)
+					assert.Empty(t, data.evictedID)
+				} else {
+					assert.ErrorIs(t, err, ErrNotFound)
+					assert.Equal(t, id, data.evictedID)
+					assert.Equal(t, StateKey("new"), data.evictedKey)
+				}
+			}
+		})
+	}
+}
