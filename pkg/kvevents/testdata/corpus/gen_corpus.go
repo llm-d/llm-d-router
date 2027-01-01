@@ -116,6 +116,35 @@ func vllmBlockStored(hashes []uint64, numTokens int, specKind string, slidingWin
 	return event{tag: "BlockStored", fields: fields}
 }
 
+// vllmGroupStored lists the BlockStored fields vLLM publishes when a request of a hybrid
+// model caches its blocks [first, last) in one cache group. The event names only the
+// last `named` blocks, the ones that a later request can reuse, while token_ids covers
+// the whole range. extra_keys holds one nil per named block for a text prompt.
+func vllmGroupStored(first, last, named, groupIdx int, specKind string, slidingWindow *int) event {
+	hashes := vllmHashes(last)
+	var parent any
+	if first > 0 {
+		parent = hashes[first-1]
+	}
+	fields := []field{
+		{"block_hashes", hashes[last-named:]},
+		{"parent_block_hash", parent},
+		{"token_ids", tokens(last * canonicalBlockSize)[first*canonicalBlockSize:]},
+		{"block_size", canonicalBlockSize},
+		{"lora_id", nil},
+		{"medium", "GPU"},
+		{"lora_name", nil},
+	}
+	if named > 0 {
+		fields = append(fields, field{"extra_keys", make([]any, named)})
+	}
+	fields = append(fields, field{"group_idx", groupIdx}, field{"kv_cache_spec_kind", specKind})
+	if slidingWindow != nil {
+		fields = append(fields, field{"kv_cache_spec_sliding_window", *slidingWindow})
+	}
+	return event{tag: "BlockStored", fields: fields}
+}
+
 func vllmBlockRemoved(hashes []uint64) event {
 	return event{tag: "BlockRemoved", fields: []field{
 		{"block_hashes", hashes},
@@ -167,7 +196,7 @@ func allBlocksCleared() event {
 }
 
 func fixtures() []fixture {
-	slidingWindow := 1024
+	slidingWindow, twoBlockWindow := 1024, 2*canonicalBlockSize
 	sglangRank := 0
 	return []fixture{
 		{
@@ -177,6 +206,24 @@ func fixtures() []fixture {
 		{
 			name:   "vllm_grouped_store_sliding_window",
 			events: []event{vllmBlockStored(vllmHashes(4), 4*canonicalBlockSize, "sliding_window", &slidingWindow)},
+		},
+		{
+			name: "vllm_hybrid_store_sliding_window",
+			events: []event{
+				vllmGroupStored(0, 4, 4, 0, "full_attention", nil),
+				vllmGroupStored(0, 4, 2, 1, "sliding_window", &twoBlockWindow),
+				vllmGroupStored(4, 5, 1, 0, "full_attention", nil),
+				vllmGroupStored(4, 5, 0, 1, "sliding_window", &twoBlockWindow),
+			},
+		},
+		{
+			name: "vllm_hybrid_store_mamba",
+			events: []event{
+				vllmGroupStored(0, 4, 4, 0, "full_attention", nil),
+				vllmGroupStored(0, 4, 1, 1, "mamba", nil),
+				vllmGroupStored(4, 5, 1, 0, "full_attention", nil),
+				vllmGroupStored(4, 5, 0, 1, "mamba", nil),
+			},
 		},
 		{
 			name: "vllm_store_then_removed_tail",
@@ -241,6 +288,18 @@ func encodeValue(enc *msgpack.Encoder, v any) error {
 		return enc.EncodeString(v)
 	case int:
 		return enc.EncodeInt(int64(v))
+	case uint64:
+		return enc.EncodeUint(v)
+	case []any:
+		if err := enc.EncodeArrayLen(len(v)); err != nil {
+			return err
+		}
+		for _, elem := range v {
+			if err := encodeValue(enc, elem); err != nil {
+				return err
+			}
+		}
+		return nil
 	case []uint64:
 		if err := enc.EncodeArrayLen(len(v)); err != nil {
 			return err
