@@ -124,12 +124,6 @@ func (s *LASStrategy) getOrCreateState(id string) *lasState {
 func (s *LASStrategy) Name() string { return "las" }
 
 func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQueueAccessor {
-	type entry struct {
-		service    float64
-		headWaitMs float64
-	}
-
-	entries := make(map[string]entry)
 	minService, maxService := 0.0, 0.0
 	minWait, maxWait := 0.0, 0.0
 	first := true
@@ -143,41 +137,38 @@ func (s *LASStrategy) Pick(_ int, queues map[string]QueueInfo) flowcontrol.FlowQ
 			continue
 		}
 
-		service := s.getOrCreateState(id).Service(now, s.halfLifeSeconds)
-		var headWaitMs float64
+		qi.service = s.getOrCreateState(id).Service(now, s.halfLifeSeconds)
 		if head := qi.Queue.Peek(); head != nil {
-			headWaitMs = float64(time.Since(head.EnqueueTime()).Milliseconds())
+			qi.headWaitMs = float64(time.Since(head.EnqueueTime()).Milliseconds())
 		}
-
-		entries[id] = entry{service: service, headWaitMs: headWaitMs}
+		queues[id] = qi
 
 		if first {
-			minService, maxService = service, service
-			minWait, maxWait = headWaitMs, headWaitMs
+			minService, maxService = qi.service, qi.service
+			minWait, maxWait = qi.headWaitMs, qi.headWaitMs
 			first = false
 		} else {
-			minService = min(minService, service)
-			maxService = max(maxService, service)
-			minWait = min(minWait, headWaitMs)
-			maxWait = max(maxWait, headWaitMs)
+			minService = min(minService, qi.service)
+			maxService = max(maxService, qi.service)
+			minWait = min(minWait, qi.headWaitMs)
+			maxWait = max(maxWait, qi.headWaitMs)
 		}
-	}
-
-	if len(entries) == 0 {
-		return nil
 	}
 
 	var best flowcontrol.FlowQueueAccessor
 	bestScore := math.Inf(-1)
 
-	for id, e := range entries {
+	for _, qi := range queues {
+		if qi.Metrics == nil || qi.Len == 0 {
+			continue
+		}
 		// Invert service: lower attained service → higher score.
-		normService := 1 - rangeNormalize(e.service, minService, maxService)
-		normWait := rangeNormalize(e.headWaitMs, minWait, maxWait)
+		normService := 1 - rangeNormalize(qi.service, minService, maxService)
+		normWait := rangeNormalize(qi.headWaitMs, minWait, maxWait)
 		score := s.weightService*normService + s.weightHeadWait*normWait
 		if score > bestScore {
 			bestScore = score
-			best = queues[id].Queue
+			best = qi.Queue
 		}
 	}
 
