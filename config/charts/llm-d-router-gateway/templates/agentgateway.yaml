@@ -1,0 +1,25 @@
+{{- if eq (lower .Values.provider.name) "agentgateway" }}
+{{- $timeout := toString ((.Values.provider.agentgateway | default dict).endpointPickerTimeout | default "") }}
+{{- if not (regexMatch "^([0-9]{1,5}(h|m|s|ms)){1,4}$" $timeout) }}
+{{- fail (printf ".Values.provider.agentgateway.endpointPickerTimeout must be a duration of up to four <number><h|m|s|ms> parts such as 300s or 1h30m, got %q" $timeout) }}
+{{- end }}
+{{- if regexMatch "^(0{1,5}(h|m|s|ms)){1,4}$" $timeout }}
+{{- fail (printf ".Values.provider.agentgateway.endpointPickerTimeout must be greater than zero, got %q" $timeout) }}
+{{- end }}
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: {{ include "llm-d-router.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "llm-d-router.labels" . | nindent 4 }}
+spec:
+  targetRefs:
+  - group: ""
+    kind: Service
+    name: {{ include "llm-d-router.name" . }}
+  backend:
+    http:
+      requestTimeout: {{ $timeout | quote }}
+{{- end }}
