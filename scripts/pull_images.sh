@@ -69,7 +69,7 @@ if [ "${PULL_EPP_IMAGE}" = "true" ]; then
   ensure_image "${EPP_IMAGE}"
 fi
 ensure_image "${VLLM_IMAGE}"
-"${CONTAINER_RUNTIME}" image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}} revision={{with .Config}}{{with .Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}{{end}}' "${VLLM_IMAGE}" || { echo "ERROR: failed to inspect ${VLLM_IMAGE}" >&2; exit 1; }
+"${CONTAINER_RUNTIME}" image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.ID}}{{end}} revision={{with .Config}}{{with .Labels}}{{index . "org.opencontainers.image.revision"}}{{end}}{{end}}' "${VLLM_IMAGE}" || { echo "ERROR: failed to inspect ${VLLM_IMAGE}" >&2; exit 1; }
 if [ "${PULL_SIDECAR_IMAGE}" = "true" ]; then
   ensure_image "${SIDECAR_IMAGE}"
 fi
