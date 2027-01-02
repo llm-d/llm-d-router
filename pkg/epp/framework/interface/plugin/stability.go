@@ -42,4 +42,7 @@ type PluginMetadata struct {
 	// selects the run mode with a Kubernetes controller manager instead of the
 	// run mode without Kubernetes. See RegisterKubernetesDiscovery.
 	KubernetesDiscovery bool
+	// Rebuildable marks a plugin that config hot reload replaces with a new
+	// instance when its parameters change. See RegisterRebuildable.
+	Rebuildable bool
 }

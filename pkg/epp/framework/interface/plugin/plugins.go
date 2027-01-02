@@ -47,7 +47,8 @@ var ErrStartupOnlyParameter = errors.New("parameter can only change at startup")
 
 // Reconfigurable is an optional interface for plugins whose parameters can
 // change while the EPP runs, through config hot reload (--watch-config-file).
-// The parameters of every other plugin are fixed at startup.
+// Implement it in a plugin that must keep its state; RegisterRebuildable covers
+// plugins without any. The parameters of every other plugin are fixed at startup.
 type Reconfigurable interface {
 	Plugin
 	// PrepareReconfigure validates parameters, a strict decoder over the

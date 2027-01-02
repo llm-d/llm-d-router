@@ -301,17 +301,11 @@ func buildPluginDAG(configuredPlugins []configapiv1.PluginSpec, handle fwkplugin
 	orderedPlugins := []configapiv1.PluginSpec{}
 
 	for _, spec := range configuredPlugins {
-		if parserFunc, ok := fwkplugin.PluginsWithPluginDependencies[spec.Type]; !ok {
-			// Add plugins that don't have dependencies to the graph
-			graph[spec.Name] = []string{}
-		} else {
-			// Ignore extra fields.
-			configStruct, err := parserFunc(fwkplugin.StrictDecoder(spec.Parameters), handle)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse plugin parameters for %s (type: %s): %w", spec.Name, spec.Type, err)
-			}
-			graph[spec.Name] = findPluginDependencies(configStruct)
+		dependencies, err := pluginDependencies(spec, handle)
+		if err != nil {
+			return nil, err
 		}
+		graph[spec.Name] = dependencies
 		pluginMap[spec.Name] = spec
 	}
 
@@ -329,6 +323,21 @@ func buildPluginDAG(configuredPlugins []configapiv1.PluginSpec, handle fwkplugin
 	}
 
 	return orderedPlugins, nil
+}
+
+// pluginDependencies returns the names of the plugins that the parameters of
+// spec reference.
+func pluginDependencies(spec configapiv1.PluginSpec, handle fwkplugin.Handle) ([]string, error) {
+	parserFunc, ok := fwkplugin.PluginsWithPluginDependencies[spec.Type]
+	if !ok {
+		return []string{}, nil
+	}
+	// Ignore extra fields.
+	configStruct, err := parserFunc(fwkplugin.StrictDecoder(spec.Parameters), handle)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse plugin parameters for %s (type: %s): %w", spec.Name, spec.Type, err)
+	}
+	return findPluginDependencies(configStruct), nil
 }
 
 func findPluginDependencies(params any) []string {

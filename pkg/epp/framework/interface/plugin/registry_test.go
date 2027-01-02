@@ -185,6 +185,23 @@ func TestRegisterKubernetesDiscovery(t *testing.T) {
 	assert.True(t, RegistryMetadata["old-k8s-discovery"].Deprecated, "RegisterKubernetesDiscovery cleared the deprecation")
 }
 
+func TestRegisterRebuildable(t *testing.T) {
+	snapshotRegistries(t)
+
+	RegisterRebuildable("stateless-filter", StabilityAlpha, dummyFactory)
+	Register("stateful-filter", StabilityBeta, dummyFactory)
+
+	_, ok := Registry["stateless-filter"]
+	assert.True(t, ok, "factory should be registered")
+	assert.Equal(t, StabilityAlpha, GetPluginStability("stateless-filter"))
+	assert.True(t, IsRebuildable("stateless-filter"))
+	assert.False(t, IsRebuildable("stateful-filter"))
+	assert.False(t, IsRebuildable("unregistered-plugin"))
+
+	RegisterDeprecated("stateless-filter", StabilityAlpha, dummyFactory, "v1.2", "v1.4", "")
+	assert.True(t, IsRebuildable("stateless-filter"), "RegisterDeprecated cleared the mark")
+}
+
 func TestValidatePluginStability(t *testing.T) {
 	snapshotRegistries(t)
 

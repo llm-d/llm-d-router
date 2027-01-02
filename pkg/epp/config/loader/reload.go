@@ -22,8 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
@@ -46,7 +48,9 @@ type Reload struct {
 
 // BuildReload validates a candidate against startup configuration and reuses
 // the existing plugin handle. Outside schedulingProfiles, only the parameters
-// of plugins that implement fwkplugin.Reconfigurable may change.
+// of two kinds of plugins may change: those that implement
+// fwkplugin.Reconfigurable, and those registered with
+// fwkplugin.RegisterRebuildable, which the new scheduler gets as new instances.
 func BuildReload(
 	configBytes []byte,
 	startupSource *configapiv1.EndpointPickerConfig,
@@ -63,10 +67,19 @@ func BuildReload(
 	}
 
 	reconfigurable := reconfigurablePlugins(startupSource, handle)
-	if err := validateStaticReloadConfig(maskParameters(candidate, reconfigurable), maskParameters(startupSource, reconfigurable)); err != nil {
+	rebuildable, err := rebuildablePlugins(startupSource, handle)
+	if err != nil {
+		return nil, err
+	}
+	reloadable := sets.KeySet(reconfigurable).Union(rebuildable)
+	if err := validateStaticReloadConfig(maskParameters(candidate, reloadable), maskParameters(startupSource, reloadable)); err != nil {
 		return nil, err
 	}
 	apply, err := prepareReconfigure(candidate, reconfigurable)
+	if err != nil {
+		return nil, err
+	}
+	rebuilt, err := rebuildPlugins(candidate, startupSource, rebuildable, handle)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +93,7 @@ func BuildReload(
 		return nil, err
 	}
 
-	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, handle)
+	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, rebuiltHandle{Handle: handle, rebuilt: rebuilt})
 	if err != nil {
 		return nil, err
 	}
@@ -108,12 +121,87 @@ func reconfigurablePlugins(startup *configapiv1.EndpointPickerConfig, handle fwk
 	return found
 }
 
+// rebuildablePlugins returns the names of the startup plugins that a reload can
+// replace with a new instance. It leaves out the plugins that another plugin
+// references, because the other plugin would keep the startup instance.
+func rebuildablePlugins(startup *configapiv1.EndpointPickerConfig, handle fwkplugin.Handle) (sets.Set[string], error) {
+	rebuildable, referenced := sets.New[string](), sets.New[string]()
+	for _, spec := range startup.Plugins {
+		if fwkplugin.IsRebuildable(spec.Type) {
+			rebuildable.Insert(pluginSpecName(spec))
+		}
+		dependencies, err := pluginDependencies(spec, handle)
+		if err != nil {
+			return nil, err
+		}
+		referenced.Insert(dependencies...)
+	}
+	return rebuildable.Difference(referenced), nil
+}
+
+// rebuildPlugins returns a new instance, by name, of each rebuildable plugin
+// whose parameters differ from startup. Both configs must hold the same plugins
+// in the same order.
+func rebuildPlugins(candidate, startup *configapiv1.EndpointPickerConfig, rebuildable sets.Set[string], handle fwkplugin.Handle) (map[string]fwkplugin.Plugin, error) {
+	rebuilt := map[string]fwkplugin.Plugin{}
+	for i, spec := range candidate.Plugins {
+		name := pluginSpecName(spec)
+		if !rebuildable.Has(name) {
+			continue
+		}
+		unchanged, err := semanticallyEqual(spec.Parameters, startup.Plugins[i].Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("compare parameters of plugin '%s': %w", name, err)
+		}
+		if unchanged {
+			continue
+		}
+		plugin, err := fwkplugin.Registry[spec.Type](name, fwkplugin.StrictDecoder(spec.Parameters), handle)
+		if err != nil {
+			return nil, fmt.Errorf("plugin '%s' parameters: %w", name, err)
+		}
+		// Producers are created and ordered for the startup data dependencies.
+		if !slices.EqualFunc(dataKeys(plugin), dataKeys(handle.Plugin(name)), sets.Set[fwkplugin.DataKey].Equal) {
+			return nil, fmt.Errorf("%w: plugin '%s' would consume or produce other data", ErrUnsupportedReload, name)
+		}
+		rebuilt[name] = plugin
+	}
+	return rebuilt, nil
+}
+
+// dataKeys returns the data keys that plugin requires, optionally consumes, and
+// produces.
+func dataKeys(plugin fwkplugin.Plugin) []sets.Set[fwkplugin.DataKey] {
+	var consumed fwkplugin.DataDependencies
+	if consumer, ok := plugin.(fwkplugin.ConsumerPlugin); ok {
+		consumed = consumer.Consumes()
+	}
+	var produced map[fwkplugin.DataKey]any
+	if producer, ok := plugin.(fwkplugin.ProducerPlugin); ok {
+		produced = producer.Produces()
+	}
+	return []sets.Set[fwkplugin.DataKey]{sets.KeySet(consumed.Required), sets.KeySet(consumed.Optional), sets.KeySet(produced)}
+}
+
+// rebuiltHandle returns rebuilt plugins in place of the startup instances.
+type rebuiltHandle struct {
+	fwkplugin.Handle
+	rebuilt map[string]fwkplugin.Plugin
+}
+
+func (h rebuiltHandle) Plugin(name string) fwkplugin.Plugin {
+	if plugin, ok := h.rebuilt[name]; ok {
+		return plugin
+	}
+	return h.Handle.Plugin(name)
+}
+
 // maskParameters returns a copy of cfg without the parameters of the named
 // plugins, so comparing two configs ignores them.
-func maskParameters(cfg *configapiv1.EndpointPickerConfig, names map[string]fwkplugin.Reconfigurable) *configapiv1.EndpointPickerConfig {
+func maskParameters(cfg *configapiv1.EndpointPickerConfig, names sets.Set[string]) *configapiv1.EndpointPickerConfig {
 	masked := cfg.DeepCopy()
 	for i := range masked.Plugins {
-		if _, ok := names[pluginSpecName(masked.Plugins[i])]; ok {
+		if names.Has(pluginSpecName(masked.Plugins[i])) {
 			masked.Plugins[i].Parameters = nil
 		}
 	}
@@ -199,9 +287,9 @@ func applySchedulingDefaultsForReload(cfg *configapiv1.EndpointPickerConfig, sta
 	return ensureSchedulingLayerWithRegistration(cfg, handle, handle.GetAllPluginsWithNames(), false)
 }
 
-func semanticallyEqual(a, b *configapiv1.EndpointPickerConfig) (bool, error) {
-	canonical := func(cfg *configapiv1.EndpointPickerConfig) (any, error) {
-		data, err := json.Marshal(cfg)
+func semanticallyEqual(a, b any) (bool, error) {
+	canonical := func(v any) (any, error) {
+		data, err := json.Marshal(v)
 		if err != nil {
 			return nil, err
 		}

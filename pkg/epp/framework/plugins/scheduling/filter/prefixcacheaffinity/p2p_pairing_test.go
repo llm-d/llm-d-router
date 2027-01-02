@@ -101,6 +101,16 @@ func TestPreRequestPairsAffinityOutcomeWithP2PDecision(t *testing.T) {
 			},
 		},
 		{
+			// After a config reload, PreRequest still runs on the startup instance.
+			name: "filtered by an instance that a reload built",
+			run: func(_ *pairedPlugin, request *fwksched.InferenceRequest) {
+				config, endpoints := loadOverrideInput()
+				newTestPairedPlugin(config).Filter(context.Background(), request, endpoints)
+				publishP2PDecision(request, "pulled", "prefill")
+			},
+			want: &series{"prefill", OutcomeLoadOverride, "pulled"},
+		},
+		{
 			name: "filtered twice for one request",
 			run: func(p *pairedPlugin, request *fwksched.InferenceRequest) {
 				_, endpoints := loadOverrideInput()
