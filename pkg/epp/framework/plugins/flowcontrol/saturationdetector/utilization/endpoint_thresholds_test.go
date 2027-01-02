@@ -216,7 +216,7 @@ func TestDetector_EndpointThresholdsPendingDispatches(t *testing.T) {
 			// pending requests, which spread over its threshold of 5.
 			pool:    []fwksched.Endpoint{thresholdEndpoint(0, 0, v(5), v(1)), thresholdEndpoint(60, 0, v(45), v(1))},
 			pending: 5,
-			want:    (60.0/45.0 + 5.0/5.0) / 2,
+			want:    (60.0/45.0 + 1.0) / 2,
 		},
 		{
 			name: "heterogeneous_kv_excludes_endpoint",
@@ -234,7 +234,7 @@ func TestDetector_EndpointThresholdsPendingDispatches(t *testing.T) {
 				thresholdEndpoint(60, 0, v(40), v(1)),
 			},
 			pending: 8,
-			want:    (60.0/40.0 + 8.0/8.0) / 3,
+			want:    (60.0/40.0 + 1.0) / 3,
 		},
 		{
 			name: "heterogeneous_fail_open",
