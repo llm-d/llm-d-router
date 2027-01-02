@@ -620,6 +620,30 @@ func TestQueueBound_IdlePodRebuildsOnceTheQueueDrains(t *testing.T) {
 	}
 }
 
+// roomToConnect is a queue bound at which an SGLang pod loads its snapshot on connect
+// while the messages of that connect are still queued.
+const roomToConnect = 12
+
+// b loses events 1 to 3 while the queue is full. A cursor poll sees the gap first, then
+// event 4 does.
+func TestQueueBound_GapSeenByACursorPollIsCountedOnce(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), roomToConnect, fastCursorPoll)
+	a, _ := p.addSGLangPod(t, "10.0.0.1")
+	b, server := p.addSGLangPod(t, "10.0.0.2")
+	b.storeApplied(t, 0)
+	gaps := metrics.EventsSequenceGaps.WithLabelValues(b.id)
+
+	a.fillQueue(t, 0, roomToConnect)
+	server.setBlock(t, 3, 103)
+	require.Eventually(t, func() bool { return testutil.ToFloat64(gaps) == 1 },
+		5*time.Second, 5*time.Millisecond, "a poll must count the gap")
+	b.store(t, 4)
+	b.requireRefused(t, 1)
+
+	assert.Equal(t, 1.0, testutil.ToFloat64(gaps))
+	assert.Equal(t, 3.0, testutil.ToFloat64(metrics.EventsMissed.WithLabelValues(b.id)))
+}
+
 // The engine of b restarts while b's stream is silent and the queue is full.
 func TestQueueBound_CursorPollShowsARestartWhileTheQueueIsFull(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), sglangQueueDepth, fastCursorPoll)
@@ -722,6 +746,25 @@ func TestQueueBound_ResyncWaitsForTheQueueToDrain(t *testing.T) {
 	server.set(3, buildDistinctBlockStoredPayload(t, 103))
 	b.store(t, 3)
 	requireOneRequest(t, server)
+}
+
+// b publishes nothing after the resync request.
+func TestQueueBound_ResyncOfAnIdlePodWaitsForTheQueueToDrain(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), roomToConnect, fastCursorPoll)
+	a, _ := p.addSGLangPod(t, "10.0.0.1")
+	b, server := p.addSGLangPod(t, "10.0.0.2")
+	b.storeApplied(t, 0)
+
+	release := a.fillQueue(t, 0, roomToConnect)
+	server.setBlock(t, 0, 200)
+	p.manager.RequestResync(b.endpoint)
+	server.requirePolls(t, 4)
+	assert.Equal(t, int32(1), server.requests.Load(), "the queue is full")
+
+	release()
+	b.requireHeld(t, 200)
+	server.requirePolls(t, 4)
+	assert.Equal(t, int32(2), server.requests.Load(), "one snapshot must cover the resync")
 }
 
 func TestQueueBound_SnapshotAfterALossCoversTheResync(t *testing.T) {

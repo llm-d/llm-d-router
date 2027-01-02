@@ -707,10 +707,10 @@ func (p *Pool) offerLive(task *RawMessage) bool {
 	if !p.queueFor(task).offer(task) {
 		return false
 	}
+	p.addQueueDepth(1)
 	if p.recorder != nil {
 		p.recorder.record(task)
 	}
-	p.addQueueDepth(1)
 	return true
 }
 

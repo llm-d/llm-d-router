@@ -404,7 +404,6 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 		if z.hasLastLiveSeq && seq == z.lastLiveSeq {
 			continue
 		}
-		prevLiveSeq, hadLiveSeq := z.lastLiveSeq, z.hasLastLiveSeq
 		seen, known := z.countedThrough()
 		z.lastLiveSeq = seq
 		z.hasLastLiveSeq = true
@@ -415,15 +414,11 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 
 		if z.hasLastSeq && seq > z.lastSeq+1 {
 			missed := seq - z.lastSeq - 1
-			// A dropped frame leaves lastSeq behind, and the sequences up to it are
-			// already counted.
-			countedThrough := z.lastSeq
-			if hadLiveSeq {
-				countedThrough = max(countedThrough, prevLiveSeq)
-			}
-			if seq > countedThrough+1 {
+			// While the snapshot waits, lastSeq stays behind, and the sequences up to
+			// seen are already counted.
+			if seq > seen+1 {
 				metrics.EventsSequenceGaps.WithLabelValues(z.podIdentifier).Inc()
-				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - countedThrough - 1))
+				metrics.EventsMissed.WithLabelValues(z.podIdentifier).Add(float64(seq - seen - 1))
 			}
 			if z.snapshotsFailed() {
 				// No snapshot can fill the gap, so the pod follows live events alone.
@@ -720,8 +715,9 @@ func (z *zmqSubscriber) setLiveOnly(liveOnly bool) {
 // went idle, and a new snapshot fills them. If it moved and no live frame has
 // reached it, pollCursor returns true for the subscriber to reconnect. A
 // publisher that cannot serve a snapshot is still polled, and its gaps are
-// counted without one. A poll decides nothing while a received frame waits,
-// since the cursor can be ahead by that frame's batch alone.
+// counted without one. If the stream is current, a pending resync loads. A
+// poll decides nothing while a received frame waits, since the cursor can be
+// ahead by that frame's batch alone.
 func (z *zmqSubscriber) pollCursor(
 	ctx context.Context, decoder ChunkedSnapshotDecoder, frameWaiting *atomic.Bool,
 ) bool {
@@ -789,6 +785,9 @@ func (z *zmqSubscriber) pollCursor(
 	}
 	if !known || state.Cut < 0 || uint64(state.Cut) <= seen {
 		z.cursorAhead = -1
+		if !failed && z.resync.Load() {
+			z.rebuild(ctx, topic, rebuildResync)
+		}
 		return false
 	}
 	if z.cursorAhead < 0 || uint64(z.cursorAhead) <= seen {
