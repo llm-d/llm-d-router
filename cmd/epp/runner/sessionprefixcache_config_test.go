@@ -60,8 +60,10 @@ func TestSessionPrefixCacheConfiguration(t *testing.T) {
 			defer cancel()
 			opts := runserver.NewOptions()
 			opts.AllowExperimentalPlugins = true
+			// Flow control creates an inflight-load-producer, which brings a token-producer.
 			opts.ConfigText = `apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
+featureGates: [flowControl=false]
 plugins:
 - type: session-prefix-cache-producer
   name: session-cache
