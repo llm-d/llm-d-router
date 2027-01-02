@@ -224,8 +224,13 @@ func blockStoredEventDigestible(
 	return true, ""
 }
 
-// Config holds the configuration for the event processing pool.
+// TransportGRPC selects protobuf streaming from the endpoint's serving port.
+const TransportGRPC = "grpc"
+
+// Config configures KV event ingestion.
 type Config struct {
+	// Transport selects "zmq" (also the default when empty) or "grpc".
+	Transport string `json:"transport,omitempty"`
 	// ZMQEndpoint binds one SUB socket that every engine publishes to (e.g.,
 	// "tcp://127.0.0.1:5557"). The socket cannot tell publishers apart, so the
 	// pod identity comes from the topic and any peer that reaches the socket
@@ -419,6 +424,9 @@ func NewPool(cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProce
 ) (*Pool, error) {
 	if cfg == nil {
 		cfg = DefaultConfig()
+	}
+	if err := validateTransport(cfg); err != nil {
+		return nil, err
 	}
 	if cfg.Concurrency <= 0 {
 		return nil, fmt.Errorf("kvEventsConfig.concurrency must be positive, got %d", cfg.Concurrency)
@@ -775,18 +783,24 @@ func (p *Pool) resetSource(ctx context.Context, msg *RawMessage) {
 	if p.consumer != nil {
 		source := EventSource{
 			Endpoint: podID, Sequence: msg.Sequence, Retired: msg.retire,
-			Resync: msg.resync,
+			ResetGeometry: msg.resetGeometry, Resync: msg.resync,
 		}
 		if err := p.consumer.Reset(ctx, source); err != nil {
 			log.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podID)
 		}
 		return
 	}
-	p.clearPod(ctx, podID, msg.retire)
+	p.clearPod(ctx, podID, msg.retire || msg.resetGeometry)
 }
 
 // processRawMessage decodes the raw message payload using the adapter and processes the resulting event batch.
 func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
+	if task := msg.grpc; task != nil {
+		defer close(task.done)
+		if task.ctx.Err() != nil {
+			return
+		}
+	}
 	logger := log.FromContext(ctx)
 	if msg.reset {
 		p.resetSource(ctx, msg)
@@ -814,7 +828,14 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		)
 	}
 
-	podID, modelName, batch, err := p.decode(ctx, msg)
+	var podID, modelName string
+	var batch EventBatch
+	var err error
+	if msg.grpc != nil {
+		modelName, batch = msg.grpc.modelName, msg.grpc.batch
+	} else {
+		podID, modelName, batch, err = p.decode(ctx, msg)
+	}
 	if err != nil {
 		if msg.subscriberMetrics != nil {
 			msg.subscriberMetrics.RecordEventDropped("decode_error")

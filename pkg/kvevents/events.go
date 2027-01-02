@@ -59,6 +59,17 @@ const (
 	KVCacheSpecKindUnknown          KVCacheSpecKind = "unknown"
 )
 
+// MayOmitBlockHashes reports whether vLLM can store a group of this kind with
+// fewer block hashes than its token_ids cover.
+func (k KVCacheSpecKind) MayOmitBlockHashes() bool {
+	switch k {
+	case KVCacheSpecKindSlidingWindow, KVCacheSpecKindSlidingWindowMla,
+		KVCacheSpecKindMamba, KVCacheSpecKindChunkedLocal:
+		return true
+	}
+	return false
+}
+
 // GenericEvent represents a KV-cache event containing already-parsed data.
 type GenericEvent interface {
 	// Type returns the event type.
@@ -76,8 +87,10 @@ type EventBatch struct {
 }
 
 // RawMessage holds the raw transport-level data from a received pub/sub message.
-// It contains no domain-specific fields — parsing is deferred to the EngineAdapter.
+// The worker decodes raw frames with the EngineAdapter.
 type RawMessage struct {
+	// grpc carries a validated stream batch and its queue acknowledgment.
+	grpc *grpcTask
 	// Topic is the original transport topic string.
 	Topic string
 	// Sequence is the message sequence number from the transport.
@@ -93,6 +106,8 @@ type RawMessage struct {
 	// reset clears the message's pod before later messages on the same queue.
 	reset              bool
 	resetOnDecodeError bool
+	// resetGeometry discards cache formats and groups learned from a replaced publisher.
+	resetGeometry bool
 	// retire marks a final reset: the source endpoint has no subscribers left.
 	retire bool
 	// resync limits a reset or batch to the consumers that requested a resync.

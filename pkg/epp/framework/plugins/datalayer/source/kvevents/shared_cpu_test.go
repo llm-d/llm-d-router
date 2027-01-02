@@ -38,6 +38,7 @@ func TestSharedCPUConfiguration(t *testing.T) {
 		{"missing_selector", `{"modelName":"model","chunkSizeTokens":256}`, "podLabelSelector"},
 		{"missing_port", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue"},"modelName":"model","chunkSizeTokens":16}`, "socketPort"},
 		{"narrow_topic", `{"topicFilter":"kv@node","podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"modelName":"model","chunkSizeTokens":16}`, "topicFilter"},
+		{"grpc_transport", `{"transport":"grpc","podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"modelName":"model","chunkSizeTokens":16}`, "transport"},
 		{"engine_rank_lookup", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557,"grpcBasePort":50051},"modelName":"model","chunkSizeTokens":16}`, "grpcBasePort"},
 		{"missing_model", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"chunkSizeTokens":256}`, "modelName"},
 		{"invalid_minimum", `{"podDiscoveryConfig":{"podLabelSelector":"cache=blue","socketPort":15557},"modelName":"model","chunkSizeTokens":16,"minLoadTokens":17}`, "minLoadTokens"},

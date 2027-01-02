@@ -98,6 +98,9 @@ func SharedCPUFactory(name string, parameters *json.Decoder, handle plugin.Handl
 	if transport.TopicFilter != "kv@" {
 		return nil, errors.New(SharedCPUPluginType + " requires topicFilter kv@ to receive every sequence number")
 	}
+	if transport.Transport == events.TransportGRPC {
+		return nil, errors.New(SharedCPUPluginType + " requires ZMQ transport for the node-local pool")
+	}
 	if pd.GrpcBasePort != 0 {
 		return nil, errors.New(SharedCPUPluginType + " does not support grpcBasePort on a node-local pool")
 	}

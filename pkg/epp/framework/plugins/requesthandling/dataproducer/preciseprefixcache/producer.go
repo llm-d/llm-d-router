@@ -98,6 +98,7 @@ var (
 // relies on, narrowed so tests can substitute a fake.
 type subscriberManager interface {
 	srckvevents.SubscriberLookup
+	srckvevents.ServingStreamManager
 	EnsureSubscriber(
 		ctx context.Context,
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
@@ -336,6 +337,13 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		pool.Start(ctx)
 
 		subscribersManager = kvevents.NewSubscriberManager(pool)
+		if config.KVEventsConfig.Transport == kvevents.TransportGRPC {
+			go func() {
+				<-ctx.Done()
+				subscribersManager.Shutdown(ctx)
+				pool.Shutdown(ctx)
+			}()
+		}
 		if pd := config.KVEventsConfig.PodDiscoveryConfig; pd != nil {
 			//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
 			if port := pd.ReplaySocketPort; port > 0 {

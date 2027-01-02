@@ -32,6 +32,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	events "github.com/llm-d/llm-d-router/pkg/kvevents"
 )
@@ -394,4 +395,43 @@ func TestReconcileSubscriberGRPCDoesNotReuseServerInfoAfterRemoval(t *testing.T)
 	recorder.wait(t)
 	_, endpoints = recorder.GetActiveSubscribers()
 	require.Empty(t, endpoints)
+}
+
+func TestAdvertisedStreamRank(t *testing.T) {
+	protobuf := func(rank *uint32, encoding string, version uint32) *vllmpb.KvEventSource {
+		return &vllmpb.KvEventSource{
+			Transport: events.TransportGRPC, Encoding: encoding, SchemaVersion: version, DataParallelRank: rank,
+		}
+	}
+	zero := protobuf(new(uint32(0)), "protobuf", 1)
+	two := protobuf(new(uint32(2)), "protobuf", 1)
+	zmq := &vllmpb.KvEventSource{Transport: "zmq", DataParallelRank: new(uint32(0))}
+	for _, tc := range []struct {
+		name    string
+		sources []*vllmpb.KvEventSource
+		wanted  *uint32
+		want    uint32
+		wantErr string
+	}{
+		{name: "explicit_zero", sources: []*vllmpb.KvEventSource{zmq, zero}},
+		{name: "matches_routing_rank", sources: []*vllmpb.KvEventSource{zero, two}, wanted: new(uint32(2)), want: 2},
+		{name: "only_zmq", sources: []*vllmpb.KvEventSource{zmq}, wantErr: "no matching"},
+		{name: "wrong_rank", sources: []*vllmpb.KvEventSource{two}, wanted: new(uint32(0)), wantErr: "no matching"},
+		{name: "missing_rank", sources: []*vllmpb.KvEventSource{protobuf(nil, "protobuf", 1)}, wantErr: "omits its rank"},
+		{name: "missing_encoding", sources: []*vllmpb.KvEventSource{protobuf(new(uint32(0)), "", 1)}, wantErr: "unsupported"},
+		{name: "wrong_schema", sources: []*vllmpb.KvEventSource{protobuf(new(uint32(0)), "protobuf", 2)}, wantErr: "unsupported"},
+		{name: "ambiguous_rank", sources: []*vllmpb.KvEventSource{zero, two}, wantErr: "multiple"},
+		{name: "duplicate_rank", sources: []*vllmpb.KvEventSource{zero, zero}, wanted: new(uint32(0)), wantErr: "multiple"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rank, err := advertisedStreamRank(tc.sources, tc.wanted)
+			if tc.wantErr != "" {
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, rank)
+		})
+	}
 }

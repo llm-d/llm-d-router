@@ -163,7 +163,7 @@ func (s *Source) start(consumer events.EventConsumer, opts ...events.SubscriberO
 	if cfg == nil || !cfg.DiscoverPods || cfg.PodDiscoveryConfig == nil || cfg.ZMQEndpoint != "" {
 		return fmt.Errorf("%s requires per-endpoint pod discovery without a global zmqEndpoint", s.typedName.Type)
 	}
-	if cfg.PodDiscoveryConfig.SocketPort <= 0 {
+	if cfg.Transport != events.TransportGRPC && cfg.PodDiscoveryConfig.SocketPort <= 0 {
 		return fmt.Errorf("%s socketPort must be positive, got %d", s.typedName.Type, cfg.PodDiscoveryConfig.SocketPort)
 	}
 	//nolint:staticcheck // SA1019: reading the deprecated field to warn that it is ignored.
@@ -307,6 +307,9 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	}
 	if meta.Address == "" {
 		return nil
+	}
+	if s.config.Transport == events.TransportGRPC {
+		return EnsureServingStream(s.ctx, s.subscribers, meta)
 	}
 	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
 		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)
