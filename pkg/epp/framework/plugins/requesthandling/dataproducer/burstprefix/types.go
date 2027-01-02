@@ -117,6 +117,7 @@ type candidate struct {
 
 // entry is one request collected into a batch window.
 type entry struct {
+	canceled   bool
 	hashes     [][]prefixhash.BlockHash
 	candidates []candidate
 	// enqueued is when the request joined the batch, used to report the window wait.
@@ -131,6 +132,7 @@ type entry struct {
 // together once sealed.
 type batch struct {
 	entries []*entry
+	live    int
 	sealed  chan struct{}
 	closed  bool
 }

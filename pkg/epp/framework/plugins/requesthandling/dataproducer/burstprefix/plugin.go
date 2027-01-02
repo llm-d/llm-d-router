@@ -154,11 +154,15 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		time.AfterFunc(p.window, func() { p.seal(b) })
 	}
 	b := p.batch
-	if p.config.MaxBatchSize != unlimitedBatchSize && len(b.entries) >= p.config.MaxBatchSize {
+	if p.config.MaxBatchSize != unlimitedBatchSize && b.live >= p.config.MaxBatchSize {
 		p.mu.Unlock()
 		return fmt.Errorf("burst prefix batch full: maxBatchSize %d reached", p.config.MaxBatchSize)
 	}
+	if len(b.entries)-b.live > b.live {
+		b.pruneCanceled()
+	}
 	b.entries = append(b.entries, e)
+	b.live++
 	p.mu.Unlock()
 
 	select {
@@ -170,7 +174,10 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		p.mu.Lock()
 		// Once sealed, assign owns the entries outside the lock.
 		if !b.closed {
-			b.entries = slices.DeleteFunc(b.entries, func(candidate *entry) bool { return candidate == e })
+			e.canceled = true
+			e.hashes = nil
+			e.candidates = nil
+			b.live--
 		}
 		p.mu.Unlock()
 		return ctx.Err()
@@ -205,20 +212,34 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 // seal finalizes a batch: it detaches the batch so later requests start a fresh
 // one, computes the joint assignment, and releases all waiting requests.
 func (p *dataProducer) seal(b *batch) {
+	if p.detach(b) {
+		p.finish(b)
+	}
+}
+
+func (p *dataProducer) detach(b *batch) bool {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if b.closed {
-		p.mu.Unlock()
-		return
+		return false
 	}
 	b.closed = true
 	if p.batch == b {
 		p.batch = nil
 	}
-	entries := b.entries
-	p.mu.Unlock()
+	return true
+}
 
-	assign(entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
+func (p *dataProducer) finish(b *batch) {
+	if len(b.entries) != b.live {
+		b.pruneCanceled()
+	}
+	assign(b.entries, p.config.MaxPerReplica, p.config.MinColocateBlocks, p.config.BalanceBy == balanceByTokens)
 	close(b.sealed)
+}
+
+func (b *batch) pruneCanceled() {
+	b.entries = slices.DeleteFunc(b.entries, func(e *entry) bool { return e.canceled })
 }
 
 // Factory is the factory function for the burst prefix cache producer plugin.
