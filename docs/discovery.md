@@ -527,8 +527,9 @@ buffered tail on EPP exit unless the producer is wired to shut the pool down.
 When `watchFile: true` the plugin watches the file via `fsnotify`.  On a
 `Write` or `Create` event it re-reads the file, upserts all current
 endpoints, and deletes any endpoint that was present in the previous load
-but is absent from the new file.  Reload errors are logged but do not
-terminate the plugin -- the datastore retains its previous state.
+but is absent from the new file.  For reload error handling and deletion
+semantics, see
+[How It Works](../pkg/epp/framework/plugins/datalayer/discovery/file/README.md#how-it-works).
 
 Atomic file replacement (write to a temp file then rename) triggers a
 `Create` event and is handled correctly. The plugin also re-reads the file

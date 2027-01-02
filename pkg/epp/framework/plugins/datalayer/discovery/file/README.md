@@ -19,7 +19,7 @@ datastore on each change.
 
 - **Initial load.** On `Start`, the file is read once. Each entry is
   validated (name must be set and unique within its namespace, address must
-  be a parseable IP, port must be in `[1, 65535]`) and valid entries are
+  be a literal IPv4 address, port must be in `[1, 65535]`) and valid entries are
   applied via `notifier.Upsert`. Any file-level problem (open, parse, size
   > 1 MiB) or per-entry validation error causes `Start` to return an error
   and abort startup without closing `Ready()`.
@@ -30,9 +30,11 @@ datastore on each change.
   10 seconds, which picks up changes the watch misses, such as the file being
   moved aside or deleted and recreated. On reload, errors are logged without
   terminating the plugin: invalid entries are skipped while valid entries
-  are applied, and endpoints present in the previous load but absent from
-  the new one are deleted via `notifier.Delete` (file-level read or parse
-  errors leave prior state intact).
+  are applied, and endpoints absent from the new valid set (including
+  previously loaded entries that become invalid) are deleted via
+  `notifier.Delete`. An empty file or a file with no valid entries removes
+  all endpoints. File-level errors (open, read, parse, or size > 1 MiB)
+  leave prior state intact.
 - **Readiness.** The plugin closes its `Ready()` channel after the first
   successful load so callers can gate request-serving components on the
   datastore being populated.
@@ -44,7 +46,7 @@ plugin's `path` parameter.
 
 ```yaml
 endpoints:
-  - name: <string>              # required -- unique within the file
+  - name: <string>              # required -- unique within its namespace
     namespace: <string>         # optional -- defaults to "default"
     address: <IPv4>             # required -- must be a valid IPv4 address
     port: <string>              # required -- integer 1-65535 as a string
@@ -114,8 +116,8 @@ endpoints:
   Objectives (name, priority) can be loaded with `--objectives-file` (see
   [docs/discovery.md](../../../../../../../docs/discovery.md)).
 - Any invalid or duplicate entry on initial load fails `Start` and aborts
-  startup without closing `Ready()`. On `watchFile: true` reloads, invalid
-  entries are logged and skipped while valid entries are applied.
+  startup without closing `Ready()`. For `watchFile: true` reload semantics,
+  see [How It Works](#how-it-works).
 - On Docker Desktop for macOS, replacing a bind-mounted endpoints file from
   the host with an atomic rename does not reach the watch. The change is
   picked up by the next periodic re-read, within 10 seconds.
