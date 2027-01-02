@@ -216,7 +216,25 @@ dataLayer:
 						eppharness.P(1, 0, 0.1), // Winner (Low Queue, Low KV)
 						eppharness.P(2, 10, 0.2),
 					},
-					wantResponses: expectImagesEditsRouteTo("192.168.1.2:8000"),
+					wantResponses: fwkepp.NewRequestBufferedResponse("192.168.1.2:8000", []byte(imagesEditsBody)),
+				},
+				{
+					name: "images edits: model form field rewritten",
+					requests: fwkepp.ReqRaw(
+						map[string]string{
+							":path":                      "/v1/images/edits",
+							"content-type":               "multipart/form-data; boundary=" + imagesEditsBoundary,
+							metadata.ModelNameRewriteKey: modelMyModelTarget,
+							reqcommon.RequestIDHeaderKey: "test-request-id",
+						},
+						imagesEditsBody,
+					),
+					pods: []eppharness.PodState{
+						eppharness.P(0, 3, 0.2),
+						eppharness.P(1, 0, 0.1), // Winner (Low Queue, Low KV)
+					},
+					wantResponses: fwkepp.NewRequestBufferedResponse("192.168.1.2:8000",
+						[]byte(strings.Replace(imagesEditsBody, modelMyModel, modelMyModelTarget, 1))),
 				},
 				{
 					name: "images edits: non-multipart content-type rejected",
@@ -604,12 +622,6 @@ var imagesEditsBody = strings.Join([]string{
 	"--" + imagesEditsBoundary + "--",
 	"",
 }, "\r\n")
-
-// expectImagesEditsRouteTo asserts the multipart request is routed to endpoint with its body
-// forwarded unchanged: multipart payloads are raw bytes, so no model rewrite is applied.
-func expectImagesEditsRouteTo(endpoint string) []*extProcPb.ProcessingResponse {
-	return fwkepp.NewRequestBufferedResponse(endpoint, []byte(imagesEditsBody))
-}
 
 // removeW3CTraceContextHeaders rewrites traced responses into the untraced shape
 // the shared expectations use, where EPP removes the trace headers instead of

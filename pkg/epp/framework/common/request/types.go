@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -100,6 +101,35 @@ func (PayloadBytes) isRequestPayload()          {}
 func (PayloadBytes) IsParsed() bool             { return true }
 func (PayloadBytes) AsMap() (PayloadMap, bool)  { return nil, false }
 func (p PayloadBytes) Marshal() ([]byte, error) { return p, nil }
+
+// MultipartPayload is a multipart/form-data request body kept in its wire
+// encoding, with the position of the model field in it. WithModel replaces only
+// that field, so uploaded media is forwarded as received.
+type MultipartPayload struct {
+	Body []byte
+	// ModelStart and ModelEnd delimit the value of the last model field in Body,
+	// which is the one the model servers read. In a form without a model field,
+	// both are the end of the last part's content.
+	ModelStart, ModelEnd int
+	// ModelPartHeader is the delimiter and header that open a new model part. It
+	// is empty when the form has a model field.
+	ModelPartHeader string
+}
+
+func (MultipartPayload) isRequestPayload()          {}
+func (MultipartPayload) IsParsed() bool             { return true }
+func (MultipartPayload) AsMap() (PayloadMap, bool)  { return nil, false }
+func (p MultipartPayload) Marshal() ([]byte, error) { return p.Body, nil }
+
+// WithModel returns a copy of the form whose model field is model.
+func (p MultipartPayload) WithModel(model string) MultipartPayload {
+	start := p.ModelStart + len(p.ModelPartHeader)
+	return MultipartPayload{
+		Body:       slices.Concat(p.Body[:p.ModelStart], []byte(p.ModelPartHeader+model), p.Body[p.ModelEnd:]),
+		ModelStart: start,
+		ModelEnd:   start + len(model),
+	}
+}
 
 // InferenceRequestBody contains the request-body fields that we parse out as user input,
 // to be used in forming scheduling decisions.
