@@ -6,6 +6,11 @@
 #   user_guide:      non-empty user-facing documentation file
 #   config_example:  non-empty runnable EndpointPickerConfig YAML or recipe file
 plugins:
+  - type: concurrency-detector
+    benchmark: pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency/detector_bench_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency/detector_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency/README.md
+    config_example: test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml
   - type: endpoint-health-filter
     benchmark: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/stall_test.go
     behavioral_test: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/filter_test.go
@@ -16,6 +21,11 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/header_profile_handler_test.go
     user_guide: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/README.md
     config_example: test/testdata/plugins/beta/header-profile-handler.yaml
+  - type: max-saturation-detector
+    benchmark: pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector_bench_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/detector_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite/README.md
+    config_example: test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml
   - type: priority-then-time-eviction-order-policy
     benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
@@ -31,3 +41,8 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
     user_guide: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/README.md
     config_example: test/e2e/artifacts/config/flow-control-eviction-epp-config.yaml
+  - type: utilization-detector
+    benchmark: pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization/detector_bench_test.go
+    behavioral_test: pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization/detector_test.go
+    user_guide: pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization/README.md
+    config_example: test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml
