@@ -113,6 +113,7 @@ type boundedPool struct {
 
 func newBoundedPool(
 	t *testing.T, adapter kvevents.EngineAdapter, maxQueueDepth int, timers kvevents.ReplayTimersForTest,
+	options ...kvevents.SubscriberOption,
 ) *boundedPool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -123,7 +124,7 @@ func newBoundedPool(
 	pool, err := kvevents.NewConsumerPool(cfg, adapter, consumer)
 	require.NoError(t, err)
 	pool.Start(ctx)
-	manager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers)
+	manager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers, options...)
 	t.Cleanup(func() {
 		shutdownSubscriberManager(ctx, manager)
 		cancel()
@@ -397,6 +398,38 @@ func TestQueueBound_WithoutSnapshotDropsOnlyTheRefusedEvents(t *testing.T) {
 	assert.Equal(t, resets, p.consumer.resetCount(pod.endpoint))
 }
 
+func TestQueueBound_SharedPoolClearsOnRefusedEviction(t *testing.T) {
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{}, kvevents.WithResetOnLoss())
+	pod := p.addPod(t, "10.0.0.1", "", buildDistinctBlockStoredPayload)
+	other := p.addPod(t, "10.0.0.2", "", buildDistinctBlockStoredPayload)
+	other.storeApplied(t, 0)
+	pod.storeApplied(t, 0)
+	resets := p.consumer.resetCount(pod.endpoint)
+
+	release := pod.fillQueue(t, 1, 2)
+	pod.send(t, 4, buildBlockRemovedPayload(t, 100))
+	pod.send(t, 5, buildBlockRemovedPayload(t, 101))
+	pod.requireRefused(t, 2)
+	release()
+	requireQueueDepth(t, 0)
+	assert.Empty(t, p.consumer.held(pod.endpoint))
+	assert.Equal(t, resets+1, p.consumer.resetCount(pod.endpoint))
+	other.requireHeld(t, 100)
+
+	pod.store(t, 6)
+	pod.requireHeld(t, 106)
+
+	// A successful store must re-arm the reset for the next overflow.
+	release = pod.fillQueue(t, 7, 2)
+	pod.send(t, 10, buildBlockRemovedPayload(t, 106))
+	pod.requireRefused(t, 3)
+	release()
+	requireQueueDepth(t, 0)
+	assert.Empty(t, p.consumer.held(pod.endpoint))
+	assert.Equal(t, resets+2, p.consumer.resetCount(pod.endpoint))
+	other.requireHeld(t, 100)
+}
+
 func TestQueueBound_RemovalClearsThePodWhenTheQueueIsFull(t *testing.T) {
 	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
 	pod := p.addPod(t, "10.0.0.1", "", buildDistinctBlockStoredPayload)
@@ -551,6 +584,10 @@ func TestQueueBound_PodWaitsForTheQueueToDrain(t *testing.T) {
 	}
 }
 
+// A low watermark of 3 lets the second pod load its snapshot while the
+// first pod's empty batch and the second pod's subscription reset are queued.
+const sglangQueueDepth = 12
+
 // b loses events while the queue is full, then publishes nothing more.
 func TestQueueBound_IdlePodRebuildsOnceTheQueueDrains(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -560,12 +597,12 @@ func TestQueueBound_IdlePodRebuildsOnceTheQueueDrains(t *testing.T) {
 		"without_a_base": {lost: []uint64{0}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
+			p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), sglangQueueDepth, fastCursorPoll)
 			a, _ := p.addSGLangPod(t, "10.0.0.1")
 			b, server := p.addSGLangPod(t, "10.0.0.2")
 			b.storeApplied(t, tc.base...)
 
-			release := a.fillQueue(t, 0, 2)
+			release := a.fillQueue(t, 0, sglangQueueDepth)
 			last := tc.lost[len(tc.lost)-1]
 			server.setBlock(t, int64(last), 100+last) //nolint:gosec // a small sequence
 			b.store(t, tc.lost...)
@@ -585,12 +622,12 @@ func TestQueueBound_IdlePodRebuildsOnceTheQueueDrains(t *testing.T) {
 
 // The engine of b restarts while b's stream is silent and the queue is full.
 func TestQueueBound_CursorPollShowsARestartWhileTheQueueIsFull(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), sglangQueueDepth, fastCursorPoll)
 	a, _ := p.addSGLangPod(t, "10.0.0.1")
 	b, server := p.addSGLangPod(t, "10.0.0.2")
 	b.storeApplied(t, 0)
 
-	release := a.fillQueue(t, 0, 2)
+	release := a.fillQueue(t, 0, sglangQueueDepth)
 	server.setBlock(t, 0, 200)
 	server.mu.Lock()
 	server.publisher = publisherID(1)
@@ -603,9 +640,9 @@ func TestQueueBound_CursorPollShowsARestartWhileTheQueueIsFull(t *testing.T) {
 
 // b connects while the queue is full, and its engine is idle.
 func TestQueueBound_PodThatConnectsWaitsForTheQueueToDrain(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, fastCursorPoll)
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), sglangQueueDepth, fastCursorPoll)
 	a, _ := p.addSGLangPod(t, "10.0.0.1")
-	release := a.fillQueue(t, 0, 2)
+	release := a.fillQueue(t, 0, sglangQueueDepth)
 
 	server, endpoint := p.startSGLangServer(t, "10.0.0.2")
 	server.setBlock(t, 0, 100)
@@ -623,12 +660,12 @@ func TestQueueBound_PodThatConnectsWaitsForTheQueueToDrain(t *testing.T) {
 func TestQueueBound_PodThatReconnectsWaitsForTheQueueToDrain(t *testing.T) {
 	timers := fastCursorPoll
 	timers.RetryInterval = time.Millisecond
-	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, timers)
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), sglangQueueDepth, timers)
 	a, _ := p.addSGLangPod(t, "10.0.0.1")
 	b, server := p.addSGLangPod(t, "10.0.0.2")
 	b.storeApplied(t, 0)
 
-	release := a.fillQueue(t, 0, 2)
+	release := a.fillQueue(t, 0, sglangQueueDepth)
 	server.setBlock(t, 2, 102)
 	server.mu.Lock()
 	server.cursorStep = 1
@@ -650,12 +687,12 @@ func TestQueueBound_PodThatReconnectsWaitsForTheQueueToDrain(t *testing.T) {
 func TestQueueBound_PodWithRefusedEventsDoesNotReconnect(t *testing.T) {
 	timers := fastCursorPoll
 	timers.RetryInterval = time.Millisecond
-	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), 2, timers)
+	p := newBoundedPool(t, engineadapter.NewSGLangAdapter(), sglangQueueDepth, timers)
 	a, _ := p.addSGLangPod(t, "10.0.0.1")
 	b, server := p.addSGLangPod(t, "10.0.0.2")
 	b.storeApplied(t, 0)
 
-	release := a.fillQueue(t, 0, 2)
+	release := a.fillQueue(t, 0, sglangQueueDepth)
 	for i, seq := range []uint64{1, 2} {
 		b.store(t, seq)
 		b.requireRefused(t, i+1)

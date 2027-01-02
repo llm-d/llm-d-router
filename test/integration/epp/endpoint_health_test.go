@@ -38,10 +38,10 @@ import (
 )
 
 // endpointHealthConfigBase routes at random among the endpoints the health
-// filter keeps. The saturation detector's staleness threshold is raised so that
-// its filter cannot drop an endpoint whose polls fail, leaving the health filter
-// as the only check under test. The slots hold the health filter's plugin entry
-// and its profile reference, or nothing.
+// filter keeps. The saturation detector's thresholds are raised so that its
+// filter cannot drop an endpoint whose polls fail or that has open requests,
+// leaving the health filter as the only check under test. The slots hold the
+// health filter's plugin entry and its profile reference, or nothing.
 const endpointHealthConfigBase = `
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
@@ -52,6 +52,7 @@ plugins:
   - type: utilization-detector
     parameters:
       metricsStalenessThreshold: 1h
+      queueDepthThreshold: 1000
 %s
 requestHandler:
   parsers:

@@ -147,14 +147,24 @@ func (p *VllmHTTPParser) RequestStreamUsage(requestPath string, payload request.
 	return m, injected
 }
 
-// decodeGenerateRequest scans the body once and decodes the heavy fields from
-// the slices that the scan returns. A body it cannot read this way goes through
-// encoding/json, which reads the remaining forms and returns the errors.
+// decodeGenerateRequest reads the body and its token IDs in one scan, and
+// decodes the other fields from the slices that the scan returns. A body it
+// cannot read this way goes through encoding/json, which reads the remaining
+// forms and returns the errors.
 func decodeGenerateRequest(rawBody []byte) (*request.GenerateRequest, map[string]any, error) {
-	bodyMap, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	var tokenIDs []uint32
+	bodyMap, ok := parserutil.UnmarshalStrictEnvelopeFunc(rawBody, func(key []byte, i int) (int, bool) {
+		if string(key) != "token_ids" {
+			return i, true
+		}
+		var end int
+		var read bool
+		tokenIDs, end, read = reqcommon.ScanTokenIDList(rawBody, i)
+		return end, read
+	})
 	var generate *request.GenerateRequest
-	if ok {
-		generate, ok = request.GenerateRequestFromEnvelope(bodyMap)
+	if ok = ok && tokenIDs != nil; ok {
+		generate, ok = request.GenerateRequestFromEnvelope(tokenIDs, bodyMap)
 	}
 	if !ok {
 		var err error

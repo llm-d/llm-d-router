@@ -271,7 +271,8 @@ var _ = ginkgo.Describe("Disruption tests", func() {
 
 			modelServers := createModelServersDecode(1)
 
-			standalone.Create(standaloneConfig(), simpleConfig, 1, 8000)
+			// Flow control holds a request for this long while there is no pod.
+			standalone.Create(standaloneConfig(), simpleConfig+"flowControl:\n  noEndpointRequestTTL: 1s\n", 1, 8000)
 
 			_, decodePods := k8s.GetModelServerPods(testConfig, podSelector, prefillSelector, decodeSelector, nsName)
 			gomega.Expect(decodePods).Should(gomega.HaveLen(1))

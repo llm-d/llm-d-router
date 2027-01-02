@@ -86,8 +86,12 @@ func (d *detector) logReplicaCountUnavailable(msg string) {
 }
 
 // requestShare returns this replica's share of an endpoint's request capacity. Shares round
-// up so they never sum below the capacity, and are at least 1.
+// up so they never sum below the capacity, and are at least 1. An engine with a capacity of 0
+// rejects every request, so its share is 0 too.
 func (d *detector) requestShare(capacity int64, replicas int) int64 {
+	if capacity == 0 {
+		return 0
+	}
 	share := math.Ceil(float64(capacity) / float64(replicas) * d.config.budgetOversubscription)
 	return max(int64(share), 1)
 }

@@ -20,7 +20,7 @@ Whether disaggregated serving stages (`conditional-decode`, `encode[0..k]`, `pre
 
 Single-request admission is unsafe when one EPP serves both prefill and decode stages in disaggregated serving. Ad-hoc bypass or ignore flags that skip flow control on decode stages are rejected because every request must traverse flow control without branching admission paths.[^issue-4208-ic-6832828515]
 
-In `cmd/router`, a single EPP [gates every priority band](../../../pkg/epp/flowcontrol/controller/internal/processor.go#L677-L768) on the higher of prefill and decode saturation. Either pool can delay calls to the other. Encode calls face the same limit, but encode-only pods contribute to neither pool.[^pr-5098-rev-6257194435]
+In `cmd/router`, a single EPP [gates every priority band](../../../pkg/epp/flowcontrol/controller/internal/processor.go#L679-L770) on the higher of prefill and decode saturation. Either pool can delay calls to the other. Encode calls face the same limit, but encode-only pods contribute to neither pool.[^pr-5098-rev-6257194435]
 
 The longest measured decode hold in the kind test was 18.1s. The simulator used a 5s KV lease to reproduce expiry. Late calls returned HTTP 500 in failure mode or wrong text with HTTP 200 when simulating vLLM before 0.35.0.[^issue-4208-ic-7943070661]
 

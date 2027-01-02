@@ -731,6 +731,8 @@ when the producer is created; observations require prefix lookups.
 | `llm_d_epp_prefix_indexer_hit_ratio` | Histogram | `plugin_name`, `plugin_type` | Prefix-match hit ratio. |
 | `llm_d_epp_prefix_indexer_hit_bytes` | Histogram | `plugin_name`, `plugin_type` | Bytes matched per lookup. |
 
+The hit metrics are recorded for the same endpoint as the [prefix cache prediction](#prefix-cache-prediction).
+
 ### Prefix cache prediction
 
 The `approx-prefix-cache-producer` and the `precise-prefix-cache-producer` emit these metrics,
@@ -1298,8 +1300,8 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 ### Flow control
 
-Flow Control is disabled by default. These metrics are exposed only when the `flowControl` feature
-gate is enabled with `featureGates: ["flowControl"]`.
+Flow Control is enabled by default. These metrics are not exposed when the `flowControl` feature gate
+is disabled with `featureGates: ["flowControl=false"]`.
 
 These metrics are owned by the EPP Flow Control layer.
 
@@ -1399,12 +1401,13 @@ These metrics are owned by the EPP Flow Control layer.
     `max(prefill, decode)` and is the value used for gating. In monolithic deployments (no role
     labels) all endpoints land in the decode stage. 1.0 is the gating set point; values above 1.0
     indicate the magnitude of oversubscription past it (deliberately not clamped). An empty pool
-    reads as 1.0, and with the default utilization detector, endpoints with missing or stale
-    metrics score as fully saturated (fail-closed).
+    reads as 1.0. The utilization detector scores endpoints with missing or stale metrics
+    according to `stalenessPolicy`: the default `hold` leaves them out. While no endpoint has fresh
+    metrics, it uses the last ones of each for `stalenessHoldDuration`.
 *   **Usage:** When the effective saturation reaches the usage limit threshold, the dispatch cycle
-    skips dispatching and requests remain queued. A reading pinned at exactly 1.0 can be
-    fail-closed stale-metrics or an empty pool rather than genuine overload (which typically reads
-    above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to disambiguate.
+    skips dispatching and requests remain queued. A reading pinned at exactly 1.0 can be an empty
+    pool, or stale metrics under `stalenessPolicy: saturated`, rather than genuine overload (which
+    typically reads above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to disambiguate.
 
 #### `llm_d_epp_utilization_detector_filter_fail_open_total`
 
@@ -1495,8 +1498,11 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `priority`, `inference_pool`
 *   **Description:** Byte-size counterpart of `llm_d_epp_flow_control_capacity_utilization_requests`: the
-    fraction of a priority band's effective byte-size capacity currently occupied (0.0-1.0),
-    aggregated over every flow in the band, with the same default-denominator fallback.
+    fraction of a priority band's effective byte-size capacity currently occupied,
+    aggregated over every flow in the band. For a band that does not configure `maxBytes`, the
+    denominator is its share of the global `flowControl.maxBytes`, so the ratio moves when
+    a band is added or removed. It can exceed 1.0 when that share shrinks below the queued bytes, or
+    when an empty band accepts a request larger than its share.
 *   **Usage:** Memory-pressure equivalent of the request-count ratio; a band can hit its `maxBytes`
     ceiling long before its `maxRequests` one when payloads are large. The same global-cap caveat
     applies — compare against `llm_d_epp_flow_control_global_capacity_utilization_bytes`.
@@ -1756,7 +1762,7 @@ opts in.
 | `llm_d_epp_kv_cache_events_dedup_removed_hashes_suppressed_total` | Counter | - | Deduplicated removal hashes suppressed. |
 | `llm_d_epp_kv_cache_events_dedup_removed_hashes_forwarded_total` | Counter | - | Deduplicated removal hashes forwarded. |
 | `llm_d_epp_kv_cache_events_dedup_filter_entries` | Gauge | - | Block hash counts held by the KV-event dedup filters, one per hash and pod scope, summed across filters; updated when a filter changes. |
-| `llm_d_epp_kv_cache_events_stores_skipped_total` | Counter | `cache_kind`, `reason` | KV store events skipped before prefix indexing. `unresolved_parent` and `unresolved_blocks` count stores that name a block the index does not map, which happens when the EPP missed the store of that block, for example because the engine started first and serves no snapshot. `index_read_failed` counts stores whose parent or blocks could not be looked up, for example while the Redis server of the index is down. |
+| `llm_d_epp_kv_cache_events_stores_skipped_total` | Counter | `cache_kind`, `reason` | KV store events skipped before prefix indexing. Shared CPU sources report `hash_only`, `partial_chunk`, `invalid_block_layout`, `lora`, `mm_mask` or `lookahead` for incompatible stores. `unresolved_parent` and `unresolved_blocks` count stores that name a block the index does not map, which happens when the EPP missed the store of that block, for example because the engine started first and serves no snapshot. `index_read_failed` counts stores whose parent or blocks could not be looked up, for example while the Redis server of the index is down. |
 | `llm_d_epp_kv_cache_events_removals_skipped_total` | Counter | `cache_kind`, `reason` | KV removal events skipped before prefix indexing. |
 | `llm_d_epp_kv_cache_events_unknown_tags_skipped_total` | Counter | `tag` | KV events skipped because the engine adapter does not know their tag. |
 | `llm_d_epp_kv_cache_events_active_subscribers` | Gauge | - | ZMQ subscribers currently managed. |
@@ -1768,8 +1774,9 @@ opts in.
 | `llm_d_epp_kv_cache_events_pool_queue_depth` | Gauge | - | Messages queued across event-pool workers. |
 | `llm_d_epp_kv_cache_events_pool_capacity` | Gauge | - | Event-pool worker capacity. |
 | `llm_d_epp_kv_cache_events_sequence_gaps_total` | Counter | `pod_identifier` | Sequence gaps detected on the ZMQ event stream or by a cursor poll that finds the publisher ahead of the stream. Each gap counts once, also when later frames are dropped until a snapshot can load. |
+| `llm_d_epp_kv_cache_events_sequence_repeats_total` | Counter | `pod_identifier` | Batches with the same sequence number as the preceding batch on a live stream with reset on loss. Each repeat clears the pool before indexing the batch. |
 | `llm_d_epp_kv_cache_events_missed_total` | Counter | `pod_identifier` | Missed KV-event sequence numbers inferred from detected gaps. |
-| `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`, `topic_pod_mismatch`: a per-pod subscription received a topic that names an address other than the dialed host, `queue_full`: the worker's queue was at `maxQueueDepth`, or the pod had a sequence gap while the queue was too long to load a snapshot). Batches without events are not counted as `queue_full` or `replay_cooldown`. Decode failures and topic mismatches without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. |
+| `llm_d_epp_kv_cache_events_dropped_total` | Counter | `pod_identifier`, `reason` | KV-event messages dropped before indexing (`malformed_frame`, `replay_cooldown`, `decode_error`, `topic_pod_mismatch`: a per-pod subscription received a topic that names an address other than the dialed host, `queue_full`: the worker's queue was at `maxQueueDepth`, or the pod had a sequence gap while the queue was too long to load a snapshot). Batches without events are not counted as `queue_full` or `replay_cooldown`. Decode failures and topic mismatches without a subscriber-bound `PodIdentifier` report `pod_identifier="unknown"`. Shared CPU sources use the pool location (`shared-cpu/<source name>/<node IP>`) for `pod_identifier`. `pool_model_mismatch` counts batches for another model. `pool_store_medium_mismatch`, `pool_removal_medium_mismatch` and `pool_clear_medium_mismatch` count individual events for other media. Stores and removals with no medium also count. A clear without a medium applies to the whole pool. `unsupported_pool_layout` counts once when a subscription is disabled. |
 | `llm_d_epp_kv_cache_events_processing_lag_seconds` | Histogram | `engine_type`, `pod_identifier` | Elapsed time from the engine batch timestamp (`EventBatch.Timestamp > 0`) to the indexer applying the batch, which is how far behind the index is for that pod. Observed once per applied batch. A batch whose apply failed, a replayed or snapshot rebuild batch, a batch without a timestamp, and a timestamp from a clock ahead of the router are all left unobserved rather than recorded as zero, so a gap in the series means one of those rather than a fresh index. `engine_type` is bounded by the registered adapters (`vllm`, `sglang`); `pod_identifier` is the subscriber key, the identity whose series are removed with the subscriber, and a batch that arrived without one reports `pod_identifier="unknown"`. This is the router's only per-pod histogram: one pod and engine is 17 series, so the count follows the fleet size. |
 | `llm_d_epp_kv_cache_index_evictions_by_cause_total` | Counter | `reason` | Request keys removed by the memory backend's own eviction paths: `capacity` (main-store LRU bound), `clear` (a cleared pod's emptied keys), `empty` (delete-on-empty after an eviction). The series counts request keys; engine mappings are not counted. |
 | `llm_d_epp_kv_cache_index_truncated_entries_total` | Counter | - | Pods dropped by the index's per-key pod cap. |

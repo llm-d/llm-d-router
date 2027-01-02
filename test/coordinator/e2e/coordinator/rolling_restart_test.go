@@ -322,17 +322,20 @@ func waitForReplicasDiscoverWorkers(nsName, name string) {
 
 // createRevisionModelServers deploys one encode, one prefill, and one decode
 // worker of the rollout revision rev. Each Deployment gets the revision in its
-// name, selector, and pod labels, so the two revisions run side by side. The
-// workers log their HTTP requests, which carry the client's X-Request-Id, so
-// verifyOneRevisionPerRequest can see which revision served each call.
+// name, selector, and pod labels, so the two revisions run side by side. At
+// --v=4, the simulator's DEBUG level, a worker logs each inference call with
+// the client's X-Request-Id, so checkOneRevisionPerRequest can see which
+// revision served each call. --log-http would also log the body of every
+// metrics scrape, about 97% of a worker log, and the followed worker logs then
+// fall tens of seconds behind on a loaded node (#6592).
 func createRevisionModelServers(nsName, rev string) []string {
 	subs := allSubstitutions(nsName)
-	subs["${VLLM_EXTRA_ARGS_E}"] = decodeArgsLogHTTP
-	subs["${VLLM_EXTRA_ARGS_P}"] = decodeArgsLogHTTP
+	args := testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg, "--v=4")
+	subs["${VLLM_EXTRA_ARGS_E}"] = args
+	subs["${VLLM_EXTRA_ARGS_P}"] = args
 	// Two sequences per decode worker and 10ms per token: the restart traffic
 	// stays below the batch, and the overload stage queues on the workers.
-	subs["${VLLM_EXTRA_ARGS_D}"] = testutils.VLLMExtraArgs("--max-model-len=131072", testutils.VLLMStrictArg,
-		"--log-http", "--max-num-seqs=2", "--inter-token-latency=10ms")
+	subs["${VLLM_EXTRA_ARGS_D}"] = testutils.VLLMExtraArgs(args, "--max-num-seqs=2", "--inter-token-latency=10ms")
 
 	docs := e2eutil.RunKustomize(epdPoolsKustomizeDir)
 	docs = e2eutil.SubstituteMany(docs, subs)
@@ -414,10 +417,7 @@ func createHAEndPointPicker(nsName string) []string {
 	gomega.Expect(i).To(gomega.BeNumerically(">=", 0), "the EPP manifest no longer sets --v")
 	// VERBOSE still logs each "Request handled" record, as in haRouterConfig.
 	args[i+1] = "3"
-	// The workers log each HTTP call in full, metrics responses included. The
-	// EPP default scrapes each worker every 50ms, which makes the kubelet rotate
-	// a worker log every few seconds and the log capture lose lines across the
-	// rotation. 250ms matches the router lane, see routerEPPBlock.
+	// 250ms matches the router lane, see routerEPPBlock.
 	args = append(args, "--drain-timeout="+haDrainTimeout, "--refresh-metrics-interval=250ms")
 	deployment.Spec.Template.Spec.Containers[0].Args = args
 	makeHighlyAvailable(&deployment)
@@ -970,10 +970,9 @@ func checkPeersRejoined(replicas *podLogCapture, pods []string) error {
 	return nil
 }
 
-// podLogCapture follows container logs while the spec runs. The workers log
-// each HTTP call, metrics scrapes included, and the router and EPP log each
-// request, so the kubelet rotates their log files within seconds and a final
-// read would miss what the checks look for.
+// podLogCapture follows container logs while the spec runs. The router and EPP
+// log each request, so the kubelet rotates their log files within seconds and a
+// final read would miss what the checks look for.
 type podLogCapture struct {
 	mu   sync.Mutex
 	pods map[string]*capturedLog
@@ -985,7 +984,8 @@ type capturedLog struct {
 	pod, role, revision string
 	mu                  *sync.Mutex
 	buf                 bytes.Buffer
-	last                time.Time
+	// last is the time of the last line read, as the kubelet recorded it.
+	last *metav1.Time
 }
 
 func newPodLogCapture() *podLogCapture {
@@ -1007,9 +1007,11 @@ func (l *capturedLog) text() string {
 // follow streams one container log into the capture until ctx ends. With
 // since nil it starts at the beginning of the log. A stream can end, or stop
 // delivering, before ctx does, for example around a log rotation by the
-// kubelet: follow then opens it again from two seconds before the last data it
-// read. The checks look for request ids, so lines read twice do no harm.
-// Following a pod twice does nothing.
+// kubelet: follow then opens it again from the last line it read. It takes the
+// time from that line, because a stream can be seconds behind the log, and
+// opening it from the time of the read would skip lines. The checks look for
+// request ids, so lines read twice do no harm. Following a pod twice does
+// nothing.
 func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container string, since *metav1.Time,
 	role, revision string) error {
 	c.mu.Lock()
@@ -1020,14 +1022,14 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 	c.mu.Unlock()
 	open := func(since *metav1.Time) (io.ReadCloser, error) {
 		return testConfig.KubeCli.CoreV1().Pods(nsName).GetLogs(pod, &corev1.PodLogOptions{
-			Container: container, Follow: true, SinceTime: since,
+			Container: container, Follow: true, SinceTime: since, Timestamps: true,
 		}).Stream(ctx)
 	}
 	stream, err := open(since)
 	if err != nil {
 		return err
 	}
-	captured := &capturedLog{pod: pod, role: role, revision: revision, mu: &c.mu, last: time.Now()}
+	captured := &capturedLog{pod: pod, role: role, revision: revision, mu: &c.mu, last: since}
 	c.mu.Lock()
 	c.pods[pod] = captured
 	c.mu.Unlock()
@@ -1036,12 +1038,12 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 		defer c.wg.Done()
 		chunk := make([]byte, 64<<10)
 		for {
-			// A worker logs metrics scrapes many times a second, so a stream
-			// that delivers nothing for logStallTimeout has stalled. The
-			// callback closes its own copy of the stream: watchdog.Stop does
-			// not wait for a callback already running, and stream is
-			// reassigned below. Reset can run the callback a second time
-			// once it has fired, so stalled is closed only once.
+			// A stream that delivers nothing for logStallTimeout has stalled,
+			// or its log is quiet. The callback closes its own copy of the
+			// stream: watchdog.Stop does not wait for a callback already
+			// running, and stream is reassigned below. Reset can run the
+			// callback a second time once it has fired, so stalled is closed
+			// only once.
 			cur := stream
 			stalled := make(chan struct{})
 			var stallOnce sync.Once
@@ -1057,7 +1059,9 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 					watchdog.Reset(logStallTimeout)
 					c.mu.Lock()
 					captured.buf.Write(chunk[:n])
-					captured.last = time.Now()
+					if t, ok := lastLineTime(captured.buf.Bytes()); ok {
+						captured.last = &metav1.Time{Time: t}
+					}
 					c.mu.Unlock()
 				}
 			}
@@ -1067,23 +1071,35 @@ func (c *podLogCapture) follow(ctx context.Context, nsName, pod, container strin
 				return
 			}
 			c.mu.Lock()
-			from := metav1.NewTime(captured.last.Add(-2 * time.Second))
+			from := captured.last
 			c.mu.Unlock()
 			select {
 			case <-stalled:
-				// Quiet logs stall too, for example a router once traffic
-				// stops: reopen without noise.
+				// A quiet log, for example once traffic stops: reopen
+				// without noise.
 			default:
-				ginkgo.GinkgoWriter.Printf("log stream of %s ended (%v), reading again from %s\n",
-					pod, err, from.Format(time.RFC3339Nano))
+				ginkgo.GinkgoWriter.Printf("log stream of %s ended (%v), reading again from %s\n", pod, err, from)
 			}
-			if stream, err = open(&from); err != nil {
+			if stream, err = open(from); err != nil {
 				ginkgo.GinkgoWriter.Printf("log stream of %s not reopened: %v\n", pod, err)
 				return
 			}
 		}
 	}()
 	return nil
+}
+
+// lastLineTime returns the time that the kubelet put before the last complete
+// line of a log read with timestamps.
+func lastLineTime(text []byte) (time.Time, bool) {
+	end := bytes.LastIndexByte(text, '\n')
+	if end < 0 {
+		return time.Time{}, false
+	}
+	line := text[bytes.LastIndexByte(text[:end], '\n')+1 : end]
+	stamp, _, _ := bytes.Cut(line, []byte(" "))
+	t, err := time.Parse(time.RFC3339Nano, string(stamp))
+	return t, err == nil
 }
 
 // podRunning reports whether the container of the pod is running.

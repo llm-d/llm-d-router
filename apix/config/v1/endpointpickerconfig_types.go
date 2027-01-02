@@ -57,7 +57,8 @@ type EndpointPickerConfig struct {
 
 	// +optional
 	// FlowControl configures the Flow Control layer.
-	// This configuration is only respected if the "flowControl" FeatureGate is enabled.
+	// Without the "flowControl" FeatureGate, which is enabled by default, only SaturationDetector
+	// is respected.
 	FlowControl *FlowControlConfig `json:"flowControl,omitempty"`
 
 	// +optional
@@ -823,8 +824,11 @@ type PriorityBandConfig struct {
 	// +optional
 	// MaxBytes is the maximum number of queued request bytes for this priority band.
 	// Accepts standard Kubernetes resource quantities (e.g., "1Gi", "500M").
-	// If omitted or "0", the system default (1G) is used. Per-band limits are always bounded; to
-	// effectively remove the bound, set an explicit large value.
+	// If omitted or "0", the band gets an equal share of the global maxBytes: the global limit
+	// divided by the current number of priority bands, including bands that set their own maxBytes.
+	// The share does not refuse a request while the band is empty; the global and per-flow limits
+	// still apply. Per-band limits are always bounded; to effectively remove the bound, set an
+	// explicit large value.
 	MaxBytes *resource.Quantity `json:"maxBytes,omitempty"`
 
 	// +optional

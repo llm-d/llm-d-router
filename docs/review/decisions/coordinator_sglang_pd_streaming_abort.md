@@ -27,8 +27,8 @@ Position B. [Coordinator registers the route](../../../pkg/coordinator/server/se
 
 [Prefill logs the stream error](../../../pkg/coordinator/steps/prefill.go#L351-L363) and signals decode. The direct HTTP path has two outcomes:
 
-- If `serveDecode` returns normally with `out.Cancelled` and the client request remains active, [DecodeStep returns the prefill cause](../../../pkg/coordinator/steps/decode.go#L229-L231) via `context.Cause(ctx)`.
-- If the proxy aborts a committed response because prefill failed, [serveDecode re-panics](../../../pkg/coordinator/steps/decode_proxy.go#L225-L239) with `http.ErrAbortHandler`. This bypasses the cancellation return. The [pipeline](../../../pkg/coordinator/pipeline/pipeline.go#L370-L377) and [direct HTTP handler](../../../pkg/coordinator/server/handlers.go#L86-L100) count the step and request errors as `internal`.
+- If `serveDecode` returns normally with `out.Cancelled` and the client request remains active, [DecodeStep returns the prefill cause](../../../pkg/coordinator/steps/decode.go#L242-L244) via `context.Cause(ctx)`.
+- If the proxy aborts a committed response because prefill failed, [serveDecode re-panics](../../../pkg/coordinator/steps/decode_proxy.go#L240-L255) with `http.ErrAbortHandler`. This bypasses the cancellation return. The [pipeline](../../../pkg/coordinator/pipeline/pipeline.go#L370-L377) and [direct HTTP handler](../../../pkg/coordinator/server/handlers.go#L86-L100) count the step and request errors as `internal`.
 
 [^pr-3511]: [#3511](https://github.com/llm-d/llm-d-router/pull/3511) (human:sagearc)
 [^pr-3511-r4377231436]: [#3511](https://github.com/llm-d/llm-d-router/pull/3511#discussion_r4377231436) (human:roytman)

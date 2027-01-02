@@ -1,8 +1,16 @@
 # Update Log
 
+## 2027-01-02
+
+* **Update**: Reconciled `origin/main` (`#6178`, `#5962`) into the `2026-12-23` refresh branch: preserved [Flow control remains opt-in by default until standalone default-on graduation](decisions/flow_control_opt_in_feature_gate_posture.md) (`#6178`) and [decisions/index.md](decisions/index.md) from `origin/main`, updated [coordinator_step_reruns_handoff_only_no_gateway_5xx_retry.md](decisions/coordinator_step_reruns_handoff_only_no_gateway_5xx_retry.md) for `#5962`, updated shifted Go line anchors in [coordinator_sglang_pd_streaming_abort.md](decisions/coordinator_sglang_pd_streaming_abort.md) and [disaggregated_flow_control_stage_modeling.md](open_questions/disaggregated_flow_control_stage_modeling.md), and regenerated [`docs/review_playbook.md`](../review_playbook.md).
+
 ## 2026-12-31
 
 * **Update**: Merged `origin/main` into the `2026-12-23` refresh branch: kept [Isolate per-request plugin panics and fail-stop on shared loops](decisions/plugin_panic_isolation.md) (`#6302`) and the updated ZMQ KV-events forward-gap rule (`#6188`) from `origin/main`, updated shifted Go line anchors in [coordinator_sglang_pd_streaming_abort.md](decisions/coordinator_sglang_pd_streaming_abort.md) and [p2p_syncer_v2_incremental_and_ttl_expiry.md](decisions/p2p_syncer_v2_incremental_and_ttl_expiry.md), updated [in_process_router_remote_gateway_parity.md](decisions/in_process_router_remote_gateway_parity.md) for `#5972` and [kvevents_tier_scoped_clear_and_offload_tier_names.md](open_questions/kvevents_tier_scoped_clear_and_offload_tier_names.md) for merged `#5910`, and regenerated [`docs/review_playbook.md`](../review_playbook.md).
+
+## 2026-12-29
+
+* **Update**: Recorded in [flow_control_opt_in_feature_gate_posture.md](decisions/flow_control_opt_in_feature_gate_posture.md) and [decisions/index.md](decisions/index.md) that the `flowControl` gate is on by default (`#6178`).
 
 ## 2026-12-28
 

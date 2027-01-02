@@ -33,6 +33,7 @@ func TestIsTokenArrayCompletionsPromptDecodedValues(t *testing.T) {
 		{name: "string array", prompt: []any{"a", "b"}, want: false},
 		{name: "empty array", prompt: []any{}, want: false},
 		{name: "nil", prompt: nil, want: false},
+		{name: "single_token_array_uint32", prompt: []uint32{1, 2}, want: true},
 		{name: "single token array float64", prompt: []any{float64(1), float64(2)}, want: true},
 		{name: "single token array json.Number", prompt: []any{json.Number("1"), json.Number("2")}, want: true},
 		{name: "batch token arrays", prompt: []any{[]any{json.Number("1")}, []any{json.Number("2"), json.Number("3")}}, want: true},

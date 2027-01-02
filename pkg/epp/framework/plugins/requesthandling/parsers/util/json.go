@@ -40,6 +40,7 @@ func ParseRenderRequest(data []byte) (*fwkrh.ParseResult, error) {
 	model, _ := payload["model"].(string)
 	return &fwkrh.ParseResult{
 		Body:                   &fwkrequest.InferenceRequestBody{Payload: fwkrequest.PayloadMap(payload), RawBody: data, Model: model, RenderRequest: true},
+		JSONValidated:          true,
 		SkipResponseProcessing: true,
 	}, nil
 }
@@ -54,28 +55,13 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 	}
 
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
-			return nil, fallbackErr
-		}
+	if err := Unmarshal(data, &fields); err != nil {
+		return nil, err
 	}
-	fallback := make(map[string]any, len(fields))
-	for key, raw := range fields {
-		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
-			fallback[key] = raw
-			continue
-		}
-		var value any
-		decode := Unmarshal
-		if raw[0] == '"' {
-			decode = json.Unmarshal
-		}
-		if err := decode(raw, &value); err != nil {
-			return nil, err
-		}
-		fallback[key] = value
+	if fields != nil {
+		return nil, errors.New("envelope scanner rejected a valid JSON object")
 	}
-	return fallback, nil
+	return map[string]any{}, nil
 }
 
 // UnmarshalStrictEnvelope is UnmarshalEnvelope for callers that decode a raw
@@ -98,19 +84,12 @@ func UnmarshalStrictEnvelopeFunc(data []byte, scan reqcommon.FieldScanner, rawFi
 // scanEnvelope reads the envelope in one pass. ok is false if data is not a valid
 // JSON object. strict is the condition of UnmarshalStrictEnvelope.
 func scanEnvelope(data []byte, scan reqcommon.FieldScanner, rawFields []string) (result map[string]any, strict, ok bool) {
-	result = make(map[string]any, 8)
-	keys := 0
-	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, scan, func(keyBytes []byte, raw json.RawMessage, plainASCII bool) error {
-		keys++
-		key := internKey(keyBytes)
+	return reqcommon.DecodeFields(data, scan, func(key string, raw json.RawMessage, plainASCII bool) any {
 		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
-			result[key] = raw
-			return nil
+			return raw
 		}
-		result[key] = DecodeValidScalar(raw, plainASCII)
-		return nil
+		return DecodeValidScalar(raw, plainASCII)
 	})
-	return result, ok && float64Safe && keys == len(result), ok
 }
 
 // DecodeValidScalar decodes a validated JSON scalar token (string, boolean,
@@ -160,102 +139,5 @@ func Unmarshal(data []byte, v any) error {
 		return ErrTrailingData
 	default:
 		return fmt.Errorf("%w: %v", ErrTrailingData, err)
-	}
-}
-
-// UnmarshalMapWithRawField decodes a JSON object while preserving one field's
-// original JSON representation. All other numbers are preserved as json.Number.
-func UnmarshalMapWithRawField(data []byte, rawField string) (map[string]any, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
-			return nil, fallbackErr
-		}
-	}
-
-	result := make(map[string]any, len(fields))
-	for key, raw := range fields {
-		if key == rawField {
-			result[key] = raw
-			continue
-		}
-
-		var value any
-		if err := Unmarshal(raw, &value); err != nil {
-			return nil, err
-		}
-		result[key] = value
-	}
-	return result, nil
-}
-
-// internKey returns key as a string. It does not allocate for common request
-// fields.
-func internKey(key []byte) string {
-	switch string(key) {
-	case reqcommon.FieldModel:
-		return reqcommon.FieldModel
-	case reqcommon.FieldMessages:
-		return reqcommon.FieldMessages
-	case reqcommon.FieldInput:
-		return reqcommon.FieldInput
-	case reqcommon.FieldTools:
-		return reqcommon.FieldTools
-	case reqcommon.FieldStream:
-		return reqcommon.FieldStream
-	case reqcommon.FieldStreamOptions:
-		return reqcommon.FieldStreamOptions
-	case reqcommon.FieldMaxTokens:
-		return reqcommon.FieldMaxTokens
-	case reqcommon.FieldMaxCompletionTokens:
-		return reqcommon.FieldMaxCompletionTokens
-	case reqcommon.FieldTruncatePromptTokens:
-		return reqcommon.FieldTruncatePromptTokens
-	case reqcommon.FieldPrompt:
-		return reqcommon.FieldPrompt
-	case "temperature":
-		return "temperature"
-	case "top_p":
-		return "top_p"
-	case "n":
-		return "n"
-	case "stop":
-		return "stop"
-	case "seed":
-		return "seed"
-	case "user":
-		return "user"
-	case "tool_choice":
-		return "tool_choice"
-	case "response_format":
-		return "response_format"
-	case "presence_penalty":
-		return "presence_penalty"
-	case "frequency_penalty":
-		return "frequency_penalty"
-	case "logprobs":
-		return "logprobs"
-	case "top_logprobs":
-		return "top_logprobs"
-	case "parallel_tool_calls":
-		return "parallel_tool_calls"
-	case reqcommon.FieldCacheSalt:
-		return reqcommon.FieldCacheSalt
-	case reqcommon.FieldChatTemplateKwargs:
-		return reqcommon.FieldChatTemplateKwargs
-	case reqcommon.FieldContinueFinalMessage:
-		return reqcommon.FieldContinueFinalMessage
-	case reqcommon.FieldAddGenerationPrompt:
-		return reqcommon.FieldAddGenerationPrompt
-	case "chat_template":
-		return "chat_template"
-	case "return_assistant_tokens_mask":
-		return "return_assistant_tokens_mask"
-	case "modalities":
-		return "modalities"
-	case "documents":
-		return "documents"
-	default:
-		return string(key)
 	}
 }

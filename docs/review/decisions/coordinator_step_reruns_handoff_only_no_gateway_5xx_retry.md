@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: "Coordinator step reruns scoped to engine handoff failures rather than Gateway HTTP 5xx retries"
-description: "Coordinator max_step_reruns stays scoped to engine-signaled retryable handoff errors (gRPC routes and HTTP kv-nixl aborted prefill), leaving HTTP 502/503/504 and transport retries to Gateway retry policy."
+description: "Coordinator max_step_reruns stays scoped to engine-signaled retryable handoff errors (plus in-process cmd/router pre-header HTTP transport failures), leaving Gateway HTTP 5xx and transport retries to Gateway retry policy."
 tags: ["project-direction", "coordinator", "gateway"]
 status: stable
 verified: { by: "human:roytman", at: "2026-12-08T14:38:05Z" }
@@ -22,7 +22,7 @@ The decode sidecar retries HTTP 502, 503, 504, and timed-out prefill attempts (`
 
 # Outcome
 
-Position B. The sidecar talks to a fixed EPP-selected pod where retrying a 502/503/504 mitigates a full accept queue, whereas the Coordinator talks only to the Gateway and cannot tell a worker 5xx from Envoy errors or Gateway load-shedding.[^issue-3156-ic-7520369042] Re-running from the Coordinator on Gateway 5xx would amplify shedding load; `max_step_reruns` remains scoped to repairing failed phase handoffs signaled by the engine (gRPC `UNAVAILABLE`/`retryable: true` and HTTP `kv-nixl` aborted prefill without `remote_block_ids`), and transport and HTTP `5xx` retries belong in Gateway policy.[^issue-3156-ic-7520369042][^issue-3156-ic-7551527158]
+Position B. The sidecar talks to a fixed EPP-selected pod where retrying a 502/503/504 mitigates a full accept queue, whereas the Coordinator talks only to the Gateway and cannot tell a worker 5xx from Envoy errors or Gateway load-shedding.[^issue-3156-ic-7520369042] Re-running from the Coordinator on Gateway 5xx would amplify shedding load; behind a Gateway `max_step_reruns` remains scoped to repairing failed phase handoffs signaled by the engine (gRPC `UNAVAILABLE`/`retryable: true` and HTTP `kv-nixl` aborted prefill without `remote_block_ids`), and transport and HTTP `5xx` retries belong in Gateway policy.[^issue-3156-ic-7520369042][^issue-3156-ic-7551527158] In `cmd/router` (`gwClient.IsInProcess()`, where Coordinator dials worker pods directly), `#5962` also triggers `StepRerunError` when an HTTP `prefill` or non-SGLang `decode` call fails before response headers (excluding header timeouts).
 
 [^issue-3156-ic-7496179705]: [#3156](https://github.com/llm-d/llm-d-router/issues/3156#issuecomment-7496179705) (human:chalshik)
 [^issue-3156-ic-7520369042]: [#3156](https://github.com/llm-d/llm-d-router/issues/3156#issuecomment-7520369042) (human:roytman)

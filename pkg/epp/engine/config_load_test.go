@@ -72,7 +72,7 @@ func TestLoadRawConfig(t *testing.T) {
 	fromFile, err := LoadRawConfig(ctx, &Config{ConfigFile: cfgPath})
 	require.NoError(t, err)
 	assert.Equal(t, []byte(minimalConfigYAML), fromFile.StartupConfigBytes)
-	assert.False(t, fromFile.FeatureGates[flowcontrol.FeatureGate])
+	assert.True(t, fromFile.FeatureGates[flowcontrol.FeatureGate])
 
 	t.Setenv("EPP_STARTUP_CONFIG_REVISION", "from-env")
 	synctest.Test(t, func(t *testing.T) {

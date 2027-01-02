@@ -60,7 +60,7 @@ With an [`engine-capacity-extractor`](../../../datalayer/attribute/enginecapacit
   ```
 
   Pods with `--max-num-seqs 8` get a limit of 12, and pods with `--max-num-seqs 4` one of 6.
-- An `EndpointLimit` above the requests that the engine accepts logs a warning with the numbers. With `dynamicBudget`, the limits of all replicas count together. The detector logs the first such endpoint, and another one only when its engine accepts fewer. In tokens mode the request limit is not used and nothing is compared.
+- An `EndpointLimit` above the requests that the engine accepts logs a warning with the numbers. With `dynamicBudget`, the limits of all replicas count together. The detector logs once for each distinct number of requests that an engine accepts. In tokens mode the request limit is not used and nothing is compared.
 
 The extractor is an Alpha plugin and needs `--allow-experimental-plugins`. Its README lists the flags. It does not read SGLang's `--max-running-requests`, so SGLang pods need a `maxConcurrency` and are not compared.
 

@@ -260,7 +260,7 @@ func parseTokenIDList(value any) []uint32 {
 		// Reads every number form the decoded paths below read: the
 		// canonical integers, whole decimals, and exponents. Returns nil for
 		// an empty, trailing, or malformed value, which they refuse too.
-		ids, _ := fwkrequest.ParseTokenIDList(v)
+		ids, _, _ := reqcommon.ParseTokenIDList(v)
 		return ids
 	case []any:
 		ids, err := reqcommon.ParseTokenIDs(v)
