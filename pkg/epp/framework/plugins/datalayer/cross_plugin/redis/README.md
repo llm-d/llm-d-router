@@ -18,9 +18,15 @@ plugins:
     name: redis
     parameters:
       address: my-router-redis:6379
+      username: router
       passwordFile: /var/run/secrets/redis/password
       stateTTL: 2s
       coordinationTTL: 180s
+      tls:
+        caCertPath: /etc/redis/certs/ca.crt
+        certPath: /etc/redis/certs/tls.crt
+        keyPath: /etc/redis/certs/tls.key
+        serverName: my-router-redis
 
 dataLayer:
   crossReplica:
@@ -30,6 +36,8 @@ dataLayer:
 Parameters:
 
 - `address`: Redis address. Defaults to `localhost:6379`.
+- `username`: Optional Redis ACL username. Plaintext is accepted. The password
+  still comes from `passwordEnv` or `passwordFile`.
 - `passwordEnv`: Optional name of an environment variable containing the Redis
   password.
 - `passwordFile`: Optional path to a file containing the Redis password.
@@ -41,6 +49,18 @@ Parameters:
   `2s` and must be at least `1ms`.
 - `coordinationTTL`: Expiration for request-level coordination values. Defaults
   to `180s` and must be at least `1ms`.
+- `tls`: Optional TLS client settings. Presence of the block enables TLS.
+  - `caCertPath`: Absolute path to a PEM CA bundle used to verify the server.
+  - `certPath` / `keyPath`: Absolute paths to the client certificate and key
+    for mTLS. Both must be set together. The files are read on each new
+    connection, so a rotated certificate does not require an EPP restart. The CA
+    bundle is read once at startup.
+  - `serverName`: Optional SNI and certificate hostname expected from the
+    server.
+  - `minVersion`: Minimum TLS version. Defaults to `VersionTLS12`. Supported
+    values: `VersionTLS12`, `VersionTLS13`.
+  - `insecureSkipVerify`: Skip server certificate verification. Ignored when
+    `caCertPath` is set. Intended for local testing only.
 
 ### Publisher timing
 
@@ -75,9 +95,8 @@ write timeouts use the client library's defaults and have no plugin parameters.
 
 ### Redis requirements
 
-TLS and Redis ACL usernames are not supported. Connections use unencrypted TCP.
-Optional password authentication uses the default Redis user. Managed Redis
-services that require TLS or an ACL username cannot use this plugin.
+Connections use plaintext TCP unless a `tls` block is configured. Optional
+password authentication uses the default Redis user unless `username` is set.
 
 The configured Redis server must support field expiration and `SET NX GET`.
 Redis 7.4 or newer is required.
