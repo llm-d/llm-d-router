@@ -716,6 +716,39 @@ func TestDisaggregate_DecodeSkipsExternalKV(t *testing.T) {
 			payload: fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"prompt_logprobs":0}`)},
 		},
 		{
+			name:    "chat_beam_search",
+			path:    reqcommon.PathChatCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldUseBeamSearch: true, reqcommon.FieldN: float64(4)},
+		},
+		{
+			name:    "completions_beam_search",
+			path:    reqcommon.PathCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldUseBeamSearch: true, reqcommon.FieldN: float64(4)},
+		},
+		{
+			name:    "completions_beam_search_number",
+			path:    reqcommon.PathCompletions,
+			payload: fwkrequest.PayloadMap{reqcommon.FieldUseBeamSearch: float64(1)},
+		},
+		{
+			name:               "completions_beam_search_number_zero",
+			path:               reqcommon.PathCompletions,
+			payload:            fwkrequest.PayloadMap{reqcommon.FieldUseBeamSearch: float64(0)},
+			expectDisaggregate: true,
+		},
+		{
+			name:               "completions_beam_search_string_false",
+			path:               reqcommon.PathCompletions,
+			payload:            fwkrequest.PayloadMap{reqcommon.FieldUseBeamSearch: "false"},
+			expectDisaggregate: true,
+		},
+		{
+			name:               "chat_beam_search_false",
+			path:               reqcommon.PathChatCompletions,
+			payload:            fwkrequest.PayloadMap{reqcommon.FieldUseBeamSearch: false},
+			expectDisaggregate: true,
+		},
+		{
 			name:               "sglang_generate_prompt_logprobs",
 			path:               reqcommon.PathSGLangGenerate,
 			payload:            fwkrequest.PayloadMap{reqcommon.FieldSamplingParams: json.RawMessage(`{"prompt_logprobs":0}`)},

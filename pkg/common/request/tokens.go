@@ -25,6 +25,7 @@ import (
 	"maps"
 	"math"
 	"strconv"
+	"strings"
 )
 
 // CapSingleToken rewrites body into a synthetic, non-streaming,
@@ -168,8 +169,10 @@ func OutputChoiceCount(body map[string]any, apiType APIType) int {
 
 // SkipsExternalKV reports whether vLLM computes the whole prompt of body
 // itself and does not load KV from its KV connector, as it does for a request
-// that asks for prompt logprobs. KV that a prefill pod transfers for such a
-// request goes unused. CapSingleToken removes the prompt logprob fields.
+// that asks for prompt logprobs or beam search. KV that a prefill pod transfers
+// for such a request goes unused, and vLLM's Rust frontend rejects a beam search
+// request that carries transfer params. CapSingleToken removes the prompt
+// logprob fields.
 func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 	switch apiType {
 	case APITypeVLLMGenerate:
@@ -181,14 +184,16 @@ func SkipsExternalKV(body map[string]any, apiType APIType) bool {
 			fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
 	case APITypeCompletions:
 		// vLLM derives prompt_logprobs from logprobs when echo is set.
-		return fieldSet(body, FieldPromptLogprobs) ||
+		return beamSearchEnabled(body) ||
+			fieldSet(body, FieldPromptLogprobs) ||
 			fieldTrue(body, FieldEcho) && fieldSet(body, FieldLogprobs)
 	case APITypeChatCompletions:
 		// vLLM derives prompt_logprobs from top_logprobs, which defaults to 0,
 		// when echo is set. Its Rust frontend does so only for a non-streaming
 		// request and loads connector KV for a streaming one, so a streaming
 		// echo keeps P/D.
-		return fieldSet(body, FieldPromptLogprobs) ||
+		return beamSearchEnabled(body) ||
+			fieldSet(body, FieldPromptLogprobs) ||
 			fieldTrue(body, FieldEcho) && !fieldTrue(body, FieldStream)
 	default:
 		return false
@@ -253,8 +258,8 @@ func SkipsPrefixCache(body map[string]any, apiType APIType) bool {
 		}
 		return fieldSet(sp, FieldPromptLogprobs) || fieldSet(sp, FieldPromptLogprobTokenIDs)
 	case APITypeCompletions, APITypeChatCompletions:
-		// Beam search computes no prompt logprobs.
-		return SkipsExternalKV(body, apiType) && !BoolFieldEnabled(body, FieldUseBeamSearch)
+		// Beam search computes no prompt logprobs and reads the prefix cache.
+		return SkipsExternalKV(body, apiType) && !beamSearchEnabled(body)
 	default:
 		return false
 	}
@@ -436,6 +441,38 @@ func BoolFieldEnabled(body map[string]any, field string) bool {
 	}
 	enabled, isBool := v.(bool)
 	return !isBool || enabled
+}
+
+// ParseBool parses a boolean string with the values the model servers' request
+// parsing (pydantic) accepts, in any letter case.
+func ParseBool(value string) (bool, error) {
+	switch strings.ToLower(value) {
+	case "1", "on", "t", "true", "y", "yes":
+		return true, nil
+	case "0", "off", "f", "false", "n", "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid boolean %q", value)
+}
+
+// beamSearchEnabled reports whether vLLM runs beam search for body. Its Python
+// frontend also accepts 0, 1, and the strings ParseBool accepts. A value vLLM
+// rejects counts as enabled.
+func beamSearchEnabled(body map[string]any) bool {
+	v, set := FieldValue(body, FieldUseBeamSearch)
+	if !set {
+		return false
+	}
+	switch b := v.(type) {
+	case bool:
+		return b
+	case string:
+		enabled, err := ParseBool(b)
+		return err != nil || enabled
+	default:
+		n, err := NonNegativeInt(v)
+		return err != nil || n != 0
+	}
 }
 
 var (
