@@ -95,6 +95,7 @@ func TestRunAnalyzePrintsLadder(t *testing.T) {
 	require.Contains(t, lines, "  Observed (router)  router-predicted cached tokens       66.7% (1 of 2 records)")
 	require.Contains(t, lines, "  Observed (engine)  engine-reported cached tokens           n/a")
 	require.Contains(t, lines, "records: 2 (0 failed, 0 without block hashes), endpoints: 2, blocks: 6")
+	require.Contains(t, lines, "  scorers and picker                                       33.3%  in 1 of 2 records")
 }
 
 func TestRunAnalyzeReplaysOneProfile(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
@@ -58,6 +59,18 @@ type ladder struct {
 	predictedRecords int
 	engine           rung // the engine's reported cached tokens
 	engineRecords    int
+
+	// lost is what routed gave up against the longest prefix in its caches.
+	lost map[string]*loss
+}
+
+// pickLoss names the loss between the best candidate and the router's pick.
+// Every other loss has the name of a filter.
+const pickLoss = "scorers and picker"
+
+// loss is the cached prefix that a filter or the pick gave up.
+type loss struct {
+	blocks, records int
 }
 
 // computeLadder replays records, in time order, through cache models with
@@ -128,6 +141,7 @@ func computeLadder(records []capture.Record, fleetBlocks int) (ladder, error) {
 		l.perfect.add(bestHits, n)
 		perfect[best].store(blocks)
 
+		l.addLosses(routed, r, candidates)
 		l.routed.add(routed[r.Endpoint].prefix(blocks), n)
 		routed[r.Endpoint].store(blocks)
 
@@ -144,6 +158,42 @@ func computeLadder(records []capture.Record, fleetBlocks int) (ladder, error) {
 		return l, errors.New("no record with block hashes and an endpoint")
 	}
 	return l, nil
+}
+
+// addLosses charges the pick with the prefix it gave up against the best of
+// candidates, and each filter with the drop of the longest prefix across it.
+// An endpoint that no record could go to has no cache.
+func (l *ladder) addLosses(caches map[string]*lru, r capture.Record, candidates []string) {
+	longest := func(endpoints []string) int {
+		hits := 0
+		for _, e := range endpoints {
+			if c := caches[e]; c != nil {
+				hits = max(hits, c.prefix(r.BlockHashes))
+			}
+		}
+		return hits
+	}
+	lose := func(name string, blocks int) {
+		if blocks <= 0 {
+			return
+		}
+		if l.lost == nil {
+			l.lost = map[string]*loss{}
+		}
+		if l.lost[name] == nil {
+			l.lost[name] = &loss{}
+		}
+		l.lost[name].blocks += blocks
+		l.lost[name].records++
+	}
+	routed := caches[r.Endpoint].prefix(r.BlockHashes)
+	best := max(routed, longest(candidates))
+	lose(pickLoss, best-routed)
+	for _, filter := range slices.Backward(r.Filters) {
+		removed := longest(filter.Removed)
+		lose(filter.Name, removed-best)
+		best = max(best, removed)
+	}
 }
 
 // perfectPick returns the candidate whose cache holds the longest prefix of
@@ -222,9 +272,32 @@ func (l ladder) write(w io.Writer) error {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(w, "records: %d (%d failed, %d without block hashes), endpoints: %d, blocks: %d\n",
-		l.records, l.failed, l.noHashes, l.endpoints, l.ideal.blocks)
-	return err
+	if _, err := fmt.Fprintf(w, "records: %d (%d failed, %d without block hashes), endpoints: %d, blocks: %d\n",
+		l.records, l.failed, l.noHashes, l.endpoints, l.ideal.blocks); err != nil {
+		return err
+	}
+	return l.writeLosses(w)
+}
+
+// writeLosses prints who gave up a cached prefix, the largest loss first.
+func (l ladder) writeLosses(w io.Writer) error {
+	if len(l.lost) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintln(w, "\nLOST (longest prefix in the caches of Routed that the request did not get, in blocks)"); err != nil {
+		return err
+	}
+	names := slices.SortedFunc(maps.Keys(l.lost), func(a, b string) int {
+		return cmp.Or(cmp.Compare(l.lost[b].blocks, l.lost[a].blocks), cmp.Compare(a, b))
+	})
+	for _, name := range names {
+		lost := l.lost[name]
+		share := rung{hits: lost.blocks, blocks: l.routed.blocks}
+		if _, err := fmt.Fprintf(w, "  %-55s %6s  in %d of %d records\n", name, share, lost.records, l.records); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // lru is a block cache that evicts the least recently stored block.

@@ -44,9 +44,21 @@ go run ./tools/doctor compare before.ndjson after.ndjson
 
 It pairs the decisions of each profile in order, lists where the prompt blocks, the candidates, the endpoint or the predicted cached tokens differ, and fails if any do. It also fails on [records without block hashes](#what-a-record-holds), because nothing shows that both captures saw the same prompt.
 
+## Where cache hits are lost
+
+Below the ladder, `doctor analyze` prints the cached prefixes that the router's picks gave up, in the caches it replays for `Routed`:
+
+```
+LOST (longest prefix in the caches of Routed that the request did not get, in blocks)
+  concurrency-detector                                     12.4%  in 310 of 5210 records
+  scorers and picker                                        3.1%  in 95 of 5210 records
+```
+
+A filter is charged with the drop of the longest cached prefix across it, in the order the filters ran. When two filters remove endpoints that hold the same prefix, the later one is charged. `scorers and picker` is the rest: a candidate held a longer prefix than the picked endpoint. A role filter shows no loss, because the endpoints of the other role never serve the profile that is replayed.
+
 ## What a record holds
 
-A record holds the request ID the router assigned, the scheduling profile, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens the prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
+A record holds the request ID the router assigned, the scheduling profile, the endpoints each filter removed, the candidate endpoints the picker chose from, the picked endpoint, the prompt as prefix hashes of its token blocks (seeded with the target model and cache salt), the cached tokens the prefix producer predicted on the picked endpoint, and the `usage.prompt_tokens_details.cached_tokens` of the response. It holds no prompt text and no headers. A request that was not tokenized, or has several prompts, is recorded without hashes. A streamed response carries cached tokens only when its usage is reported, which `requestHandler.requestStreamUsage` can request.
 
 When a request ran prefill, the response carries the prefill worker's cached tokens, because decode's own count would include the blocks it received. The prefill record holds them, next to the prediction for the same endpoint, and the decode record has none: use `doctor analyze --profile prefill`. The count can still be decode's, which makes the prefill rate read too high, if the prefill worker reports none (vLLM needs `--enable-prompt-tokens-details`), if Mooncake runs over vLLM gRPC, or if a client sends `cache_hit_threshold` with shared storage: decode goes first then, and when it meets the threshold no prefill runs. Behind the coordinator, prefill and decode are separate requests, and the decode record has decode's count.
 

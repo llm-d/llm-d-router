@@ -36,6 +36,9 @@ type Record struct {
 	Profile string `json:"profile"`
 	// Candidates are the endpoints the picker chose from.
 	Candidates []string `json:"candidates"`
+	// Filters are the filters of Profile that removed endpoints, in the order
+	// they ran.
+	Filters []Filter `json:"filters,omitempty"`
 	// Endpoint is the endpoint the request was routed to, empty when
 	// scheduling failed.
 	Endpoint string `json:"endpoint,omitempty"`
@@ -54,4 +57,10 @@ type Record struct {
 	// engine returned. Nil when the response did not carry it. When the
 	// request ran prefill, only the prefill profile's record holds it.
 	EngineCachedTokens *int `json:"engineCachedTokens,omitempty"`
+}
+
+// Filter is a filter of a scheduling profile and the endpoints it removed.
+type Filter struct {
+	Name    string   `json:"name"`
+	Removed []string `json:"removed"`
 }

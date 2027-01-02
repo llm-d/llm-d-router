@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,9 +32,12 @@ import (
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixhash"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -165,6 +169,80 @@ func TestHandleRequest_CapturesEachProfile(t *testing.T) {
 	require.Equal(t, wantHashes, prefillRecord.BlockHashes)
 	require.Nil(t, prefillRecord.PredictedCachedTokens)
 	require.Equal(t, ptr.To(32), prefillRecord.EngineCachedTokens)
+}
+
+// endpointsScheduler schedules every request over its own endpoints.
+type endpointsScheduler struct {
+	Scheduler
+	endpoints []fwksched.Endpoint
+}
+
+func (s *endpointsScheduler) Schedule(ctx context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) (*fwksched.SchedulingResult, error) {
+	return s.Scheduler.Schedule(ctx, request, s.endpoints)
+}
+
+// everyProfileHandler runs every profile once and routes to the pick of "default".
+type everyProfileHandler struct{}
+
+func (everyProfileHandler) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "test-handler", Name: "every-profile"}
+}
+
+func (everyProfileHandler) Pick(_ context.Context, _ *fwksched.InferenceRequest, profiles map[string]fwksched.SchedulerProfile,
+	results map[string]*fwksched.ProfileRunResult) map[string]fwksched.SchedulerProfile {
+	if len(results) > 0 {
+		return nil
+	}
+	return profiles
+}
+
+func (everyProfileHandler) ProcessResults(_ context.Context, _ *fwksched.InferenceRequest,
+	results map[string]*fwksched.ProfileRunResult) (*fwksched.SchedulingResult, error) {
+	return &fwksched.SchedulingResult{PrimaryProfileName: "default", ProfileResults: results}, nil
+}
+
+// dropFilter removes the endpoints with the given names.
+type dropFilter struct {
+	name string
+	drop []string
+}
+
+func (f dropFilter) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "drop-filter", Name: f.name}
+}
+
+func (f dropFilter) Filter(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	return slices.DeleteFunc(slices.Clone(endpoints), func(e fwksched.Endpoint) bool {
+		return slices.Contains(f.drop, e.GetMetadata().ID.Name)
+	})
+}
+
+// A profile whose run failed names its filters too: one of them removed the
+// last endpoint.
+func TestHandleRequest_CapturesFiltersThatRemovedEndpoints(t *testing.T) {
+	var recorder capture.Recorder
+	session, err := recorder.Start(capture.Config{})
+	require.NoError(t, err)
+	profile := func(name string, filters ...fwksched.Filter) fwksched.SchedulerProfile {
+		return scheduling.NewSchedulerProfile().WithName(name).WithFilters(filters...).WithPicker(maxscore.NewMaxScorePicker(1))
+	}
+	scheduler := &endpointsScheduler{
+		Scheduler: scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(everyProfileHandler{}, map[string]fwksched.SchedulerProfile{
+			"default":    profile("default", dropFilter{name: "health"}, dropFilter{name: "guard", drop: []string{"pod-b", "pod-c"}}),
+			"failed":     profile("failed", dropFilter{name: "role", drop: []string{"pod-a", "pod-b", "pod-c"}}),
+			"unfiltered": profile("unfiltered"),
+		})),
+		endpoints: []fwksched.Endpoint{captureTestEndpoint("pod-c"), captureTestEndpoint("pod-a"), captureTestEndpoint("pod-b")},
+	}
+	captureRequest(t, &recorder, scheduler, captureTestRequest(16), fwkrequest.Usage{})
+	recorder.Stop()
+
+	_, records := readCapture(t, session)
+	require.Len(t, records, 3)
+	require.Equal(t, []capture.Filter{{Name: "guard", Removed: []string{"ns/pod-b", "ns/pod-c"}}}, records[0].Filters)
+	require.Equal(t, []capture.Filter{{Name: "role", Removed: []string{"ns/pod-a", "ns/pod-b", "ns/pod-c"}}}, records[1].Filters)
+	require.Empty(t, records[1].Endpoint)
+	require.Nil(t, records[2].Filters)
 }
 
 func TestHandleRequest_CapturesPredictionBoundedByPrompt(t *testing.T) {

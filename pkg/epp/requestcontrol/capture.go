@@ -76,6 +76,7 @@ func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, re
 			Time:          now,
 			RequestID:     request.RequestID,
 			Profile:       name,
+			Filters:       removingFilters(request, name),
 			HashScheme:    capture.HashSchemePrefixHash,
 			BlockSize:     blockSize,
 			BlockHashes:   hashes,
@@ -90,6 +91,25 @@ func decisionRecords(ctx context.Context, request *fwksched.InferenceRequest, re
 		records = append(records, record)
 	}
 	return records
+}
+
+// removingFilters returns the filters of profile that removed endpoints, in the
+// order they ran.
+func removingFilters(request *fwksched.InferenceRequest, profile string) []capture.Filter {
+	results, _ := fwksched.ReadRequestAttribute[[]fwksched.FilterResult](request, fwksched.FilterResultsKey(profile))
+	var filters []capture.Filter
+	for _, result := range results {
+		if len(result.Removed) == 0 {
+			continue
+		}
+		removed := make([]string, len(result.Removed))
+		for i, id := range result.Removed {
+			removed[i] = id.String()
+		}
+		slices.Sort(removed)
+		filters = append(filters, capture.Filter{Name: result.Name, Removed: removed})
+	}
+	return filters
 }
 
 // captureBlockHashes hashes the tokenized prompt in blocks of blockSize tokens
