@@ -111,12 +111,12 @@ func IsKubernetesDiscovery(pluginType string) bool {
 	return RegistryMetadata[pluginType].KubernetesDiscovery
 }
 
-// RegisterRebuildable registers a filter, scorer, or picker whose instances can
-// be discarded: they hold no state that routing depends on, and the factory
-// starts no goroutine. When the parameters of such a plugin change, config hot
-// reload (--watch-config-file) gives the scheduler a new instance. Request hooks
-// keep running on the startup instance, so they must depend only on the request
-// and on the plugin's data keys, which a reload cannot change.
+// RegisterRebuildable registers a filter, scorer, or picker that can lose its
+// state when its parameters change, and whose factory starts no goroutine.
+// Config hot reload (--watch-config-file) then gives the scheduler a new
+// instance, which stays until the parameters change again. Request hooks keep
+// running on the startup instance, so they must depend only on the request and
+// on the plugin's data keys, which a reload cannot change.
 func RegisterRebuildable(pluginType string, stability StabilityLevel, factory FactoryFunc) {
 	Register(pluginType, stability, factory)
 	meta := RegistryMetadata[pluginType]

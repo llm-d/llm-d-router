@@ -399,6 +399,21 @@ func TestBuildReloadRebuildablePlugin(t *testing.T) {
 		require.Equal(t, before, built)
 	})
 
+	t.Run("instance_stays_until_its_parameters_change_again", func(t *testing.T) {
+		candidate := strings.Replace(rebuildableConfigText, "endpoint: endpoint-a", "endpoint: endpoint-b", 1)
+		first, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		require.NoError(t, err)
+
+		unrelated, err := BuildReload([]byte(candidate), startupSource, startupProfiles, first.Handle)
+		require.NoError(t, err)
+		require.Same(t, first.Handle.Plugin("in-profile"), unrelated.Handle.Plugin("in-profile"))
+		require.Equal(t, "endpoint-b", scheduledEndpoint(t, unrelated.Scheduler))
+
+		reverted, err := BuildReload([]byte(rebuildableConfigText), startupSource, startupProfiles, unrelated.Handle)
+		require.NoError(t, err)
+		require.Equal(t, "endpoint-a", scheduledEndpoint(t, reverted.Scheduler))
+	})
+
 	for _, tt := range []struct {
 		name     string
 		old, new string

@@ -39,6 +39,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
@@ -232,6 +233,28 @@ func TestConfigFileReloadAppliesReconfigurablePlugin(t *testing.T) {
 	require.NoError(t, os.Rename(path+".new", path))
 	require.Eventually(t, func() bool { return r.reloadableScheduler.Generation() == 2 }, 3*time.Second, 10*time.Millisecond)
 	require.Equal(t, int64(7), knob.level.Load())
+}
+
+// TestConfigFileReloadKeepsUnchangedPicker checks that a picker that one reload
+// rebuilt keeps its round-robin position through the next reload.
+func TestConfigFileReloadKeepsUnchangedPicker(t *testing.T) {
+	fwkplugin.RegisterRebuildable(maxscore.MaxScorePickerType, fwkplugin.StabilityStable, maxscore.MaxScorePickerFactory)
+	configText := strings.Replace(reloadTestConfig, "- name: handler\n",
+		"- name: round-robin\n  type: max-score-picker\n- name: handler\n", 1)
+	r, path, selectedEndpoint := runConfigWatcherWithConfig(t, configText,
+		map[string]fwkplugin.Plugin{"round-robin": maxscore.NewMaxScorePicker(1).WithName("round-robin")})
+
+	rebuilt := strings.NewReplacer("pluginRef: picker-a", "pluginRef: round-robin",
+		"type: max-score-picker\n", "type: max-score-picker\n  parameters:\n    maxNumOfEndpoints: 2\n").Replace(configText)
+	for i, step := range []struct{ config, want string }{
+		{config: rebuilt, want: "endpoint-a"},
+		{config: rebuilt + "# another edit\n", want: "endpoint-b"},
+	} {
+		require.NoError(t, os.WriteFile(path+".new", []byte(step.config), 0o600))
+		require.NoError(t, os.Rename(path+".new", path))
+		require.Eventually(t, func() bool { return r.reloadableScheduler.Generation() == uint64(i+2) }, 3*time.Second, 10*time.Millisecond)
+		require.Equal(t, step.want, selectedEndpoint())
+	}
 }
 
 func reloadCounter(t *testing.T, result string) float64 {

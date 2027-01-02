@@ -41,16 +41,21 @@ type Reload struct {
 	SchedulerConfig *scheduling.SchedulerConfig
 	// SchedulingProfiles are the candidate's profiles with scheduling defaults applied.
 	SchedulingProfiles []configapiv1.SchedulingProfile
+	// Handle holds the plugin instances of this reload. Once the reload is
+	// applied, pass it to the next BuildReload, which keeps each instance whose
+	// parameters stay the same.
+	Handle fwkplugin.Handle
 	// Apply applies the new parameters of Reconfigurable plugins. Call it once,
 	// right before the scheduler is swapped in.
 	Apply func()
 }
 
 // BuildReload validates a candidate against startup configuration and reuses
-// the existing plugin handle. Outside schedulingProfiles, only the parameters
-// of two kinds of plugins may change: those that implement
-// fwkplugin.Reconfigurable, and those registered with
-// fwkplugin.RegisterRebuildable, which the new scheduler gets as new instances.
+// the plugins of handle, which is the startup handle or the Handle of the last
+// applied reload. Outside schedulingProfiles, only the parameters of two kinds
+// of plugins may change: those that implement fwkplugin.Reconfigurable, and
+// those registered with fwkplugin.RegisterRebuildable, which the new scheduler
+// gets as new instances.
 func BuildReload(
 	configBytes []byte,
 	startupSource *configapiv1.EndpointPickerConfig,
@@ -93,11 +98,11 @@ func BuildReload(
 		return nil, err
 	}
 
-	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, rebuiltHandle{Handle: handle, rebuilt: rebuilt})
+	schedulerConfig, err := buildSchedulerConfig(candidate.SchedulingProfiles, rebuilt)
 	if err != nil {
 		return nil, err
 	}
-	return &Reload{Scheduler: scheduling.NewSchedulerWithConfig(schedulerConfig), SchedulerConfig: schedulerConfig, SchedulingProfiles: candidate.SchedulingProfiles, Apply: apply}, nil
+	return &Reload{Scheduler: scheduling.NewSchedulerWithConfig(schedulerConfig), SchedulerConfig: schedulerConfig, SchedulingProfiles: candidate.SchedulingProfiles, Handle: rebuilt, Apply: apply}, nil
 }
 
 // pluginSpecName is the name a plugin entry is registered under.
@@ -139,21 +144,30 @@ func rebuildablePlugins(startup *configapiv1.EndpointPickerConfig, handle fwkplu
 	return rebuildable.Difference(referenced), nil
 }
 
-// rebuildPlugins returns a new instance, by name, of each rebuildable plugin
-// whose parameters differ from startup. Both configs must hold the same plugins
-// in the same order.
-func rebuildPlugins(candidate, startup *configapiv1.EndpointPickerConfig, rebuildable sets.Set[string], handle fwkplugin.Handle) (map[string]fwkplugin.Plugin, error) {
-	rebuilt := map[string]fwkplugin.Plugin{}
+// rebuildPlugins returns the handle of the next scheduler. It has a new instance
+// of each rebuildable plugin whose parameters differ from those of its instance
+// in handle. Both configs must hold the same plugins in the same order.
+func rebuildPlugins(candidate, startup *configapiv1.EndpointPickerConfig, rebuildable sets.Set[string], handle fwkplugin.Handle) (*rebuiltHandle, error) {
+	last, ok := handle.(*rebuiltHandle)
+	if !ok {
+		last = &rebuiltHandle{Handle: handle}
+	}
+	next := &rebuiltHandle{Handle: last.Handle, rebuilt: map[string]rebuiltPlugin{}}
 	for i, spec := range candidate.Plugins {
 		name := pluginSpecName(spec)
 		if !rebuildable.Has(name) {
 			continue
 		}
-		unchanged, err := semanticallyEqual(spec.Parameters, startup.Plugins[i].Parameters)
+		current, ok := last.rebuilt[name]
+		if !ok {
+			current = rebuiltPlugin{Plugin: handle.Plugin(name), parameters: startup.Plugins[i].Parameters}
+		}
+		unchanged, err := semanticallyEqual(spec.Parameters, current.parameters)
 		if err != nil {
 			return nil, fmt.Errorf("compare parameters of plugin '%s': %w", name, err)
 		}
 		if unchanged {
+			next.rebuilt[name] = current
 			continue
 		}
 		plugin, err := fwkplugin.Registry[spec.Type](name, fwkplugin.StrictDecoder(spec.Parameters), handle)
@@ -161,12 +175,12 @@ func rebuildPlugins(candidate, startup *configapiv1.EndpointPickerConfig, rebuil
 			return nil, fmt.Errorf("plugin '%s' parameters: %w", name, err)
 		}
 		// Producers are created and ordered for the startup data dependencies.
-		if !slices.EqualFunc(dataKeys(plugin), dataKeys(handle.Plugin(name)), sets.Set[fwkplugin.DataKey].Equal) {
+		if !slices.EqualFunc(dataKeys(plugin), dataKeys(current.Plugin), sets.Set[fwkplugin.DataKey].Equal) {
 			return nil, fmt.Errorf("%w: plugin '%s' would consume or produce other data", ErrUnsupportedReload, name)
 		}
-		rebuilt[name] = plugin
+		next.rebuilt[name] = rebuiltPlugin{Plugin: plugin, parameters: spec.Parameters}
 	}
-	return rebuilt, nil
+	return next, nil
 }
 
 // dataKeys returns the data keys that plugin requires, optionally consumes, and
@@ -183,15 +197,22 @@ func dataKeys(plugin fwkplugin.Plugin) []sets.Set[fwkplugin.DataKey] {
 	return []sets.Set[fwkplugin.DataKey]{sets.KeySet(consumed.Required), sets.KeySet(consumed.Optional), sets.KeySet(produced)}
 }
 
-// rebuiltHandle returns rebuilt plugins in place of the startup instances.
+// rebuiltHandle returns the current instance of each rebuildable plugin in place
+// of the startup instance, which the embedded handle holds.
 type rebuiltHandle struct {
 	fwkplugin.Handle
-	rebuilt map[string]fwkplugin.Plugin
+	rebuilt map[string]rebuiltPlugin
 }
 
-func (h rebuiltHandle) Plugin(name string) fwkplugin.Plugin {
-	if plugin, ok := h.rebuilt[name]; ok {
-		return plugin
+// rebuiltPlugin is a plugin instance and the parameters that it was built with.
+type rebuiltPlugin struct {
+	fwkplugin.Plugin
+	parameters json.RawMessage
+}
+
+func (h *rebuiltHandle) Plugin(name string) fwkplugin.Plugin {
+	if current, ok := h.rebuilt[name]; ok {
+		return current.Plugin
 	}
 	return h.Handle.Plugin(name)
 }
