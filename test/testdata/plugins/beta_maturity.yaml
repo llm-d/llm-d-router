@@ -6,6 +6,16 @@
 #   user_guide:      non-empty user-facing documentation file
 #   config_example:  non-empty runnable EndpointPickerConfig YAML or recipe file
 plugins:
+  - type: active-request-scorer
+    benchmark: pkg/epp/framework/plugins/scheduling/scorer/activerequest/active_request_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/scorer/activerequest/active_request_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/scorer/activerequest/README.md
+    config_example: test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml
+  - type: endpoint-attribute-scorer
+    benchmark: pkg/epp/framework/plugins/scheduling/scorer/endpointattribute/endpointattribute_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/scorer/endpointattribute/endpointattribute_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/scorer/endpointattribute/README.md
+    config_example: test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml
   - type: endpoint-health-filter
     benchmark: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/stall_test.go
     behavioral_test: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/filter_test.go
@@ -16,6 +26,16 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/header_profile_handler_test.go
     user_guide: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/README.md
     config_example: test/testdata/plugins/beta/header-profile-handler.yaml
+  - type: load-aware-scorer
+    benchmark: pkg/epp/framework/plugins/scheduling/scorer/loadaware/load_aware_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/scorer/loadaware/load_aware_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/scorer/loadaware/README.md
+    config_example: test/e2e/artifacts/config/epp-estimate-prefix-cache-config.yaml
+  - type: lora-affinity-scorer
+    benchmark: pkg/epp/framework/plugins/scheduling/scorer/loraaffinity/lora_affinity_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/scorer/loraaffinity/lora_affinity_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/scorer/loraaffinity/README.md
+    config_example: test/integration/epp/testdata/default-config.yaml
   - type: priority-then-time-eviction-order-policy
     benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go

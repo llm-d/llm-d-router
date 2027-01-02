@@ -19,6 +19,7 @@ package endpointattribute
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -331,5 +332,45 @@ func TestEndpointAttributeScorerScoreFixedRange(t *testing.T) {
 					"endpoint %d should have score %f", i, test.expectedScores[i])
 			}
 		})
+	}
+}
+
+func BenchmarkEndpointAttributeScorer_Score(b *testing.B) {
+	tests := []struct {
+		name          string
+		normalization string
+		wantScores    []float64
+	}{
+		{name: "adaptive_range", normalization: `{"adaptiveRange": {}}`, wantScores: []float64{1.0, 0.75, 0.5, 0.25, 0.0}},
+		{name: "fixed_range", normalization: `{"fixedRange": {"min": 0, "max": 8}}`, wantScores: []float64{1.0, 0.875, 0.75, 0.625, 0.5}},
+	}
+
+	for _, test := range tests {
+		for _, n := range []int{5, 25, 100} {
+			b.Run(fmt.Sprintf("%s/endpoints=%d", test.name, n), func(b *testing.B) {
+				params := fmt.Sprintf(`{"attributeKey": %q, "algorithm": {"type": %q, "normalization": %s}}`,
+					testAttributeKey, AlgorithmLinearLowerIsBetter, test.normalization)
+				plugin, err := EndpointAttributeScorerFactory("bench-scorer", json.NewDecoder(strings.NewReader(params)), nil)
+				require.NoError(b, err)
+				scorer := plugin.(fwksched.Scorer)
+				endpoints := make([]fwksched.Endpoint, n)
+				for i := range endpoints {
+					endpoints[i] = newEndpointWithValue(float64(i % 5))
+				}
+				ctx := context.Background()
+				req := &fwksched.InferenceRequest{}
+
+				scores := scorer.Score(ctx, req, endpoints)
+				require.Len(b, scores, n)
+				for i, want := range test.wantScores {
+					require.InDelta(b, want, scores[endpoints[i]], 0.0001, "endpoint %d", i)
+				}
+
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = scorer.Score(ctx, req, endpoints)
+				}
+			})
+		}
 	}
 }

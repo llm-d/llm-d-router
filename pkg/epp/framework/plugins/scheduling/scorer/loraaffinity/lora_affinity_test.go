@@ -19,9 +19,11 @@ package loraaffinity
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -238,6 +240,48 @@ func TestLoraAffinityScorer(t *testing.T) {
 				assert.InDelta(t, expectedScore, scores[endpoint], 0.0001, "Endpoint %s should have score %f", endpoint.GetMetadata().ID.Name, expectedScore)
 			}
 			assert.Len(t, scores, len(test.expectedScoresEndpoint), "Number of scored endpoints should match expected")
+		})
+	}
+}
+
+func BenchmarkLoraAffinityScorer_Score(b *testing.B) {
+	const target = "target-adapter"
+	// One entry per score tier, repeated across the endpoints.
+	tiers := []struct {
+		active, waiting map[string]int
+		wantScore       float64
+	}{
+		{active: map[string]int{target: 1, "adapter-a": 1}, waiting: map[string]int{target: 1}, wantScore: 1.0},
+		{active: map[string]int{"adapter-a": 1, "adapter-b": 1}, waiting: map[string]int{"adapter-a": 1}, wantScore: 0.8},
+		{active: map[string]int{"adapter-a": 1, "adapter-b": 1, "adapter-c": 1}, waiting: map[string]int{target: 1}, wantScore: 0.6},
+		{active: map[string]int{"adapter-a": 1, "adapter-b": 1, "adapter-c": 1}, waiting: map[string]int{"adapter-d": 1}, wantScore: 0.0},
+	}
+
+	for _, n := range []int{5, 25, 100} {
+		b.Run(fmt.Sprintf("endpoints=%d", n), func(b *testing.B) {
+			ctx := context.Background()
+			scorer := NewLoraAffinityScorer()
+			req := &fwksched.InferenceRequest{TargetModel: target}
+			endpoints := make([]fwksched.Endpoint, n)
+			for i := range endpoints {
+				tier := tiers[i%len(tiers)]
+				endpoints[i] = fwksched.NewEndpoint(
+					&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Name: fmt.Sprintf("pod-%d", i)}},
+					&fwkdl.Metrics{ActiveModels: tier.active, WaitingModels: tier.waiting, MaxActiveModels: 4},
+					nil,
+				)
+			}
+
+			scores := scorer.Score(ctx, req, endpoints)
+			require.Len(b, scores, n)
+			for i, tier := range tiers {
+				require.InDelta(b, tier.wantScore, scores[endpoints[i]], 0.0001, "endpoint %d", i)
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = scorer.Score(ctx, req, endpoints)
+			}
 		})
 	}
 }
