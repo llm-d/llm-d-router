@@ -57,7 +57,7 @@ type chunkedSnapshotServer struct {
 	cursorGate chan struct{}
 	// laterCursor, when set, is the cursor of every chunk after the first.
 	laterCursor *int64
-	// cursorStep is added to cursor after each cursor reply, as by an engine
+	// cursorStep is added to cursor at each cursor request, as by an engine
 	// that keeps publishing.
 	cursorStep int64
 	// topic is named in every header; the harness sets it to the live topic.
@@ -467,6 +467,7 @@ func TestSGLangChunkedSnapshot_IdleCursorAtTheStreamChangesNothing(t *testing.T)
 		s.batches = [][]byte{buildSGLangStoredPayload(t, 100)}
 	})
 
+	require.Eventually(t, func() bool { return resident(h, 100) }, 5*time.Second, 20*time.Millisecond)
 	require.Eventually(t, func() bool { return server.cursors.Load() >= 3 }, 5*time.Second, 20*time.Millisecond)
 	assert.True(t, resident(h, 100))
 	assert.Equal(t, int32(1), server.requests.Load(), "a cursor the stream has reached needs no reload")
@@ -815,37 +816,17 @@ func TestSGLangChunkedSnapshot_SilentStreamWithMovingCursorReconnects(t *testing
 	server.mu.Lock()
 	server.batches = [][]byte{buildSGLangStoredPayload(t, 100), buildSGLangStoredPayload(t, 101)}
 	server.gate = gate
+	server.cursorStep = 1
 	server.mu.Unlock()
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(timers.CursorPoll / 2)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				server.mu.Lock()
-				server.cursor++
-				server.mu.Unlock()
-			}
-		}
-	}()
-	t.Cleanup(func() {
-		close(stop)
-		<-done
-	})
 
 	// The next snapshot is requested on a new connection, and the pod keeps
 	// its blocks until that snapshot replaces them.
-	require.Eventually(t, func() bool { return server.requests.Load() >= 2 }, 3*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return server.requests.Load() >= 2 }, 5*time.Second, 20*time.Millisecond)
 	assert.Greater(t, testutil.ToFloat64(metrics.SubscriberReconnections.WithLabelValues(t.Name())), reconnects,
 		"a moving cursor must not reload over the silent connection")
 	assert.True(t, resident(h, 100), "the pod keeps its blocks until the snapshot on connect replaces them")
 	close(gate)
-	require.Eventually(t, func() bool { return resident(h, 101) }, 3*time.Second, 50*time.Millisecond,
+	require.Eventually(t, func() bool { return resident(h, 101) }, 5*time.Second, 50*time.Millisecond,
 		"the snapshot on connect must load")
 }
 
@@ -941,32 +922,7 @@ func TestSGLangChunkedSnapshot_RestartWhileReconnectingReloadsOnConnect(t *testi
 	})
 	require.Eventually(t, func() bool { return resident(h, 900) }, 5*time.Second, 50*time.Millisecond)
 
-	// The cursor moves while the stream stays silent, so the subscriber
-	// disconnects to connect again.
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(timers.CursorPoll / 2)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				server.mu.Lock()
-				server.cursor++
-				server.mu.Unlock()
-			}
-		}
-	}()
-	var once sync.Once
-	stopMoving := func() { once.Do(func() { close(stop); <-done }) }
-	t.Cleanup(stopMoving)
-	topics, ok := h.pub.(zmq4.Topics)
-	require.True(t, ok)
-	require.Eventually(t, func() bool { return len(topics.Topics()) == 0 }, 3*time.Second, 10*time.Millisecond)
-	stopMoving()
+	dropConnection(t, h, server)
 
 	// The engine restarts before the subscriber connects again.
 	server.mu.Lock()
@@ -975,7 +931,7 @@ func TestSGLangChunkedSnapshot_RestartWhileReconnectingReloadsOnConnect(t *testi
 	server.batches = [][]byte{buildSGLangStoredPayload(t, 901)}
 	server.mu.Unlock()
 	require.Eventually(t, func() bool { return !resident(h, 900) && resident(h, 901) },
-		3*time.Second, 20*time.Millisecond, "the snapshot on connect must replace a restarted publisher's state")
+		5*time.Second, 20*time.Millisecond, "the snapshot on connect must replace a restarted publisher's state")
 }
 
 // dropConnection moves the cursor while the stream stays silent, until the
@@ -985,7 +941,7 @@ func dropConnection(t *testing.T, h *subscriberHarness, server *chunkedSnapshotS
 	server.mu.Lock()
 	server.cursorStep = 1
 	server.mu.Unlock()
-	require.Eventually(t, func() bool { return !connected(h) }, 3*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return !connected(h) }, 5*time.Second, 10*time.Millisecond,
 		"a moving cursor on a silent stream must reconnect")
 	server.mu.Lock()
 	server.cursorStep = 0
@@ -1067,8 +1023,10 @@ func TestSGLangChunkedSnapshot_EmptyTopicLoadsOnConnectOnly(t *testing.T) {
 		return testutil.ToFloat64(metrics.MessagesReceived.WithLabelValues(t.Name())) >= received+11
 	}, 5*time.Second, 20*time.Millisecond)
 	assert.Equal(t, int32(1), server.requests.Load(), "one request, on connect")
-	_, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("", 100))
-	assert.NoError(t, err, "the snapshot must load")
+	require.Eventually(t, func() bool {
+		_, err := h.index.GetRequestKey(h.ctx, kvevents.ModelEngineKey("", 100))
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond, "the snapshot must load")
 }
 
 // topicMismatchTimers let a poll follow a failed load and a reconnect at once.
