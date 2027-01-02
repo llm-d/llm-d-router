@@ -41,8 +41,16 @@ const engineTypeLabel = "engine_type"
 
 const (
 	cacheKindLabel = "cache_kind"
+	operationLabel = "operation"
 	reasonLabel    = "reason"
 	tagLabel       = "tag"
+)
+
+// Values of the operation label of IndexRedisDuration and IndexRedisErrors.
+const (
+	OperationResolve = "resolve"
+	OperationWrite   = "write"
+	OperationClear   = "clear"
 )
 
 // maxUnknownTagLabelValues caps the distinct tag label values. Tags are read
@@ -279,13 +287,32 @@ var (
 			"Pods dropped by the index's per-key pod cap",
 			compbasemetrics.ALPHA),
 	})
-	// IndexClearDuration observes the duration of index Clear calls.
+	// IndexRedisDuration observes each read of engine key mappings and each batch
+	// of writes that KV events send to Redis, also when it fails. The boundaries
+	// start below a millisecond for a small batch on a nearby Redis and reach past
+	// the client's default timeouts and retries on an unreachable one.
+	IndexRedisDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_redis_duration_seconds",
+		Help: metricsutil.HelpMsgWithStability(
+			"Duration of each Redis read and write batch of KV-event indexing in seconds, including those that fail",
+			compbasemetrics.ALPHA),
+		Buckets: []float64{.0002, .0005, .001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30, 60, 120},
+	}, []string{operationLabel})
+	// IndexRedisErrors counts the reads, write batches and clears that fail.
+	IndexRedisErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_index_redis_errors_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Total number of failed Redis reads, write batches and clears of KV-event indexing, not counting request lookups",
+			compbasemetrics.ALPHA),
+	}, []string{operationLabel})
+	// IndexClearDuration observes the duration of index Clear calls. A Redis
+	// clear scans the whole index, which can take minutes.
 	IndexClearDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_index_clear_duration_seconds",
 		Help: metricsutil.HelpMsgWithStability(
 			"Duration of index Clear calls in seconds",
 			compbasemetrics.ALPHA),
-		Buckets: prometheus.DefBuckets,
+		Buckets: append(prometheus.DefBuckets, 30, 60, 120),
 	})
 	// IndexResidentKeys and IndexResidentBytes report the memory backend's
 	// residency, refreshed at the end of each mutating call.
@@ -314,7 +341,7 @@ func Collectors() []prometheus.Collector {
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,
 		EventsSequenceGaps, EventsSequenceRepeats, EventsMissed, EventsDropped, EventsProcessingLag,
-		IndexEvictions, IndexTruncatedEntries, IndexClearDuration,
+		IndexEvictions, IndexTruncatedEntries, IndexRedisDuration, IndexRedisErrors, IndexClearDuration,
 		IndexResidentKeys, IndexResidentBytes,
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/codes"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
 
 // redisBatchMaxCommands is the number of queued commands at which a write batch
@@ -213,15 +215,24 @@ func (b *redisWriteBatch) load(ctx context.Context, engineKeys []BlockHash) erro
 }
 
 func (b *redisWriteBatch) resolve(ctx context.Context, engineKeys []BlockHash) ([][]BlockHash, error) {
-	ctx, span := b.startSpan(ctx, "index_resolve")
+	ctx, span := b.startSpan(ctx, semconv.LLMDKVCacheSpanIndexResolve)
 	defer span.End()
 	span.SetAttributes(semconv.LLMDKVCacheIndexResolveEngineKeyCount(len(engineKeys)))
 
+	start := time.Now()
 	mappings, err := b.index.readMappings(ctx, engineKeys)
+	observeRedis(metrics.OperationResolve, start, err)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 	}
 	return mappings, err
+}
+
+func observeRedis(operation string, start time.Time, err error) {
+	metrics.IndexRedisDuration.WithLabelValues(operation).Observe(time.Since(start).Seconds())
+	if err != nil {
+		metrics.IndexRedisErrors.WithLabelValues(operation).Inc()
+	}
 }
 
 func (b *redisWriteBatch) startSpan(ctx context.Context, name string) (context.Context, trace.Span) {
@@ -255,11 +266,13 @@ func (b *redisWriteBatch) send(ctx context.Context) {
 	if b.pipe.Len() == 0 {
 		return
 	}
-	ctx, span := b.startSpan(ctx, "index_flush")
+	ctx, span := b.startSpan(ctx, semconv.LLMDKVCacheSpanIndexFlush)
 	defer span.End()
 	span.SetAttributes(semconv.LLMDKVCacheIndexFlushCommandCount(b.pipe.Len()))
 
+	start := time.Now()
 	cmds, err := b.pipe.Exec(ctx)
+	observeRedis(metrics.OperationWrite, start, err)
 	if err != nil {
 		b.err = errors.Join(b.err, err)
 		failed := 0

@@ -3,11 +3,11 @@
 # Router trace catalog
 
 This catalog covers the custom `llm_d.*` attributes defined by the `semconv`
-package and four EPP scheduling spans.
+package, four EPP scheduling spans and two KV cache index spans.
 Attribute names and Go helper signatures are compatibility contracts.
 The registry's development stability describes llm-d conventions, not upstream OTel standardization.
 
-The EPP spans also attach `gen_ai.request.model` and `gen_ai.request.id` when
+The scheduling spans also attach `gen_ai.request.model` and `gen_ai.request.id` when
 available, except `run_scheduler_profile`, which only attaches the profile name.
 The EPP `request` span and the routing sidecar `forward_request` span carry
 `gen_ai.request.id` under that same key, so one request ID finds the trace in
@@ -248,3 +248,20 @@ Combines weighted scores from the configured scorers. Kind: `internal`.
 | --- | --- |
 | `llm_d.epp.scorer.count` | required |
 | `llm_d.epp.scoring.candidate_endpoints` | required |
+
+### `index_flush`
+
+Sends the queued commands of a write batch to Redis. Kind: `internal`.
+
+| Attribute | Requirement |
+| --- | --- |
+| `llm_d.kv_cache.index.flush.command_count` | required |
+| `llm_d.kv_cache.index.flush.failed_command_count` | When a command of the batch fails. |
+
+### `index_resolve`
+
+Reads engine key mappings from Redis for a write batch. Kind: `internal`.
+
+| Attribute | Requirement |
+| --- | --- |
+| `llm_d.kv_cache.index.resolve.engine_key_count` | required |

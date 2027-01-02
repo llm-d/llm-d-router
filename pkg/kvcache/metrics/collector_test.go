@@ -75,6 +75,8 @@ func TestCollectorsIncludesAllMetrics(t *testing.T) {
 		{"EventsMissed", EventsMissed},
 		{"EventsDropped", EventsDropped},
 		{"EventsProcessingLag", EventsProcessingLag},
+		{"IndexRedisDuration", IndexRedisDuration},
+		{"IndexRedisErrors", IndexRedisErrors},
 	}
 
 	for _, e := range expected {

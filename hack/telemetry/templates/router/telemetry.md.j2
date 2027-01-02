@@ -3,11 +3,11 @@
 # Router trace catalog
 
 This catalog covers the custom `llm_d.*` attributes defined by the `semconv`
-package and four EPP scheduling spans.
+package, four EPP scheduling spans and two KV cache index spans.
 Attribute names and Go helper signatures are compatibility contracts.
 The registry's development stability describes llm-d conventions, not upstream OTel standardization.
 
-The EPP spans also attach `gen_ai.request.model` and `gen_ai.request.id` when
+The scheduling spans also attach `gen_ai.request.model` and `gen_ai.request.id` when
 available, except `run_scheduler_profile`, which only attaches the profile name.
 The EPP `request` span and the routing sidecar `forward_request` span carry
 `gen_ai.request.id` under that same key, so one request ID finds the trace in

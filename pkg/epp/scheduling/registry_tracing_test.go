@@ -37,6 +37,7 @@ import (
 func TestSchedulingSpansMatchRegistry(t *testing.T) {
 	var registry struct {
 		Groups []struct {
+			ID          string            `json:"id"`
 			SpanKind    string            `json:"span_kind"`
 			Annotations map[string]string `json:"annotations"`
 			Attributes  []struct {
@@ -73,9 +74,6 @@ func TestSchedulingSpansMatchRegistry(t *testing.T) {
 		}
 	}
 	load("spans.yaml")
-	if len(registry.Groups) != 4 {
-		t.Fatalf("expected four cataloged scheduling spans, got %d", len(registry.Groups))
-	}
 
 	recorder := setupSpanRecorder(t)
 	plugin := &testPlugin{
@@ -90,7 +88,12 @@ func TestSchedulingSpansMatchRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	schedulingSpans := 0
 	for _, group := range registry.Groups {
+		if !strings.HasPrefix(group.ID, "span.llm_d.epp.") {
+			continue
+		}
+		schedulingSpans++
 		name := group.Annotations["span.name"]
 		t.Run(name, func(t *testing.T) {
 			spans := findSpans(recorder.Ended(), name)
@@ -119,5 +122,8 @@ func TestSchedulingSpansMatchRegistry(t *testing.T) {
 				}
 			}
 		})
+	}
+	if schedulingSpans != 4 {
+		t.Fatalf("expected four cataloged scheduling spans, got %d", schedulingSpans)
 	}
 }

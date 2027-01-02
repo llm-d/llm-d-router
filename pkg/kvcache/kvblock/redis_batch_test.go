@@ -21,7 +21,9 @@ import (
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/codes"
@@ -163,6 +165,89 @@ func TestBatchWritesSendsLargeBatchBeforeFlush(t *testing.T) {
 	require.NoError(t, view.Add(t.Context(), nil, requestKeys, []PodEntry{{PodIdentifier: "a", DeviceTier: "gpu"}}))
 	require.Len(t, server.Keys(), len(requestKeys))
 	require.NoError(t, flush(t.Context()))
+}
+
+func histogramCount(t *testing.T, histogram prometheus.Observer) int {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, histogram.(prometheus.Metric).Write(&m))
+	return int(m.GetHistogram().GetSampleCount())
+}
+
+// Every read and every batch sent is observed, also one that fails and a batch
+// sent before the flush. Every failure is counted. A clear is observed when it
+// completes.
+func TestBatchWritesObservesDurations(t *testing.T) {
+	type counts struct{ reads, writes, clears, readErrors, writeErrors, clearErrors int }
+	metrics.IndexRedisErrors.Reset()
+	server := miniredis.RunT(t)
+	view, flush := BatchWrites(newRedisIndexOn(t, server))
+	require.Equal(t, 3, testutil.CollectAndCount(metrics.IndexRedisErrors), "every operation starts at zero")
+	pods := []PodEntry{{PodIdentifier: "a", DeviceTier: "gpu"}}
+	observed := func() counts {
+		errorCount := func(operation string) int {
+			return int(testutil.ToFloat64(metrics.IndexRedisErrors.WithLabelValues(operation)))
+		}
+		return counts{
+			reads:       histogramCount(t, metrics.IndexRedisDuration.WithLabelValues(metrics.OperationResolve)),
+			writes:      histogramCount(t, metrics.IndexRedisDuration.WithLabelValues(metrics.OperationWrite)),
+			clears:      histogramCount(t, metrics.IndexClearDuration),
+			readErrors:  errorCount(metrics.OperationResolve),
+			writeErrors: errorCount(metrics.OperationWrite),
+			clearErrors: errorCount(metrics.OperationClear),
+		}
+	}
+	last := observed()
+	requireObserved := func(want counts) {
+		t.Helper()
+		now := observed()
+		require.Equal(t, want, counts{
+			reads:       now.reads - last.reads,
+			writes:      now.writes - last.writes,
+			clears:      now.clears - last.clears,
+			readErrors:  now.readErrors - last.readErrors,
+			writeErrors: now.writeErrors - last.writeErrors,
+			clearErrors: now.clearErrors - last.clearErrors,
+		})
+		last = now
+	}
+
+	requestKeys := make([]BlockHash, 5000)
+	for i := range requestKeys {
+		requestKeys[i] = BlockHash(i + 1)
+	}
+	require.NoError(t, view.Add(t.Context(), nil, requestKeys, pods))
+	requireObserved(counts{writes: 1})
+	require.NoError(t, flush(t.Context()))
+	requireObserved(counts{})
+
+	require.NoError(t, view.Add(t.Context(), []BlockHash{7000}, []BlockHash{1}, pods))
+	require.NoError(t, flush(t.Context()))
+	requireObserved(counts{writes: 1})
+
+	// The batch reads a mapping once.
+	for _, want := range []counts{{reads: 1}, {}} {
+		_, err := view.GetRequestKey(t.Context(), 7000)
+		require.NoError(t, err)
+		requireObserved(want)
+	}
+
+	require.NoError(t, server.Set("6000", "not a hash"))
+	require.NoError(t, view.Add(t.Context(), nil, []BlockHash{1, 6000}, pods))
+	require.Error(t, flush(t.Context()))
+	requireObserved(counts{writes: 1, writeErrors: 1})
+
+	require.NoError(t, view.Clear(t.Context(), "a"))
+	requireObserved(counts{clears: 1})
+
+	// A removal reads its mappings first, so it fails with nothing queued.
+	server.Close()
+	require.Error(t, view.Evict(t.Context(), EngineKey, []BlockHash{7000}, pods))
+	require.NoError(t, flush(t.Context()))
+	requireObserved(counts{reads: 1, readErrors: 1})
+
+	require.Error(t, view.Clear(t.Context(), "a"))
+	requireObserved(counts{clearErrors: 1})
 }
 
 func TestBatchWritesWithoutBackendSupport(t *testing.T) {
