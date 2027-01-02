@@ -231,16 +231,11 @@ func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	}
 }
 
-// inFlightLoad returns the endpoint's InFlightLoad attribute, or nil when the endpoint carries
-// none.
+// inFlightLoad returns a read-only view of the endpoint's InFlightLoad attribute, or nil when the
+// endpoint carries none.
 func (d *Detector) inFlightLoad(attrs datalayer.AttributeMap) *attrconcurrency.InFlightLoad {
-	if attrs == nil {
-		return nil
-	}
-	if val, ok := attrs.Get(d.inFlightLoadDataKey); ok {
-		if load, ok := val.(*attrconcurrency.InFlightLoad); ok {
-			return load
-		}
+	if load, ok := datalayer.PeekAttribute[*attrconcurrency.InFlightLoad](attrs, d.inFlightLoadDataKey); ok && load != nil {
+		return load
 	}
 	return nil
 }
@@ -593,8 +588,8 @@ func (d *Detector) queueCapCheckDue(now time.Time) bool {
 // warnQueueCap logs that the endpoint's engine rejects requests at a queue depth that Filter still
 // accepts. It logs once for each distinct cap.
 func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
-	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint, d.engineCapacityDataKey)
-	if !ok || capacity.MaxQueuedRequests == nil || float64(*capacity.MaxQueuedRequests) >= qLimit {
+	capacity, ok := datalayer.PeekAttribute[*attrenginecapacity.EngineCapacity](endpoint, d.engineCapacityDataKey)
+	if !ok || capacity == nil || capacity.MaxQueuedRequests == nil || float64(*capacity.MaxQueuedRequests) >= qLimit {
 		return
 	}
 	if _, logged := d.loggedQueueCaps.LoadOrStore(*capacity.MaxQueuedRequests, struct{}{}); logged {

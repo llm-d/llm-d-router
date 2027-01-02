@@ -1960,3 +1960,47 @@ func TestDetector_ConcurrentDispatchReservations(t *testing.T) {
 	require.False(t, outOfRange, "Saturation counted a reservation twice while its ID was released and reserved again")
 	require.InDelta(t, 0.5, d.Saturation(ctx, pool), 1e-9)
 }
+
+type peekSpyEndpoint struct {
+	fwksched.Endpoint
+	peeks map[fwkplugin.DataKey]int
+}
+
+func (s *peekSpyEndpoint) GetAttributes() fwkdl.AttributeMap             { return s }
+func (s *peekSpyEndpoint) UpdateMetadata(*fwkdl.EndpointMetadata)        {}
+func (s *peekSpyEndpoint) UpdateMetrics(*fwkdl.Metrics)                  {}
+func (s *peekSpyEndpoint) Get(fwkplugin.DataKey) (fwkdl.Cloneable, bool) { panic("unexpected Get") }
+func (s *peekSpyEndpoint) Peek(k fwkplugin.DataKey) (fwkdl.Cloneable, bool) {
+	s.peeks[k]++
+	return fwkdl.PeekAttribute[fwkdl.Cloneable](s.Endpoint, k)
+}
+
+func TestDetector_PeekAttributes(t *testing.T) {
+	t.Parallel()
+	pod := makePodMetric("ep", 0, 0.1, time.Now())
+	for _, tc := range []struct {
+		name      string
+		load      *attrconcurrency.InFlightLoad
+		capVal    *attrenginecapacity.EngineCapacity
+		wantSat   float64
+		wantKept  int
+		wantWarns []string
+	}{
+		{"populated", &attrconcurrency.InFlightLoad{Requests: 5}, &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To[int64](1), MaxQueuedRequests: ptr.To[int64](4)}, 1.0, 1, []string{"ns1/ep 4 5"}},
+		{"typed_nil", nil, nil, 0.1 / 0.8, 2, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, warnings := queueCapDetector(0)
+			base := fwkdl.NewAttributes()
+			base.Put(attrconcurrency.InFlightLoadDataKey, &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable { return tc.load }})
+			base.Put(attrenginecapacity.EngineCapacityAttributeKey, &fwkdl.DynamicAttribute{Get: func() fwkdl.Cloneable { return tc.capVal }})
+			spy := &peekSpyEndpoint{Endpoint: fwksched.NewEndpointFromSnapshot(pod.GetMetadata(), pod.GetMetrics(), base), peeks: map[fwkplugin.DataKey]int{}}
+			require.InDelta(t, tc.wantSat, d.Saturation(t.Context(), []fwkdl.Endpoint{spy}), 1e-9)
+			require.Len(t, d.Filter(t.Context(), nil, []fwksched.Endpoint{spy, makeSchedulingEndpoint("idle", 0, 0.1, pod.GetMetrics().UpdateTime)}), tc.wantKept)
+			require.Equal(t, tc.wantWarns, warnings())
+			require.Equal(t, [2]int{2, 1}, [2]int{spy.peeks[attrconcurrency.InFlightLoadDataKey], spy.peeks[attrenginecapacity.EngineCapacityAttributeKey]})
+		})
+	}
+	require.Nil(t, (&Detector{}).inFlightLoad(nil))
+}

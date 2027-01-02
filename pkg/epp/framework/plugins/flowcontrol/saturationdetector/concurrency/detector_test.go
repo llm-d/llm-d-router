@@ -2324,3 +2324,50 @@ func TestDetector_EndpointCapacity(t *testing.T) {
 		}
 	})
 }
+
+type peekSpyEndpoint struct {
+	fwksched.Endpoint
+	peeks map[fwkplugin.DataKey]int
+}
+
+func (s *peekSpyEndpoint) GetAttributes() datalayer.AttributeMap             { return s }
+func (s *peekSpyEndpoint) UpdateMetadata(*datalayer.EndpointMetadata)        {}
+func (s *peekSpyEndpoint) UpdateMetrics(*datalayer.Metrics)                  {}
+func (s *peekSpyEndpoint) Get(fwkplugin.DataKey) (datalayer.Cloneable, bool) { panic("unexpected Get") }
+func (s *peekSpyEndpoint) Peek(k fwkplugin.DataKey) (datalayer.Cloneable, bool) {
+	s.peeks[k]++
+	return datalayer.PeekAttribute[datalayer.Cloneable](s.Endpoint, k)
+}
+
+func TestDetector_PeekAttributes(t *testing.T) {
+	t.Parallel()
+	d := newDetector("peek", config{mode: modeHybrid, maxConcurrency: 100, maxTokenConcurrency: 100, failClosed: true}, logr.Discard())
+	for _, tc := range []struct {
+		name               string
+		load               *attrconcurrency.InFlightLoad
+		capVal             *attrenginecapacity.EngineCapacity
+		incoming           *attrconcurrency.UncachedRequestTokens
+		wantSat            float64
+		wantCap, wantInTok int64
+		wantKept           int
+	}{
+		{"populated", &attrconcurrency.InFlightLoad{Requests: 2, Tokens: 80}, &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To[int64](10)}, &attrconcurrency.UncachedRequestTokens{Tokens: 21}, 0.8, 10, 21, 0},
+		{"negative_incoming", &attrconcurrency.InFlightLoad{Requests: 2, Tokens: 80}, &attrenginecapacity.EngineCapacity{MaxNumSeqs: ptr.To[int64](10)}, &attrconcurrency.UncachedRequestTokens{Tokens: -5}, 0.8, 10, 0, 1},
+		{"typed_nil", nil, nil, nil, 0, 0, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := datalayer.NewAttributes()
+			base.Put(attrconcurrency.InFlightLoadDataKey, &datalayer.DynamicAttribute{Get: func() datalayer.Cloneable { return tc.load }})
+			base.Put(attrenginecapacity.EngineCapacityAttributeKey, &datalayer.DynamicAttribute{Get: func() datalayer.Cloneable { return tc.capVal }})
+			spy := &peekSpyEndpoint{Endpoint: fwksched.NewEndpointFromSnapshot(&datalayer.EndpointMetadata{ID: types.NamespacedName{Name: "ep", Namespace: "default"}}, nil, base), peeks: map[fwkplugin.DataKey]int{}}
+			spy.Put(attrconcurrency.UncachedRequestTokensDataKey, &datalayer.DynamicAttribute{Get: func() datalayer.Cloneable { return tc.incoming }})
+			require.InDelta(t, tc.wantSat, d.Saturation(t.Context(), []datalayer.Endpoint{spy}), 1e-9)
+			reqs, _ := d.EndpointCapacity([]datalayer.Endpoint{spy})
+			require.Equal(t, tc.wantCap, reqs[flowcontrol.CapacitySourceEngine])
+			require.Len(t, d.Filter(t.Context(), nil, []fwksched.Endpoint{spy}), tc.wantKept)
+			require.Equal(t, tc.wantInTok, d.getIncomingTokens(spy))
+			require.Equal(t, map[fwkplugin.DataKey]int{attrenginecapacity.EngineCapacityAttributeKey: 3, attrconcurrency.InFlightLoadDataKey: 2, attrconcurrency.UncachedRequestTokensDataKey: 2}, spy.peeks)
+		})
+	}
+}

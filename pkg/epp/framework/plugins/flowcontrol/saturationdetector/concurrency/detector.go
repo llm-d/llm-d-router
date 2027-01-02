@@ -219,16 +219,12 @@ func (d *detector) capacityFor(meta *datalayer.EndpointMetadata, attrs datalayer
 	return d.resolveCapacity(meta, d.engineCapacity(attrs))
 }
 
-// engineCapacity returns the endpoint's EngineCapacity attribute, or nil without one.
+// engineCapacity returns a read-only view of the endpoint's EngineCapacity attribute, or nil without one.
 func (d *detector) engineCapacity(attrs datalayer.AttributeMap) *attrenginecapacity.EngineCapacity {
-	if attrs == nil {
+	engine, ok := datalayer.PeekAttribute[*attrenginecapacity.EngineCapacity](attrs, d.engineCapacityDataKey)
+	if !ok || engine == nil {
 		return nil
 	}
-	val, ok := attrs.Get(d.engineCapacityDataKey)
-	if !ok {
-		return nil
-	}
-	engine, _ := val.(*attrenginecapacity.EngineCapacity)
 	return engine
 }
 
@@ -350,10 +346,8 @@ func resolveLimit(override, explicit, engine *int64, poolDefault int64) (int64, 
 }
 
 func (d *detector) getLoad(m datalayer.AttributeMap) *attrconcurrency.InFlightLoad {
-	if val, ok := m.Get(d.inFlightLoadDataKey); ok {
-		if load, ok := val.(*attrconcurrency.InFlightLoad); ok {
-			return load
-		}
+	if load, ok := datalayer.PeekAttribute[*attrconcurrency.InFlightLoad](m, d.inFlightLoadDataKey); ok && load != nil {
+		return load
 	}
 
 	return &attrconcurrency.InFlightLoad{}
@@ -417,10 +411,8 @@ func (d *detector) ReservationsBoundSaturation() bool {
 
 // getIncomingTokens returns the uncached tokens the current request would add to the endpoint.
 func (d *detector) getIncomingTokens(m datalayer.AttributeMap) int64 {
-	if val, ok := m.Get(d.uncachedRequestTokensDataKey); ok {
-		if tokens, ok := val.(*attrconcurrency.UncachedRequestTokens); ok && tokens.Tokens > 0 {
-			return tokens.Tokens
-		}
+	if tokens, ok := datalayer.PeekAttribute[*attrconcurrency.UncachedRequestTokens](m, d.uncachedRequestTokensDataKey); ok && tokens != nil && tokens.Tokens > 0 {
+		return tokens.Tokens
 	}
 	return 0
 }
