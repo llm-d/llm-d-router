@@ -61,6 +61,23 @@ type Publisher struct {
 	exporter *replicasExporter
 }
 
+type publisherOptions struct {
+	flowView *ReplicaFlowView
+	readFlow func() ReplicaFlowEntry
+}
+
+// PublisherOption configures an optional source for NewPublisher.
+type PublisherOption func(*publisherOptions)
+
+// WithReplicaFlow publishes the local entry and refreshes view from peers
+// after each successful publish. The publisher supplies ReplicaID. The read
+// callback must return a stable snapshot and release all locks before returning.
+func WithReplicaFlow(view *ReplicaFlowView, read func() ReplicaFlowEntry) PublisherOption {
+	return func(o *publisherOptions) {
+		o.flowView, o.readFlow = view, read
+	}
+}
+
 // NewPublisher returns a publisher of the queued work per priority band, and of a snapshot of every
 // band with its queued requests and recent wait, which it also exports summed over the replicas as
 // the llm_d_epp_flow_control_replicas_* gauges labeled with poolName. Values are shared only with
@@ -71,11 +88,22 @@ func NewPublisher(
 	scope, poolName string,
 	interval, publishTimeout time.Duration,
 	clk clock.WithTicker,
+	options ...PublisherOption,
 ) *Publisher {
 	dispatching := NewDispatching()
 	demand := newPriorityBandDemandSource(registry, scope, dispatching)
 	snapshot := newPriorityBandSnapshotSource(registry, scope, recentWaitTotals, clk.Now)
-	p := newPublisher(syncer, []*crossReplicaSource{demand, snapshot}, interval, publishTimeout, clk)
+	sources := []*crossReplicaSource{demand, snapshot}
+	var opts publisherOptions
+	for _, option := range options {
+		if option != nil {
+			option(&opts)
+		}
+	}
+	if opts.flowView != nil && opts.readFlow != nil {
+		sources = append(sources, newReplicaFlowSource(syncer, scope, opts.flowView, opts.readFlow))
+	}
+	p := newPublisher(syncer, sources, interval, publishTimeout, clk)
 	p.dispatching = dispatching
 	p.view = newPeerDemandView(syncer, demand, registry, scope, p.interval, clk)
 	demand.afterPublish = p.view.refresh

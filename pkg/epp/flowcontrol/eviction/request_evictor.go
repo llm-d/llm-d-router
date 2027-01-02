@@ -217,6 +217,12 @@ func (p *RequestEvictor) Stats() (inFlight int, evictable int) {
 	return p.queue.InFlightLen(), p.queue.EvictableLen()
 }
 
+// EvictableByPriority returns a caller-owned snapshot of the nonempty eviction
+// bands. It copies the counts under the queue lock without scanning the heap.
+func (p *RequestEvictor) EvictableByPriority() map[int]int {
+	return p.queue.evictableCounts()
+}
+
 // cleanupRequest removes a request from all tracking structures.
 // If the evictor supports cleanup (e.g., ImmediateResponseEvictor), it also
 // cleans up evictor-internal state to prevent unbounded map growth.

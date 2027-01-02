@@ -312,6 +312,20 @@ type PeerDemand interface {
 	SyncInterval() time.Duration
 }
 
+// PeerWaitingDemand extends PeerDemand with strictly queued waiting requests,
+// excluding in-transit dispatched reservations counted by QueuedRequests.
+type PeerWaitingDemand interface {
+	PeerDemand
+	PeerWaitingRequests(priority int) (waiting uint64, ok bool)
+}
+
+// ReplicaShareProvider exposes the detector's current enforced fleet share in (0, oversub].
+// Implementations MUST be goroutine-safe and MUST NOT block.
+type ReplicaShareProvider interface {
+	// When the detector has no current share, ok is false and callers must ignore share.
+	ReplicaShare() (share float64, ok bool)
+}
+
 // PeerDemandConsumer is an optional interface for a UsageLimitPolicy or SaturationDetector that reads
 // PeerDemand. When flowControl.crossReplica publishes band demand, the FlowController calls SetPeerDemand once,
 // before the first dispatch cycle.
