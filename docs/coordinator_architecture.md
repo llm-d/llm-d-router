@@ -1241,9 +1241,9 @@ connector, the coordinator forwards native HTTP `/generate` directly to
 the gateway. On `/v1/completions`, that decoder drops the SGLang
 bootstrap fields.
 
-With `worker_protocol: grpc`, startup rejects `kv-nixl` prefill with
-`kv-sglang` decode. The coordinator translates HTTP `/inference/v1/generate`
-to vLLM gRPC under this setting.
+With `worker_protocol: grpc`, startup rejects `kv-sglang` decode after a
+prefill that uses a different connector. The coordinator translates HTTP
+`/inference/v1/generate` to vLLM gRPC under this setting.
 vLLM gRPC rejects `kv-sglang` on both prefill and decode.
 Even if the pipeline starts with `kv-sglang` on both steps, the request
 fails. For NIXL workers, use `kv-nixl` on both steps.
