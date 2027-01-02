@@ -218,7 +218,7 @@ order or the endpoint will be incorrectly left in the datastore.
 
 ### Wiring to the datastore
 
-The runner creates a `DiscoveryNotifier` backed by the datastore and passes
+The EPP engine (`pkg/epp/engine`) creates a `DiscoveryNotifier` backed by the datastore and passes
 it to `EndpointDiscovery.Start`:
 
 ```go
@@ -309,8 +309,11 @@ subject access reviews, pods). Notification sources follow the leader
 election rule described in
 [Kubernetes discovery plugins](#kubernetes-discovery-plugins): with the
 `haPopulateNonLeaderDatastore` feature gate enabled (the default) they run on
-every replica, so every replica reports ready; with the gate disabled only the
-leader does.
+every replica so non-leader replicas keep their datastores populated and pass
+discovery and notification readiness checks, while under
+`--ha-enable-leader-election` gRPC readiness probes still report
+`NOT_SERVING` on non-leaders until elected; with the gate disabled,
+notification sources run only on the leader.
 
 `k8s-peer-discovery` follows the same notification pattern for EPP replicas.
 
@@ -368,7 +371,7 @@ The file may be YAML or JSON.  YAML is recommended for readability.
 
 ```yaml
 endpoints:
-  - name: <string>              # required -- unique within the file
+  - name: <string>              # required -- unique within its namespace
     namespace: <string>         # optional -- defaults to "default"
     address: <IPv4>             # required -- must be a valid IPv4 address
     port: <string>              # required -- integer 1-65535 as a string
@@ -524,8 +527,9 @@ buffered tail on EPP exit unless the producer is wired to shut the pool down.
 When `watchFile: true` the plugin watches the file via `fsnotify`.  On a
 `Write` or `Create` event it re-reads the file, upserts all current
 endpoints, and deletes any endpoint that was present in the previous load
-but is absent from the new file.  Reload errors are logged but do not
-terminate the plugin -- the datastore retains its previous state.
+but is absent from the new file.  For reload error handling and deletion
+semantics, see
+[How It Works](../pkg/epp/framework/plugins/datalayer/discovery/file/README.md#how-it-works).
 
 Atomic file replacement (write to a temp file then rename) triggers a
 `Create` event and is handled correctly. The plugin also re-reads the file
