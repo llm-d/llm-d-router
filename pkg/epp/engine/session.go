@@ -285,7 +285,7 @@ type Session struct {
 	requestDroppedReason       errcommon.RequestDroppedReason
 	runningRequestsGauge       prometheus.Gauge
 
-	disjointInput            fwkrh.DisjointInputTokens
+	disjointInput            *fwkrh.DisjointInputTokens // nil until a Messages API stream reports usage
 	sampleCompletionTokens   map[int]int
 	sseLineCarry             []byte
 	sseSalvage               *usageSalvager
@@ -1574,7 +1574,10 @@ func (s *Session) handleResponseBodyAt(ctx context.Context, responseBytes []byte
 		if parsedResp != nil && parsedResp.Usage != nil {
 			mergeUsage(&s.Usage, *parsedResp.Usage)
 			if parsedResp.DisjointInputTokens != nil {
-				mergeDisjointInput(&s.Usage, &s.disjointInput, *parsedResp.DisjointInputTokens)
+				if s.disjointInput == nil {
+					s.disjointInput = &fwkrh.DisjointInputTokens{}
+				}
+				mergeDisjointInput(&s.Usage, s.disjointInput, *parsedResp.DisjointInputTokens)
 			}
 		}
 		// Merge salvaged usage after the parser so a dropped line after a parsed line wins.
