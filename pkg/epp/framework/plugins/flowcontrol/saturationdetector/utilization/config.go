@@ -23,6 +23,8 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
 )
 
 // Default configuration values
@@ -144,18 +146,30 @@ type apiConfig struct {
 	// attribute Filter compares with the queue limit. Empty selects the instance with the default
 	// name.
 	EngineCapacityExtractorName string `json:"engineCapacityExtractorName,omitempty"`
+
+	// QueueDepthThresholdAttribute names a scalar metric attribute of the core metrics extractor
+	// that holds an endpoint's queue depth threshold. An endpoint without a positive finite value
+	// uses QueueDepthThreshold.
+	QueueDepthThresholdAttribute string `json:"queueDepthThresholdAttribute,omitempty"`
+
+	// KVCacheUtilThresholdAttribute names a scalar metric attribute of the core metrics extractor
+	// that holds an endpoint's KV cache utilization threshold. An endpoint without a value in
+	// (0, 1] uses KVCacheUtilThreshold.
+	KVCacheUtilThresholdAttribute string `json:"kvCacheUtilThresholdAttribute,omitempty"`
 }
 
 // Config is the internal, fully-validated configuration used by the detector.
 type Config struct {
-	QueueDepthThreshold         int
-	KVCacheUtilThreshold        float64
-	MetricsStalenessThreshold   time.Duration
-	Headroom                    float64
-	StalenessPolicy             StalenessPolicy
-	StalenessHoldDuration       time.Duration
-	InFlightLoadProducerName    string
-	EngineCapacityExtractorName string
+	QueueDepthThreshold           int
+	KVCacheUtilThreshold          float64
+	MetricsStalenessThreshold     time.Duration
+	Headroom                      float64
+	StalenessPolicy               StalenessPolicy
+	StalenessHoldDuration         time.Duration
+	InFlightLoadProducerName      string
+	EngineCapacityExtractorName   string
+	QueueDepthThresholdAttribute  string
+	KVCacheUtilThresholdAttribute string
 }
 
 // buildConfig applies the configuration lifecycle (defaulting and validation) and translates the
@@ -178,14 +192,16 @@ func buildConfig(apiCfg *apiConfig) (*Config, error) {
 		hold = safeCfg.StalenessHoldDuration.Duration
 	}
 	return &Config{
-		QueueDepthThreshold:         *safeCfg.QueueDepthThreshold,
-		KVCacheUtilThreshold:        *safeCfg.KVCacheUtilThreshold,
-		MetricsStalenessThreshold:   safeCfg.MetricsStalenessThreshold.Duration,
-		Headroom:                    *safeCfg.Headroom,
-		StalenessPolicy:             *safeCfg.StalenessPolicy,
-		StalenessHoldDuration:       hold,
-		InFlightLoadProducerName:    safeCfg.InFlightLoadProducerName,
-		EngineCapacityExtractorName: safeCfg.EngineCapacityExtractorName,
+		QueueDepthThreshold:           *safeCfg.QueueDepthThreshold,
+		KVCacheUtilThreshold:          *safeCfg.KVCacheUtilThreshold,
+		MetricsStalenessThreshold:     safeCfg.MetricsStalenessThreshold.Duration,
+		Headroom:                      *safeCfg.Headroom,
+		StalenessPolicy:               *safeCfg.StalenessPolicy,
+		StalenessHoldDuration:         hold,
+		InFlightLoadProducerName:      safeCfg.InFlightLoadProducerName,
+		EngineCapacityExtractorName:   safeCfg.EngineCapacityExtractorName,
+		QueueDepthThresholdAttribute:  safeCfg.QueueDepthThresholdAttribute,
+		KVCacheUtilThresholdAttribute: safeCfg.KVCacheUtilThresholdAttribute,
 	}, nil
 }
 
@@ -240,6 +256,15 @@ func validateConfig(cfg *apiConfig) error {
 		}
 		if cfg.StalenessPolicy != nil && *cfg.StalenessPolicy != StalenessHold {
 			errs = append(errs, fmt.Errorf("stalenessHoldDuration needs stalenessPolicy %q, got %q", StalenessHold, *cfg.StalenessPolicy))
+		}
+	}
+
+	for _, attr := range [][2]string{
+		{"queueDepthThresholdAttribute", cfg.QueueDepthThresholdAttribute},
+		{"kvCacheUtilThresholdAttribute", cfg.KVCacheUtilThresholdAttribute},
+	} {
+		if attrmetrics.IsReservedAttributeKey(attr[1]) {
+			errs = append(errs, fmt.Errorf("%s %q uses a prefix reserved for scalar sample keys", attr[0], attr[1]))
 		}
 	}
 

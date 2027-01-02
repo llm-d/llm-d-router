@@ -26,7 +26,7 @@ With no pending dispatches, pool saturation is the average of the endpoint score
 
 - `stage`, `endpoints`, `saturation`: the stage evaluated, the number of candidate endpoints and the value returned.
 - `queueDepth`, `kvCache`, `projectedKVCache`, `staleMetrics`: the part of `saturation` each term sets. An endpoint's score counts toward the largest of its three terms in `EndpointScore`, and equal terms count toward the one that comes first there. An endpoint scored as saturated for missing or stale metrics counts toward `staleMetrics`, so the four add up to `saturation`. An endpoint whose KV cache term is the largest adds nothing to `queueDepth`, whatever its queue depth. When requests waiting for placement raise the saturation, `queueDepth` is the queue estimate that includes them, and `kvCache` and `projectedKVCache` count only the endpoints the scheduling filter excludes on a KV cache term.
-- `endpointsAtQueueDepthThreshold`, `endpointsAtKVCacheThreshold`, `endpointsAtProjectedKVCacheCapacity`: the number of endpoints with fresh metrics whose queue depth is at or above `queueDepthThreshold`, the number whose KV cache usage is at or above `kvCacheUtilThreshold`, and the number whose `ProjectedKVCacheUsage` is at or above 1.0. An endpoint at several of these limits is in each of their counts.
+- `endpointsAtQueueDepthThreshold`, `endpointsAtKVCacheThreshold`, `endpointsAtProjectedKVCacheCapacity`: the number of endpoints with fresh metrics whose queue depth is at or above their resolved queue depth threshold, the number whose KV cache usage is at or above their resolved KV cache threshold, and the number whose `ProjectedKVCacheUsage` is at or above 1.0. An endpoint at several of these limits is in each of their counts.
 
 With the default thresholds (5 and 0.95), two endpoints with empty queues and 95% KV cache usage and two endpoints with a queue depth of 5 and 10% KV cache usage both read 1.0. The first pair logs `queueDepth=0 kvCache=1 endpointsAtQueueDepthThreshold=0 endpointsAtKVCacheThreshold=2` and the second logs `queueDepth=1 kvCache=0 endpointsAtQueueDepthThreshold=2 endpointsAtKVCacheThreshold=0`.
 
@@ -130,6 +130,46 @@ plugins:
 
 A limit within the cap does not rule out every rejection: the filter returns all candidates when none passes, the queue depth can lag the engine's queue, and one data-parallel rank can fill its queue before the others.
 
+### Per-endpoint thresholds
+
+During a rollout that changes a model server's limits, or in a pool with different model server configurations, each endpoint can publish its own limits through the `core-metrics-extractor`. `Filter`, including its check against the engine's queue cap, and `Saturation` use the same resolved limits.
+
+For each endpoint and each signal, the detector resolves the threshold in this order:
+
+1. The value of the endpoint attribute named by `queueDepthThresholdAttribute` or `kvCacheUtilThresholdAttribute`, if that value is valid.
+2. The configured `queueDepthThreshold` or `kvCacheUtilThreshold`.
+3. The built-in default, 5 for queue depth and 0.95 for KV cache utilization.
+
+A queue depth threshold attribute is valid when it is a positive finite number. A KV cache threshold attribute is valid when it is in (0, 1]. A missing, zero, negative, NaN, or infinite value, a KV cache value above 1, or a value of another type falls back to the detector threshold. The detector logs the first fallback once. `headroom` applies to the resolved thresholds, and the Filter KV cache limit remains capped at 1.0.
+
+When endpoints have different queue thresholds, each endpoint's queue is divided by its own threshold, and requests waiting for placement are spread in proportion to the queue thresholds of the fresh endpoints that Filter keeps, or of all measured endpoints when none is routable. Leaving both attribute parameters empty keeps the configured thresholds for every endpoint.
+
+Example for custom model servers that publish their limits as gauges:
+
+```yaml
+plugins:
+- type: core-metrics-extractor
+  parameters:
+    engineConfigs:
+      - name: my-custom-engine
+        queuedRequestsSpec: "model_server:queue_size"
+        runningRequestsSpec: "model_server:running_requests"
+        kvUsageSpec: "model_server:kv_cache_usage_perc"
+        customMetrics:
+          - attributeKey: MaxWaitingRequests
+            metricSpec: "model_server:max_waiting_requests"
+            optional: true
+          - attributeKey: MaxKVCacheUsage
+            metricSpec: "model_server:max_kv_cache_usage"
+            optional: true
+- type: utilization-detector
+  parameters:
+    queueDepthThreshold: 2
+    kvCacheUtilThreshold: 0.9
+    queueDepthThresholdAttribute: MaxWaitingRequests
+    kvCacheUtilThresholdAttribute: MaxKVCacheUsage
+```
+
 ## Inputs consumed
 
 The plugin consumes standard metrics from endpoints:
@@ -139,7 +179,7 @@ The plugin consumes standard metrics from endpoints:
 - `CacheBlockSize` and `CacheNumBlocks` (KV cache capacity, used by the projected KV cache growth).
 - `UpdateTime` (Timestamp used to calculate metric staleness).
 
-It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth, and the `EngineCapacity` attribute of the `engine-capacity-extractor` for the check of the queue limit.
+It optionally consumes the `InFlightLoad` endpoint attribute of an `inflight-load-producer` for the scrape-lag credit and the projected KV cache growth, and the `EngineCapacity` attribute of the `engine-capacity-extractor` for the check of the queue limit. It also optionally consumes the threshold attributes named by `queueDepthThresholdAttribute` and `kvCacheUtilThresholdAttribute` when those parameters are set.
 
 ## Configuration
 
@@ -153,6 +193,8 @@ The plugin accepts JSON parameters decoding to the following fields:
 - `headroom` (`float64`): Allowed burst capacity above the ideal thresholds, expressed as a fraction (e.g., `0.2` for 20%). Must be >= 0.0. (Default: `0.0`)
 - `inFlightLoadProducerName` (`string`): Name of the `inflight-load-producer` whose `InFlightLoad` attribute supplies the scrape-lag credit and the projected KV cache growth. Empty selects the default producer. (Default: `""`)
 - `engineCapacityExtractorName` (`string`): Name of the `engine-capacity-extractor` whose `EngineCapacity` attribute holds the queue cap of each engine. Empty selects the instance named `engine-capacity-extractor`, the name an unnamed instance gets. (Default: `""`)
+- `queueDepthThresholdAttribute` (`string`): Name of the scalar metric attribute published by `core-metrics-extractor` that holds an endpoint's queue depth threshold. See [Per-endpoint thresholds](#per-endpoint-thresholds). (Default: `""`)
+- `kvCacheUtilThresholdAttribute` (`string`): Name of the scalar metric attribute published by `core-metrics-extractor` that holds an endpoint's KV cache utilization threshold. See [Per-endpoint thresholds](#per-endpoint-thresholds). (Default: `""`)
 
 ## Trade-offs
 

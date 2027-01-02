@@ -101,7 +101,12 @@ type Detector struct {
 	typedName             fwkplugin.TypedName
 	inFlightLoadDataKey   fwkplugin.DataKey
 	engineCapacityDataKey fwkplugin.DataKey
+	queueThresholdKey     fwkplugin.DataKey
+	kvThresholdKey        fwkplugin.DataKey
 	logger                logr.Logger
+
+	// loggedThresholdFallback limits fallback logging to once per detector without tracking endpoints.
+	loggedThresholdFallback atomic.Bool
 
 	// lastStaleWarnNanos is the wall-clock time (UnixNano) of the most recent stale-metrics log,
 	// accessed atomically because Saturation may be called concurrently.
@@ -211,6 +216,8 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 		typedName:             typedName,
 		inFlightLoadDataKey:   attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
 		engineCapacityDataKey: attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(cfg.EngineCapacityExtractorName),
+		queueThresholdKey:     attrmetrics.ScalarMetricDataKey(cfg.QueueDepthThresholdAttribute),
+		kvThresholdKey:        attrmetrics.ScalarMetricDataKey(cfg.KVCacheUtilThresholdAttribute),
 		logger:                pluginLogger,
 	}
 }
@@ -222,13 +229,18 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 // DeferredQueueSize is optional too: only engine configs with a deferredRequestsSpec publish it.
 // EngineCapacity is read by warnQueueCap when an engine-capacity-extractor is configured.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
-	return fwkplugin.DataDependencies{
-		Optional: map[fwkplugin.DataKey]any{
-			d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
-			attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
-			d.engineCapacityDataKey:              attrenginecapacity.EngineCapacity{},
-		},
+	optional := map[fwkplugin.DataKey]any{
+		d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
+		attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
+		d.engineCapacityDataKey:              attrenginecapacity.EngineCapacity{},
 	}
+	if d.config.QueueDepthThresholdAttribute != "" {
+		optional[d.queueThresholdKey] = attrmetrics.ScalarMetricValue(0)
+	}
+	if d.config.KVCacheUtilThresholdAttribute != "" {
+		optional[d.kvThresholdKey] = attrmetrics.ScalarMetricValue(0)
+	}
+	return fwkplugin.DataDependencies{Optional: optional}
 }
 
 // inFlightLoad returns the endpoint's InFlightLoad attribute, or nil when the endpoint carries
@@ -369,7 +381,9 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			// the bound changes no dispatch decision. A product that overflows int is not applied,
 			// and limit keeps the sum within int64.
 			limit := math.MaxInt64 - max(0, pending)
-			if d.config.QueueDepthThreshold <= math.MaxInt/len(candidates) {
+			// Endpoint attributes can publish thresholds above the configured one, so only the
+			// overflow bound applies when the detector reads them.
+			if d.config.QueueDepthThresholdAttribute == "" && d.config.QueueDepthThreshold <= math.MaxInt/len(candidates) {
 				limit = min(limit, int64(d.config.QueueDepthThreshold*len(candidates)))
 			}
 			pending += int64(min(dispatching, uint64(limit))) //#nosec G115 -- limit is in [0, MaxInt64 - max(0, pending)]
@@ -392,6 +406,10 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	// the live pods do not have, and hold the gate open.
 	hold := d.config.StalenessPolicy == StalenessHold &&
 		!slices.ContainsFunc(candidates, func(e datalayer.Endpoint) bool { return d.fresh(e.GetMetrics()) })
+	var routableQueueRatio, blockedQueueRatio, freshQueueThresholdSum, uniformQueueThreshold float64
+	var routableQueueThresholdSum, uniformRoutableQueueThreshold float64
+	var freshCount, routableCount int
+	heterogeneous := false
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
@@ -418,8 +436,9 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		attrs := e.GetAttributes()
 		load := d.inFlightLoad(attrs)
 		depth := queueDepth(podMetrics, attrs, load)
-		qRatio := depth / queueThreshold
-		kvRatio := podMetrics.KVCacheUsagePercent / d.config.KVCacheUtilThreshold
+		endpointQueueThreshold, endpointKVThreshold := d.endpointThresholds(attrs)
+		qRatio := depth / endpointQueueThreshold
+		kvRatio := podMetrics.KVCacheUsagePercent / endpointKVThreshold
 		projected := d.projectedKVCacheUsage(podMetrics, load)
 
 		// Roofline Analysis: The pod is saturated if either resource is exhausted.
@@ -442,19 +461,39 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			atProjectedCapacity++
 		}
 		if pending > 0 {
-			// Endpoints are held only when none is fresh, and Filter then returns every endpoint.
+			if freshCount == 0 {
+				uniformQueueThreshold = endpointQueueThreshold
+			} else if endpointQueueThreshold != uniformQueueThreshold {
+				heterogeneous = true
+			}
+			freshCount++
+			freshQueueThresholdSum += endpointQueueThreshold
+			endpointQLimit, endpointKVLimit := qLimit, kvLimit
+			if d.hasThresholdAttributes() {
+				endpointQLimit, endpointKVLimit = d.routingLimitsFor(endpointQueueThreshold, endpointKVThreshold)
+			}
 			routable := !stale &&
-				withinRoutingLimits(depth, podMetrics.KVCacheUsagePercent, projected, qLimit, kvLimit)
+				withinRoutingLimits(depth, podMetrics.KVCacheUsagePercent, projected, endpointQLimit, endpointKVLimit)
+			if routable {
+				if routableCount == 0 {
+					uniformRoutableQueueThreshold = endpointQueueThreshold
+				}
+				routableCount++
+				routableQueueThresholdSum += endpointQueueThreshold
+			}
 			hasRoutableEndpoint = hasRoutableEndpoint || routable
 			switch {
 			case routable || qRatio >= max(kvRatio, projected):
 				routableQueueDepth += depth
+				routableQueueRatio += qRatio
 			case kvRatio >= projected:
 				blockedKVScore += kvRatio
 				blockedQueueDepth += depth
+				blockedQueueRatio += qRatio
 			default:
 				blockedProjectedScore += projected
 				blockedQueueDepth += depth
+				blockedQueueRatio += qRatio
 			}
 		}
 	}
@@ -464,11 +503,28 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			// Filter returns the original candidates when it would exclude them all, so the pending
 			// requests can join any of these queues.
 			routableQueueDepth += blockedQueueDepth
+			routableQueueRatio += blockedQueueRatio
 			blockedKVScore, blockedProjectedScore = 0, 0
+		}
+		// Pending requests go only to endpoints Filter keeps, unless Filter would exclude every
+		// endpoint and fails open.
+		thresholdSum, thresholdCount := freshQueueThresholdSum, freshCount
+		if routableCount > 0 {
+			thresholdSum, thresholdCount = routableQueueThresholdSum, routableCount
+			uniformQueueThreshold = uniformRoutableQueueThreshold
 		}
 		// Depths are summed before the division because summed per-endpoint ratios can round below
 		// 1.0 for a pool at its threshold, which lets one more request through.
-		pendingQueueScore := (routableQueueDepth + float64(pending)) / queueThreshold
+		pendingThreshold := queueThreshold
+		if d.config.QueueDepthThresholdAttribute != "" {
+			pendingThreshold = uniformQueueThreshold
+		}
+		pendingQueueScore := (routableQueueDepth + float64(pending)) / pendingThreshold
+		if heterogeneous {
+			// Pending requests spread in proportion to the queue thresholds of the endpoints that
+			// can take them.
+			pendingQueueScore = routableQueueRatio + float64(pending)/(thresholdSum/float64(thresholdCount))
+		}
 		if withPending := staleScore + blockedKVScore + blockedProjectedScore + pendingQueueScore; withPending > totalScore {
 			totalScore = withPending
 			queueScore, kvScore, projectedScore = pendingQueueScore, blockedKVScore, blockedProjectedScore
@@ -560,8 +616,8 @@ func (d *Detector) maybeLogStaleEndpoints(staleCount, total int) {
 // high, so 100 * 1.1 evaluates to 110.00000000000001. The float64 error of the product is below
 // 1e-15 of its value, so a product within 1e-14 of its value from an integer is taken as that
 // integer, and any other product is kept as is.
-func queueLimit(threshold int, headroom float64) float64 {
-	limit := float64(threshold) * (1.0 + headroom)
+func queueLimit(threshold float64, headroom float64) float64 {
+	limit := threshold * (1.0 + headroom)
 	if rounded := math.Round(limit); math.Abs(limit-rounded) <= 1e-14*limit {
 		return rounded
 	}
@@ -570,8 +626,7 @@ func queueLimit(threshold int, headroom float64) float64 {
 
 // routingLimits returns the queue depth and the KV cache usage at which Filter excludes an endpoint.
 func (d *Detector) routingLimits() (qLimit, kvLimit float64) {
-	return queueLimit(d.config.QueueDepthThreshold, d.config.Headroom),
-		min(1.0, d.config.KVCacheUtilThreshold*(1.0+d.config.Headroom))
+	return d.routingLimitsFor(float64(d.config.QueueDepthThreshold), d.config.KVCacheUtilThreshold)
 }
 
 // withinRoutingLimits reports whether Filter keeps an endpoint with these readings.
@@ -592,8 +647,13 @@ func (d *Detector) queueCapCheckDue(now time.Time) bool {
 
 // warnQueueCap logs that the endpoint's engine rejects requests at a queue depth that Filter still
 // accepts. It logs once for each distinct cap.
-func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
-	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint, d.engineCapacityDataKey)
+func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit, queueThreshold float64) {
+	if d.config.QueueDepthThresholdAttribute != "" {
+		queueThreshold, _ = d.endpointThresholds(endpoint)
+		qLimit = queueLimit(queueThreshold, d.config.Headroom)
+	}
+	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint,
+		d.engineCapacityDataKey)
 	if !ok || capacity.MaxQueuedRequests == nil || float64(*capacity.MaxQueuedRequests) >= qLimit {
 		return
 	}
@@ -605,7 +665,7 @@ func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit float64) {
 		"endpoint", endpoint.GetMetadata().GetNamespacedName().String(),
 		"engineQueueCap", *capacity.MaxQueuedRequests,
 		"queueDepthLimit", qLimit,
-		"queueDepthThreshold", d.config.QueueDepthThreshold,
+		"queueDepthThreshold", queueThreshold,
 		"headroom", d.config.Headroom)
 }
 
@@ -625,7 +685,7 @@ func (d *Detector) Filter(
 	now := time.Now()
 	if len(endpoints) > 0 && d.queueCapCheckDue(now) {
 		for _, endpoint := range endpoints {
-			d.warnQueueCap(endpoint, qLimit)
+			d.warnQueueCap(endpoint, qLimit, float64(d.config.QueueDepthThreshold))
 		}
 	}
 
@@ -639,8 +699,12 @@ func (d *Detector) Filter(
 		}
 
 		load := d.inFlightLoad(endpoint)
+		endpointQLimit, endpointKVLimit := qLimit, kvLimit
+		if d.hasThresholdAttributes() {
+			endpointQLimit, endpointKVLimit = d.routingLimitsFor(d.endpointThresholds(endpoint))
+		}
 		if withinRoutingLimits(queueDepth(podMetrics, endpoint, load), podMetrics.KVCacheUsagePercent,
-			d.projectedKVCacheUsage(podMetrics, load), qLimit, kvLimit) {
+			d.projectedKVCacheUsage(podMetrics, load), endpointQLimit, endpointKVLimit) {
 			filtered = append(filtered, endpoint)
 		}
 	}
