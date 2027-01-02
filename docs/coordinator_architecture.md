@@ -678,7 +678,7 @@ decision is made by decider plugins (EPP-side configuration):
 
 | Decider | Stage | Logic |
 | :---- | :---- | :---- |
-| `always-disagg-multimodal-decider` | Encode | Disaggregate to encode if the request contains any `image_url`, `video_url`, or `input_audio` content block. |
+| `always-disagg-multimodal-decider` | Encode | Disaggregate to encode when any prompt in `request.Body.TokenizedRequest.Prompts` carries populated `MultiModalFeatures` from `token-producer`. |
 | `always-disagg-pd-decider` | Prefill | Always disaggregate prefill from decode. |
 | `prefix-based-pd-decider` | Prefill | Disaggregate prefill when `(inputTokens - hitPrefixTokens) >= nonCachedTokens`. `nonCachedTokens = 0` disables it. |
 
