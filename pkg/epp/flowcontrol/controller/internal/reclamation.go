@@ -267,7 +267,8 @@ func (c *ReclamationController) expireCoolingLocked(now time.Time) {
 	}
 	c.cooling = kept
 	if changed {
-		if c.pendingReclaim < 0 {
+		// A positive rounding residue would suppress the next decision at the ceiling.
+		if c.pendingReclaim < 0 || (len(c.outstanding) == 0 && len(c.cooling) == 0) {
 			c.pendingReclaim = 0
 		}
 		metrics.RecordFlowControlPendingReclaim(c.poolName, c.pendingReclaim)

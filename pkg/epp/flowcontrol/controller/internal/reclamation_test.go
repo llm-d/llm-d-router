@@ -235,6 +235,27 @@ func TestReclamationController_ConfirmationTimeout_ReopensGate(t *testing.T) {
 	assert.True(t, rc.GateOpen(clk.Now()), "late confirmation must not re-close the gate")
 }
 
+func TestReclamationController_ReclaimsAtCeilingAfterCooling(t *testing.T) {
+	t.Parallel()
+	clk := testclock.NewFakeClock(time.Now())
+	evictor := &fakeInFlightEvictor{inFlight: 12, evictable: 12}
+	cfg := testReclamationConfig
+	cfg.MaxRevocationsPerDecision = 3
+	rc := newTestReclamationController(evictor, clk, cfg)
+
+	// Three credits of 1/12 leave nine requests at the band's ceiling.
+	rc.Reclaim(t.Context(), 1, 0.75, 0)
+	require.Equal(t, []int{3}, evictor.totalEvictCalls())
+	for i := range 3 {
+		rc.Confirm(fmt.Sprintf("req-%d", i))
+	}
+	clk.Step(cfg.ConfirmationGrace)
+	require.True(t, rc.GateOpen(clk.Now()))
+
+	rc.Reclaim(t.Context(), 0.75, 0.75, 0)
+	assert.Equal(t, []int{3, 1}, evictor.totalEvictCalls())
+}
+
 func TestReclamationController_PendingDebit_SuppressesRepeatDecision(t *testing.T) {
 	t.Parallel()
 	clk := testclock.NewFakeClock(time.Now())
