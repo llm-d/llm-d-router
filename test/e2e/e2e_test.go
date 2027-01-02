@@ -876,7 +876,9 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			// Wait for EPP pod discovery and initial metrics scrape past utilization-detector's staleness filter.
 			gomega.Eventually(func(g gomega.Gomega) {
 				scaledNsHdr, scaledPodHdr, _, err := tryCompletion(extraPrompt)
-				g.Expect(err).NotTo(gomega.HaveOccurred())
+				if err != nil {
+					gomega.StopTrying(fmt.Sprintf("unexpected completion error: %v", err)).Now()
+				}
 				if scaledNsHdr != nsName {
 					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", scaledNsHdr, nsName)).Now()
 				}
@@ -899,6 +901,9 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				if scaledDownNsHdr != nsName {
 					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", scaledDownNsHdr, nsName)).Now()
+				}
+				if !slices.Contains(scaledUpDecodePods, scaledDownPodHdr) {
+					gomega.StopTrying(fmt.Sprintf("unexpected pod header %q, not in %v", scaledDownPodHdr, scaledUpDecodePods)).Now()
 				}
 				g.Expect(scaledDownPodHdr).To(gomega.Equal(scaledDownDecodePods[0]))
 			}, testConfig.ReadyTimeout, testConfig.Interval).MustPassRepeatedly(5).Should(gomega.Succeed())
@@ -924,7 +929,9 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			// Wait for EPP to scrape both rank endpoints past utilization-detector's staleness filter.
 			gomega.Eventually(func(g gomega.Gomega) {
 				parallelNsHdr, parallelPodHdr, parallelPortHdr, err := tryCompletion(extraPrompt)
-				g.Expect(err).NotTo(gomega.HaveOccurred())
+				if err != nil {
+					gomega.StopTrying(fmt.Sprintf("unexpected completion error: %v", err)).Now()
+				}
 				if parallelNsHdr != nsName {
 					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", parallelNsHdr, nsName)).Now()
 				}
@@ -945,7 +952,9 @@ var _ = ginkgo.Describe("Run end to end tests", func() {
 			// Verify chat completions also distribute across both rank endpoints.
 			gomega.Eventually(func(g gomega.Gomega) {
 				parallelNsHdr, parallelPodHdr, parallelPortHdr, err := tryChatCompletion(extraPrompt)
-				g.Expect(err).NotTo(gomega.HaveOccurred())
+				if err != nil {
+					gomega.StopTrying(fmt.Sprintf("unexpected chat completion error: %v", err)).Now()
+				}
 				if parallelNsHdr != nsName {
 					gomega.StopTrying(fmt.Sprintf("unexpected namespace header %q, want %q", parallelNsHdr, nsName)).Now()
 				}
