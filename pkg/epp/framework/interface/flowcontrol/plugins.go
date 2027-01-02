@@ -32,6 +32,14 @@ var (
 	ErrIncompatiblePriorityType = errors.New("incompatible priority score type for comparison")
 )
 
+// FlowControlExtensionPoint names the admission decision a FairnessPolicy or an
+// OrderingPolicy takes part in, as a plugin names it in
+// plugin.ProducedData.ExtensionPoints or plugin.ConsumedData.ExtensionPoints. A
+// policy reaches the request through a QueueItemAccessor rather than through a
+// scoped parameter, so nothing confines its attribute access, but its
+// declarations are still ordered against the extension points around it.
+const FlowControlExtensionPoint = "FlowControl"
+
 // FairnessPolicy governs the distribution of dispatch opportunities among competing Flows within the same Priority
 // Band.
 //

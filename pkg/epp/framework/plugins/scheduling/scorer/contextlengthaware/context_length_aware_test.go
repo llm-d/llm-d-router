@@ -231,7 +231,7 @@ func TestRoutingLengthSnapshotSurvivesRequestScope(t *testing.T) {
 	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{plugin})
 	request := createHundredTokenRequest()
 
-	filterRequest, filterViolations := datalayer.ScopeRequest(logr.Discard(), "Filter", plugin, request)
+	filterRequest, filterViolations := datalayer.ScopeRequest(logr.Discard(), scheduling.FilterExtensionPoint, plugin, request)
 	assert.Equal(t, 100, plugin.getContextLength(filterRequest))
 	require.NoError(t, filterViolations.Write())
 
@@ -239,7 +239,7 @@ func TestRoutingLengthSnapshotSurvivesRequestScope(t *testing.T) {
 		attrprefix.ReusablePrefixTokensDataKey.WithNonEmptyProducerName(producerName),
 		attrprefix.ReusablePrefixTokens(60),
 	)
-	scoreRequest, scoreViolations := datalayer.ScopeRequest(logr.Discard(), "Score", plugin, request)
+	scoreRequest, scoreViolations := datalayer.ScopeRequest(logr.Discard(), scheduling.ScorerExtensionPoint, plugin, request)
 	assert.Equal(t, 100, plugin.getContextLength(scoreRequest))
 	require.NoError(t, scoreViolations.Write())
 }

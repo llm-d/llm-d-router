@@ -1299,8 +1299,8 @@ func TestSchedulerProfileRun_ScorerForeignScopedEndpointWithCollidingIndex(t *te
 	// values collide with the profile's [ep1, ep2] slots: ep2 gets index 0 (ep1's
 	// slot), ep1 gets index 1 (ep2's slot), and extra gets index 0.
 	logger := log.FromContext(t.Context())
-	swappedForeign, _ := datalayer.Scope(logger, scorerExtensionPoint, scorer1, []fwksched.Endpoint{ep2, ep1})
-	extraForeign, _ := datalayer.Scope(logger, scorerExtensionPoint, scorer1, []fwksched.Endpoint{extra})
+	swappedForeign, _ := datalayer.Scope(logger, fwksched.ScorerExtensionPoint, scorer1, []fwksched.Endpoint{ep2, ep1})
+	extraForeign, _ := datalayer.Scope(logger, fwksched.ScorerExtensionPoint, scorer1, []fwksched.Endpoint{extra})
 	scorer1.scores = map[fwksched.Endpoint]float64{
 		swappedForeign[0]: 0.9, // ep2 at foreign index 0
 		swappedForeign[1]: 0.2, // ep1 at foreign index 1

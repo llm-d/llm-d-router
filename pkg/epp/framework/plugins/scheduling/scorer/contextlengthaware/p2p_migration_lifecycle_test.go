@@ -101,7 +101,7 @@ func TestP2PReusablePrefixDependency(t *testing.T) {
 	consumed, consumesKey := workRouter.Consumes().Required[key]
 	require.True(t, producesKey)
 	require.True(t, consumesKey)
-	assert.IsType(t, produced, consumed)
+	assert.IsType(t, fwkplugin.UnwrapDataType(produced), fwkplugin.UnwrapDataType(consumed))
 
 	ordered, err := concretedatalayer.ValidateAndOrderDataDependencies([]fwkplugin.Plugin{workRouter, p2p, &tokenizedPromptTestProducer{}, &prefixMatchTestProducer{}})
 	require.NoError(t, err)

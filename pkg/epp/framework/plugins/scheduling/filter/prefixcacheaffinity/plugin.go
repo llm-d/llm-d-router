@@ -465,13 +465,22 @@ func (p *Plugin) Consumes() fwkplugin.DataDependencies {
 // producer's PreRequest before this one.
 func (p *pairedPlugin) Consumes() fwkplugin.DataDependencies {
 	deps := p.Plugin.Consumes()
-	deps.Optional[p.p2pDecisionDataKey] = attrprefix.P2PSourceDecision{}
+	// Declared at PreRequest, the only hook that reads it: the decision does not
+	// exist while Filter runs, which is before the p2p-source producer sets it.
+	deps.Optional[p.p2pDecisionDataKey] = fwkplugin.ConsumedData{
+		Type:            attrprefix.P2PSourceDecision{},
+		ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint},
+	}
 	return deps
 }
 
-// Produces declares the decision for each filter instance.
+// Produces declares the outcome Filter stores for each filter instance;
+// PreRequest reads it back.
 func (p *Plugin) Produces() map[fwkplugin.DataKey]any {
-	return map[fwkplugin.DataKey]any{p.outcomeDataKey: affinityOutcome("")}
+	return map[fwkplugin.DataKey]any{p.outcomeDataKey: fwkplugin.ProducedData{
+		Type:            affinityOutcome(""),
+		ExtensionPoints: []string{fwksched.FilterExtensionPoint},
+	}}
 }
 
 // PreRequest pairs the outcome Filter stored for the request with the

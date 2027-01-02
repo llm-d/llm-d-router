@@ -353,6 +353,54 @@ func TestConfig_OrderPlugins_WithResponders(t *testing.T) {
 	assert.Equal(t, []string{"A/mock", "B/mock"}, names(cfg.Responders()))
 }
 
+// TestConfig_OrderPluginsByExtensionPoint gives one plugin set a different
+// order at each extension point, which is what ordering per extension point
+// buys over one order for the whole Config.
+func TestConfig_OrderPluginsByExtensionPoint(t *testing.T) {
+	t.Parallel()
+
+	a, b := &hookPlugin{name: "A"}, &hookPlugin{name: "B"}
+	c, d := &hookPlugin{name: "C"}, &hookPlugin{name: "D"}
+
+	cfg := NewConfig()
+	cfg.AddPlugins(a, b, c, d)
+	// Two producers per phase, so one DataProducer order has to rank both lists.
+	cfg.ApplyDataProducerPhases(map[string]fwkrh.DataProducerPhase{
+		"A": fwkrh.DataProducerPhaseRequestHandling,
+		"C": fwkrh.DataProducerPhaseRequestHandling,
+	})
+
+	cfg.OrderPluginsByExtensionPoint(map[string][]string{
+		fwkrh.DataProducerExtensionPoint: {"D/mock", "C/mock", "B/mock", "A/mock"},
+		fwkrh.PreRequestExtensionPoint:   {"A/mock", "B/mock", "C/mock", "D/mock"},
+		// Withheld for the response hooks, so an order given for them is ignored.
+		fwkrh.ResponseReceivedExtensionPoint:  {"D/mock", "C/mock", "B/mock", "A/mock"},
+		fwkrh.ResponseStreamingExtensionPoint: {"D/mock", "C/mock", "B/mock", "A/mock"},
+	})
+
+	byName := []string{"A/mock", "B/mock", "C/mock", "D/mock"}
+
+	t.Run("data_producer_and_prerequest_take_opposite_orders", func(t *testing.T) {
+		assert.Equal(t, byName, names(cfg.preRequestPlugins))
+		assert.Equal(t, []string{"C/mock", "A/mock"}, names(cfg.requestHandlingDataProducers))
+		assert.Equal(t, []string{"D/mock", "B/mock"}, names(cfg.dataProducerPlugins))
+	})
+
+	t.Run("both_data_producer_phases_take_the_one_data_producer_order", func(t *testing.T) {
+		// Concatenating the two phases reproduces the declared order, so neither
+		// list fell back to name order.
+		both := names(cfg.requestHandlingDataProducers)
+		both = append(both, names(cfg.dataProducerPlugins)...)
+		assert.Equal(t, []string{"C/mock", "A/mock", "D/mock", "B/mock"}, both)
+	})
+
+	t.Run("response_lists_stay_name_sorted", func(t *testing.T) {
+		assert.Equal(t, byName, names(cfg.responders))
+		assert.Equal(t, byName, names(cfg.responseReceivedPlugins))
+		assert.Equal(t, byName, names(cfg.responseStreamingPlugins))
+	})
+}
+
 // TestConfig_Validate_RequestOverrideProducers covers the startup check that at
 // most one RequestHeaderProcessor declares PriorityKey or TenantKey in Produces().
 // Two producers would mean the last one in execution order silently wins.

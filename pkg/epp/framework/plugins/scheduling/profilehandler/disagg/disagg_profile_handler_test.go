@@ -438,7 +438,7 @@ func TestHandler_Pick_DeciderReadsDeclaredAttributeThroughScope(t *testing.T) {
 
 			req := completionsRequest(testLongPrompt)
 			req.PutAttribute(gate, true)
-			scoped, violations := datalayer.ScopeRequest(logr.Discard(), "ProfilePicker", h, req)
+			scoped, violations := datalayer.ScopeRequest(logr.Discard(), scheduling.ProfilePickerExtensionPoint, h, req)
 
 			got := h.Pick(ctx, scoped,
 				map[string]scheduling.SchedulerProfile{
