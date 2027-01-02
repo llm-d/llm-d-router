@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1124,6 +1125,34 @@ func TestPreRequest_PD_RecordsMMPrediction(t *testing.T) {
 	assert.Equal(t, beforeDecode,
 		sharedPrefixHistogram(t, mmPredictedCachedTokensMetric, name, prefixmetrics.RoleDecode).GetSampleCount(),
 		"the multimodal prediction must follow the prefill endpoint, not the decode one")
+}
+
+func TestPreRequest_RecordsMMPrediction_ClampsAndSkipsInvalidSpans(t *testing.T) {
+	ctx, numTokens := t.Context(), 4*testBlockSize
+	prefixmetrics.Register()
+	invalid := []fwkrequest.MultiModalFeature{{Offset: -4, Length: 12}, {Offset: 0, Length: 0}, {Offset: 0, Length: -5}, {Offset: numTokens, Length: 8}}
+	for _, tc := range []struct {
+		name    string
+		feats   []fwkrequest.MultiModalFeature
+		wantCnt uint64
+		wantTok int
+	}{
+		{"clamps_oversized_and_skips_invalid", append([]fwkrequest.MultiModalFeature{{Offset: 10, Length: math.MaxInt}}, invalid...), 1, numTokens - 10},
+		{"all_invalid_records_nothing", invalid, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := uniqueName("precise-mm-" + tc.name)
+			p, ep := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{}), freshEndpoints()[0]
+			ep.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(2, 4, testBlockSize).WithCachedBlockCount(2).WithMM(attrprefix.MMMatchInfo{MatchBlocks: 2, MatchTokens: 20}))
+			req := tokenizedRequest("req-"+tc.name, numTokens)
+			req.Body.TokenizedRequest.Prompts[0].MultiModalFeatures = tc.feats
+			require.NoError(t, p.PreRequest(ctx, req, primaryOnly("decode", ep)))
+			pred := sharedPrefixHistogram(t, mmPredictedCachedTokensMetric, name, prefixmetrics.RoleDecode)
+			assert.Equal(t, tc.wantCnt, pred.GetSampleCount())
+			assert.Equal(t, float64(tc.wantCnt*20), pred.GetSampleSum())
+			assert.Equal(t, float64(tc.wantTok), sharedPrefixHistogram(t, mmPromptTokensMetric, name, prefixmetrics.RoleDecode).GetSampleSum())
+		})
+	}
 }
 
 const (

@@ -332,10 +332,18 @@ func ComputeBlockExtraFeaturesWithLookahead(
 			n = len(ranges)
 		}
 		for i := 0; i < n; i++ {
+			r := ranges[i]
+			if r.Offset < 0 || r.Length <= 0 {
+				continue
+			}
+			end := math.MaxInt
+			if r.Length <= math.MaxInt-r.Offset {
+				end = r.Offset + r.Length
+			}
 			items = append(items, mmItem{
 				hash:  hashes[i],
-				start: ranges[i].Offset,
-				end:   ranges[i].Offset + ranges[i].Length,
+				start: r.Offset,
+				end:   end,
 			})
 		}
 	}
@@ -354,7 +362,11 @@ func ComputeBlockExtraFeaturesWithLookahead(
 
 	for blockIdx := 0; blockIdx < numBlocks; blockIdx++ {
 		blockStart := blockIdx * blockSize
-		windowEnd := blockStart + blockSize + lookahead
+		blockEnd := blockStart + blockSize
+		windowEnd := math.MaxInt
+		if lookahead <= math.MaxInt-blockEnd {
+			windowEnd = blockEnd + lookahead
+		}
 
 		for len(remaining) > 0 && remaining[0].start < windowEnd {
 			active = append(active, remaining[0])

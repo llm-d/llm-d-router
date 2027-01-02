@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -260,8 +261,20 @@ func (p *Producer) recordMMPrediction(ctx context.Context, request *scheduling.I
 	}
 	mmPromptTokens := 0
 	for _, prompt := range request.Body.TokenizedRequest.Prompts {
+		numTokens := len(prompt.TokenIDs)
 		for _, feature := range prompt.MultiModalFeatures {
-			mmPromptTokens += feature.Length
+			if feature.Offset < 0 || feature.Offset >= numTokens || feature.Length <= 0 {
+				continue
+			}
+			clamped := min(feature.Length, numTokens-feature.Offset)
+			if clamped > math.MaxInt-mmPromptTokens {
+				mmPromptTokens = math.MaxInt
+				break
+			}
+			mmPromptTokens += clamped
+		}
+		if mmPromptTokens == math.MaxInt {
+			break
 		}
 	}
 	if mmPromptTokens == 0 {

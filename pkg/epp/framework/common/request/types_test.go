@@ -20,6 +20,7 @@ package request
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/tokenization"
 )
 
@@ -970,6 +972,12 @@ func TestGenerateRequest_UnmarshalJSONPreservesReceiverBehavior(t *testing.T) {
 	assert.Equal(t, "updated", g.CacheSalt)
 	assert.Equal(t, []string{"stale"}, g.Features.MMHashes["image"])
 
+	err = g.UnmarshalJSON([]byte(`{"token_ids":["1"],"cache_salt":"fallback","features":{"mm_placeholders":{"image":[{"offset":-1,"length":1}]}}}`))
+	require.EqualError(t, err, "token_ids: token id at index 0: expected number, got string")
+	assert.Equal(t, []uint32{99}, g.TokenIDs)
+	assert.Equal(t, "fallback", g.CacheSalt)
+	assert.Equal(t, []string{"stale"}, g.Features.MMHashes["image"])
+
 	require.NoError(t, g.UnmarshalJSON([]byte(`{}`)))
 	assert.NotNil(t, g.TokenIDs)
 	assert.Empty(t, g.TokenIDs)
@@ -990,6 +998,33 @@ func TestGenerateRequest_UnmarshalJSONCanonicalPreservesAbsentFeatures(t *testin
 	assert.Equal(t, []uint32{1, 2, 3}, g.TokenIDs)
 	assert.Equal(t, "updated", g.CacheSalt)
 	assert.Equal(t, []string{"stale"}, g.Features.MMHashes["image"])
+}
+
+func TestGenerateRequest_PlaceholderRangeBounds(t *testing.T) {
+	maxS, overMax := strconv.Itoa(math.MaxInt), strconv.FormatUint(uint64(math.MaxInt)+1, 10)
+	const boundsErr = "mm_placeholders entries must have non-negative offset, positive length, and representable end"
+	prior := &tokenization.MultiModalFeatures{MMHashes: map[string][]string{"image": {"prior"}}, MMPlaceholders: map[string][]kvblock.PlaceholderRange{"image": {{Offset: 0, Length: 1}}}}
+	for _, r := range []struct{ name, toks string }{{"canonical", `"token_ids":[1,2,3],`}, {"decimal", `"token_ids":[1.0,2.0,3.0],`}, {"fallback_empty", `"token_ids":[],`}, {"fallback_absent", ``}} {
+		for _, tc := range []struct{ name, ph, err string }{
+			{"negative_offset", `[{"offset":-1,"length":2}]`, boundsErr},
+			{"invalid_second_entry", `[{"offset":0,"length":2},{"offset":1,"length":` + maxS + `}]`, boundsErr},
+			{"offset_above_max_int", `[{"offset":` + overMax + `,"length":1}]`, "cannot unmarshal number"},
+		} {
+			t.Run("reject_"+r.name+"_"+tc.name, func(t *testing.T) {
+				g := GenerateRequest{TokenIDs: []uint32{99}, CacheSalt: "prior", Features: prior}
+				body := `{` + r.toks + `"cache_salt":"changed","features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":` + tc.ph + `}}}`
+				require.ErrorContains(t, g.UnmarshalJSON([]byte(body)), tc.err)
+				assert.Equal(t, GenerateRequest{TokenIDs: []uint32{99}, CacheSalt: "prior", Features: prior}, g)
+			})
+		}
+		var g GenerateRequest
+		require.NoError(t, g.UnmarshalJSON([]byte(`{`+r.toks+`"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[]}}}`)))
+		require.NotNil(t, g.Features)
+		assert.Equal(t, []kvblock.PlaceholderRange{}, g.Features.MMPlaceholders["image"])
+	}
+	got, ok := GenerateRequestFromEnvelope([]uint32{1, 2, 3}, map[string]any{"features": json.RawMessage(`{"mm_placeholders":{"image":[{"offset":1,"length":` + maxS + `}]}}`)})
+	assert.False(t, ok)
+	assert.Nil(t, got)
 }
 
 func TestCompletionsRequestEchoDisabled(t *testing.T) {

@@ -17,6 +17,7 @@ limitations under the License.
 package kvblock_test
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -682,4 +683,30 @@ func TestComputeBlockExtraFeaturesWithLookahead_BoundaryItem(t *testing.T) {
 		map[string][]kvblock.PlaceholderRange{"image": {{Offset: 5, Length: 3}}}, 4, 12, 1)
 	assert.Nil(t, late[0])
 	assert.Equal(t, []kvblock.MMHash{{Hash: "img"}}, late[1].MMHashes)
+}
+
+func TestComputeBlockExtraFeatures_OverflowAndInvalidSpans(t *testing.T) {
+	t.Parallel()
+	mm := func(h string) *kvblock.BlockExtraFeatures {
+		return &kvblock.BlockExtraFeatures{MMHashes: []kvblock.MMHash{{Hash: h}}}
+	}
+	for _, tc := range []struct {
+		name      string
+		hashes    []string
+		ranges    []kvblock.PlaceholderRange
+		bs, n, la int
+		want      []*kvblock.BlockExtraFeatures
+	}{
+		{"overflow_taints_blocks", []string{"a"}, []kvblock.PlaceholderRange{{Offset: 1, Length: math.MaxInt}}, 16, 32, 0, []*kvblock.BlockExtraFeatures{mm("a"), mm("a")}},
+		{"overflow_distinct_hash", []string{"b"}, []kvblock.PlaceholderRange{{Offset: 1, Length: math.MaxInt}}, 16, 32, 0, []*kvblock.BlockExtraFeatures{mm("b"), mm("b")}},
+		{"repeated_image_gap", []string{"a", "a"}, []kvblock.PlaceholderRange{{Offset: 0, Length: 16}, {Offset: 32, Length: math.MaxInt}}, 16, 64, 0, []*kvblock.BlockExtraFeatures{mm("a"), nil, mm("a"), mm("a")}},
+		{"invalid_spans_skipped", []string{"n", "m", "z", "nl"}, []kvblock.PlaceholderRange{{Offset: -2, Length: 6}, {Offset: math.MinInt, Length: math.MaxInt}, {Offset: 2, Length: 0}, {Offset: 2, Length: -1}}, 4, 16, 0, nil},
+		{"lookahead_partial_final", []string{"b", "o"}, []kvblock.PlaceholderRange{{Offset: 4, Length: 2}, {Offset: 12, Length: math.MaxInt}}, 4, 23, 1, []*kvblock.BlockExtraFeatures{mm("b"), mm("b"), mm("o"), mm("o"), mm("o")}},
+		{"huge_lookahead_saturates", []string{"l"}, []kvblock.PlaceholderRange{{Offset: 100, Length: 2}}, 4, 12, math.MaxInt, []*kvblock.BlockExtraFeatures{mm("l"), mm("l"), mm("l")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := kvblock.ComputeBlockExtraFeaturesWithLookahead(map[string][]string{"image": tc.hashes}, map[string][]kvblock.PlaceholderRange{"image": tc.ranges}, tc.bs, tc.n, tc.la)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

@@ -21,8 +21,10 @@ limitations under the License.
 package prefixhash
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
+	"math"
 	"slices"
 	"unsafe"
 
@@ -131,7 +133,7 @@ func computeBlockHashes(prevBlockHash BlockHash, tokens []uint32, blockSizeToken
 		sorted := make([]fwkrequest.MultiModalFeature, len(mmFeatures))
 		copy(sorted, mmFeatures)
 		slices.SortStableFunc(sorted, func(a, b fwkrequest.MultiModalFeature) int {
-			return a.Offset - b.Offset
+			return cmp.Compare(a.Offset, b.Offset)
 		})
 		media.remaining = sorted
 		// Active entries overwrite only consumed entries in the owned copy.
@@ -143,7 +145,7 @@ func computeBlockHashes(prevBlockHash BlockHash, tokens []uint32, blockSizeToken
 	var buf [16]byte
 	for i := range count {
 		blockStart := i * blockSizeTokens
-		blockEnd := min(blockStart+blockSizeTokens, len(tokens))
+		blockEnd := blockStart + min(blockSizeTokens, len(tokens)-blockStart)
 		block := HashBlock{Tokens: tokens[blockStart:blockEnd]}
 		PutBlockHash(buf[:8], BlockHash(block.Hash()))
 		PutBlockHash(buf[8:], prevBlockHash)
@@ -170,17 +172,27 @@ type mmFeatureCursor struct {
 	active    []fwkrequest.MultiModalFeature
 }
 
+func featureEnd(offset, length int) int {
+	if length > math.MaxInt-offset {
+		return math.MaxInt
+	}
+	return offset + length
+}
+
 func (c *mmFeatureCursor) overlapping(blockStart, blockEnd int) []fwkrequest.MultiModalFeature {
 	active := c.active[:0]
 	for _, f := range c.active {
-		if f.Offset+f.Length > blockStart {
+		if featureEnd(f.Offset, f.Length) > blockStart {
 			active = append(active, f)
 		}
 	}
 	for len(c.remaining) > 0 && c.remaining[0].Offset < blockEnd {
 		f := c.remaining[0]
 		c.remaining = c.remaining[1:]
-		if f.Length > 0 && f.Offset+f.Length > blockStart {
+		if f.Offset < 0 || f.Length <= 0 {
+			continue
+		}
+		if featureEnd(f.Offset, f.Length) > blockStart {
 			active = append(active, f)
 		}
 	}
@@ -204,10 +216,10 @@ func writeMMBlockExtra(d *xxhash.Digest, blockPrefix, lenBuf []byte, features []
 		// A hashless feature carries no content identity: encoding it would
 		// contribute only position bytes and make prompts with different media
 		// collide on the blocks it spans (issue #4155).
-		if f.Length <= 0 || f.Hash == "" {
+		if f.Offset < 0 || f.Length <= 0 || f.Hash == "" {
 			continue
 		}
-		featStart, featEnd := f.Offset, f.Offset+f.Length
+		featStart, featEnd := f.Offset, featureEnd(f.Offset, f.Length)
 		if featEnd <= blockStart || featStart >= blockEnd {
 			continue
 		}
