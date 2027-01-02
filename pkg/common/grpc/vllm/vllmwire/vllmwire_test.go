@@ -1521,7 +1521,7 @@ func TestScanGenerateResponse(t *testing.T) {
 		{
 			name: "terminal prefill response with cached=0 and transfer structs",
 			resp: &vllmpb.GenerateResponse{
-				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 64},
+				PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 64, NumCachedTokens: proto.Uint32(0), NumCacheCreationTokens: proto.Uint32(48)},
 				Outputs: &vllmpb.SequenceOutput{
 					NumTokens: 1,
 					FinishInfo: &vllmpb.FinishInfo{
@@ -1535,6 +1535,7 @@ func TestScanGenerateResponse(t *testing.T) {
 			},
 			want: ResponseInfo{
 				HasPromptInfo: true, NumPromptTokens: 64, HasOutputs: true,
+				HasCacheCreationTokens: true, NumCacheCreationTokens: 48, hasPromptCachedTokens: true,
 				HasFinishInfo: true, NumOutputTokens: 1,
 				HasCachedTokens: true, NumCachedTokens: 0, hasKVTransferParams: true, hasECTransferParams: true,
 			},
@@ -1554,7 +1555,6 @@ func TestScanGenerateResponse(t *testing.T) {
 			got, err := ScanGenerateResponse(payload)
 			require.NoError(t, err)
 			got.promptInfoRaw, got.kvTransferRaw, got.ecTransferRaw = nil, nil, nil
-			got.outputsCount, got.finishInfoCount = 0, 0
 			require.Equal(t, tc.want, got)
 			require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = ScanGenerateResponse(payload) }))
 
@@ -1605,17 +1605,22 @@ func TestScanGenerateResponse(t *testing.T) {
 	wrapFinish := func(inner []byte) []byte {
 		return wrapOutputs(protowire.AppendBytes(protowire.AppendTag(nil, seqFinishInfo, protowire.BytesType), inner))
 	}
+	wrapPrompt := func(num protowire.Number) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, respPromptInfo, protowire.BytesType), protowire.AppendString(protowire.AppendTag(nil, num, protowire.BytesType), "x"))
+	}
 	for name, bad := range map[string][]byte{
-		"prompt_info varint": protowire.AppendVarint(protowire.AppendTag(nil, respPromptInfo, protowire.VarintType), 1),
-		"outputs varint":     protowire.AppendVarint(protowire.AppendTag(nil, respOutputs, protowire.VarintType), 1),
-		"num_prompt bytes":   protowire.AppendBytes(protowire.AppendTag(nil, respPromptInfo, protowire.BytesType), protowire.AppendString(protowire.AppendTag(nil, promptNumTokens, protowire.BytesType), "x")),
-		"finish varint":      wrapOutputs(protowire.AppendVarint(protowire.AppendTag(nil, seqFinishInfo, protowire.VarintType), 1)),
-		"num_output bytes":   wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumOutputTokens, protowire.BytesType), "x")),
-		"cached bytes":       wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumCachedTokens, protowire.BytesType), "x")),
-		"kv varint":          wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishKVTransferParams, protowire.VarintType), 1)),
-		"kv json varint":     wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishKVTransferParamsJSON, protowire.VarintType), 1)),
-		"ec varint":          wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishECTransferParams, protowire.VarintType), 1)),
-		"ec json varint":     wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishECTransferParamsJSON, protowire.VarintType), 1)),
+		"prompt_info varint":    protowire.AppendVarint(protowire.AppendTag(nil, respPromptInfo, protowire.VarintType), 1),
+		"outputs varint":        protowire.AppendVarint(protowire.AppendTag(nil, respOutputs, protowire.VarintType), 1),
+		"num_prompt bytes":      wrapPrompt(promptNumTokens),
+		"prompt cached bytes":   wrapPrompt(promptNumCachedTokens),
+		"prompt creation bytes": wrapPrompt(promptNumCacheCreationTokens),
+		"finish varint":         wrapOutputs(protowire.AppendVarint(protowire.AppendTag(nil, seqFinishInfo, protowire.VarintType), 1)),
+		"num_output bytes":      wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumOutputTokens, protowire.BytesType), "x")),
+		"cached bytes":          wrapFinish(protowire.AppendString(protowire.AppendTag(nil, finishNumCachedTokens, protowire.BytesType), "x")),
+		"kv varint":             wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishKVTransferParams, protowire.VarintType), 1)),
+		"kv json varint":        wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishKVTransferParamsJSON, protowire.VarintType), 1)),
+		"ec varint":             wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishECTransferParams, protowire.VarintType), 1)),
+		"ec json varint":        wrapFinish(protowire.AppendVarint(protowire.AppendTag(nil, finishECTransferParamsJSON, protowire.VarintType), 1)),
 	} {
 		_, err := ScanGenerateResponse(bad)
 		require.ErrorIs(t, err, ErrMalformed, name)
@@ -1875,7 +1880,7 @@ func TestPreparedPromptMalformed(t *testing.T) {
 	}
 }
 
-func TestRewriteTerminalCachedTokens(t *testing.T) {
+func TestRewriteCacheCounts(t *testing.T) {
 	// 1. Intermediate token frame: returned untouched (same slice, 0 allocs),
 	// even with non-canonical varints.
 	interPayload := mustMarshal(t, &vllmpb.GenerateResponse{
@@ -1883,13 +1888,16 @@ func TestRewriteTerminalCachedTokens(t *testing.T) {
 	})
 	interFrame, err := grpcframe.FramePayload(interPayload)
 	require.NoError(t, err)
-	gotInter, err := RewriteTerminalCachedTokens(interFrame, 96)
+	interCounts := CacheCounts{CachedTokens: proto.Uint32(96), CacheCreationTokens: proto.Uint32(160)}
+	gotInter, err := RewriteCacheCounts(interFrame, interCounts)
 	require.NoError(t, err)
 	require.Same(t, &interFrame[0], &gotInter[0])
-	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = RewriteTerminalCachedTokens(interFrame, 96) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = RewriteCacheCounts(interFrame, interCounts) }))
 
-	// 2. Terminal frame already matching cachedTokens: same slice, 0 allocs.
+	// 2. Terminal frame that already carries the counts: same slice, 0 allocs.
+	matchingCounts := CacheCounts{CachedTokens: proto.Uint32(48), CacheCreationTokens: proto.Uint32(16)}
 	matchingFrame, err := grpcframe.MarshalProto(&vllmpb.GenerateResponse{
+		PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 64, NumCachedTokens: proto.Uint32(48), NumCacheCreationTokens: proto.Uint32(16)},
 		Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
 			NumOutputTokens: 10,
 			FinishReason:    vllmpb.FinishInfo_STOP,
@@ -1898,10 +1906,10 @@ func TestRewriteTerminalCachedTokens(t *testing.T) {
 		}},
 	})
 	require.NoError(t, err)
-	gotMatching, err := RewriteTerminalCachedTokens(matchingFrame, 48)
+	gotMatching, err := RewriteCacheCounts(matchingFrame, matchingCounts)
 	require.NoError(t, err)
 	require.Same(t, &matchingFrame[0], &gotMatching[0])
-	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = RewriteTerminalCachedTokens(matchingFrame, 48) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = RewriteCacheCounts(matchingFrame, matchingCounts) }))
 
 	// 3. Terminal frames that need substitution: from nil, from a value, to 0, to a multi-byte varint.
 	richTerminal := &vllmpb.GenerateResponse{
@@ -1926,22 +1934,24 @@ func TestRewriteTerminalCachedTokens(t *testing.T) {
 		}
 		frame, err := grpcframe.MarshalProto(in)
 		require.NoError(t, err)
-		rewritten, err := RewriteTerminalCachedTokens(frame, cached)
+		counts := CacheCounts{CachedTokens: &cached}
+		rewritten, err := RewriteCacheCounts(frame, counts)
 		require.NoError(t, err)
-		require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _ = RewriteTerminalCachedTokens(frame, cached) }))
+		require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _ = RewriteCacheCounts(frame, counts) }))
 		want := proto.Clone(in).(*vllmpb.GenerateResponse)
 		want.Outputs.FinishInfo.NumCachedTokens = proto.Uint32(cached)
+		want.PromptInfo.NumCachedTokens = proto.Uint32(cached)
 		requireProtoEqual(t, want, decodeResponseFrame(t, rewritten))
 	}
 
-	// 4. Fallback path: concatenated duplicate outputs messages on the wire.
+	// 4. Concatenated duplicate outputs messages on the wire.
 	part1 := mustMarshal(t, &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{Text: "a", NumTokens: 1}})
 	part2 := mustMarshal(t, &vllmpb.GenerateResponse{Outputs: &vllmpb.SequenceOutput{FinishInfo: &vllmpb.FinishInfo{
 		NumOutputTokens: 1, FinishReason: vllmpb.FinishInfo_LENGTH, NumCachedTokens: proto.Uint32(2),
 	}}})
 	dupFrame, err := grpcframe.FramePayload(concat(part1, part2))
 	require.NoError(t, err)
-	dupRewritten, err := RewriteTerminalCachedTokens(dupFrame, 80)
+	dupRewritten, err := RewriteCacheCounts(dupFrame, CacheCounts{CachedTokens: proto.Uint32(80)})
 	require.NoError(t, err)
 	gotDup := decodeResponseFrame(t, dupRewritten)
 	require.Equal(t, uint32(80), gotDup.GetOutputs().GetFinishInfo().GetNumCachedTokens())
@@ -1958,7 +1968,7 @@ func TestRewriteTerminalCachedTokens(t *testing.T) {
 		payload := protowire.AppendBytes(protowire.AppendTag(nil, respOutputs, protowire.BytesType), seqBody)
 		frame, err := grpcframe.FramePayload(payload)
 		require.NoError(t, err)
-		rewritten, err := RewriteTerminalCachedTokens(frame, 80)
+		rewritten, err := RewriteCacheCounts(frame, CacheCounts{CachedTokens: proto.Uint32(80)})
 		require.NoError(t, err, name)
 		var want vllmpb.GenerateResponse
 		require.NoError(t, proto.Unmarshal(payload, &want))
@@ -1968,12 +1978,89 @@ func TestRewriteTerminalCachedTokens(t *testing.T) {
 
 	// 6. Errors: bad frame header, malformed payload.
 	bad := []byte{0, 0, 0, 0, 3, 0x12, 0x05, 'a'}
-	got, err := RewriteTerminalCachedTokens(bad, 1)
+	got, err := RewriteCacheCounts(bad, CacheCounts{CachedTokens: proto.Uint32(1)})
 	require.ErrorIs(t, err, ErrMalformed)
 	require.Nil(t, got)
-	got, err = RewriteTerminalCachedTokens([]byte{0, 0}, 1)
+	got, err = RewriteCacheCounts([]byte{0, 0}, CacheCounts{CachedTokens: proto.Uint32(1)})
 	require.Error(t, err)
 	require.Nil(t, got)
+}
+
+func TestRewriteCacheCountsPromptInfo(t *testing.T) {
+	maxCount := uint32(math.MaxUint32)
+	prompt := func(cached, created *uint32) *vllmpb.PromptInfo {
+		return &vllmpb.PromptInfo{
+			NumPromptTokens: 360, TokenIds: []uint32{1, 300, 70000}, Logprobs: []float32{0, -0.5, -1},
+			NumCachedTokens: cached, NumCacheCreationTokens: created, Media: promptMediaItems(),
+		}
+	}
+	delta := &vllmpb.SequenceOutput{Text: "Hey", NumTokens: 1, TokenIds: []uint32{9906}}
+	finish := func(cached *uint32) *vllmpb.SequenceOutput {
+		return &vllmpb.SequenceOutput{Text: "!", FinishInfo: &vllmpb.FinishInfo{NumOutputTokens: 1, NumCachedTokens: cached}}
+	}
+
+	tests := []struct {
+		name   string
+		resp   *vllmpb.GenerateResponse
+		counts CacheCounts
+		want   *vllmpb.GenerateResponse
+	}{
+		{
+			name:   "first_stream_frame",
+			resp:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(320), proto.Uint32(0)), Outputs: delta},
+			counts: CacheCounts{CachedTokens: proto.Uint32(0), CacheCreationTokens: proto.Uint32(320)},
+			want:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(0), proto.Uint32(320)), Outputs: delta},
+		},
+		{
+			name:   "unary_response",
+			resp:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(320), proto.Uint32(0)), Outputs: finish(proto.Uint32(320))},
+			counts: CacheCounts{CachedTokens: &maxCount, CacheCreationTokens: &maxCount},
+			want:   &vllmpb.GenerateResponse{PromptInfo: prompt(&maxCount, &maxCount), Outputs: finish(&maxCount)},
+		},
+		{
+			name:   "finish_info_already_matches",
+			resp:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(320), nil), Outputs: finish(proto.Uint32(64))},
+			counts: CacheCounts{CachedTokens: proto.Uint32(64)},
+			want:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(64), nil), Outputs: finish(proto.Uint32(64))},
+		},
+		{
+			name:   "creation_count_only",
+			resp:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(320), proto.Uint32(0)), Outputs: finish(proto.Uint32(320))},
+			counts: CacheCounts{CacheCreationTokens: proto.Uint32(256)},
+			want:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(320), proto.Uint32(256)), Outputs: finish(proto.Uint32(320))},
+		},
+		{
+			name:   "cached_count_only_keeps_creation_count",
+			resp:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(320), proto.Uint32(16))},
+			counts: CacheCounts{CachedTokens: proto.Uint32(0)},
+			want:   &vllmpb.GenerateResponse{PromptInfo: prompt(proto.Uint32(0), proto.Uint32(16))},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, err := grpcframe.MarshalProto(tc.resp)
+			require.NoError(t, err)
+			rewritten, err := RewriteCacheCounts(frame, tc.counts)
+			require.NoError(t, err)
+			requireProtoEqual(t, tc.want, decodeResponseFrame(t, rewritten))
+			require.Len(t, rewritten, grpcframe.HeaderLen+proto.Size(tc.want), "the replaced counts must not stay on the wire")
+			require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _, _ = RewriteCacheCounts(frame, tc.counts) }))
+		})
+	}
+}
+
+func TestRewriteCacheCountsRepeatedPromptInfo(t *testing.T) {
+	payload := concat(
+		mustMarshal(t, &vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{NumPromptTokens: 5, NumCachedTokens: proto.Uint32(4)}}),
+		mustMarshal(t, &vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{TokenIds: []uint32{7}, NumCachedTokens: proto.Uint32(3)}}),
+	)
+	frame, err := grpcframe.FramePayload(payload)
+	require.NoError(t, err)
+	rewritten, err := RewriteCacheCounts(frame, CacheCounts{CachedTokens: proto.Uint32(1), CacheCreationTokens: proto.Uint32(2)})
+	require.NoError(t, err)
+	requireProtoEqual(t, &vllmpb.GenerateResponse{PromptInfo: &vllmpb.PromptInfo{
+		NumPromptTokens: 5, TokenIds: []uint32{7}, NumCachedTokens: proto.Uint32(1), NumCacheCreationTokens: proto.Uint32(2),
+	}}, decodeResponseFrame(t, rewritten))
 }
 
 // Benchmarks.
@@ -2075,7 +2162,7 @@ func BenchmarkScanGenerateResponse(b *testing.B) {
 	}
 }
 
-func BenchmarkRewriteTerminalCachedTokens(b *testing.B) {
+func BenchmarkRewriteCacheCounts(b *testing.B) {
 	inter, err := grpcframe.MarshalProto(&vllmpb.GenerateResponse{
 		Outputs: &vllmpb.SequenceOutput{Text: "tok", NumTokens: 1, TokenIds: []uint32{42}},
 	})
@@ -2090,10 +2177,11 @@ func BenchmarkRewriteTerminalCachedTokens(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	counts := CacheCounts{CachedTokens: proto.Uint32(64)}
 	b.Run("intermediate", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			if _, err := RewriteTerminalCachedTokens(inter, 64); err != nil {
+			if _, err := RewriteCacheCounts(inter, counts); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -2101,7 +2189,7 @@ func BenchmarkRewriteTerminalCachedTokens(b *testing.B) {
 	b.Run("terminal", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			if _, err := RewriteTerminalCachedTokens(terminal, 64); err != nil {
+			if _, err := RewriteCacheCounts(terminal, counts); err != nil {
 				b.Fatal(err)
 			}
 		}

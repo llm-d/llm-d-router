@@ -200,7 +200,7 @@ type vllmPrefillOutcome struct {
 	preparedPrompt   vllmwire.PreparedPrompt
 	kvTransferParams map[string]any
 	ecTransferParams map[string]any
-	numCachedTokens  *uint32
+	cacheCounts      vllmwire.CacheCounts
 	// relayError reports that upstream returned an HTTP error or a non-OK gRPC
 	// status that the sidecar forwards instead of mapping to 502.
 	relayError bool
@@ -257,6 +257,10 @@ func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error, 
 			}
 			wantPrompt = false
 		}
+		if info.HasCacheCreationTokens {
+			n := info.NumCacheCreationTokens
+			out.cacheCounts.CacheCreationTokens = &n
+		}
 		if info.HasFinishInfo {
 			lastFinish = info
 		}
@@ -276,7 +280,7 @@ func extractVLLMPrefillFinishInfo(pw *bufferedResponseWriter, prefillErr error, 
 	}
 	if lastFinish.HasCachedTokens {
 		n := lastFinish.NumCachedTokens
-		out.numCachedTokens = &n
+		out.cacheCounts.CachedTokens = &n
 	}
 	return out, nil
 }
@@ -329,19 +333,19 @@ func (s *Server) relayVLLMPrefillFailure(w http.ResponseWriter, r *http.Request,
 }
 
 // serveVLLMGRPCDecode proxies the decode leg through s.decoderProxy (or the
-// data-parallel proxy) and rewrites FinishInfo.num_cached_tokens on the
-// terminal frame when cachedTokens is set.
+// data-parallel proxy) and writes counts into the decode response when any is
+// set.
 func (s *Server) serveVLLMGRPCDecode(
 	w http.ResponseWriter,
 	dreq *http.Request,
 	segs [][]byte,
-	cachedTokens *uint32,
+	counts vllmwire.CacheCounts,
 ) {
 	reqcommon.SetSegmentedBody(dreq, segs)
 	target := w
 	var rw *vllmCachedTokensResponseWriter
-	if cachedTokens != nil {
-		rw = newVLLMCachedTokensResponseWriter(w, *cachedTokens)
+	if counts != (vllmwire.CacheCounts{}) {
+		rw = newVLLMCachedTokensResponseWriter(w, counts)
 		target = rw
 	}
 	if !s.forwardDataParallel || !s.dataParallelHandler(target, dreq, nil) {
@@ -352,20 +356,20 @@ func (s *Server) serveVLLMGRPCDecode(
 	}
 }
 
-// vllmCachedTokensResponseWriter rewrites FinishInfo.num_cached_tokens on the
-// terminal GenerateResponse frame while streaming non-terminal frames without
-// allocating.
+// vllmCachedTokensResponseWriter writes the prefill worker's cache counts into
+// the GenerateResponse frames that carry PromptInfo or FinishInfo. Other frames
+// stream through without allocating.
 type vllmCachedTokensResponseWriter struct {
-	dst          http.ResponseWriter
-	cachedTokens uint32
-	statusCode   int
-	wroteHeader  bool
-	passthrough  bool
-	buf          bytes.Buffer
+	dst         http.ResponseWriter
+	counts      vllmwire.CacheCounts
+	statusCode  int
+	wroteHeader bool
+	passthrough bool
+	buf         bytes.Buffer
 }
 
-func newVLLMCachedTokensResponseWriter(dst http.ResponseWriter, cachedTokens uint32) *vllmCachedTokensResponseWriter {
-	return &vllmCachedTokensResponseWriter{dst: dst, cachedTokens: cachedTokens}
+func newVLLMCachedTokensResponseWriter(dst http.ResponseWriter, counts vllmwire.CacheCounts) *vllmCachedTokensResponseWriter {
+	return &vllmCachedTokensResponseWriter{dst: dst, counts: counts}
 }
 
 func (w *vllmCachedTokensResponseWriter) Header() http.Header {
@@ -411,7 +415,7 @@ func (w *vllmCachedTokensResponseWriter) Write(b []byte) (int, error) {
 		}
 		frameLen := grpcframe.HeaderLen + len(payload)
 		frame := data[:frameLen]
-		outFrame, rwErr := vllmwire.RewriteTerminalCachedTokens(frame, w.cachedTokens)
+		outFrame, rwErr := vllmwire.RewriteCacheCounts(frame, w.counts)
 		if rwErr != nil {
 			outFrame = frame
 		}
@@ -511,14 +515,10 @@ func (l *vllmNIXLSerialLeg) extractPrefill(
 	if outcome.kvTransferParams != nil {
 		pKVAny = outcome.kvTransferParams
 	}
-	var cachedTokens *int
-	if outcome.numCachedTokens != nil && len(outcome.kvTransferParams) > 0 {
-		c := int(*outcome.numCachedTokens)
-		cachedTokens = &c
+	if len(outcome.kvTransferParams) == 0 {
+		return pKVAny, nil, nil, true
 	}
-	// The gRPC FinishInfo reports no cache-write count, so none applies: the
-	// decode worker's own usage reaches the client unchanged.
-	return pKVAny, cachedTokens, nil, true
+	return pKVAny, countToInt(outcome.cacheCounts.CachedTokens), countToInt(outcome.cacheCounts.CacheCreationTokens), true
 }
 
 func (l *vllmNIXLSerialLeg) streamingEnabled(r *http.Request) bool {
@@ -564,11 +564,15 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 		return nil, nil, nil, 0, false
 	}
 	contentLen := reqcommon.SetSegmentedBody(dreq, segs)
-	wrapWriter := func(dst http.ResponseWriter, cachedTokens, _ *int, _ bool) (http.ResponseWriter, func() error) {
-		if cachedTokens == nil || *cachedTokens < 0 {
+	wrapWriter := func(dst http.ResponseWriter, cachedTokens, createdCacheTokens *int, _ bool) (http.ResponseWriter, func() error) {
+		counts := vllmwire.CacheCounts{
+			CachedTokens:        countToUint32(cachedTokens),
+			CacheCreationTokens: countToUint32(createdCacheTokens),
+		}
+		if counts == (vllmwire.CacheCounts{}) {
 			return dst, func() error { return nil }
 		}
-		rw := newVLLMCachedTokensResponseWriter(dst, uint32(*cachedTokens)) //#nosec G115 -- guarded by cachedTokens >= 0 and sourced from uint32
+		rw := newVLLMCachedTokensResponseWriter(dst, counts)
 		return rw, func() error {
 			rw.finish(dreq)
 			return nil
@@ -578,6 +582,23 @@ func (l *vllmNIXLSerialLeg) prepareDecode(
 		l.s.decoderProxy.ServeHTTP(decodeWriter, dreq)
 	}
 	return wrapWriter, nil, dispatch, int(contentLen), true
+}
+
+func countToInt(n *uint32) *int {
+	if n == nil {
+		return nil
+	}
+	v := int(*n)
+	return &v
+}
+
+// countToUint32 is the inverse of countToInt.
+func countToUint32(n *int) *uint32 {
+	if n == nil {
+		return nil
+	}
+	v := uint32(*n) //#nosec G115 -- sourced from uint32 by countToInt
+	return &v
 }
 
 type vllmNIXLParallelLeg struct {
@@ -605,10 +626,10 @@ func (l *vllmNIXLParallelLeg) checkPrefill(pw *bufferedResponseWriter) (bool, er
 }
 
 func (l *vllmNIXLParallelLeg) decodeWriter(w http.ResponseWriter, dreq *http.Request, _ string, _ *bufferedResponseWriter) (http.ResponseWriter, func() error) {
-	if len(l.outcome.kvTransferParams) == 0 || l.outcome.numCachedTokens == nil {
+	if len(l.outcome.kvTransferParams) == 0 || l.outcome.cacheCounts == (vllmwire.CacheCounts{}) {
 		return w, nil
 	}
-	rw := newVLLMCachedTokensResponseWriter(w, *l.outcome.numCachedTokens)
+	rw := newVLLMCachedTokensResponseWriter(w, l.outcome.cacheCounts)
 	return rw, func() error {
 		rw.finish(dreq)
 		return nil
@@ -727,11 +748,11 @@ func (s *Server) handleMooncakeVLLMGRPC(w http.ResponseWriter, r *http.Request, 
 }
 
 type vllmSequentialPDLeg struct {
-	s            *Server
-	connector    string
-	psegs        [][]byte
-	dsegs        [][]byte
-	cachedTokens *uint32
+	s           *Server
+	connector   string
+	psegs       [][]byte
+	dsegs       [][]byte
+	cacheCounts vllmwire.CacheCounts
 }
 
 func (l *vllmSequentialPDLeg) report(context.Context) {}
@@ -775,7 +796,7 @@ func (l *vllmSequentialPDLeg) completePrefill(
 		return false
 	}
 	prefillSpan.End()
-	l.cachedTokens = outcome.numCachedTokens
+	l.cacheCounts = outcome.cacheCounts
 	return true
 }
 
@@ -785,7 +806,7 @@ func (l *vllmSequentialPDLeg) serveDecode(
 	r *http.Request,
 	_ trace.Span,
 ) {
-	l.s.serveVLLMGRPCDecode(decodeWriter, r.Clone(decodeCtx), l.dsegs, l.cachedTokens)
+	l.s.serveVLLMGRPCDecode(decodeWriter, r.Clone(decodeCtx), l.dsegs, l.cacheCounts)
 }
 
 // handleP2PVLLMGRPC orchestrates OffloadingConnector P2P sequential P/D over vllm.Inference.
@@ -865,7 +886,7 @@ func (s *Server) decodeWithP2PSourceVLLMGRPC(w http.ResponseWriter, r *http.Requ
 	if !dok {
 		return
 	}
-	s.serveVLLMGRPCDecode(w, r.Clone(r.Context()), dsegs, nil)
+	s.serveVLLMGRPCDecode(w, r.Clone(r.Context()), dsegs, vllmwire.CacheCounts{})
 }
 
 // handleSharedStorageVLLMGRPC orchestrates shared-storage sequential P/D over vllm.Inference.
@@ -1531,7 +1552,7 @@ func (s *Server) runVLLMGRPCPDPipeline(
 	decodeWriter, decodeStatus := captureResponseStatus(w)
 	decodeReturned := false
 	defer recordDecodeAbort(r.Context(), &decodeReturned, decodeStart)
-	s.serveVLLMGRPCDecode(decodeWriter, pdRequest, dsegs, nil)
+	s.serveVLLMGRPCDecode(decodeWriter, pdRequest, dsegs, vllmwire.CacheCounts{})
 	decodeReturned = true
 	observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
 	if decodeStatus.failed() {

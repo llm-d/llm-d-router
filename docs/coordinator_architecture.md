@@ -862,8 +862,9 @@ On `vllm.Inference` gRPC legs, the coordinator supports `kv-nixl`, `kv-shared-st
 `kv_transfer_params` and `ec_transfer_params` and preserve `cache_salt` and
 `bypass_prefix_cache`. Both `encode` and `prefill` call unary `Generate` with
 `max_new_tokens=1` and `min_new_tokens=0` and read transfer descriptors from
-`FinishInfo`. When prefill reports cached tokens, the coordinator overwrites
-`FinishInfo.num_cached_tokens` on the terminal decode frame.
+`FinishInfo`. The coordinator replaces `num_cached_tokens` in the decode
+`PromptInfo` and `FinishInfo`, and `PromptInfo.num_cache_creation_tokens`, with
+the counts prefill reports.
 
 `encode` receives the client prompt and full media and requests the prepared
 prompt: expanded `PromptInfo.token_ids` and `PromptInfo.media` with CPU-only

@@ -25,8 +25,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
@@ -50,7 +52,7 @@ func TestDeferredCommitWriterConcurrentCommitAndTrailerWrite(t *testing.T) {
 		}()
 
 		close(start)
-		require.True(t, dcw.commit(newVLLMCachedTokensResponseWriter(rec, 4)))
+		require.True(t, dcw.commit(newVLLMCachedTokensResponseWriter(rec, vllmwire.CacheCounts{CachedTokens: proto.Uint32(4)})))
 		wg.Wait()
 		dcw.flushTrailers()
 

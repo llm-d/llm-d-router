@@ -32,9 +32,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/vllmwire"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/sidecar/constants"
@@ -179,7 +181,7 @@ func TestBadGatewayErrorOmitsInvalidClientRequestID(t *testing.T) {
 	for _, tc := range ids {
 		t.Run("vllm_grpc_truncated_stream_"+tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			rw := newVLLMCachedTokensResponseWriter(rec, 10)
+			rw := newVLLMCachedTokensResponseWriter(rec, vllmwire.CacheCounts{CachedTokens: proto.Uint32(10)})
 			rw.WriteHeader(http.StatusOK)
 			_, err := rw.Write([]byte{0, 0, 0, 0, 20, 1, 2})
 			require.NoError(t, err)

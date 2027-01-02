@@ -426,19 +426,22 @@ func (s *PrefillStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Requ
 	// A re-run of this step must not keep the counts of the earlier attempt.
 	vllmReq.PrefillPromptTokens = nil
 	reqCtx.PrefillCachedTokens = nil
+	reqCtx.PrefillCreatedCacheTokens = nil
 	if res.info.HasPromptInfo {
 		n := res.info.NumPromptTokens
 		vllmReq.PrefillPromptTokens = &n
 	}
 
-	var cachedTokens *int
+	var cachedTokens, createdCacheTokens *int
 	if res.info.HasCachedTokens {
 		c := int(res.info.NumCachedTokens)
 		cachedTokens = &c
 	}
-	// The gRPC protocol reports no cache-write count, so none applies on this
-	// path: the decode worker's own usage reaches the client unchanged.
-	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, nil)
+	if res.info.HasCacheCreationTokens {
+		c := int(res.info.NumCacheCreationTokens)
+		createdCacheTokens = &c
+	}
+	recordPrefillOutcome(logger, reqCtx, s.kv.Name(), path, cachedTokens, createdCacheTokens)
 
 	reqCtx.CaptureResponseHeaders(resp.Header)
 
@@ -696,12 +699,16 @@ func forwardVLLMNativeGRPC(
 	conditionalProbe bool,
 	parity vllmParity,
 ) (relayOutcome, error) {
-	rewriteCached, cachedTokens := resolveCachedTokensUint32(reqCtx.PrefillCachedTokens)
+	counts := vllmwire.CacheCounts{
+		CachedTokens:        resolveCountUint32(reqCtx.PrefillCachedTokens),
+		CacheCreationTokens: resolveCountUint32(reqCtx.PrefillCreatedCacheTokens),
+	}
+	rewriteCounts := counts != (vllmwire.CacheCounts{})
 	checkParity := parity.enabled()
 	parityChecked := false
 
 	var rewrite frameRewriter
-	if rewriteCached || checkParity {
+	if rewriteCounts || checkParity {
 		rewrite = func(frame []byte) ([]byte, error) {
 			if checkParity && !parityChecked {
 				if payload, pErr := grpcframe.ParsePayload(frame); pErr == nil {
@@ -711,8 +718,8 @@ func forwardVLLMNativeGRPC(
 					}
 				}
 			}
-			if rewriteCached {
-				return vllmwire.RewriteTerminalCachedTokens(frame, cachedTokens)
+			if rewriteCounts {
+				return vllmwire.RewriteCacheCounts(frame, counts)
 			}
 			return frame, nil
 		}
@@ -1291,9 +1298,10 @@ func mapVLLMStopReason(fin *vllmpb.FinishInfo) any {
 	}
 }
 
-func resolveCachedTokensUint32(prefillCached *int) (bool, uint32) {
-	if prefillCached == nil || *prefillCached < 0 || *prefillCached > math.MaxUint32 {
-		return false, 0
+func resolveCountUint32(count *int) *uint32 {
+	if count == nil || *count < 0 || *count > math.MaxUint32 {
+		return nil
 	}
-	return true, uint32(*prefillCached) //#nosec G115 -- guarded by bounds check above
+	v := uint32(*count) //#nosec G115 -- guarded by bounds check above
+	return &v
 }

@@ -111,9 +111,11 @@ var (
 	respOutputs         = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "outputs")
 	respPrefillProgress = protoscan.FieldNum(&vllmpb.GenerateResponse{}, "prefill_progress")
 
-	promptNumTokens = protoscan.FieldNum(&vllmpb.PromptInfo{}, "num_prompt_tokens")
-	promptTokenIDs  = protoscan.FieldNum(&vllmpb.PromptInfo{}, "token_ids")
-	promptMedia     = protoscan.FieldNum(&vllmpb.PromptInfo{}, "media")
+	promptNumTokens              = protoscan.FieldNum(&vllmpb.PromptInfo{}, "num_prompt_tokens")
+	promptTokenIDs               = protoscan.FieldNum(&vllmpb.PromptInfo{}, "token_ids")
+	promptNumCachedTokens        = protoscan.FieldNum(&vllmpb.PromptInfo{}, "num_cached_tokens")
+	promptNumCacheCreationTokens = protoscan.FieldNum(&vllmpb.PromptInfo{}, "num_cache_creation_tokens")
+	promptMedia                  = protoscan.FieldNum(&vllmpb.PromptInfo{}, "media")
 
 	seqFinishInfo = protoscan.FieldNum(&vllmpb.SequenceOutput{}, "finish_info")
 
