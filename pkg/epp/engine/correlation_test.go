@@ -156,7 +156,7 @@ func TestBuildResponseHeaderMutations_ReturnsOneRequestID(t *testing.T) {
 				s.Response.Headers[tt.upstreamKey] = "req-from-backend"
 			}
 
-			mutations := s.buildResponseHeaderMutations(tt.inbound, sets.New[string](), "")
+			mutations := s.buildResponseHeaderMutations(tt.inbound, sets.New[string](), "", nil)
 
 			assert.Equal(t, "m", mutations.Set["x-model"], "the EPP's own headers are untouched")
 			assert.Equal(t, tt.wantRequestID, mutations.Set[reqcommon.RequestIDHeaderKey])

@@ -190,6 +190,8 @@ func TestHeaderNames(t *testing.T) {
 		// Introduced under the convention, so it has no alias.
 		{KVCachePrefillHeader, []string{"x-llm-d-kv-cache-prefill-p2p-host-port"}},
 		{KVCacheSourceHeader, []string{"x-llm-d-kv-cache-source-p2p-host-port"}},
+		{DataParallelRankSpaceHeader, []string{"x-llm-d-data-parallel-rank-space"}},
+		{PrefillDataParallelRankSpaceHeader, []string{"x-llm-d-prefiller-data-parallel-rank-space"}},
 		{"x-unrelated", []string{"x-unrelated"}},
 	}
 	for _, tt := range tests {
@@ -443,6 +445,31 @@ func TestRankPort(t *testing.T) {
 			port, ok := RankPort(tt.base, tt.rank)
 			if port != tt.wantPort || ok != tt.wantOK {
 				t.Errorf("RankPort(%d, %d) = %d, %v, want %d, %v", tt.base, tt.rank, port, ok, tt.wantPort, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestParseDataParallelRankSpace(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		want   DataParallelRankSpace
+		wantOK bool
+	}{
+		{"local", "local", DataParallelRankSpaceLocal, true},
+		{"global", "global", DataParallelRankSpaceGlobal, true},
+		{"uppercase_trimmed", " GLOBAL ", DataParallelRankSpaceGlobal, true},
+		{"mixed_case", "Local", DataParallelRankSpaceLocal, true},
+		{"empty", "", "", false},
+		{"none_sentinel", NoDataParallelRank, "", false},
+		{"invalid", "cluster", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := ParseDataParallelRankSpace(tt.raw)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("ParseDataParallelRankSpace(%q) = %q, %v, want %q, %v", tt.raw, got, ok, tt.want, tt.wantOK)
 			}
 		})
 	}

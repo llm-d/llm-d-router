@@ -35,10 +35,12 @@ import (
 	v1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	"github.com/llm-d/llm-d-router/pkg/common"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/datastore"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
 	fwkgaie "github.com/llm-d/llm-d-router/test/framework/gaie"
 	fwkk8s "github.com/llm-d/llm-d-router/test/framework/k8s"
@@ -236,6 +238,57 @@ func TestPodExtractor_ErrorsOnRegistrationDrop(t *testing.T) {
 	event := addOrUpdateNotification(t, fwkk8s.FromBase(basePod1).Labels(matchingLabels).ReadyCondition().ObjRef())
 	require.Error(t, ext.Extract(t.Context(), event))
 	assert.Empty(t, endpointNames(ds))
+}
+
+func TestPodExtractor_DataParallelReplacementOrders(t *testing.T) {
+	pod := func(name, ip string, lws bool) *corev1.Pod {
+		lbls := map[string]string{"app": "vllm_v1", podutil.LWSWorkerIndexLabel: "1"}
+		if lws {
+			lbls[podutil.LWSNameLabel], lbls[podutil.LWSGroupIndexLabel] = "prefill", "0"
+		}
+		obj := fwkk8s.MakePod(name).Namespace(testNamespace).IP(ip).Labels(lbls).ReadyCondition().ObjRef()
+		obj.Annotations = map[string]string{fwkdl.DataParallelSizeLocalAnnotation: "2"}
+		return obj
+	}
+	old, replacement := pod("old-w1", "10.0.0.1", true), pod("new-w1", "10.0.0.2", true)
+	plainOld, plainNew := pod("old-w1", "10.0.0.1", false), pod("new-w1", "10.0.0.2", false)
+	add := func(p *corev1.Pod) fwkdl.NotificationEvent { return addOrUpdateNotification(t, p) }
+	terminate := add(fwkk8s.FromBase(old).DeletionTimestamp().ObjRef())
+	plainTerminate := add(fwkk8s.FromBase(plainOld).DeletionTimestamp().ObjRef())
+	oldOnly := map[string]string{"old-w1": "10.0.0.1"}
+	both := map[string]string{"old-w1": "10.0.0.1", "new-w1": "10.0.0.2"}
+	for _, tc := range []struct {
+		name                   string
+		initial, first, second fwkdl.NotificationEvent
+		intermediate           map[string]string
+	}{
+		{"lws_new_before_old_deletion_timestamp", add(old), add(replacement), terminate, oldOnly},
+		{"lws_new_before_old_event_delete", add(old), add(replacement), deleteNotification(podGVK, testNamespace, old.Name), oldOnly},
+		{"lws_old_deletion_timestamp_before_new", add(old), terminate, add(replacement), map[string]string{}},
+		{"non_lws_new_before_old_deletion_timestamp", add(plainOld), add(plainNew), plainTerminate, both},
+		{"non_lws_old_deletion_timestamp_before_new", add(plainOld), plainTerminate, add(plainNew), map[string]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
+			ds := datastore.NewDatastore(t.Context(), datalayer.NewTestRuntime(t, time.Second)).
+				WithDataParallelStartRankLabel(podutil.LWSWorkerIndexLabel)
+			require.NoError(t, ds.PoolSet(t.Context(), reader, newStaticSelectorPool()))
+			p := NewStaticSelectorDiscovery(StaticSelectorPluginType, poolGKNN)
+			p.Bind(ds, reader)
+			ext := &podExtractor{discovery: &p.discovery}
+			require.NoError(t, ext.Extract(t.Context(), tc.initial))
+			require.Len(t, ds.PodList(datastore.AllPodsPredicate), 2)
+			require.NoError(t, ext.Extract(t.Context(), tc.first))
+			assert.Equal(t, tc.intermediate, podAddresses(ds))
+			require.NoError(t, ext.Extract(t.Context(), tc.second))
+			assert.Equal(t, map[string]string{"new-w1": "10.0.0.2"}, podAddresses(ds))
+			eps := ds.PodList(datastore.AllPodsPredicate)
+			require.Len(t, eps, 2)
+			for _, ep := range eps {
+				assert.Equal(t, routing.DataParallelRankSpaceGlobal, ep.GetMetadata().RankSpace)
+			}
+		})
+	}
 }
 
 func TestPoolExtractor(t *testing.T) {

@@ -1426,7 +1426,7 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 			errcommon.RetryAfterHeaderKey:   "5",
 		}
 
-		mut := sess.buildResponseHeaderMutations(nil, nil, "")
+		mut := sess.buildResponseHeaderMutations(nil, nil, "", nil)
 		assert.Contains(t, mut.Set, "x-backend-server")
 		assert.Contains(t, mut.Set, "x-went-into-resp-headers")
 		assert.NotContains(t, mut.Set, metadata.ObjectiveKey)
@@ -1458,7 +1458,7 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 				sess.FlowControlQueueDuration = tc.duration
 				sess.Response.Headers = map[string]string{}
 
-				mut := sess.buildResponseHeaderMutations(nil, nil, "")
+				mut := sess.buildResponseHeaderMutations(nil, nil, "", nil)
 				if tc.wantEmit {
 					assert.Equal(t, tc.wantValue, mut.Set[metadata.FlowQueueDurationHeaderKey])
 				} else {
@@ -1475,14 +1475,14 @@ func TestSessionBuildResponseHeaderMutations_SanitizationAndFlowQueueDuration(t 
 			routing.FailedStageHeader: routing.StagePrefill,
 			"content-type":            "application/json",
 		}
-		mut := withMarker.buildResponseHeaderMutations(nil, nil, "")
+		mut := withMarker.buildResponseHeaderMutations(nil, nil, "", nil)
 		require.Equal(t, []string{routing.FailedStageHeader}, mut.Remove)
 		assert.NotContains(t, mut.Set, routing.FailedStageHeader)
 		assert.Equal(t, "application/json", mut.Set["content-type"])
 
 		withoutMarker := NewSession(t.Context(), SessionDeps{})
 		withoutMarker.Response.Headers = map[string]string{"content-type": "application/json"}
-		mut = withoutMarker.buildResponseHeaderMutations(nil, nil, "")
+		mut = withoutMarker.buildResponseHeaderMutations(nil, nil, "", nil)
 		assert.Empty(t, mut.Remove)
 		assert.Equal(t, "application/json", mut.Set["content-type"])
 	})
@@ -2279,7 +2279,7 @@ func TestSessionBuildResponseHeaderMutations_ConstantAllocsForUnchangedHeaders(t
 		headers := buildBenchSessionResponseHeaders(count)
 		sess.Response.Headers = headers
 		return testing.AllocsPerRun(50, func() {
-			_ = sess.buildResponseHeaderMutations(headers, nil, "")
+			_ = sess.buildResponseHeaderMutations(headers, nil, "", nil)
 		})
 	}
 

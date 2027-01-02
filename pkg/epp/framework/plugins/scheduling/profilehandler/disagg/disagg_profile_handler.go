@@ -654,6 +654,11 @@ func (h *Handler) PreRequest(ctx context.Context, request *scheduling.InferenceR
 	// Prefill header
 	routing.DeleteRoutingHeader(request.Headers, routing.PrefillEndpointHeader)
 	routing.DeleteRoutingHeader(request.Headers, routing.PrefillDataParallelRankHeader)
+	for k := range request.Headers {
+		if strings.EqualFold(k, routing.PrefillDataParallelRankSpaceHeader) {
+			delete(request.Headers, k)
+		}
+	}
 	prefillProfileRunResult := schedulingResult.ProfileResults[h.prefillProfile]
 	switch {
 	case prefillProfileRunResult == nil:
@@ -673,6 +678,9 @@ func (h *Handler) PreRequest(ctx context.Context, request *scheduling.InferenceR
 		switch {
 		case targetPod.RankByHeader || (h.reportPrefillRank && targetPod.RankIndex >= 0):
 			routing.SetRoutingHeader(request.Headers, routing.PrefillDataParallelRankHeader, strconv.Itoa(targetPod.RankIndex))
+			if targetPod.RankByHeader && targetPod.RankSpace != "" {
+				routing.SetRoutingHeader(request.Headers, routing.PrefillDataParallelRankSpaceHeader, string(targetPod.RankSpace))
+			}
 		case hasRankEndpoint(schedulingResult.ProfileResults[schedulingResult.PrimaryProfileName]):
 			routing.SetRoutingHeader(request.Headers, routing.PrefillDataParallelRankHeader, routing.NoDataParallelRank)
 		}

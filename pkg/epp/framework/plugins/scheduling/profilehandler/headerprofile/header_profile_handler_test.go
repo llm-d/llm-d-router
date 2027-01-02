@@ -19,6 +19,8 @@ package headerprofile
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -613,6 +615,17 @@ func TestHeaderProfileProcessResultsPrefillProfileName(t *testing.T) {
 	}
 }
 
+func prefillTarget(rank int, byHeader bool, space routing.DataParallelRankSpace) *fwkdl.EndpointMetadata {
+	return &fwkdl.EndpointMetadata{Address: "10.0.0.7", Port: "8000", RankIndex: rank, RankByHeader: byHeader, RankSpace: space}
+}
+
+func prefillHeaders(rank, space string) map[string]string {
+	return map[string]string{
+		routing.PrefillEndpointHeader:         "10.0.0.7:8000",
+		routing.PrefillDataParallelRankHeader: rank, routing.PrefillDataParallelRankSpaceHeader: space,
+	}
+}
+
 func TestHeaderProfileResponseHeader(t *testing.T) {
 	endpoint := func(address, port string) *fwkdl.EndpointMetadata {
 		return &fwkdl.EndpointMetadata{Address: address, Port: port}
@@ -769,6 +782,10 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 					routing.PrefillDataParallelRankHeader: "0",
 				},
 			},
+			{"rank_by_header_global_reports_rank_space", defaultHandler, served("10.0.0.7:8000"),
+				prefillTarget(3, true, routing.DataParallelRankSpaceGlobal), prefillHeaders("3", "global")},
+			{"rank_by_header_local_reports_rank_space", defaultHandler, served("10.0.0.7:8000"),
+				prefillTarget(1, true, routing.DataParallelRankSpaceLocal), prefillHeaders("1", "local")},
 			{
 				name:        "report_prefill_rank_reports_rank_0_on_multi_port_endpoint",
 				handler:     reportingHandler,
@@ -819,6 +836,52 @@ func TestHeaderProfileResponseHeader(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestHeaderProfileResponseHeader_RankSpaceCaseCleanupAndOmission(t *testing.T) {
+	t.Parallel()
+	key := routing.PrefillDataParallelRankSpaceHeader
+	initial := map[string]string{key: "local", http.CanonicalHeaderKey(key): "local", strings.ToUpper(key): "global"}
+	enabled := NewHeaderProfileHandler("", "default").WithReportPrefillEndpoint(true)
+	disabled := NewHeaderProfileHandler("", "default").WithPrefillProfileName("prefill")
+	global := prefillTarget(3, true, routing.DataParallelRankSpaceGlobal)
+	local := prefillTarget(1, true, routing.DataParallelRankSpaceLocal)
+	target, other := "10.0.0.7:8000", "10.0.0.8:8000"
+	rankOnly := map[string]string{routing.PrefillEndpointHeader: target, routing.PrefillDataParallelRankHeader: "3"}
+	for _, tc := range []struct {
+		name            string
+		handler         *HeaderProfileHandler
+		primary, served string
+		target          *fwkdl.EndpointMetadata
+		wantHeaders     map[string]string
+		wantReplaced    bool
+	}{
+		{"global_replacement", enabled, "prefill", target, global, prefillHeaders("3", "global"), true},
+		{"local_replacement", enabled, "prefill", target, local, prefillHeaders("1", "local"), true},
+		{"empty_space_omission", enabled, "prefill", target, prefillTarget(3, true, ""), rankOnly, false},
+		{"unranked_omission", enabled, "prefill", target, prefillTarget(0, false, ""), map[string]string{routing.PrefillEndpointHeader: target}, false},
+		{"served_mismatch_omission", enabled, "prefill", other, global, map[string]string{routing.PrefillEndpointHeader: other}, false},
+		{"unrelated_profile_noop", enabled, "decode", target, global, initial, false},
+		{"reporting_disabled_noop", disabled, "prefill", target, global, initial, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := &fwkrh.ResponseHeaderTracker{}
+			ctx := fwkrh.WithResponseHeaderTracker(t.Context(), tracker)
+			request := &fwksched.InferenceRequest{SchedulingResult: &fwksched.SchedulingResult{
+				PrimaryProfileName: tc.primary, PrefillProfileName: "prefill",
+			}}
+			response := &fwkrh.Response{Headers: maps.Clone(initial), ReqMetadata: map[string]any{
+				metadata.DestinationEndpointNamespace: map[string]any{metadata.DestinationEndpointServedKey: tc.served},
+			}}
+			tc.handler.ResponseHeader(ctx, request, response, tc.target)
+			if diff := cmp.Diff(tc.wantHeaders, response.Headers); diff != "" {
+				t.Errorf("response headers mismatch (-want +got):\n%s", diff)
+			}
+			if got := tracker.Has(key); got != tc.wantReplaced {
+				t.Errorf("tracker.Has(%q) = %v, want %v", key, got, tc.wantReplaced)
+			}
+		})
+	}
 }
 
 // BenchmarkHeaderProfileHandler measures every call the EPP makes to the handler

@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -1797,6 +1799,48 @@ func TestHandler_PreRequest_PrefillDataParallelRank(t *testing.T) {
 			))
 			assert.Equal(t, "10.0.0.1:"+tc.port, request.Headers[routing.PrefillEndpointHeader])
 			assert.Equal(t, tc.wantRank, request.Headers[routing.PrefillDataParallelRankHeader])
+			assert.NotContains(t, request.Headers, routing.PrefillDataParallelRankSpaceHeader)
+		}
+	})
+
+	t.Run("prefill_data_parallel_rank_space", func(t *testing.T) {
+		key := routing.PrefillDataParallelRankSpaceHeader
+		canonical := map[string]string{http.CanonicalHeaderKey(key): "local"}
+		md := func(addr string, rank int, byHeader bool, space routing.DataParallelRankSpace) *fwkdl.EndpointMetadata {
+			return &fwkdl.EndpointMetadata{Address: addr, Port: "8000", RankIndex: rank, RankByHeader: byHeader, RankSpace: space}
+		}
+		global := md("10.0.0.2", 3, true, routing.DataParallelRankSpaceGlobal)
+		local := md("10.0.0.1", 1, true, routing.DataParallelRankSpaceLocal)
+		empty := md("10.0.0.1", 1, true, "")
+		unranked := md("10.0.0.1", 0, false, "")
+		decode := md("10.0.0.3", 0, false, "")
+		rankedDecode := md("10.0.0.3", 1, true, routing.DataParallelRankSpaceLocal)
+		for _, tc := range []struct {
+			name                string
+			headers             map[string]string
+			decode, prefill     *fwkdl.EndpointMetadata
+			wantRank, wantSpace string
+		}{
+			{"global_rank_endpoint_emits_global", map[string]string{}, nil, global, "3", "global"},
+			{"local_rank_endpoint_emits_local", map[string]string{}, nil, local, "1", "local"},
+			{"empty_rank_space_omits_header_and_strips_spoof", map[string]string{key: "global"}, nil, empty, "1", ""},
+			{"decode_only_rank_emits_none_and_omits_space", map[string]string{key: "global"}, rankedDecode, unranked, routing.NoDataParallelRank, ""},
+			{"non_rank_strips_spoofed_rank_space", map[string]string{key: "local"}, decode, unranked, "", ""},
+			{"canonical_key_replaced_by_global", canonical, nil, global, "3", "global"},
+			{"canonical_key_removed_for_empty_rank_space", canonical, nil, empty, "1", ""},
+			{"canonical_key_removed_for_unranked_prefill", canonical, decode, unranked, "", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &scheduling.InferenceRequest{Headers: maps.Clone(tc.headers)}
+				assert.NoError(t, h.PreRequest(ctx, req, resultWith(tc.decode, tc.prefill)))
+				assert.Equal(t, tc.wantRank, req.Headers[routing.PrefillDataParallelRankHeader])
+				got, present := req.Headers[key]
+				assert.Equal(t, tc.wantSpace != "", present)
+				assert.Equal(t, tc.wantSpace, got)
+				for k := range req.Headers {
+					assert.False(t, k != key && strings.EqualFold(k, key), "unexpected header %q", k)
+				}
+			})
 		}
 	})
 }

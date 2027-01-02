@@ -838,7 +838,13 @@ func (s *Session) fallbackToRandomEndpoint(ctx context.Context) (RoutingDecision
 		}
 		rank := strconv.Itoa(endpoint.RankIndex)
 		s.Request.Headers[routing.DataParallelRankHeader] = rank
+		deleteHeaderFold(s.Request.Headers, routing.DataParallelRankSpaceHeader)
+		if endpoint.RankSpace != "" {
+			s.Request.Headers[routing.DataParallelRankSpaceHeader] = string(endpoint.RankSpace)
+		}
 		s.Request.Headers[reqcommon.SGLangOverrideRoutedDPRankHeaderKey] = rank
+	} else if s.Request.Headers != nil {
+		deleteHeaderFold(s.Request.Headers, routing.DataParallelRankSpaceHeader)
 	}
 	s.TargetEndpoint = net.JoinHostPort(endpoint.GetIPAddress(), endpoint.GetPort())
 	s.RequestSize = 0
@@ -1098,7 +1104,10 @@ func (s *Session) buildRequestHeaderMutations(ctx context.Context, inbound map[s
 		reqHeaders = s.Request.Headers
 	}
 	for key, value := range reqHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) {
+		// InternalRoutingHeaders are stripped on ingress and listed in
+		// eppOwnedHeaderList, so a value EPP regenerates must still be emitted
+		// in Set even when it equals the inbound header.
+		if origVal, ok := inbound[key]; ok && origVal == value && !duplicates.Has(key) && !isInternalRoutingHeader(key) {
 			continue
 		}
 		if s.isSynthesizedRequestHeader(key, value) && !duplicates.Has(key) {
@@ -1155,6 +1164,51 @@ func hasASCIIUpper(s string) bool {
 		if s[i] >= 'A' && s[i] <= 'Z' {
 			return true
 		}
+	}
+	return false
+}
+
+func deleteHeaderFold(headers map[string]string, name string) {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			delete(headers, k)
+		}
+	}
+}
+
+func hasHeaderFold(headers map[string]string, lowerName string) bool {
+	if _, ok := headers[lowerName]; ok {
+		return true
+	}
+	for k := range headers {
+		if strings.EqualFold(k, lowerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSetFold(s sets.Set[string], lowerName string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if s.Has(lowerName) {
+		return true
+	}
+	for k := range s {
+		if strings.EqualFold(k, lowerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInternalRoutingHeader(key string) bool {
+	if request.InternalRoutingHeaders.Has(key) {
+		return true
+	}
+	if hasASCIIUpper(key) {
+		return request.InternalRoutingHeaders.Has(strings.ToLower(key))
 	}
 	return false
 }
@@ -1291,8 +1345,14 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 		}
 	}
 
-	s.apply(s.deps.Director.HandleResponseHeader(ctx, &s.RequestContext))
-	mutations := s.buildResponseHeaderMutations(in.Headers, in.Duplicates, synthesizedStatus)
+	var replacedHeaders *fwkrh.ResponseHeaderTracker
+	pluginCtx := ctx
+	if hasSetFold(in.Duplicates, routing.PrefillDataParallelRankSpaceHeader) {
+		replacedHeaders = &fwkrh.ResponseHeaderTracker{}
+		pluginCtx = fwkrh.WithResponseHeaderTracker(ctx, replacedHeaders)
+	}
+	s.apply(s.deps.Director.HandleResponseHeader(pluginCtx, &s.RequestContext))
+	mutations := s.buildResponseHeaderMutations(in.Headers, in.Duplicates, synthesizedStatus, replacedHeaders)
 	s.responseHeadersReceivedAt = respHeadersReceivedAt
 
 	if s.TargetModelName != "" && s.IncomingModelName != "" && s.TargetModelName != s.IncomingModelName {
@@ -1332,7 +1392,7 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 // relative to the given inbound response header snapshot, which holds the last
 // value of a name that arrived more than once. A name that no plugin changed
 // gets no mutation, so all of its values reach the client.
-func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
+func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string, replacedHeaders *fwkrh.ResponseHeaderTracker) HeaderMutations {
 	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
@@ -1343,7 +1403,7 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 		respHeaders = s.Response.Headers
 	}
 	for key, value := range respHeaders {
-		if origVal, ok := inbound[key]; ok && origVal == value {
+		if origVal, ok := inbound[key]; ok && origVal == value && (!replacedHeaders.Has(key) || !hasSetFold(duplicates, key)) {
 			continue
 		}
 		if key == reqcommon.PseudoHeaderStatus && synthesizedStatus != "" && value == synthesizedStatus && !duplicates.Has(key) {
@@ -1362,6 +1422,9 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 	var remove []string
 	if _, ok := respHeaders[routing.FailedStageHeader]; ok {
 		remove = []string{routing.FailedStageHeader}
+	}
+	if hasHeaderFold(inbound, routing.PrefillDataParallelRankSpaceHeader) && !hasHeaderFold(respHeaders, routing.PrefillDataParallelRankSpaceHeader) {
+		remove = append(remove, routing.PrefillDataParallelRankSpaceHeader)
 	}
 	return HeaderMutations{Set: set, Remove: remove}
 }

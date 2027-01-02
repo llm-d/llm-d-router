@@ -25,6 +25,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 )
 
 const (
@@ -84,7 +86,9 @@ func TestEndpointMetadataEqual(t *testing.T) {
 
 	byHeader := base.Clone()
 	byHeader.RankByHeader = true
+	byHeader.RankSpace = routing.DataParallelRankSpaceGlobal
 	assert.True(t, byHeader.Clone().RankByHeader, "Clone keeps RankByHeader")
+	assert.Equal(t, routing.DataParallelRankSpaceGlobal, byHeader.Clone().RankSpace, "Clone keeps RankSpace")
 
 	var nilMetadata *EndpointMetadata
 	assert.True(t, nilMetadata.Equal(nil))
@@ -159,6 +163,13 @@ func TestEndpointMetadataEqual(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			changed := base.Clone()
 			tt.mutate(changed)
+			assert.False(t, base.Equal(changed))
+		})
+	}
+	for _, space := range []routing.DataParallelRankSpace{routing.DataParallelRankSpaceLocal, routing.DataParallelRankSpaceGlobal} {
+		t.Run("rank_space_"+string(space), func(t *testing.T) {
+			changed := base.Clone()
+			changed.RankSpace = space
 			assert.False(t, base.Equal(changed))
 		})
 	}

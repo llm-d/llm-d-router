@@ -48,3 +48,24 @@ func TestPutConditionalDecodeDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestResponseHeaderTracker(t *testing.T) {
+	var nilTracker *ResponseHeaderTracker
+	assert.False(t, nilTracker.Has("x-test"))
+	assert.Same(t, t.Context(), WithResponseHeaderTracker(t.Context(), nil))
+	MarkResponseHeaderReplaced(t.Context(), "x-test")
+
+	tracker := &ResponseHeaderTracker{}
+	ctx := WithResponseHeaderTracker(t.Context(), tracker)
+	assert.False(t, tracker.Has(""))
+	assert.False(t, tracker.Has("x-test"))
+	MarkResponseHeaderReplaced(ctx, "")
+	assert.Empty(t, tracker.replaced)
+
+	MarkResponseHeaderReplaced(ctx, "X-Test-Header")
+	MarkResponseHeaderReplaced(ctx, "x-test-header")
+	assert.True(t, tracker.Has("x-test-header"))
+	assert.True(t, tracker.Has("X-TEST-HEADER"))
+	assert.False(t, tracker.Has("x-other"))
+	assert.Len(t, tracker.replaced, 1)
+}

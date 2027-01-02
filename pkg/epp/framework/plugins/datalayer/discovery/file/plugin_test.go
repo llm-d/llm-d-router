@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 )
@@ -41,18 +42,21 @@ type recordingNotifier struct {
 	mu       sync.Mutex
 	upserted []*fwkdl.EndpointMetadata
 	deleted  []types.NamespacedName
+	events   []string
 }
 
 func (r *recordingNotifier) Upsert(meta *fwkdl.EndpointMetadata) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.upserted = append(r.upserted, meta)
+	r.events = append(r.events, "upsert:"+meta.ID.String()+":"+string(meta.RankSpace))
 }
 
 func (r *recordingNotifier) Delete(id types.NamespacedName) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.deleted = append(r.deleted, id)
+	r.events = append(r.events, "delete:"+id.String())
 }
 
 func (r *recordingNotifier) upsertedNames() []string {
@@ -289,9 +293,152 @@ endpoints:
 	for i, want := range []struct {
 		rankIndex    int
 		rankByHeader bool
-	}{{0, true}, {1, true}, {1, false}} {
+		rankSpace    routing.DataParallelRankSpace
+	}{
+		{0, true, routing.DataParallelRankSpaceLocal},
+		{1, true, routing.DataParallelRankSpaceLocal},
+		{1, false, ""},
+	} {
 		assert.Equal(t, want.rankIndex, notifier.upserted[i].RankIndex, "entry %d", i)
 		assert.Equal(t, want.rankByHeader, notifier.upserted[i].RankByHeader, "entry %d", i)
+		assert.Equal(t, want.rankSpace, notifier.upserted[i].RankSpace, "entry %d", i)
+	}
+}
+
+const (
+	localRanks = `endpoints:
+  - {name: a, address: 10.0.0.1, port: '8000', rankIndex: 0, rankByHeader: true, rankSpace: local}
+  - {name: b, address: 10.0.0.1, port: '8000', rankIndex: 1, rankByHeader: true, rankSpace: local}`
+	globalRanks = `endpoints:
+  - {name: a, address: 10.0.0.2, port: '8000', rankIndex: 2, rankByHeader: true, rankSpace: global}
+  - {name: b, address: 10.0.0.2, port: '8000', rankIndex: 3, rankByHeader: true, rankSpace: global}`
+	plainRank = "endpoints: [{name: a, address: 10.0.0.1, port: '8000', rankSpace: local}]"
+)
+
+func (r *recordingNotifier) checkSwitch(t *testing.T, space string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if assert.Len(c, r.events, 4) {
+			assert.ElementsMatch(c, []string{"delete:default/a", "delete:default/b"}, r.events[:2])
+			assert.ElementsMatch(c, []string{"upsert:default/a:" + space, "upsert:default/b:" + space}, r.events[2:])
+		}
+	}, 2*time.Second, time.Millisecond)
+}
+
+func TestStart_RankSpace(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	t.Run("explicit_global_accepted", func(t *testing.T) {
+		n := &recordingNotifier{}
+		path := writeTemp(t, strings.Replace(globalRanks, "global", "GLOBAL", 1))
+		require.NoError(t, newFD(path, false).Start(ctx, n))
+		assert.Equal(t, []string{"upsert:default/a:global", "upsert:default/b:global"}, n.events)
+	})
+	for _, tc := range []struct{ name, yaml, wantErr string }{
+		{"rank_space_without_rank_by_header_rejected", plainRank, "requires rankByHeader"},
+		{"invalid_rank_space_rejected", strings.Replace(localRanks, "local", "cluster", 1), "invalid rankSpace"},
+		{"mixed_local_and_global_rejected", strings.Replace(globalRanks, "global", "local", 1), `rankSpace "global" conflicts with "local"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &recordingNotifier{}
+			require.ErrorContains(t, newFD(writeTemp(t, tc.yaml), false).Start(ctx, n), tc.wantErr)
+			assert.Empty(t, n.events)
+		})
+	}
+}
+
+func TestReload_AtomicValidationPreservesState(t *testing.T) {
+	dump := func(t *testing.T, fd *FileDiscovery) string {
+		t.Helper()
+		raw, err := fd.DumpState()
+		require.NoError(t, err)
+		return string(raw)
+	}
+	load := func(t *testing.T, fd *FileDiscovery, yaml string) (*recordingNotifier, error) {
+		t.Helper()
+		n := &recordingNotifier{}
+		require.NoError(t, os.WriteFile(fd.path, []byte(yaml), 0o600))
+		changed, err := fd.load(n)
+		require.True(t, changed)
+		return n, err
+	}
+	reject := func(t *testing.T, fd *FileDiscovery, yaml, wantErr, baseline string) {
+		t.Helper()
+		n, err := load(t, fd, yaml)
+		require.ErrorContains(t, err, wantErr)
+		assert.Empty(t, n.events)
+		assert.JSONEq(t, baseline, dump(t, fd))
+	}
+	fd := newFD(writeTemp(t, ""), false)
+	n, err := load(t, fd, localRanks)
+	require.NoError(t, err)
+	require.Len(t, n.upserted, 2)
+	baseline := dump(t, fd)
+	for _, tc := range []struct{ name, yaml, wantErr string }{
+		{"mixed_global_and_local", strings.Replace(localRanks, "local", "global", 1), `rankSpace "local" conflicts with "global"`},
+		{"invalid_rank_space_on_all_entries", strings.ReplaceAll(localRanks, "local", "other"), `invalid rankSpace "other"`},
+		{"rank_space_without_rank_by_header", plainRank, "requires rankByHeader"},
+		{"bad_port_during_global_switch", strings.Replace(globalRanks, "8000", "99999", 1), `endpoint "a": invalid port "99999"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reject(t, fd, tc.yaml, tc.wantErr, baseline)
+			assert.Equal(t, routing.DataParallelRankSpaceLocal, fd.lastRankSpace)
+		})
+	}
+	n, err = load(t, fd, globalRanks)
+	require.NoError(t, err)
+	n.checkSwitch(t, "global")
+
+	const empty = "endpoints: []"
+	for name, initial := range map[string]string{
+		"initial_empty_then_invalid_reload": empty, "non_empty_drain_to_empty_then_invalid_reload": validYAML,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fd := newFD(writeTemp(t, initial), false)
+			n := &recordingNotifier{}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.NoError(t, fd.Start(ctx, n))
+			select {
+			case <-fd.Ready():
+			default:
+				t.Fatal("initial load did not signal readiness")
+			}
+			if initial == validYAML {
+				require.Len(t, n.upserted, 2)
+				drain, err := load(t, fd, empty)
+				require.NoError(t, err)
+				assert.ElementsMatch(t, []string{"delete:ns1/ep1", "delete:default/ep2"}, drain.events)
+			} else {
+				assert.Empty(t, n.events)
+			}
+			baseline := dump(t, fd)
+			assert.JSONEq(t, fmt.Sprintf(`{"endpoints":[], "totalEndpoints":0, "maxEndpoints":%d}`, fwkplugin.MaxDebugDumpEndpoints), baseline)
+			dup := strings.NewReplacer("rankIndex: 1", "rankIndex: 0", "local", "global").Replace(localRanks)
+			reject(t, fd, dup, `endpoint "b": duplicate rank 0 for 10.0.0.1:8000`, baseline)
+		})
+	}
+}
+
+func TestReload_RankSpaceSwitchDeletesBeforeUpserts(t *testing.T) {
+	fd := newFD(writeTemp(t, localRanks), true)
+	ticks := make(chan time.Time)
+	fd.pollTick = ticks
+	n := &recordingNotifier{}
+	done := make(chan error, 1)
+	go func() { done <- fd.Start(t.Context(), n) }()
+	t.Cleanup(func() { require.NoError(t, <-done) })
+	<-fd.Ready()
+	for _, tc := range []struct{ yaml, space string }{{globalRanks, "global"}, {localRanks, "local"}} {
+		n.mu.Lock()
+		n.events = nil
+		n.mu.Unlock()
+		require.NoError(t, os.WriteFile(fd.path+".next", []byte(tc.yaml), 0o600))
+		require.NoError(t, os.Rename(fd.path+".next", fd.path))
+		ticks <- time.Now()
+		n.checkSwitch(t, tc.space)
 	}
 }
 
