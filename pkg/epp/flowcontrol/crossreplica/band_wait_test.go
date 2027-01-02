@@ -151,6 +151,18 @@ func (s *peerSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, id stri
 	return spec.Aggregate([]any{s.peer[spec.StateKey], spec.Read(id)}), true, nil
 }
 
+// TestWaitWindowCancelsBeforeWindow: cancels from before the window start are not in the window.
+func TestWaitWindowCancelsBeforeWindow(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	totals := map[int]waitTotals{40: {sum: 15, count: 300, cancelledSum: 15, cancelledCount: 300}}
+	w := &waitWindows{totals: func() map[int]waitTotals { return totals }}
+	w.refresh(t0, []int{40})
+	// In the window: 400 expiries of 20 s and 100 cancels of 50 ms.
+	totals[40] = waitTotals{sum: 15 + 8000 + 5, count: 800, cancelledSum: 20, cancelledCount: 400}
+	w.refresh(t0.Add(40*time.Second), []int{40})
+	assert.InDelta(t, 20.0, w.values[40].recentWait(), 1e-9)
+}
+
 // TestReplicasExporter: the gauges hold the sum over replicas, including a band only the peer has;
 // a failed read keeps the gauges, and a removed band's gauges go away.
 func TestReplicasExporter(t *testing.T) {
@@ -160,7 +172,7 @@ func TestReplicasExporter(t *testing.T) {
 	snapshot := newPriorityBandSnapshotSource(registry, "ns/pool", func() map[int]waitTotals { return totals }, time.Now)
 	syncer := &peerSyncer{fakeDemandSyncer: newFakeDemandSyncer(), peer: map[fwkdl.StateKey]fwkdl.Cloneable{
 		snapshot.spec.StateKey: &bandSnapshot{Bands: []bandState{
-			{Priority: 0, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
+			{Priority: 0, Requests: 2, WaitSum: 19, WaitCount: 301, CancelledSum: 15, CancelledCount: 300, LastDispatch: 7},
 			{Priority: 50, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
 			{Priority: 100, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
 		}},
@@ -181,7 +193,7 @@ func TestReplicasExporter(t *testing.T) {
 	p.publishAll(context.Background())
 	assert.Equal(t, band{held: 5, wait: 28.0 / 3, last: got["100"].last}, got["100"], "3+2 held; (24+4)/(2+1) waited")
 	assert.Greater(t, got["100"].last, 7.0, "this replica dispatched last")
-	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["0"], "the peer's alone")
+	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["0"], "the peer's alone, without its 300 fast cancels")
 	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["50"], "a band only the peer has")
 
 	before := maps.Clone(got)

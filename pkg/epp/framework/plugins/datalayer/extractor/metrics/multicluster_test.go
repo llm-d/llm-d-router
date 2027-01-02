@@ -403,6 +403,10 @@ func TestFlowControlFastCancelsKeepWait(t *testing.T) {
 	b, _ := s.scrape(10*time.Second, held, []*dto.Metric{waitSeries("40", "x", 5, 10),
 		left("x", "EvictedTTL", 1800, 90), left("z", "EvictedContextCancelled", 15, 300)})
 	require.InDelta(t, 18.05, b[40].RecentWait, 1e-9, "300 cancels of 50 ms would make it (1805+15)/400 = 4.55")
+	// A second cancel series, and cancels from before the window start.
+	b, _ = s.scrape(30*time.Second, held, []*dto.Metric{waitSeries("40", "x", 10, 20),
+		left("x", "EvictedTTL", 3600, 180), left("z", "EvictedContextCancelled", 22.5, 450), left("y", "EvictedContextCancelled", 7.5, 150)})
+	require.InDelta(t, 18.05, b[40].RecentWait, 1e-9)
 }
 
 func TestMultiClusterFlowControlBands(t *testing.T) {

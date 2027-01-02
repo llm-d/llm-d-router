@@ -78,7 +78,8 @@ const (
 
 // A band's wait counts the requests dispatched and those that left the queue
 // without a dispatch after waiting: their TTL expired, or the client gave up
-// first (a long TTL). A band where most leave that way and a few dispatch fast
+// first (a long TTL); cancels count only when they raise the mean
+// (types.RecentWaitTotals). A band where most leave that way and a few dispatch fast
 // still shows a long wait. Only a dispatch is progress. Fast rejections would
 // hide a saturated band, so they do not count.
 var (
@@ -177,7 +178,7 @@ type replicasBand struct {
 
 type waitSample struct {
 	at, sum, count float64
-	// cancelledSum and cancelledCount are the part of sum and count cancelled by clients.
+	// cancelledSum and cancelledCount are the part of sum and count cancelled by clients; 0 on per-series samples.
 	cancelledSum, cancelledCount float64
 	// dispatched is the part of count that was dispatched; set only on growth.
 	dispatched float64
