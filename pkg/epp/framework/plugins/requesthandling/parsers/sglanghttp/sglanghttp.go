@@ -765,6 +765,37 @@ func parseGenerateResponseUsage(body []byte) (*request.Usage, error) {
 	return usage, nil
 }
 
+var (
+	finishReasonKey = []byte(`"` + reqcommon.FieldFinishReason + `"`)
+	jsonNull        = []byte("null")
+)
+
+// hasFinishReason reports whether data contains a JSON "finish_reason" property
+// with a non-null value. Every occurrence is checked so an earlier
+// "finish_reason":null cannot hide a terminal finish_reason later on the line.
+func hasFinishReason(data []byte) bool {
+	rest := data
+	for {
+		idx := bytes.Index(rest, finishReasonKey)
+		if idx < 0 {
+			return false
+		}
+		rest = rest[idx+len(finishReasonKey):]
+		rest = rest[reqcommon.SkipJSONSpace(rest, 0):]
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = rest[reqcommon.SkipJSONSpace(rest, 1):]
+		if len(rest) == 0 {
+			return false
+		}
+		if !bytes.HasPrefix(rest, jsonNull) {
+			return true
+		}
+		rest = rest[len(jsonNull):]
+	}
+}
+
 // parseStreamingResponse counts SSE data events and reads usage from terminal
 // SGLang /generate events. Usage is that of the first sample that finished in
 // the chunk. With sampling_params.n above 1 each sample streams under its own
@@ -779,6 +810,9 @@ func parseStreamingResponse(body []byte) *fwkrh.ParsedResponse {
 			continue
 		}
 		parsed.StreamedEvents++
+		if !hasFinishReason(data) {
+			continue
+		}
 		var event sgLangResponse
 		if err := json.Unmarshal(data, &event); err != nil {
 			continue
