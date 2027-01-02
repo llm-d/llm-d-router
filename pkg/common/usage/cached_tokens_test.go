@@ -19,12 +19,14 @@ package usage
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
@@ -384,6 +386,31 @@ func TestResponseWriter_FinalizesStreamedFrameWithoutTrailingNewline(t *testing.
 
 	if got := cachedTokensOf(t, framePayload(t, recorder.Body.String())); got != 7 {
 		t.Errorf("cached_tokens = %d, want 7", got)
+	}
+}
+
+func TestReadFromDiscardsPartialJSONOnError(t *testing.T) {
+	dst := &readerFromResponseWriter{}
+	w, flush := NewCachedTokensResponseWriter(dst, 7, false)
+	const prefix = `{"usage":`
+	if _, err := io.WriteString(w, prefix); err != nil {
+		t.Fatal(err)
+	}
+	const partial = `{"prompt_tokens":64}}`
+	src := io.MultiReader(strings.NewReader(partial), iotest.ErrReader(io.ErrUnexpectedEOF))
+	// ReadFrom reports the bytes it consumed from the source, but commits none
+	// of the partial JSON to the response body.
+	if n, err := w.(io.ReaderFrom).ReadFrom(src); n != int64(len(partial)) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ReadFrom = %d, %v, want %d, unexpected EOF", n, err, len(partial))
+	}
+	if dst.body.Len() != 0 {
+		t.Fatalf("body forwarded before flush: %q", dst.body.String())
+	}
+	if err := flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := dst.body.String(); got != prefix {
+		t.Fatalf("body = %q, want %q", got, prefix)
 	}
 }
 
@@ -1442,5 +1469,37 @@ func TestResponseWriter_SSEObserver_ZeroAllocOnNonUsageChunks(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocs per non-usage SSE chunk with SSEObserver, got %v", allocs)
+	}
+}
+
+func BenchmarkResponseWriterReadFromJSON(b *testing.B) {
+	const start = `{"usage":{"prompt_tokens":64},"text":"`
+	const end = `"}`
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"1KiB", 1 << 10},
+		{"1MiB", 1 << 20},
+		{"32MiB_plus_one", 32<<20 + 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := start + strings.Repeat("x", tc.size-len(start)-len(end)) + end
+			dst := &readerFromResponseWriter{}
+			dst.body.Grow(tc.size + 128)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				dst.body.Reset()
+				w, flush := NewCachedTokensResponseWriter(dst, 7, false)
+				n, err := w.(io.ReaderFrom).ReadFrom(strings.NewReader(body))
+				if err != nil || n != int64(len(body)) {
+					b.Fatalf("ReadFrom = %d, %v", n, err)
+				}
+				if err := flush(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
