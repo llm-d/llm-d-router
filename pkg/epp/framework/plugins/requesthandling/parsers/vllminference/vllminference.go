@@ -220,6 +220,7 @@ func convertGenerateRequest(req *vllmwire.Request, stream bool) (*fwkrequest.Inf
 		Stream:               stream,
 		HasMedia:             req.HasMedia(),
 		TruncatePromptTokens: req.HasTruncatePromptTokens(),
+		SkipsPrefixCache:     req.SkipsPrefixCache(),
 	}, nil
 }
 

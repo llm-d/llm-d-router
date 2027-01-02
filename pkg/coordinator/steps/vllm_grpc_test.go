@@ -393,6 +393,54 @@ func TestVLLMGRPC_PreparedPromptEncodeDecode(t *testing.T) {
 	}
 }
 
+// vLLM decode computes the whole prompt of these requests and loads no
+// connector KV, so the prefill step sends nothing and decode loads the encoder
+// cache itself.
+func TestVLLMGRPC_SkipsPrefill(t *testing.T) {
+	f := newPreparedPromptFixture(t)
+	tests := []struct {
+		name     string
+		kvName   string
+		kv       *vllmpb.KVCacheParameters
+		response *vllmpb.ResponseOptions
+	}{
+		{name: "prompt_logprobs", kvName: kv.NIXL, response: &vllmpb.ResponseOptions{PromptLogprobs: true}},
+		{name: "bypass_prefix_cache", kvName: kv.NIXL, kv: &vllmpb.KVCacheParameters{BypassPrefixCache: true}},
+		{name: "shared_storage", kvName: kv.SharedStorage, response: &vllmpb.ResponseOptions{PromptLogprobs: true}},
+		{name: "offloading", kvName: kv.Offloading, response: &vllmpb.ResponseOptions{PromptLogprobs: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := proto.CloneOf(f.client)
+			client.Kv = tc.kv
+			client.Response = tc.response
+			gwClient, gw := newPreparedPromptGateway(t, tc.kvName, f.prompt, f.full, f.blocks)
+			params := map[string]any{ParamECConnector: ec.NIXL, ParamKVConnector: tc.kvName}
+			encode, err := NewEncodeStep(gwClient, map[string]any{ParamECConnector: ec.NIXL})
+			require.NoError(t, err)
+			prefill, err := NewPrefillStep(gwClient, params)
+			require.NoError(t, err)
+			decode, err := NewDecodeStep(gwClient, params)
+			require.NoError(t, err)
+			reqCtx := &pipeline.RequestContext{
+				GRPC:           &pipeline.VLLMGRPCRequest{Req: scanTestVLLMRequest(t, client)},
+				ResponseWriter: httptest.NewRecorder(),
+			}
+			require.NoError(t, encode.Execute(t.Context(), reqCtx))
+			require.NoError(t, prefill.Execute(t.Context(), reqCtx))
+			require.NoError(t, decode.Execute(t.Context(), reqCtx))
+
+			require.Empty(t, gw.requests(gateway.PhasePrefill))
+			require.True(t, reqCtx.PrefillSkipped)
+			require.False(t, reqCtx.PrefillRan)
+			dec := requireDecodeLeg(t, client, f.expanded, gw)
+			require.Nil(t, dec.GetKv().GetKvTransferParams())
+			require.Empty(t, cmp.Diff(f.full, dec.GetKv().GetEcTransferParams(), protocmp.Transform()))
+			require.Equal(t, tc.kv.GetBypassPrefixCache(), dec.GetKv().GetBypassPrefixCache())
+		})
+	}
+}
+
 func TestVLLMGRPC_OnlyEncodeParsesPromptMedia(t *testing.T) {
 	item := &vllmpb.MediaItem{}
 	item.ProtoReflect().SetUnknown([]byte{0x80}) // Truncated field tag.
