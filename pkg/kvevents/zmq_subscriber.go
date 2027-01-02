@@ -38,19 +38,19 @@ import (
 
 const (
 	retryInterval             = 5 * time.Second
-	defaultReplayCooldown     = 30 * time.Second
+	defaultSnapshotCooldown   = 30 * time.Second
 	snapshotTimeout           = 30 * time.Second
 	publisherIDSize           = 16
 	defaultCursorPollInterval = 5 * time.Second
 
-	dropReasonQueueFull      = "queue_full"
-	dropReasonReplayCooldown = "replay_cooldown"
+	dropReasonQueueFull        = "queue_full"
+	dropReasonSnapshotCooldown = "snapshot_cooldown"
 )
 
-// replayTimers configures the snapshot cooldown, the cursor poll and the wait
-// before a reconnect. Zero or negative fields fall back to the package
+// subscriberTimers configures the snapshot cooldown, the cursor poll and the
+// wait before a reconnect. Zero or negative fields fall back to the package
 // defaults.
-type replayTimers struct {
+type subscriberTimers struct {
 	// Cooldown is the minimum interval after a failed snapshot before the next
 	// attempt, and between endpoint resyncs.
 	Cooldown time.Duration
@@ -61,9 +61,9 @@ type replayTimers struct {
 	RetryInterval time.Duration
 }
 
-func (t replayTimers) withDefaults() replayTimers {
+func (t subscriberTimers) withDefaults() subscriberTimers {
 	if t.Cooldown <= 0 {
-		t.Cooldown = defaultReplayCooldown
+		t.Cooldown = defaultSnapshotCooldown
 	}
 	if t.CursorPoll <= 0 {
 		t.CursorPoll = defaultCursorPollInterval
@@ -84,18 +84,18 @@ type zmqSubscriber struct {
 	snapshotEndpoint  string
 	remote            bool
 	topicFilter       string
-	replayTimers      replayTimers
+	subscriberTimers  subscriberTimers
 	queueMu           sync.Mutex
 	retired           bool
 	resetOnLoss       bool
 	subscriberMetrics *metrics.SubscriberMetrics
 
 	// Stream state persists across reconnections within subscriber lifetime.
-	lastSeq           uint64
-	hasLastSeq        bool
-	lastLiveSeq       uint64
-	hasLastLiveSeq    bool
-	lastReplayFailure time.Time
+	lastSeq             uint64
+	hasLastSeq          bool
+	lastLiveSeq         uint64
+	hasLastLiveSeq      bool
+	lastSnapshotFailure time.Time
 	// liveOnly is true while live events are indexed without a snapshot base,
 	// after a failed load or while a load has to wait. Only setLiveOnly writes it.
 	liveOnly bool
@@ -146,7 +146,7 @@ func newZMQSubscriber(
 		snapshotEndpoint: snapshotEndpoint,
 		remote:           remote,
 		topicFilter:      topicFilter,
-		replayTimers:     (replayTimers{}).withDefaults(),
+		subscriberTimers: (subscriberTimers{}).withDefaults(),
 		cursorAhead:      -1,
 		countedCursor:    -1,
 	}
@@ -214,7 +214,7 @@ func (z *zmqSubscriber) Start(ctx context.Context) {
 			}
 			// wait before retrying, unless the context has been canceled.
 			select {
-			case <-time.After(z.replayTimers.RetryInterval):
+			case <-time.After(z.subscriberTimers.RetryInterval):
 				metrics.SubscriberReconnections.WithLabelValues(z.podIdentifier).Inc()
 				logger.Info("retrying zmq-subscriber")
 			case <-ctx.Done():
@@ -300,7 +300,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 	}()
 	var poll <-chan time.Time
 	if polls {
-		ticker := time.NewTicker(z.replayTimers.CursorPoll)
+		ticker := time.NewTicker(z.subscriberTimers.CursorPoll)
 		defer ticker.Stop()
 		poll = ticker.C
 	}
@@ -389,7 +389,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 			z.lastSeq = 0
 			z.hasLastSeq = false
 			z.hasLastLiveSeq = false
-			z.lastReplayFailure = time.Time{}
+			z.lastSnapshotFailure = time.Time{}
 			snapshotAttempted = true
 			z.rebuild(ctx, topic, rebuildRestarted)
 			// Gaps in the new stream are measured from this frame. A failed
@@ -436,7 +436,7 @@ func (z *zmqSubscriber) runSubscriber(ctx context.Context) {
 				if !emptyBatch(payload) {
 					reason := dropReasonQueueFull
 					if z.coolingDown() {
-						reason = dropReasonReplayCooldown
+						reason = dropReasonSnapshotCooldown
 					}
 					metrics.EventsDropped.WithLabelValues(z.podIdentifier, reason).Inc()
 				}
@@ -503,11 +503,11 @@ const (
 // and whether that one loaded. A restart does not wait: its reset has already
 // cleared the pod. Without a reset first, a failed load keeps the pod's blocks.
 func (z *zmqSubscriber) rebuild(ctx context.Context, topic string, reason rebuildReason) (requested, loaded bool) {
-	if reason != rebuildRestarted && !z.canAttemptReplay() {
+	if reason != rebuildRestarted && !z.canLoadSnapshot() {
 		return false, false
 	}
 	// A consumer that keeps failing rebuilds the endpoint at most once per cooldown.
-	if reason == rebuildResync && !z.lastResync.IsZero() && time.Since(z.lastResync) < z.replayTimers.Cooldown {
+	if reason == rebuildResync && !z.lastResync.IsZero() && time.Since(z.lastResync) < z.subscriberTimers.Cooldown {
 		return false, false
 	}
 	log.FromContext(ctx).WithName("zmq-snapshot").Info("Requesting snapshot", "reason", reason,
@@ -653,14 +653,14 @@ func (z *zmqSubscriber) retire(resetSource bool) {
 	}
 }
 
-// canAttemptReplay reports whether a snapshot can load. One queued behind many
+// canLoadSnapshot reports whether a snapshot can load. One queued behind many
 // events would reach the worker late.
-func (z *zmqSubscriber) canAttemptReplay() bool {
+func (z *zmqSubscriber) canLoadSnapshot() bool {
 	return !z.snapshotsFailed() && !z.coolingDown() && (z.shard == nil || z.shard.belowLowWatermark())
 }
 
 func (z *zmqSubscriber) coolingDown() bool {
-	return !z.lastReplayFailure.IsZero() && time.Since(z.lastReplayFailure) < z.replayTimers.Cooldown
+	return !z.lastSnapshotFailure.IsZero() && time.Since(z.lastSnapshotFailure) < z.subscriberTimers.Cooldown
 }
 
 // snapshotsFailed reports whether the live stream's publisher answered with
@@ -727,7 +727,7 @@ func (z *zmqSubscriber) pollCursor(
 ) bool {
 	failed := z.snapshotsFailed()
 	// A long queue holds off a snapshot but not the poll, which can show a restart.
-	if time.Since(z.lastFrameAt) < z.replayTimers.CursorPoll || (!failed && z.coolingDown()) {
+	if time.Since(z.lastFrameAt) < z.subscriberTimers.CursorPoll || (!failed && z.coolingDown()) {
 		return false
 	}
 	logger := log.FromContext(ctx).WithName("zmq-cursor").WithValues("podIdentifier", z.podIdentifier)
@@ -756,7 +756,7 @@ func (z *zmqSubscriber) pollCursor(
 		z.lastSeq, z.hasLastSeq, z.hasLastLiveSeq = 0, false, false
 		z.publisherID = nil
 		z.cursorAhead, z.countedCursor = -1, -1
-		z.lastReplayFailure = time.Time{}
+		z.lastSnapshotFailure = time.Time{}
 		z.rebuild(ctx, topic, rebuildRestarted)
 		return false
 	}
@@ -861,12 +861,12 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 		return false
 	}
 	if err != nil {
-		z.lastReplayFailure = time.Now()
+		z.lastSnapshotFailure = time.Now()
 		metrics.ZMQErrors.WithLabelValues(z.podIdentifier, "snapshot").Inc()
 		logger.Error(err, "Failed to load snapshot", "snapshotEndpoint", z.snapshotEndpoint)
 		return false
 	}
-	z.lastReplayFailure = time.Time{}
+	z.lastSnapshotFailure = time.Time{}
 	if z.resyncing {
 		// The resynced consumers skip live batches up to the cut, which the
 		// snapshot covers.
@@ -916,10 +916,10 @@ func (z *zmqSubscriber) requestSnapshot(ctx context.Context, topic string, onCon
 func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]byte, error) {
 	// The wait for a slot is bounded by the loads ahead of it, each of which
 	// holds its slot for at most snapshotTimeout.
-	if err := z.pool.replayLimiter.Acquire(ctx, 1); err != nil {
+	if err := z.pool.snapshotLimiter.Acquire(ctx, 1); err != nil {
 		return 0, nil, nil, fmt.Errorf("waiting for capacity: %w", err)
 	}
-	defer z.pool.replayLimiter.Release(1)
+	defer z.pool.snapshotLimiter.Release(1)
 	ctx, cancel := context.WithTimeout(ctx, z.pool.snapshotTimeout)
 	defer cancel()
 	if decoder, ok := z.pool.adapter.(ChunkedSnapshotDecoder); ok {

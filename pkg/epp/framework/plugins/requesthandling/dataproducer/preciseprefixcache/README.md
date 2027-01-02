@@ -166,9 +166,10 @@ matching topic.
 `kvEventsConfig.maxQueueDepth` bounds the events queued for each worker. See
 [KV-Events](../../../../../../kvevents/README.md#how-it-works).
 
-`kvEventsConfig.podDiscoveryConfig.maxConcurrentReplays` (default 8) bounds
+`kvEventsConfig.podDiscoveryConfig.maxConcurrentSnapshots` (default 8) bounds
 the snapshot loads in flight across all pods. Pods beyond it wait
-for a slot, and a snapshot's timeout starts once it holds one.
+for a slot, and a snapshot's timeout starts once it holds one. The old name,
+`maxConcurrentReplays`, still works.
 
 See [llm-d-kv-cache/docs/configuration.md](https://github.com/llm-d/llm-d-kv-cache/blob/main/docs/configuration.md)
 for nested parameter details.

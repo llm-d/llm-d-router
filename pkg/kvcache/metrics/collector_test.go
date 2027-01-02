@@ -169,7 +169,7 @@ func TestCleanupSubscriberDropsPerPodSeries(t *testing.T) {
 	EventsSequenceGaps.WithLabelValues("pod-b").Inc()
 	EventsSequenceRepeats.WithLabelValues("pod-b").Inc()
 	EventsMissed.WithLabelValues("pod-b").Inc()
-	EventsDropped.WithLabelValues("pod-b", "replay_cooldown").Inc()
+	EventsDropped.WithLabelValues("pod-b", "snapshot_cooldown").Inc()
 	// A second engine type under the same pod: the lag histogram is the one
 	// per-pod series with a label besides the pod, so cleanup has to reach
 	// every engine's child rather than one named pair.

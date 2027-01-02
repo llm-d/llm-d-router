@@ -112,7 +112,7 @@ type boundedPool struct {
 }
 
 func newBoundedPool(
-	t *testing.T, adapter kvevents.EngineAdapter, maxQueueDepth int, timers kvevents.ReplayTimersForTest,
+	t *testing.T, adapter kvevents.EngineAdapter, maxQueueDepth int, timers kvevents.SubscriberTimersForTest,
 	options ...kvevents.SubscriberOption,
 ) *boundedPool {
 	t.Helper()
@@ -124,7 +124,7 @@ func newBoundedPool(
 	pool, err := kvevents.NewConsumerPool(cfg, adapter, consumer)
 	require.NoError(t, err)
 	pool.Start(ctx)
-	manager := kvevents.NewSubscriberManagerWithReplayTimersForTest(pool, timers, options...)
+	manager := kvevents.NewSubscriberManagerWithTimersForTest(pool, timers, options...)
 	t.Cleanup(func() {
 		shutdownSubscriberManager(ctx, manager)
 		cancel()
@@ -320,7 +320,7 @@ func (p *boundedPod) fillQueue(t *testing.T, from uint64, queued int) (release f
 }
 
 func TestQueueBound_FullQueueRebuildsThePodOnceItDrains(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 4, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 4, kvevents.SubscriberTimersForTest{})
 	a, server := p.addIndexedVLLMPod(t, "10.0.0.1")
 	b, serverB := p.addIndexedVLLMPod(t, "10.0.0.2")
 	resetsA, resetsB := p.consumer.resetCount(a.endpoint), p.consumer.resetCount(b.endpoint)
@@ -361,7 +361,7 @@ func TestQueueBound_SnapshotLoadsBelowTheLowWatermark(t *testing.T) {
 		"at":    {queued: 2, refused: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 8, kvevents.ReplayTimersForTest{})
+			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 8, kvevents.SubscriberTimersForTest{})
 			a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
 			b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
 			server.set(5, buildDistinctBlockStoredPayload(t, 105))
@@ -371,7 +371,7 @@ func TestQueueBound_SnapshotLoadsBelowTheLowWatermark(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return server.requests.Load() == tc.requests && b.dropped("queue_full") == tc.refused
 			}, 5*time.Second, 5*time.Millisecond)
-			assert.Equal(t, 0, b.dropped("replay_cooldown"))
+			assert.Equal(t, 0, b.dropped("snapshot_cooldown"))
 			release()
 			requireQueueDepth(t, 0)
 			b.store(t, 6)
@@ -381,7 +381,7 @@ func TestQueueBound_SnapshotLoadsBelowTheLowWatermark(t *testing.T) {
 }
 
 func TestQueueBound_WithoutSnapshotDropsOnlyTheRefusedEvents(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	pod := p.addPod(t, "10.0.0.1", "", buildDistinctBlockStoredPayload)
 	pod.store(t, 0)
 	pod.requireHeld(t, 100)
@@ -399,7 +399,7 @@ func TestQueueBound_WithoutSnapshotDropsOnlyTheRefusedEvents(t *testing.T) {
 }
 
 func TestQueueBound_SharedPoolClearsOnRefusedEviction(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{}, kvevents.WithResetOnLoss())
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{}, kvevents.WithResetOnLoss())
 	pod := p.addPod(t, "10.0.0.1", "", buildDistinctBlockStoredPayload)
 	other := p.addPod(t, "10.0.0.2", "", buildDistinctBlockStoredPayload)
 	other.storeApplied(t, 0)
@@ -431,7 +431,7 @@ func TestQueueBound_SharedPoolClearsOnRefusedEviction(t *testing.T) {
 }
 
 func TestQueueBound_RemovalClearsThePodWhenTheQueueIsFull(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	pod := p.addPod(t, "10.0.0.1", "", buildDistinctBlockStoredPayload)
 	pod.store(t, 0)
 	pod.requireHeld(t, 100)
@@ -447,7 +447,7 @@ func TestQueueBound_RemovalClearsThePodWhenTheQueueIsFull(t *testing.T) {
 }
 
 func TestQueueBound_GapKeepsThePodsBlocksWhenTheSnapshotFails(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.SubscriberTimersForTest{})
 	pod, server := p.addVLLMPod(t, "10.0.0.1")
 	server.set(unavailableCut)
 	pod.store(t, 0)
@@ -462,7 +462,7 @@ func TestQueueBound_GapKeepsThePodsBlocksWhenTheSnapshotFails(t *testing.T) {
 
 // The snapshot endpoint stops serving, and the pod still gets its queued events.
 func TestQueueBound_FullQueueKeepsQueuedEventsAfterAFailedSnapshot(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	pod, server := p.addVLLMPod(t, "10.0.0.1")
 	server.set(unavailableCut)
 	pod.store(t, 1)
@@ -479,7 +479,7 @@ func TestQueueBound_FullQueueKeepsQueuedEventsAfterAFailedSnapshot(t *testing.T)
 
 // The pod is cleared while the engine has not answered the snapshot request yet.
 func TestQueueBound_RestartClearsThePodBeforeTheSnapshot(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.SubscriberTimersForTest{})
 	pod, server := p.addVLLMPod(t, "10.0.0.1")
 	server.mu.Lock()
 	server.silent = true
@@ -493,7 +493,7 @@ func TestQueueBound_RestartClearsThePodBeforeTheSnapshot(t *testing.T) {
 }
 
 func TestQueueBound_RestartLoadsItsSnapshotIntoAFullQueue(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
 	b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
 	b.storeApplied(t, 1)
@@ -512,7 +512,7 @@ func TestQueueBound_RestartLoadsItsSnapshotIntoAFullQueue(t *testing.T) {
 
 // The new process loses an event of its own while its snapshot cools down.
 func TestQueueBound_RestartForgetsTheRefusedEvents(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	pod, server := p.addVLLMPod(t, "10.0.0.1")
 	server.set(unavailableCut)
 	pod.store(t, 0)
@@ -527,14 +527,14 @@ func TestQueueBound_RestartForgetsTheRefusedEvents(t *testing.T) {
 	requireOneRequest(t, server)
 	pod.requireHeld(t, 200)
 	pod.store(t, 5)
-	require.Eventually(t, func() bool { return pod.dropped("replay_cooldown") == 1 },
+	require.Eventually(t, func() bool { return pod.dropped("snapshot_cooldown") == 1 },
 		5*time.Second, 5*time.Millisecond, "the queue refused no event of the new process")
 	assert.Equal(t, 1, pod.dropped("queue_full"))
 }
 
 // The restarted pod has a base, and its failed snapshot cools down when the gap comes.
 func TestQueueBound_CoolingPodDoesNotCountEmptyBatches(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 64, kvevents.SubscriberTimersForTest{})
 	pod, server := p.addVLLMPod(t, "10.0.0.1")
 	server.set(unavailableCut)
 	pod.store(t, 0, 1)
@@ -547,7 +547,7 @@ func TestQueueBound_CoolingPodDoesNotCountEmptyBatches(t *testing.T) {
 	pod.store(t, 8)
 	pod.sendEmpty(t, 9)
 	pod.requireReceived(t, 8)
-	assert.Equal(t, 2, pod.dropped("replay_cooldown"))
+	assert.Equal(t, 2, pod.dropped("snapshot_cooldown"))
 	assert.Equal(t, 0, pod.dropped("queue_full"))
 }
 
@@ -562,7 +562,7 @@ func TestQueueBound_PodWaitsForTheQueueToDrain(t *testing.T) {
 		"joined_mid_stream": {lost: []uint64{1, 2}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 			a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
 			b, server := p.addVLLMPod(t, "10.0.0.2")
 			b.storeApplied(t, tc.base...)
@@ -570,7 +570,7 @@ func TestQueueBound_PodWaitsForTheQueueToDrain(t *testing.T) {
 			release := a.fillQueue(t, 1, 2)
 			b.store(t, tc.lost...)
 			b.requireRefused(t, len(tc.lost))
-			assert.Equal(t, 0, b.dropped("replay_cooldown"))
+			assert.Equal(t, 0, b.dropped("snapshot_cooldown"))
 			assert.Equal(t, int32(0), server.requests.Load(), "the queue is full")
 
 			release()
@@ -707,7 +707,7 @@ func TestQueueBound_PodWithRefusedEventsDoesNotReconnect(t *testing.T) {
 }
 
 func TestQueueBound_ResyncWaitsForTheQueueToDrain(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
 	b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
 
@@ -727,7 +727,7 @@ func TestQueueBound_ResyncWaitsForTheQueueToDrain(t *testing.T) {
 func TestQueueBound_SnapshotAfterALossCoversTheResync(t *testing.T) {
 	for name, base := range map[string][]uint64{"with_a_base": {0}, "without_a_base": nil} {
 		t.Run(name, func(t *testing.T) {
-			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+			p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 			a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
 			b, server := p.addVLLMPod(t, "10.0.0.2")
 			b.storeApplied(t, base...)
@@ -751,7 +751,7 @@ func TestQueueBound_SnapshotAfterALossCoversTheResync(t *testing.T) {
 
 // idle has an event in the queue and is up to date when the queue fills.
 func TestQueueBound_RefusedEmptyBatchDoesNotRebuildThePod(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	busy, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
 	idle, server := p.addIndexedVLLMPod(t, "10.0.0.2")
 
@@ -774,7 +774,7 @@ func TestQueueBound_RefusedEmptyBatchDoesNotRebuildThePod(t *testing.T) {
 
 // b loses one event while the queue is full, then its engine is idle.
 func TestQueueBound_WaitingPodDoesNotCountEmptyBatches(t *testing.T) {
-	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.ReplayTimersForTest{})
+	p := newBoundedPool(t, engineadapter.NewVLLMAdapter(), 2, kvevents.SubscriberTimersForTest{})
 	a, _ := p.addIndexedVLLMPod(t, "10.0.0.1")
 	b, server := p.addIndexedVLLMPod(t, "10.0.0.2")
 

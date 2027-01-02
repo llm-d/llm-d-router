@@ -53,13 +53,13 @@ func NewPoolWithSnapshotTimeoutForTest(
 	return pool, nil
 }
 
-// ReplayTimersForTest exposes replayTimers to external package tests.
-type ReplayTimersForTest = replayTimers
+// SubscriberTimersForTest exposes subscriberTimers to external package tests.
+type SubscriberTimersForTest = subscriberTimers
 
-// NewSubscriberManagerWithReplayTimersForTest creates a SubscriberManager with
-// overridden replay timers for external package tests.
-func NewSubscriberManagerWithReplayTimersForTest(pool *Pool, timers ReplayTimersForTest, options ...SubscriberOption) *SubscriberManager {
+// NewSubscriberManagerWithTimersForTest creates a SubscriberManager with
+// overridden timers for external package tests.
+func NewSubscriberManagerWithTimersForTest(pool *Pool, timers SubscriberTimersForTest, options ...SubscriberOption) *SubscriberManager {
 	sm := NewSubscriberManager(pool, options...)
-	sm.replayTimers = timers.withDefaults()
+	sm.subscriberTimers = timers.withDefaults()
 	return sm
 }

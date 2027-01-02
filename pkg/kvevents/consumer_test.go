@@ -85,7 +85,7 @@ func TestConsumerPoolDecodeFailure(t *testing.T) {
 	assert.Equal(t, []string{"reset:pool"}, c.operations)
 }
 
-func TestConsumerSubscriberReconnectKeepsReplayState(t *testing.T) {
+func TestConsumerSubscriberReconnectKeepsSnapshotState(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Concurrency = 1
 	p, err := NewConsumerPool(cfg, &sourceEndpointAdapter{}, &recordingConsumer{})
@@ -96,7 +96,7 @@ func TestConsumerSubscriberReconnectKeepsReplayState(t *testing.T) {
 	failed := time.Now()
 	z.lastSeq, z.hasLastSeq = 7, true
 	z.lastLiveSeq, z.hasLastLiveSeq = 7, true
-	z.lastReplayFailure = failed
+	z.lastSnapshotFailure = failed
 	z.publisherID = []byte{1}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -111,7 +111,7 @@ func TestConsumerSubscriberReconnectKeepsReplayState(t *testing.T) {
 	assert.Equal(t, uint64(7), z.lastSeq)
 	assert.True(t, z.hasLastSeq)
 	assert.True(t, z.hasLastLiveSeq)
-	assert.Equal(t, failed, z.lastReplayFailure, "a reconnect keeps the replay cooldown")
+	assert.Equal(t, failed, z.lastSnapshotFailure, "a reconnect keeps the snapshot cooldown")
 	assert.Equal(t, []byte{1}, z.publisherID)
 }
 

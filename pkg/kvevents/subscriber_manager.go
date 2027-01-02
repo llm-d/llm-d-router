@@ -27,12 +27,12 @@ import (
 
 // SubscriberManager manages multiple ZMQ subscribers, one per LLM engine.
 type SubscriberManager struct {
-	pool         *Pool
-	options      []SubscriberOption
-	subscribers  map[string]*subscriberEntry
-	lookups      map[string]context.CancelFunc
-	replayTimers replayTimers
-	mu           sync.RWMutex
+	pool             *Pool
+	options          []SubscriberOption
+	subscribers      map[string]*subscriberEntry
+	lookups          map[string]context.CancelFunc
+	subscriberTimers subscriberTimers
+	mu               sync.RWMutex
 }
 
 // subscriberEntry represents a single subscriber and its cancellation.
@@ -62,11 +62,11 @@ func WithResetOnLoss() SubscriberOption {
 // NewSubscriberManager creates a new subscriber manager.
 func NewSubscriberManager(pool *Pool, options ...SubscriberOption) *SubscriberManager {
 	return &SubscriberManager{
-		pool:         pool,
-		options:      options,
-		subscribers:  make(map[string]*subscriberEntry),
-		lookups:      make(map[string]context.CancelFunc),
-		replayTimers: (replayTimers{}).withDefaults(),
+		pool:             pool,
+		options:          options,
+		subscribers:      make(map[string]*subscriberEntry),
+		lookups:          make(map[string]context.CancelFunc),
+		subscriberTimers: (subscriberTimers{}).withDefaults(),
 	}
 }
 
@@ -173,7 +173,7 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 	debugLogger.Info("Creating new subscriber", "podIdentifier", podIdentifier, "endpoint", endpoint)
 	subscriber := newZMQSubscriber(
 		sm.pool, podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, remoteSocket)
-	subscriber.replayTimers = sm.replayTimers
+	subscriber.subscriberTimers = sm.subscriberTimers
 	for _, opt := range sm.options {
 		opt(subscriber)
 	}

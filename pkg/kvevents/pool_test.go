@@ -18,6 +18,7 @@ package kvevents //nolint:testpackage // tests use unexported processEventBatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -3503,26 +3504,30 @@ func TestNewPool_RejectsNegativeGRPCBasePort(t *testing.T) {
 	require.ErrorContains(t, err, "podDiscoveryConfig.grpcBasePort")
 }
 
-func TestNewPool_MaxConcurrentReplays(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.PodDiscoveryConfig.MaxConcurrentReplays = -1
-	_, err := NewPool(cfg, nil, nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "maxConcurrentReplays")
-
-	for _, tc := range []struct {
-		configured, slots int
-	}{{0, defaultMaxConcurrentReplays}, {3, 3}} {
+func TestNewPool_MaxConcurrentSnapshots(t *testing.T) {
+	newPool := func(params string) (*Pool, error) {
 		cfg := DefaultConfig()
-		cfg.PodDiscoveryConfig.MaxConcurrentReplays = tc.configured
-		pool, err := NewPool(cfg, nil, nil, nil)
-		require.NoError(t, err)
-		assert.True(t, pool.replayLimiter.TryAcquire(int64(tc.slots)))
-		assert.False(t, pool.replayLimiter.TryAcquire(1), "configured %d", tc.configured)
+		require.NoError(t, json.Unmarshal([]byte(params), cfg.PodDiscoveryConfig))
+		return NewPool(cfg, nil, nil, nil)
+	}
+	for params, slots := range map[string]int64{
+		`{}`:                           defaultMaxConcurrentSnapshots,
+		`{"maxConcurrentSnapshots":3}`: 3,
+		`{"maxConcurrentReplays":3}`:   3,
+		`{"maxConcurrentSnapshots":2,"maxConcurrentReplays":3}`: 2,
+	} {
+		pool, err := newPool(params)
+		require.NoError(t, err, params)
+		assert.True(t, pool.snapshotLimiter.TryAcquire(slots), params)
+		assert.False(t, pool.snapshotLimiter.TryAcquire(1), params)
+	}
+	for _, params := range []string{`{"maxConcurrentSnapshots":-1}`, `{"maxConcurrentReplays":-1}`} {
+		_, err := newPool(params)
+		require.ErrorContains(t, err, "maxConcurrentSnapshots", params)
 	}
 }
 
-// More subscribers than replay slots all fetch their snapshots when each
+// More subscribers than snapshot slots all fetch their snapshots when each
 // fetch fits the snapshot timeout and the wait for a slot does not.
 func TestFetchSnapshot_SlotWaitDoesNotCountAgainstTimeout(t *testing.T) {
 	const (
@@ -3531,7 +3536,7 @@ func TestFetchSnapshot_SlotWaitDoesNotCountAgainstTimeout(t *testing.T) {
 		loadTime    = 200 * time.Millisecond
 	)
 	cfg := DefaultConfig()
-	cfg.PodDiscoveryConfig.MaxConcurrentReplays = slots
+	cfg.PodDiscoveryConfig.MaxConcurrentSnapshots = slots
 	p, err := NewPool(cfg, nil, nil, nil)
 	require.NoError(t, err)
 	// The fourth round of fetches waits longer than this for a slot.
