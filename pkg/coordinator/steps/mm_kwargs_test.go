@@ -378,7 +378,7 @@ func TestSetMMPlaceholderSpans(t *testing.T) {
 		{name: "unsigned", unsigned: true, spans: fits, wantHeader: fitsValue},
 		{name: "escaped_hash_exceeds_the_budget_with_its_proof", spans: escaped, wantSigned: revision},
 		{name: "escaped_hash_fits_without_a_proof", unsigned: true, spans: escaped, wantHeader: "0:3:image:" + escaped[0].Hash},
-		{name: "hash_exceeds_the_budget_alone", unsigned: true, spans: []reqcommon.MMPlaceholderSpan{span(0, 3, strings.Repeat("a", maxMMPlaceholderSpansBytes))}},
+		{name: "hash_exceeds_the_budget_alone", unsigned: true, spans: []reqcommon.MMPlaceholderSpan{span(0, 3, strings.Repeat("a", maxMediaHeaderBytes))}},
 		{name: "client_uuid_with_line_break", spans: []reqcommon.MMPlaceholderSpan{span(0, 3, "a\r\nb")}, wantSigned: revision},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -397,7 +397,7 @@ func TestSetMMPlaceholderSpans(t *testing.T) {
 			require.Equal(t, tc.wantSigned, signed)
 			require.Equal(t, "r1", received.Get(revisionHeader))
 			size := len(tc.wantHeader) + len(received.Get(reqcommon.TrustedRoutingAuthHeaderKey))
-			require.Less(t, size, maxMMPlaceholderSpansBytes+200, "the header and its proof leave room for the others")
+			require.Less(t, size, maxMediaHeaderBytes+200, "the header and its proof leave room for the others")
 		})
 	}
 }

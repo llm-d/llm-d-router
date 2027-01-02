@@ -51,6 +51,36 @@ func TestTrustedCallerAuth_SignAndVerifyRoutingHeaders(t *testing.T) {
 	require.ErrorIs(t, auth.Verify(signature, profile, body), ErrTrustedCallerAuthInvalid)
 }
 
+// A proof of the headers alone passes with and without a body, and a proof over
+// a body passes only with that body.
+func TestTrustedCallerAuth_RoutingHeadersWithoutBody(t *testing.T) {
+	t.Parallel()
+	const profile = "encode"
+	const headers = "x-llm-d-mm-hashes=image%3A9f2c"
+	auth, err := NewTrustedCallerAuth([][]byte{[]byte(testCallerAuthKey1)}, 0)
+	require.NoError(t, err)
+
+	headersOnly := auth.SignRoutingHeadersDigest(profile, headers, nil)
+	for _, body := range []*BodyDigest{nil, NewBodyDigest([]byte("any body"))} {
+		verified, err := auth.VerifyRoutingHeadersDigest(headersOnly, profile, body)
+		require.NoError(t, err)
+		require.Equal(t, "image:9f2c", verified.Get(MMHashesHeaderKey))
+	}
+	_, signature, _ := strings.Cut(headersOnly, ";")
+	for _, tampered := range []string{"x-llm-d-mm-hashes=image%3A0000;" + signature, headers + ";" + strings.Replace(signature, "h1=", "v1=", 1)} {
+		_, err = auth.VerifyRoutingHeadersDigest(tampered, profile, nil)
+		require.ErrorIs(t, err, ErrTrustedCallerAuthInvalid)
+	}
+	_, err = auth.VerifyRoutingHeadersDigest(headersOnly, "decode", nil)
+	require.ErrorIs(t, err, ErrTrustedCallerAuthInvalid)
+	// It is no proof for the fields of a body.
+	require.ErrorIs(t, auth.Verify(signature, profile, nil), ErrTrustedCallerAuthMalformed)
+
+	withBody := auth.SignRoutingHeaders(profile, headers, []byte("body"))
+	_, err = auth.VerifyRoutingHeadersDigest(withBody, profile, nil)
+	require.ErrorIs(t, err, ErrTrustedCallerAuthInvalid)
+}
+
 // One digest gives the same two proofs as hashing the body for each, and each
 // proof is still checked on its own.
 func TestTrustedCallerAuth_ProofsShareBodyDigest(t *testing.T) {

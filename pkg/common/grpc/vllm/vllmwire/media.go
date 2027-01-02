@@ -26,6 +26,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/protoscan"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // MediaItem holds the metadata of one GenerateRequest.media item. Byte
@@ -49,6 +50,33 @@ type MediaItem struct {
 	Offset, Length uint64
 	// Body is the full MediaItem message body.
 	Body []byte
+}
+
+// Hash returns the value that identifies the media: the identifier or mm_hash
+// of features, or else uuid. It is empty when the item carries none of them.
+func (m *MediaItem) Hash() string {
+	switch {
+	case len(m.Identifier) > 0:
+		return string(m.Identifier)
+	case len(m.MMHash) > 0:
+		return string(m.MMHash)
+	default:
+		return m.UUID
+	}
+}
+
+// ModalityName returns the name that EPP and the Coordinator use for m.
+func ModalityName(m vllmpb.Modality) (reqcommon.Modality, error) {
+	switch m {
+	case vllmpb.Modality_MODALITY_IMAGE:
+		return reqcommon.ModalityImage, nil
+	case vllmpb.Modality_MODALITY_VIDEO:
+		return reqcommon.ModalityVideo, nil
+	case vllmpb.Modality_MODALITY_AUDIO:
+		return reqcommon.ModalityAudio, nil
+	default:
+		return "", errors.New("invalid generate request: media modality is required")
+	}
 }
 
 // MediaItems returns per-item metadata without copying raw bytes. It

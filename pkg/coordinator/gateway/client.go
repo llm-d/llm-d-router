@@ -194,6 +194,9 @@ func (c *Client) signRoutingHeaders(req *http.Request, body *reqcommon.BodyDiges
 	// rather than routing metadata from PhaseRequestHeaders.
 	if c.trustedCallerAuth != nil && routing != "" && !strings.Contains(routing, ";") {
 		profile := req.Header.Get(reqcommon.EPPProfileHeaderKey)
+		if req.Header.Get(reqcommon.MMHashesHeaderKey) != "" {
+			body = nil // The EPP does not see the body of this call.
+		}
 		req.Header.Set(reqcommon.TrustedRoutingAuthHeaderKey, c.trustedCallerAuth.SignRoutingHeadersDigest(profile, routing, body))
 	}
 }

@@ -113,6 +113,14 @@ var coordinatorConfigGRPCRerun = withPipeline(`  kv_connector: kv-nixl
     - type: decode
 `)
 
+// coordinatorConfigGRPCEncode runs encode and decode over vllm.Inference gRPC.
+var coordinatorConfigGRPCEncode = withPipeline(`  kv_connector: kv-none
+  worker_protocol: grpc
+  steps:
+    - type: encode
+    - type: decode
+`)
+
 // withPipeline returns coordinatorConfigNIXL with its pipeline section
 // replaced by body.
 func withPipeline(body string) string {

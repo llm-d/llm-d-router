@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/net/http/httpguts"
 	"google.golang.org/protobuf/proto"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -312,6 +313,48 @@ func (s *ConditionalDecodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pip
 	return pipeline.ErrPipelineDone
 }
 
+// describeEncodeCall adds the headers that let the EPP route an encode call
+// without its body: the hash of every media item, and the model. A call that
+// they cannot describe in full goes without them, and the EPP reads its body.
+func describeEncodeCall(logger logr.Logger, gwClient *gateway.Client, headers map[string]string, req *vllmwire.Request) {
+	if err := setEncodeCallHeaders(gwClient, headers, req); err != nil {
+		logger.V(logutil.DEFAULT).Info("sending no "+reqcommon.MMHashesHeaderKey, "reason", err.Error())
+		delete(headers, reqcommon.RequestModelHeaderKey)
+	}
+}
+
+func setEncodeCallHeaders(gwClient *gateway.Client, headers map[string]string, req *vllmwire.Request) error {
+	if n, ok := req.NumSequences(); ok && n > 1 {
+		return errors.New("num_sequences is above 1")
+	}
+	items, err := req.MediaItems()
+	if err != nil {
+		return err
+	}
+	hashes := make([]reqcommon.MMHash, len(items))
+	for i := range items {
+		modality, err := vllmwire.ModalityName(items[i].Modality)
+		if err != nil {
+			return err
+		}
+		hashes[i] = reqcommon.MMHash{Modality: modality, Hash: items[i].Hash()}
+	}
+	if model := req.TargetModel(); model != "" {
+		err := setRoutingHeader(gwClient, headers, reqcommon.RequestModelHeaderKey, func(int) (string, error) {
+			if strings.TrimSpace(model) != model || !httpguts.ValidHeaderFieldValue(model) {
+				return "", errors.New("the model cannot be sent in a header unchanged")
+			}
+			return model, nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return setRoutingHeader(gwClient, headers, reqcommon.MMHashesHeaderKey, func(maxBytes int) (string, error) {
+		return reqcommon.FormatMMHashes(hashes, maxBytes)
+	})
+}
+
 func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.RequestContext, vllmReq *pipeline.VLLMGRPCRequest) error {
 	if !vllmReq.Req.HasMedia() {
 		return nil
@@ -332,7 +375,14 @@ func (s *EncodeStep) executeVLLMGRPC(ctx context.Context, reqCtx *pipeline.Reque
 	logger.V(logutil.DEFAULT).Info("sending gRPC request", "path", path)
 
 	// Encode sends raw media frames and no transfer params, so skip signing.
-	resp, err := streamUnsignedGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamEncode, path, gatewayHeaders(reqCtx, gateway.PhaseEncode), segs...)
+	headers := gatewayHeaders(reqCtx, gateway.PhaseEncode)
+	describeEncodeCall(logger, s.gwClient, headers, &vllmReq.Req)
+	resp, err := streamUnsignedGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamEncode, path, headers, segs...)
+	if err == nil && resp.Header.Get(reqcommon.BodyRequiredHeaderKey) != "" {
+		_ = resp.Body.Close()
+		logger.V(logutil.DEFAULT).Info("EPP needs the body, sending the gRPC request again", "reason", grpcframe.Message(resp.Header))
+		resp, err = streamUnsignedGRPCToGateway(ctx, s.gwClient, coordmetrics.UpstreamEncode, path, gatewayHeaders(reqCtx, gateway.PhaseEncode), segs...)
+	}
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("%s: %w", EncodeStepName, ctxErr)

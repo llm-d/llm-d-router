@@ -54,6 +54,8 @@ var (
 		reqcommon.RevisionDecisionIDHeaderKey,
 		reqcommon.UnsanitizedBodyHeaderKey,
 		reqcommon.MMPlaceholderSpansHeaderKey,
+		reqcommon.MMHashesHeaderKey,
+		reqcommon.RequestModelHeaderKey,
 	)
 
 	// OutputInjectionHeaders are headers EPP injects for the backend.

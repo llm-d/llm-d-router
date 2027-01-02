@@ -43,6 +43,10 @@ const (
 
 	trustedCallerAuthVersionPrefix = "v1="
 	trustedCallerAuthDomain        = "llm-d-trusted-caller-v1"
+
+	// A proof with these covers routing headers without the body.
+	headersOnlyAuthVersionPrefix = "h1="
+	headersOnlyAuthDomain        = "llm-d-trusted-headers-v1"
 )
 
 var (
@@ -205,6 +209,9 @@ func (a *TrustedCallerAuth) SignRoutingHeaders(eppProfile, routingHeaders string
 }
 
 // SignRoutingHeadersDigest is SignRoutingHeaders for a body whose digest another proof shares.
+// With a nil body the proof covers the headers and the profile alone, for a
+// call whose body the EPP does not see. Whoever reads such a proof can use its
+// headers with another body until the timestamp expires.
 func (a *TrustedCallerAuth) SignRoutingHeadersDigest(eppProfile, routingHeaders string, body *BodyDigest) string {
 	return routingHeaders + ";" + a.signAt(eppProfile, time.Now(), routingHeaders, body)
 }
@@ -215,6 +222,9 @@ func (a *TrustedCallerAuth) VerifyRoutingHeaders(proof, eppProfile string, body 
 }
 
 // VerifyRoutingHeadersDigest is VerifyRoutingHeaders for a body whose digest another proof shares.
+// With a nil body only a proof of the headers alone passes. Such a proof also
+// passes with a body, because a gateway can send the body of a call that was
+// signed without it.
 func (a *TrustedCallerAuth) VerifyRoutingHeadersDigest(proof, eppProfile string, body *BodyDigest) (url.Values, error) {
 	headers, signature, ok := strings.Cut(proof, ";")
 	if !ok || headers == "" {
@@ -228,10 +238,14 @@ func (a *TrustedCallerAuth) VerifyRoutingHeadersDigest(proof, eppProfile string,
 
 func (a *TrustedCallerAuth) signAt(eppProfile string, now time.Time, routingHeaders string, body *BodyDigest) string {
 	ts := now.Unix()
-	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, body.value(), routingHeaders)
+	mac := computeTrustedCallerMAC(a.keys[0], ts, eppProfile, body, routingHeaders)
+	prefix := trustedCallerAuthVersionPrefix
+	if body == nil {
+		prefix = headersOnlyAuthVersionPrefix
+	}
 	var out strings.Builder
-	out.Grow(len(trustedCallerAuthVersionPrefix) + 20 + 1 + hex.EncodedLen(len(mac)))
-	out.WriteString(trustedCallerAuthVersionPrefix)
+	out.Grow(len(prefix) + 20 + 1 + hex.EncodedLen(len(mac)))
+	out.WriteString(prefix)
 	out.WriteString(strconv.FormatInt(ts, 10))
 	out.WriteByte('.')
 	out.WriteString(hex.EncodeToString(mac))
@@ -259,6 +273,13 @@ func (a *TrustedCallerAuth) verifyAt(headerValue, eppProfile string, body *BodyD
 		return ErrTrustedCallerAuthMissing
 	}
 	rest, ok := strings.CutPrefix(trimmed, trustedCallerAuthVersionPrefix)
+	if !ok && routingHeaders != "" {
+		if rest, ok = strings.CutPrefix(trimmed, headersOnlyAuthVersionPrefix); ok {
+			body = nil
+		}
+	} else if ok && body == nil {
+		return ErrTrustedCallerAuthInvalid
+	}
 	if !ok {
 		return ErrTrustedCallerAuthMalformed
 	}
@@ -284,9 +305,8 @@ func (a *TrustedCallerAuth) verifyAt(headerValue, eppProfile string, body *BodyD
 		return ErrTrustedCallerAuthExpired
 	}
 
-	bodyDigest := body.value()
 	for _, key := range a.keys {
-		expected := computeTrustedCallerMAC(key, ts, eppProfile, bodyDigest, routingHeaders)
+		expected := computeTrustedCallerMAC(key, ts, eppProfile, body, routingHeaders)
 		if hmac.Equal(gotMAC, expected) {
 			return nil
 		}
@@ -309,14 +329,18 @@ func computeBodyDigest(bodySegments ...[]byte) [sha256.Size]byte {
 	return sum
 }
 
-func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, bodyDigest [sha256.Size]byte, routingHeaders string) []byte {
+func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, body *BodyDigest, routingHeaders string) []byte {
 	mac := hmac.New(sha256.New, key)
 	// Match header-profile-handler: trim whitespace, keep profile case.
 	normalizedProfile := strings.TrimSpace(eppProfile)
 	var buf [64]byte
 	var zero = [1]byte{0}
 
-	mac.Write([]byte(trustedCallerAuthDomain))
+	domain := trustedCallerAuthDomain
+	if body == nil {
+		domain = headersOnlyAuthDomain
+	}
+	mac.Write([]byte(domain))
 	mac.Write(zero[:])
 	mac.Write(strconv.AppendInt(buf[:0], ts, 10))
 	mac.Write(zero[:])
@@ -324,7 +348,10 @@ func computeTrustedCallerMAC(key []byte, ts int64, eppProfile string, bodyDigest
 	mac.Write([]byte{':'})
 	mac.Write([]byte(normalizedProfile))
 	mac.Write(zero[:])
-	mac.Write(bodyDigest[:])
+	if body != nil {
+		bodyDigest := body.value()
+		mac.Write(bodyDigest[:])
+	}
 	if routingHeaders != "" {
 		// The fixed-length body digest keeps the routing MAC input distinct from a body-only MAC.
 		mac.Write([]byte(routingHeaders))

@@ -286,13 +286,19 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *RequestContext, in
 	//
 	// Both checks verify a proof over the wire body and share its digest. The
 	// digest stays local, because the session drops RawBody before it ends.
-	bodyDigest := reqcommon.NewBodyDigest(reqCtx.Request.RawBody)
-	if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody, bodyDigest); err != nil {
-		return reqCtx, err
+	var bodyDigest *reqcommon.BodyDigest
+	if !inferenceRequestBody.HeadersOnly {
+		bodyDigest = reqcommon.NewBodyDigest(reqCtx.Request.RawBody)
+		if err := d.sanitizeClientFields(ctx, reqCtx, inferenceRequestBody, bodyDigest); err != nil {
+			return reqCtx, err
+		}
 	}
 	d.sanitizeRoutingHeaders(ctx, reqCtx, bodyDigest)
-
-	if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
+	if inferenceRequestBody.HeadersOnly {
+		if err := d.checkHeadersOnly(reqCtx); err != nil {
+			return reqCtx, err
+		}
+	} else if err := d.modelRewriteIfNeeded(ctx, reqCtx, inferenceRequestBody); err != nil {
 		return reqCtx, err
 	}
 	// Before any DataProducer runs, so the payload is not written while a
@@ -693,8 +699,11 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 			}
 		}
 	}
-	// The token-producer reads the placeholder spans, so no screener names them.
+	// The token-producer reads the placeholder spans, and a parser the media
+	// hashes and the model, so no screener names them.
 	sanitize(reqcommon.MMPlaceholderSpansHeaderKey)
+	sanitize(reqcommon.MMHashesHeaderKey)
+	sanitize(reqcommon.RequestModelHeaderKey)
 	for _, screener := range d.requestControlPlugins.screeners {
 		if protected, ok := screener.(fwkrh.TrustedRoutingHeaderScreener); ok {
 			sanitize(protected.TrustedRoutingHeaderName())
@@ -703,6 +712,36 @@ func (d *Director) sanitizeRoutingHeaders(ctx context.Context, reqCtx *RequestCo
 	if len(dropped) > 0 && !unsanitized && auth != nil && !hasProof {
 		d.emitCoordinatorRoutingAuthMissingWarning(ctx, headers, dropped)
 	}
+}
+
+// BodyRequiredError is the answer to a call that cannot be routed without its
+// body. The Coordinator sends the call again for the proxy to stream the body.
+func BodyRequiredError(reason string) error {
+	return errcommon.Error{
+		Code:    errcommon.PreconditionFailed,
+		Msg:     "request body required: " + reason,
+		Headers: map[string]string{reqcommon.BodyRequiredHeaderKey: "true"},
+	}
+}
+
+// checkHeadersOnly returns an error when a call needs its body: a header that
+// stands in for the body had no proof, or the EPP would write into the body.
+func (d *Director) checkHeadersOnly(reqCtx *RequestContext) error {
+	headers := reqCtx.Request.Headers
+	if headers[reqcommon.MMHashesHeaderKey] == "" || headers[reqcommon.RequestModelHeaderKey] != reqCtx.IncomingModelName {
+		return BodyRequiredError("the caller is not trusted to describe it")
+	}
+	if d.requestControlPlugins.propagatePriority {
+		return BodyRequiredError("propagatePriority writes the priority into it")
+	}
+	if reqCtx.TargetModelName == "" {
+		reqCtx.TargetModelName = reqCtx.IncomingModelName
+	}
+	rule, _ := d.datastore.ModelRewriteGet(reqCtx.IncomingModelName)
+	if rule != nil || reqCtx.TargetModelName != reqCtx.IncomingModelName {
+		return BodyRequiredError("the model name is rewritten in it")
+	}
+	return nil
 }
 
 // verifyTrustedCaller checks x-llm-d-trusted-caller-auth against the request's
@@ -1156,6 +1195,9 @@ func (d *Director) dataParallelRankRewriteIfNeeded(reqCtx *RequestContext, infer
 // parsing (see InferenceRequestBody.Mutated), skipping the marshal otherwise so the
 // originally received bytes are forwarded unchanged.
 func (d *Director) repackage(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
+	if inferenceRequestBody.HeadersOnly {
+		return nil // RequestSize keeps the declared size.
+	}
 	if !inferenceRequestBody.Mutated {
 		reqCtx.RequestSize = len(reqCtx.Request.RawBody)
 		return nil

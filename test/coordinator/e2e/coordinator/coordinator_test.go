@@ -218,8 +218,9 @@ func runCoordinatorPipeline(path string, body []byte, expectedSteps []string, ex
 // pipelineDeployment selects what deployPipeline deploys.
 type pipelineDeployment struct {
 	coordinatorConfig string
-	// decodeExtraArgs, when set, replaces the decode workers' extra vLLM args.
-	decodeExtraArgs string
+	// encodeExtraArgs and decodeExtraArgs, when set, replace the extra vLLM args
+	// of the encode and decode workers.
+	encodeExtraArgs, decodeExtraArgs string
 	// grpcParsers replaces the EPP HTTP parsers with gRPC parsers (see withGRPCParsers).
 	grpcParsers bool
 }
@@ -241,11 +242,11 @@ func deployPipeline(nsName string, d pipelineDeployment) map[string][]string {
 	encodeReplicas, prefillReplicas, decodeReplicas := 1, 1, 1
 	var workloads []string
 	if gatewayKind == gatewayRouter {
-		workloads = createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)
+		workloads = createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.encodeExtraArgs, d.decodeExtraArgs)
 		workloads = append(workloads, createRouter(nsName, routerConfigFor(d.coordinatorConfig), d.grpcParsers)...)
 	} else {
 		workloads = createEndPointPickers(nsName, d.grpcParsers)
-		workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.decodeExtraArgs)...)
+		workloads = append(workloads, createModelServers(nsName, encodeReplicas, prefillReplicas, decodeReplicas, d.encodeExtraArgs, d.decodeExtraArgs)...)
 		workloads = append(workloads, createCoordinator(nsName, d.coordinatorConfig)...)
 	}
 	podsInDeploymentsReady(nsName, workloads)

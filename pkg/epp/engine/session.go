@@ -170,6 +170,7 @@ type RequestHeadersInput struct {
 	Duplicates    sets.Set[string]  // optional lowercased keys that appeared more than once
 	Metadata      map[string]any    // optional subset filter metadata (e.g. from Envoy)
 	HasBody       bool
+	BodySkipped   bool // the proxy sends the body to the model server without the session
 	IsWebSocket   bool // takes precedence over HasBody == false
 	IsGRPC        bool // true when the transport detected a gRPC request across all header lines
 	TrustedCaller bool // true when the transport adapter vouches for caller trust
@@ -322,6 +323,7 @@ type Session struct {
 	bodyReceived                   bool
 	answered                       bool
 	answeredLocal                  bool
+	bodySkipped                    bool
 	responseProcessingSkipped      bool
 	evicted                        bool
 	evictionIgnoredLogged          bool
@@ -611,6 +613,7 @@ func (s *Session) populateRequestHeaders(in RequestHeadersInput) {
 		s.synthesizedReqPath = in.Path
 	}
 	s.TrustedCaller = in.TrustedCaller
+	s.bodySkipped = in.BodySkipped
 	s.omitRoutingTargets = in.OmitRoutingTargets
 	s.inboundReqHeaders = in.Headers
 	s.inboundReqDuplicates = in.Duplicates
@@ -763,7 +766,47 @@ func (s *Session) routeRequestHeaders(ctx context.Context, in RequestHeadersInpu
 
 	s.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(s.Request.Headers, metadata.ObjectiveKey)
 	s.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(s.Request.Headers, metadata.ModelNameRewriteKey)
+	if in.BodySkipped {
+		decision, err := s.routeWithoutBody(ctx)
+		if err != nil {
+			return HeaderAction{}, err
+		}
+		return HeaderAction{NeedBody: false, Decision: &decision}, nil
+	}
 	return HeaderAction{NeedBody: true}, nil
+}
+
+// RoutedWithoutBodyMessage is the log line of a request that was routed on its headers alone.
+const RoutedWithoutBodyMessage = "Routed the request without its body"
+
+// routeWithoutBody routes a request that its parser describes from the headers.
+func (s *Session) routeWithoutBody(ctx context.Context) (RoutingDecision, error) {
+	parser, err := s.getOrResolveParser()
+	if err != nil {
+		return RoutingDecision{}, errcommon.Error{Code: errcommon.BadRequest, Msg: err.Error()}
+	}
+	headerParser, ok := parser.(fwkrh.RequestHeaderParser)
+	if !ok {
+		return RoutingDecision{}, requestcontrol.BodyRequiredError("the parser " + parser.TypedName().Type + " reads it")
+	}
+	before := time.Now()
+	parseResult, parseErr := headerParser.ParseRequestHeaders(ctx, s.Request.Headers)
+	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	if parseErr != nil {
+		return RoutingDecision{}, requestcontrol.BodyRequiredError(parseErr.Error())
+	}
+	if size, err := strconv.Atoi(s.Request.Headers["content-length"]); err == nil && size > 0 {
+		s.RequestSize = size
+	}
+	s.SkipResponseProcessing = parseResult.SkipResponseProcessing
+	updated, err := s.deps.Director.HandleRequest(ctx, &s.RequestContext, parseResult.Body)
+	s.apply(updated)
+	tracing.AttributeRequest(ctx, s.span)
+	if err != nil {
+		return RoutingDecision{}, err
+	}
+	s.sessionLogger(ctx).V(logutil.VERBOSE).Info(RoutedWithoutBodyMessage, "size", s.RequestSize, "targetEndpoint", s.TargetEndpoint)
+	return s.finishRouting(ctx, parseResult, nil), nil
 }
 
 func (s *Session) tryRespondLocally(ctx context.Context) (*LocalReply, bool, error) {
@@ -963,6 +1006,13 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		}
 	}
 
+	return s.finishRouting(ctx, parseResult, body), nil
+}
+
+// finishRouting turns what the Director decided into the decision for the
+// transport, and counts the request. body is the body as received, or nil when
+// the session did not see it.
+func (s *Session) finishRouting(ctx context.Context, parseResult *fwkrh.ParseResult, body []byte) RoutingDecision {
 	if s.HasAnswer() {
 		s.recordRequestProcessing()
 		return RoutingDecision{
@@ -972,7 +1022,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 				GRPCCode:   codes.FailedPrecondition,
 				Headers:    s.withCorrelationHeaders(s.AnswerHeaders),
 			},
-		}, nil
+		}
 	}
 
 	if s.deps.EvictionLookup != nil && s.Request.ID != "" {
@@ -1009,7 +1059,7 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		s.responseProcessingSkipped = true
 	}
 	s.recordRequestProcessing()
-	return decision, nil
+	return decision
 }
 
 func sameSlice(a, b []byte) bool {
@@ -1082,7 +1132,7 @@ func (s *Session) isSynthesizedRequestHeader(key, value string) bool {
 func (s *Session) buildRequestHeaderMutations(ctx context.Context, inbound map[string]string, duplicates sets.Set[string]) HeaderMutations {
 	set := make(map[string]string, 4)
 	set[metadata.DestinationEndpointKey] = s.TargetEndpoint
-	if s.RequestSize > 0 {
+	if s.RequestSize > 0 && !s.bodySkipped {
 		set["Content-Length"] = strconv.Itoa(s.RequestSize)
 	}
 

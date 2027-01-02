@@ -101,6 +101,36 @@ data:
                         - name: vllm-${NAMESPACE}
                           domains: ["*"]
                           routes:
+                            # A call with x-llm-d-mm-hashes: the EPP routes it on its headers, and
+                            # its body goes straight to the worker.
+                            - match:
+                                prefix: "/"
+                                headers:
+                                  - name: x-llm-d-epp-profile
+                                    string_match:
+                                      exact: encode
+                                  - name: x-llm-d-mm-hashes
+                                    present_match: true
+                              route:
+                                cluster: original_destination_cluster
+                                timeout: 86400s
+                                idle_timeout: 86400s
+                              typed_per_filter_config:
+                                envoy.filters.http.ext_proc:
+                                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute
+                                  overrides:
+                                    processing_mode:
+                                      request_header_mode: SEND
+                                      response_header_mode: SEND
+                                      request_body_mode: NONE
+                                      response_body_mode: FULL_DUPLEX_STREAMED
+                                      request_trailer_mode: SKIP
+                                      response_trailer_mode: SEND
+                                    grpc_service:
+                                      envoy_grpc:
+                                        cluster_name: ext_proc_encode
+                                        authority: ${EPP_NAME_ENCODE}.${NAMESPACE}:9002
+                                      timeout: 10s
                             # x-llm-d-epp-profile: encode -> the encode EPP's ext_proc cluster.
                             - match:
                                 prefix: "/"

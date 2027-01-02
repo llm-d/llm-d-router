@@ -42,6 +42,7 @@ var sensitiveHeaders = map[string]struct{}{
 	http.CanonicalHeaderKey(reqcommon.TrustedRoutingAuthHeaderKey): {},
 	// A media hash can be a client's uuid.
 	http.CanonicalHeaderKey(reqcommon.MMPlaceholderSpansHeaderKey): {},
+	http.CanonicalHeaderKey(reqcommon.MMHashesHeaderKey):           {},
 }
 
 func isSensitiveHeader(name string) bool {

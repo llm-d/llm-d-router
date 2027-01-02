@@ -52,7 +52,7 @@ For more details on the router architecture, routing logic, and different plugin
 > [!NOTE]
 > The project provides tools for automatic Envoy installation. However, if you install or
 > configure it yourself, please note that the only supported [request_body_mode and response_body_mode](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/ext_proc/v3/external_processor.proto)
-> is `FULL_DUPLEX_STREAMED`
+> is `FULL_DUPLEX_STREAMED`, except on the route for [encode calls without the body](docs/coordinator_architecture.md#encode-calls-without-the-body)
 
 ## Terminology
 
