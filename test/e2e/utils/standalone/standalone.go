@@ -48,10 +48,14 @@ import (
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
-// EPPMetricsPort is the chart's default EPP metrics port. The chart resolves the
-// port from router.epp.flags.metrics-port, then router.metricsPort, so a release
-// that sets either serves metrics elsewhere.
-const EPPMetricsPort = 9090
+const (
+	// EPPMetricsPort is the chart's default EPP metrics port. The chart resolves the
+	// port from router.epp.flags.metrics-port, then router.metricsPort, so a release
+	// that sets either serves metrics elsewhere.
+	EPPMetricsPort = 9090
+	// ProxyHTTPPort is the standalone chart's HTTP listener port.
+	ProxyHTTPPort = 8081
+)
 
 // Chart and values paths resolve from this source file because callers run
 // with different working directories (the e2e suite runs from test/e2e, unit
@@ -95,6 +99,9 @@ type Config struct {
 	// so the EPP exits on SIGTERM while Envoy still counts it healthy, which
 	// ends a test case sooner but drops the requests in flight.
 	EPPDrain bool
+	// EPPDrainTimeout overrides router.epp.flags.drain-timeout when non-empty,
+	// including the 0 that EPPDrain=false sets.
+	EPPDrainTimeout string
 	// EPPVerbosity sets the EPP's --v flag when positive. Zero keeps the EPP default.
 	EPPVerbosity int
 	// PriorityRouting selects router.epp.haMode=priority-routing when non-nil and
@@ -103,6 +110,25 @@ type Config struct {
 	// HAMode overrides router.epp.haMode. Empty leaves it to the replica count:
 	// leader-elected for more than one replica, the chart default otherwise.
 	HAMode HAMode
+	// CrossReplica enables router.epp.crossReplica when non-nil. The chart
+	// rejects it when HAMode resolves to none or the EPP config already defines
+	// crossReplica.
+	CrossReplica *CrossReplica
+	// MutateObjects rewrites the rendered manifests before Create applies them.
+	// It runs after renderRouter reads the selectors, replica counts, and pool name.
+	MutateObjects func([]*unstructured.Unstructured) ([]*unstructured.Unstructured, error)
+}
+
+// CrossReplica is the subset of router.epp.crossReplica the suite sets.
+type CrossReplica struct {
+	Type string
+	P2P  *P2PCrossReplica
+}
+
+// P2PCrossReplica is the subset of router.epp.crossReplica.p2p the suite sets.
+type P2PCrossReplica struct {
+	ProtocolVersion string
+	StateTTL        string
 }
 
 // PriorityRouting is the subset of router.proxy.priorityRouting the suite sets.
@@ -179,10 +205,10 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 	})
 	ginkgo.By("Creating router resources from " + chartPath)
 	gomega.Expect(resources.Create(ctx, router.objects)).To(gomega.Succeed())
-	// The StatefulSet modes run without leader election, so every EPP Pod
-	// becomes Ready and the count comes from the rendered workload.
-	eppStatefulSet := router.eppWorkloadKind == testutils.KindStatefulSet
-	if eppStatefulSet {
+	// The StatefulSet and all-active modes run without leader election, so every
+	// EPP Pod becomes Ready and the count comes from the rendered workload.
+	allReadyEPPs := router.allReadyEPPs()
+	if allReadyEPPs {
 		waitForReadyPods(cfg, router.Selector, router.eppReplicas)
 	} else {
 		WaitForReadyLeader(cfg, replicas, cfg.Namespace, router.Selector)
@@ -191,19 +217,23 @@ func Create(cfg Config, plugins string, replicas int, targetPorts ...int32) *Rou
 		waitForReadyPods(cfg, router.ProxySelector, router.proxyReplicas)
 	}
 	if cfg.K8sContext != "" {
-		httpPort, metricsPort := fmt.Sprintf("%d:8081", cfg.HTTPPort), fmt.Sprintf("%d:%d", cfg.MetricsPort, EPPMetricsPort)
+		httpPort, metricsPort := fmt.Sprintf("%d:%d", cfg.HTTPPort, ProxyHTTPPort), fmt.Sprintf("%d:%d", cfg.MetricsPort, EPPMetricsPort)
 		if router.ProxySelector == nil {
-			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, eppStatefulSet, httpPort, metricsPort))
+			stopForwards = append(stopForwards, startPortForward(cfg, router.Selector, allReadyEPPs, httpPort, metricsPort))
 		} else {
 			// In service mode any proxy Pod serves traffic, and metrics come from
-			// one Ready EPP Pod: the leader, or any of them for a StatefulSet.
+			// one Ready EPP Pod: the leader, or any of them without leader election.
 			stopForwards = append(stopForwards,
 				startPortForward(cfg, router.ProxySelector, true, httpPort),
-				startPortForward(cfg, router.Selector, eppStatefulSet, metricsPort))
+				startPortForward(cfg, router.Selector, allReadyEPPs, metricsPort))
 		}
 	}
 	router.WaitForRouting()
 	return router
+}
+
+func (r *Router) allReadyEPPs() bool {
+	return r.eppWorkloadKind == testutils.KindStatefulSet || r.cfg.HAMode == HAModeAllActive
 }
 
 // ScaleEPP sets the EPP workload's replica count. Scaling to 0 blocks until
@@ -293,11 +323,33 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 		eppValues["lifecycle"] = map[string]any{}
 		eppFlags["drain-timeout"] = "0"
 	}
+	if cfg.EPPDrainTimeout != "" {
+		eppFlags["drain-timeout"] = cfg.EPPDrainTimeout
+	}
 	if cfg.EPPVerbosity > 0 {
 		eppFlags["v"] = strconv.Itoa(cfg.EPPVerbosity)
 	}
 	if len(eppFlags) > 0 {
 		eppValues["flags"] = eppFlags
+	}
+	if cr := cfg.CrossReplica; cr != nil {
+		crossReplicaValues := map[string]any{"enabled": true}
+		if cr.Type != "" {
+			crossReplicaValues["type"] = cr.Type
+		}
+		if cr.P2P != nil {
+			p2pValues := map[string]any{}
+			if cr.P2P.ProtocolVersion != "" {
+				p2pValues["protocolVersion"] = cr.P2P.ProtocolVersion
+			}
+			if cr.P2P.StateTTL != "" {
+				p2pValues["stateTTL"] = cr.P2P.StateTTL
+			}
+			if len(p2pValues) > 0 {
+				crossReplicaValues["p2p"] = p2pValues
+			}
+		}
+		eppValues["crossReplica"] = crossReplicaValues
 	}
 	routerValues := map[string]any{
 		"modelServers": map[string]any{"matchLabels": cfg.PodSelector, "targetPorts": ports},
@@ -398,6 +450,13 @@ func renderRouter(ctx context.Context, cfg Config, plugins string, replicas int,
 	if router.ProxySelector != nil && router.proxyReplicas < 1 {
 		return nil, fmt.Errorf("proxy Deployment has %d replicas, want at least 1", router.proxyReplicas)
 	}
+	if cfg.MutateObjects != nil {
+		mutated, err := cfg.MutateObjects(router.objects)
+		if err != nil {
+			return nil, err
+		}
+		router.objects = mutated
+	}
 	return router, nil
 }
 
@@ -428,7 +487,7 @@ func imageValues(image string) (map[string]string, error) {
 // service mode HTTP goes to the proxy Pods and metrics to the EPP Pods, so each
 // gets its own Service.
 func (r *Router) accessServices(namespace string, httpPort, metricsPort int) []*corev1.Service {
-	httpServicePort := corev1.ServicePort{Name: "http", Port: 8081, TargetPort: intstr.FromInt32(8081), NodePort: int32(httpPort)}                              //#nosec G115 -- test-controlled port, always small
+	httpServicePort := corev1.ServicePort{Name: "http", Port: ProxyHTTPPort, TargetPort: intstr.FromInt32(ProxyHTTPPort), NodePort: int32(httpPort)}            //#nosec G115 -- test-controlled port, always small
 	metricsServicePort := corev1.ServicePort{Name: "metrics", Port: EPPMetricsPort, TargetPort: intstr.FromInt32(EPPMetricsPort), NodePort: int32(metricsPort)} //#nosec G115 -- test-controlled port, always small
 	if r.ProxySelector == nil {
 		return []*corev1.Service{accessService(namespace, "router-access", r.Selector, httpServicePort, metricsServicePort)}

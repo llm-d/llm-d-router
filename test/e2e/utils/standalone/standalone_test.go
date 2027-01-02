@@ -516,17 +516,21 @@ func TestStandaloneChartStatefulSetEPP(t *testing.T) {
 
 func TestStandaloneChartEPPDrain(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		drain       bool
-		wantTimeout string
-		wantPreStop bool
+		name         string
+		drain        bool
+		drainTimeout string
+		wantTimeout  string
+		wantPreStop  bool
 	}{
-		{"disabled_by_default", false, "0", false},
-		{"enabled_keeps_chart_defaults", true, "45s", true},
+		{"disabled_by_default", false, "", "0", false},
+		{"enabled_keeps_chart_defaults", true, "", "45s", true},
+		{"enabled_with_timeout_override", true, "2s", "2s", true},
+		{"disabled_with_timeout_override", false, "2s", "2s", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig("e2e-drain")
 			cfg.EPPDrain = tc.drain
+			cfg.EPPDrainTimeout = tc.drainTimeout
 
 			router, err := renderRouter(context.Background(), cfg, simpleConfig, 1, []int32{8000})
 			if err != nil {
@@ -843,5 +847,109 @@ func TestStandaloneChartEPPVerbosity(t *testing.T) {
 		if !slices.Contains(args, want) {
 			t.Errorf("EPP args %v do not contain %q", args, want)
 		}
+	}
+}
+
+func TestStandaloneChartAllActiveP2P(t *testing.T) {
+	cfg := testConfig("e2e-p2p")
+	cfg.ProxyMode = ProxyModeSidecar
+	cfg.HAMode = HAModeAllActive
+	cfg.CrossReplica = &CrossReplica{
+		Type: "p2p",
+		P2P:  &P2PCrossReplica{ProtocolVersion: "v2", StateTTL: "60s"},
+	}
+	flowControlConfig := strings.Replace(simpleConfig, "plugins:\n", "featureGates:\n- flowControl\nplugins:\n", 1)
+
+	router, err := renderRouter(context.Background(), cfg, flowControlConfig, 2, []int32{8000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !router.allReadyEPPs() {
+		t.Fatal("all-active mode must wait for every EPP Pod to become Ready")
+	}
+	if router.eppWorkloadKind != testutils.KindDeployment || router.eppReplicas != 2 {
+		t.Fatalf("EPP workload = %s replicas=%d, want Deployment replicas=2", router.eppWorkloadKind, router.eppReplicas)
+	}
+
+	objects := make(map[string]*unstructured.Unstructured, len(router.objects))
+	for _, obj := range router.objects {
+		objects[obj.GetKind()+"/"+obj.GetName()] = obj
+	}
+	eppConfig, _, _ := unstructured.NestedString(objects["ConfigMap/"+eppName].Object, "data", "epp-config.yaml")
+	for _, want := range []string{
+		"type: k8s-peer-discovery",
+		"type: p2p-syncer",
+		"protocolVersion: v2",
+		"stateTTL: 60s",
+		"syncerPluginRef: p2p-syncer",
+		"flowControl:\n  crossReplica:",
+	} {
+		if !strings.Contains(eppConfig, want) {
+			t.Errorf("rendered epp-config.yaml missing %q:\n%s", want, eppConfig)
+		}
+	}
+	template := decodeStandalonePodTemplate(t, objects["Deployment/"+eppName])
+	epp := containerByName(t, template.Spec.Containers, "epp")
+	if !slices.Contains(epp.Args, "--ha-enable-leader-election=false") {
+		t.Errorf("EPP args %v missing --ha-enable-leader-election=false", epp.Args)
+	}
+	hasPodIP := slices.ContainsFunc(epp.Env, func(e corev1.EnvVar) bool { return e.Name == "POD_IP" })
+	if !hasPodIP {
+		t.Error("EPP container missing POD_IP env var")
+	}
+	hasP2PPort := slices.ContainsFunc(epp.Ports, func(p corev1.ContainerPort) bool { return p.Name == "p2p" && p.ContainerPort == 9005 })
+	if !hasP2PPort {
+		t.Errorf("EPP container ports %v missing p2p/9005", epp.Ports)
+	}
+}
+
+func TestStandaloneChartAllActiveMutateObjects(t *testing.T) {
+	cfg := testConfig("e2e-mutate")
+	cfg.HAMode = HAModeAllActive
+	extra := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   map[string]any{"name": "p2p-tls", "namespace": cfg.Namespace},
+		},
+	}
+	cfg.MutateObjects = func(objs []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
+		out := make([]*unstructured.Unstructured, 0, len(objs))
+		for _, obj := range objs {
+			if obj.GetKind() == testutils.KindDeployment {
+				continue
+			}
+			out = append(out, obj)
+		}
+		return append(out, extra), nil
+	}
+
+	router, err := renderRouter(context.Background(), cfg, simpleConfig, 2, []int32{8000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(router.Selector) == 0 || router.PoolName != poolName || router.eppReplicas != 2 {
+		t.Fatalf("metadata not captured before mutation: selector=%v pool=%q replicas=%d",
+			router.Selector, router.PoolName, router.eppReplicas)
+	}
+	hasSecret := slices.ContainsFunc(router.objects, func(obj *unstructured.Unstructured) bool {
+		return obj.GetKind() == "Secret" && obj.GetName() == "p2p-tls"
+	})
+	if !hasSecret {
+		t.Fatal("mutated objects missing injected Secret")
+	}
+	hasDeploy := slices.ContainsFunc(router.objects, func(obj *unstructured.Unstructured) bool {
+		return obj.GetKind() == testutils.KindDeployment
+	})
+	if hasDeploy {
+		t.Fatal("mutated objects still contain removed Deployment")
+	}
+
+	wantErr := errors.New("boom")
+	cfg.MutateObjects = func([]*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
+		return nil, wantErr
+	}
+	if _, err := renderRouter(context.Background(), cfg, simpleConfig, 2, []int32{8000}); !errors.Is(err, wantErr) {
+		t.Fatalf("renderRouter error = %v, want %v", err, wantErr)
 	}
 }
