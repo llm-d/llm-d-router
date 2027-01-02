@@ -149,6 +149,74 @@ func TestWriteConversationPrefixStableAcrossTurns(t *testing.T) {
 	}
 }
 
+// A gateway can send Claude Code's system prompt on any of these APIs, with a
+// billing line that changes on every request.
+func TestWriteConversationPrefixSkipsBillingLine(t *testing.T) {
+	const line = "x-anthropic-billing-header: cch=1;"
+	question := chatText("user", "question")
+	anthropicQuestion := anthropicText("user", "question")
+	tests := []struct {
+		name string
+		with *InferenceRequestBody
+		want *InferenceRequestBody
+	}{
+		{
+			name: "chat_string",
+			with: chatBody(chatText("system", line+"\nsys"), question),
+			want: chatBody(chatText("system", "sys"), question),
+		},
+		{
+			name: "chat_parts",
+			with: chatBody(Message{Role: "system", Content: Content{Structured: []ContentBlock{
+				{Type: "text", Text: line}, {Type: "text", Text: "sys"},
+			}}}, question),
+			want: chatBody(chatText("system", "sys"), question),
+		},
+		{
+			name: "messages_string",
+			with: anthropicBody(line+"\nsys", anthropicQuestion),
+			want: anthropicBody("sys", anthropicQuestion),
+		},
+		{
+			name: "messages_blocks",
+			with: &InferenceRequestBody{Messages: (&MessagesRequest{}).WithSystem(AnthropicContent{Structured: []AnthropicContentBlock{
+				{Type: "text", Text: line}, {Type: "text", Text: "sys"},
+			}}).WithMessages([]AnthropicMessage{anthropicQuestion})},
+			want: anthropicBody("sys", anthropicQuestion),
+		},
+		{
+			name: "messages_inline_system",
+			with: anthropicBody("", anthropicText("system", line+"\nsys"), anthropicQuestion),
+			want: anthropicBody("", anthropicText("system", "sys"), anthropicQuestion),
+		},
+		{
+			name: "responses_instructions",
+			with: responsesBody(t, `{"instructions":"x-anthropic-billing-header: cch=1;\nsys","input":"question"}`),
+			want: responsesBody(t, `{"instructions":"sys","input":"question"}`),
+		},
+		{
+			name: "responses_string_content",
+			with: responsesBody(t, `{"input":[{"role":"system","content":"x-anthropic-billing-header: cch=1;\nsys"},{"role":"user","content":"question"}]}`),
+			want: responsesBody(t, `{"input":[{"role":"system","content":"sys"},{"role":"user","content":"question"}]}`),
+		},
+		{
+			name: "responses_parts",
+			with: responsesBody(t, `{"input":[{"role":"system","content":[{"type":"input_text","text":"x-anthropic-billing-header: cch=1;\nsys"}]},{"role":"user","content":"question"}]}`),
+			want: responsesBody(t, `{"input":[{"role":"system","content":"sys"},{"role":"user","content":"question"}]}`),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, conversationPrefix(t, test.want), conversationPrefix(t, test.with))
+		})
+	}
+}
+
+func TestWriteConversationPrefixKeepsBillingLineOfUser(t *testing.T) {
+	const line = "x-anthropic-billing-header: cch=1;"
+	assert.Equal(t, "\x00user\x00"+line+"\x00", conversationPrefix(t, chatBody(chatText("user", line))))
+}
+
 func TestWriteConversationPrefixCacheSalt(t *testing.T) {
 	unsalted := conversationPrefix(t, chatBody(chatText("user", "hi")))
 	salted := conversationPrefix(t, &InferenceRequestBody{ChatCompletions: (&ChatCompletionsRequest{
