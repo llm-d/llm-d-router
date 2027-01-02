@@ -817,6 +817,36 @@ func TestEstimate_RefundedAfterTTL(t *testing.T) {
 	assert.Equal(t, 100.0, virtualService(p, "alpha"), "a late completion is charged once")
 }
 
+// A weight change between Pick and completion applies to the actual cost only: the estimate is
+// taken back as it was charged.
+func TestEstimate_SettledAcrossWeightChange(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after float64
+	}{
+		{"raised", 1, 4},
+		{"lowered", 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPolicy(t, estimateParams)
+			now := time.Now()
+			setWeight := func(w float64) { p.cfg.FlowWeights = map[string]float64{"alpha": w} }
+
+			setWeight(tc.before)
+			_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r1", 100, now)))
+			setWeight(tc.after)
+			completeRequest(p, "r1", 100, 50)
+			assert.InDelta(t, 200/tc.after, virtualService(p, "alpha"), 1e-9, "settled at completion")
+
+			setWeight(tc.before)
+			_, _ = p.Pick(context.Background(), band(requestQueue("alpha", "r2", 100, now)))
+			setWeight(tc.after)
+			p.maybeExpireEstimates(now.Add(61 * time.Second))
+			assert.InDelta(t, 200/tc.after, virtualService(p, "alpha"), 1e-9, "refunded after the TTL")
+		})
+	}
+}
+
 // BenchmarkPickAndComplete measures one dispatch and its completion, with and without the
 // estimate charged at Pick.
 func BenchmarkPickAndComplete(b *testing.B) {

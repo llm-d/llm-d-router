@@ -284,7 +284,7 @@ func (p *weightedFairShare) Pick(
 
 type pendingEstimate struct {
 	key     flowcontrol.FlowKey
-	cost    float64
+	service float64 // Virtual service charged, at the weight in effect at Pick.
 	charged time.Time
 }
 
@@ -304,10 +304,11 @@ func (p *weightedFairShare) chargeEstimate(queue flowcontrol.FlowQueueAccessor, 
 	cost := p.cfg.CostPerRequest +
 		p.cfg.CostPerInputToken*float64(promptTokensOf(req)) +
 		p.cfg.CostPerOutputToken*st.meanOutput()
-	if _, loaded := p.pending.LoadOrStore(req.RequestID, pendingEstimate{key: key, cost: cost, charged: now}); loaded {
+	service := cost / p.weightFor(key)
+	if _, loaded := p.pending.LoadOrStore(req.RequestID, pendingEstimate{key: key, service: service, charged: now}); loaded {
 		return
 	}
-	setFlowGauge(p.vserviceGauge, key, st.charge(cost/p.weightFor(key), now))
+	setFlowGauge(p.vserviceGauge, key, st.charge(service, now))
 }
 
 // promptTokensOf returns the request's tokenized prompt length, or an estimate from its size.
@@ -367,7 +368,7 @@ func (p *weightedFairShare) maybeExpireEstimates(now time.Time) {
 			return true
 		}
 		if _, loaded := p.pending.LoadAndDelete(id); loaded {
-			setFlowGauge(p.vserviceGauge, e.key, p.stateFor(e.key).charge(-e.cost/p.weightFor(e.key), now))
+			setFlowGauge(p.vserviceGauge, e.key, p.stateFor(e.key).charge(-e.service, now))
 		}
 		return true
 	})
@@ -396,19 +397,21 @@ func (p *weightedFairShare) ResponseBody(
 		p.cfg.CostPerInputToken*float64(promptTokens) +
 		p.cfg.CostPerOutputToken*float64(completionTokens)
 	key := flowcontrol.FlowKey{ID: fairnessIDFor(request), Priority: request.Objectives.Priority}
+	var estimated float64
 	if p.cfg.ChargeEstimateAtDispatch {
 		// Settle the flow Pick charged: its band can differ from the request's own priority.
 		if e, ok := p.takeEstimate(request.RequestID); ok {
-			key, cost = e.key, cost-e.cost
+			key, estimated = e.key, e.service
 		}
 		if finished(response) && !response.IsErrorResponse() {
 			p.stateFor(key).recordOutput(completionTokens)
 		}
 	}
-	if cost == 0 {
+	service := cost/p.weightFor(key) - estimated
+	if service == 0 {
 		return
 	}
-	vs := p.stateFor(key).charge(cost/p.weightFor(key), time.Now())
+	vs := p.stateFor(key).charge(service, time.Now())
 	setFlowGauge(p.vserviceGauge, key, vs)
 }
 
