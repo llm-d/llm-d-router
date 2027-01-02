@@ -1,5 +1,9 @@
 # Update Log
 
+## 2027-01-01
+
+* **Update**: Added a gap without a snapshot endpoint, and the `WithResetOnLoss` exception, to the ZMQ KV-events rule in [external_wire_and_engine_contracts.md](rules/external_wire_and_engine_contracts.md), and regenerated [`docs/review_playbook.md`](../review_playbook.md) (`#6616`).
+
 ## 2026-12-29
 
 * **Update**: Recorded in [flow_control_opt_in_feature_gate_posture.md](decisions/flow_control_opt_in_feature_gate_posture.md) and [decisions/index.md](decisions/index.md) that the `flowControl` gate is on by default (`#6178`).

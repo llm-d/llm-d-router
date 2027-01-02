@@ -47,7 +47,7 @@ When building P/D transfer params: set required keys (vLLM NIXL: `remote_request
 
 ### ZMQ KV-events sequence gaps and worker epoch resets
 
-When consuming ZMQ KV-events: purge the pod at once on epoch resets (`seq < lastSeq`); on forward gaps (`seq > lastSeq && seq-lastSeq > 1`) keep pod state until a snapshot loads, then purge right before its batches. Skip unknown msgpack tags per event with a signal.
+When consuming ZMQ KV-events: purge the pod at once on epoch resets (`seq < lastSeq`); on forward gaps (`seq > lastSeq && seq-lastSeq > 1`) keep pod state until a snapshot loads, then purge right before its batches. Without a snapshot endpoint, keep pod state, except that `WithResetOnLoss` sources (shared CPU pools) purge on the gap. Skip unknown msgpack tags per event with a signal.
 
 - **Why it matters:** Purging on a forward PUB/SUB gap before a snapshot loads wipes warm prefix indexes and shared consumers if the load fails, keeping pod state after an epoch reset scores blocks of the old process, lastSeq+1 overflows uint64, and dropping whole batches on unknown msgpack tags breaks forward compatibility.
 - **Settled decision:** [DataLayer extractor validation and typed KV-event consumer registration](review/decisions/datalayer_validation_and_typed_kv_event_consumers.md).
