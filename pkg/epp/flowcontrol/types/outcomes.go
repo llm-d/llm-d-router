@@ -22,6 +22,15 @@ import (
 	"strconv"
 )
 
+// SaturationStageEffective identifies the pool signal when no single stage limits dispatch.
+const SaturationStageEffective = "effective"
+
+// DispatchSaturation is the detector sample that gated a dispatch. An empty stage means no sample.
+type DispatchSaturation struct {
+	Stage string
+	Value float64
+}
+
 // QueueOutcome represents the high-level final state of a request's lifecycle within the `controller.FlowController`.
 //
 // It is returned by `FlowController.EnqueueAndWait()` along with a corresponding error. This enum is designed to be a

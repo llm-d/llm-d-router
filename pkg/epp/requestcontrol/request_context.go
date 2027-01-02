@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -108,6 +109,7 @@ type RequestContext struct {
 	// FlowControlQueueDuration is the wall-clock time the request spent in flow control admission
 	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
+	FlowControlSaturation    *types.DispatchSaturation
 
 	// FirstTokenTimestamp is when the first response body bytes were received, past the chunks a
 	// stream opens with before any content: SSE comment lines, or the prefill progress frames of

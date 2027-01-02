@@ -487,7 +487,7 @@ func TestSessionRequestOutcome_Evicted(t *testing.T) {
 		deps:                 &SessionDeps{},
 		bodyReceived:         true,
 		evicted:              true,
-		requestDroppedReason: errcommon.RequestDroppedReasonEvictedPriority,
+		requestDroppedReason: new(errcommon.RequestDroppedReasonEvictedPriority),
 	}
 	outcome, reason, ok := s.requestOutcome(nil, nil)
 	require.True(t, ok)
@@ -749,7 +749,7 @@ func TestSessionClose_EvictionWithoutReplySetsResourceExhausted(t *testing.T) {
 	sess.Close(ctx)
 	assert.Equal(t, fwkrh.TerminationCauseEvicted, gotCause)
 	assert.Equal(t, errcommon.ResourceExhausted, sess.responseStatusCode)
-	assert.Equal(t, errcommon.RequestDroppedReasonEvicted, sess.requestDroppedReason)
+	assert.Equal(t, errcommon.RequestDroppedReasonEvicted, sess.droppedReason())
 	assert.Equal(t, beforeErr+1, gatherCounter(t, "llm_d_epp_request_error_total", errLabels))
 	assert.Equal(t, beforeOutcome+1, gatherCounter(t, "llm_d_epp_request_outcome_total", outcomeLabels))
 }

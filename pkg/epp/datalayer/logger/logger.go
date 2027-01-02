@@ -29,6 +29,7 @@ import (
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -48,16 +49,24 @@ func StartMetricsLogger(ctx context.Context, datastore datalayer.PoolInfo, refre
 }
 
 func runPrometheusRefresher(ctx context.Context, logger logr.Logger, datastore datalayer.PoolInfo, interval, stalenessThreshold time.Duration) {
+	var poolName string
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			if poolName != "" {
+				metrics.DeleteInferencePoolReadyPodsByRole(poolName)
+			}
 			logger.V(logutil.DEFAULT).Info("Shutting down prometheus metrics thread")
 			return
 		case <-ticker.C:
-			refreshPrometheusMetrics(logger, datastore, stalenessThreshold)
+			name := refreshPrometheusMetrics(logger, datastore, stalenessThreshold)
+			if name != poolName && poolName != "" {
+				metrics.DeleteInferencePoolReadyPodsByRole(poolName)
+			}
+			poolName = name
 		}
 	}
 }
@@ -103,11 +112,11 @@ func printDebugMetrics(logger logr.Logger, datastore datalayer.PoolInfo, stalene
 		"Fresh metrics", fmt.Sprintf("%+v", freshPods), "Stale metrics", fmt.Sprintf("%+v", stalePods))
 }
 
-func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, stalenessThreshold time.Duration) {
+func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, stalenessThreshold time.Duration) string {
 	pool, err := datastore.PoolGet()
 	if err != nil {
 		logger.V(logutil.DEFAULT).Info("Pool is not initialized, skipping refreshing metrics")
-		return
+		return ""
 	}
 
 	podMetrics := datastore.PodList(podsWithFreshMetrics(stalenessThreshold))
@@ -118,12 +127,14 @@ func refreshPrometheusMetrics(logger logr.Logger, datastore datalayer.PoolInfo, 
 	// With no fresh pod the summary is all zeros, so the pool gauges drop to 0 instead of keeping stale values.
 	summary := calculateSummary(podMetrics)
 
+	metrics.RecordInferencePoolReadyPodsByRole(pool.Name, summary.prefill, summary.decode, summary.both, summary.unknown)
 	metrics.RecordInferencePoolAvgKVCache(pool.Name, summary.kvCache.mean)
 	metrics.RecordInferencePoolAvgQueueSize(pool.Name, summary.queueSize.mean)
 	metrics.RecordInferencePoolAvgRunningRequests(pool.Name, summary.runningRequests.mean)
 	metrics.RecordInferencePoolStdDevKVCache(pool.Name, summary.kvCache.stdv)
 	metrics.RecordInferencePoolStdDevQueueSize(pool.Name, summary.queueSize.stdv)
 	metrics.RecordInferencePoolStdDevRunningRequests(pool.Name, summary.runningRequests.stdv)
+	return pool.Name
 }
 
 // stats holds aggregated metric values
@@ -133,9 +144,10 @@ type stats struct {
 }
 
 type summary struct {
-	kvCache         stats
-	queueSize       stats
-	runningRequests stats
+	prefill, decode, both, unknown int
+	kvCache                        stats
+	queueSize                      stats
+	runningRequests                stats
 }
 
 func calculateSummary(endpoints []fwkdl.Endpoint) (result summary) {
@@ -147,6 +159,24 @@ func calculateSummary(endpoints []fwkdl.Endpoint) (result summary) {
 
 	for _, pod := range endpoints {
 		metrics := pod.GetMetrics()
+		// Match dispatch stage membership, counting interleaved endpoints once.
+		role, labeled := "", false
+		if meta := pod.GetMetadata(); meta != nil {
+			role, labeled = meta.Labels[bylabel.RoleLabel]
+		}
+		if !labeled {
+			role = bylabel.RoleDecode
+		}
+		switch role {
+		case bylabel.RolePrefill, bylabel.RoleEncodePrefill:
+			result.prefill++
+		case bylabel.RoleDecode:
+			result.decode++
+		case bylabel.RolePrefillDecode, bylabel.RoleEncodePrefillDecode:
+			result.both++
+		default:
+			result.unknown++
+		}
 		kvSum += float64(metrics.KVCacheUsagePercent)
 		queueSum += float64(metrics.WaitingQueueSize)
 		reqSum += float64(metrics.RunningRequestsSize)

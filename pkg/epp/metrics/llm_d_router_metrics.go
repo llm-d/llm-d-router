@@ -285,6 +285,15 @@ var (
 		},
 		poolLabels,
 	)
+
+	llmdInferencePoolReadyEndpointsByRole = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "ready_endpoints_by_role",
+			Help:      metricsutil.HelpMsgWithStability("The number of ready endpoints in the inference server pool by serving role.", compbasemetrics.ALPHA),
+		},
+		[]string{"name", "role"},
+	)
 )
 
 // --- llm-d Scheduling Metrics ---

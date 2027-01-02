@@ -280,6 +280,7 @@ func (fcac *FlowControlAdmissionController) Admit(
 	if outcome == types.QueueOutcomeDispatched {
 		reqCtx.FlowControlQueueDuration = time.Since(start)
 		reqCtx.FlowControlAdmitted = true
+		reqCtx.FlowControlSaturation = fcReq.saturation
 	}
 	logger.V(logutil.DEBUG).Info("Flow control outcome",
 		"requestID", reqCtx.SchedulingRequest.RequestID, "outcome", outcome, "error", err)
@@ -299,6 +300,7 @@ func (fcac *FlowControlAdmissionController) ReleaseDispatchReservation(requestID
 
 // flowControlRequest is an adapter that implements the FlowControlRequest interface.
 type flowControlRequest struct {
+	saturation          *types.DispatchSaturation
 	fairnessID          string
 	priority            int
 	requestByteSize     uint64
@@ -312,6 +314,10 @@ type flowControlRequest struct {
 }
 
 var _ flowcontrol.FlowControlRequest = &flowControlRequest{}
+
+func (r *flowControlRequest) SetDispatchSaturation(sample types.DispatchSaturation) {
+	r.saturation = &sample
+}
 
 func (r *flowControlRequest) ID() string {
 	if r.inferenceRequest == nil {

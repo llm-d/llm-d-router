@@ -27,6 +27,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	poolutil "github.com/llm-d/llm-d-router/pkg/epp/util/pool"
 )
@@ -304,6 +306,74 @@ var pod2 = &fwkdl.EndpointMetadata{
 		Namespace: "default",
 	},
 	Address: "1.2.3.4:5679",
+}
+
+func TestReadyEndpointsByRole(t *testing.T) {
+	metrics.Register()
+	metrics.Reset()
+	t.Cleanup(metrics.Reset)
+	synctest.Test(t, func(t *testing.T) {
+		ds := &rolePool{{"prefill", "encode-prefill", "decode", "prefill-decode",
+			"encode-prefill-decode", "encode", "untrusted", ""}, {"unlabeled", "unlabeled"}, {"prefill"}, {}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go runPrometheusRefresher(ctx, logr.Discard(), ds, time.Second, time.Minute)
+		synctest.Wait()
+		checkRoleGauges(t, map[string]float64{"prefill": 2, "decode": 1, "both": 2, "unknown": 3})
+		checkRoleGauges(t, map[string]float64{"prefill": 0, "decode": 2, "both": 0, "unknown": 0})
+		checkRoleGauges(t, map[string]float64{"prefill": 1, "decode": 0, "both": 0, "unknown": 0})
+		checkRoleGauges(t, map[string]float64{"prefill": 0, "decode": 0, "both": 0, "unknown": 0})
+		checkRoleGauges(t, map[string]float64{})
+	})
+}
+
+func checkRoleGauges(t *testing.T, want map[string]float64) {
+	t.Helper()
+	time.Sleep(time.Second)
+	synctest.Wait()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	got := map[string]float64{}
+	for _, f := range families {
+		if f.GetName() != "llm_d_epp_ready_endpoints_by_role" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			require.Len(t, m.Label, 2)
+			require.Equal(t, "name", m.Label[0].GetName())
+			require.Equal(t, "pool", m.Label[0].GetValue())
+			require.Equal(t, "role", m.Label[1].GetName())
+			got[m.Label[1].GetValue()] = m.GetGauge().GetValue()
+		}
+	}
+	require.Equal(t, want, got)
+}
+
+// Each refresh consumes one pool snapshot. A missing snapshot means the pool is gone.
+type rolePool [][]string
+
+func (p *rolePool) PoolGet() (*datalayer.EndpointPool, error) {
+	if len(*p) == 0 {
+		return nil, context.Canceled
+	}
+	return datalayer.NewEndpointPool("default", "pool"), nil
+}
+
+func (p *rolePool) PodList(predicate func(fwkdl.Endpoint) bool) []fwkdl.Endpoint {
+	roles := (*p)[0]
+	*p = (*p)[1:]
+	pods := make([]fwkdl.Endpoint, 0, len(roles))
+	for _, role := range roles {
+		meta := &fwkdl.EndpointMetadata{}
+		if role != "unlabeled" {
+			meta.Labels = map[string]string{bylabel.RoleLabel: role}
+		}
+		ep := fwkdl.NewEndpoint(meta, &fwkdl.Metrics{UpdateTime: time.Now()})
+		if predicate(ep) {
+			pods = append(pods, ep)
+		}
+	}
+	return pods
 }
 
 type FakeLoggerDataStore struct{}

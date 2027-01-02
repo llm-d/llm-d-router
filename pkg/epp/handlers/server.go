@@ -193,6 +193,9 @@ func (b *streamBody) cleanup(s *StreamingServer) {
 	}
 }
 
+// Process handles one ext_proc stream. Envoy can only apply an eviction
+// trailer mutation when the upstream sends response trailers. A body-only
+// end of stream closes the response without a dropped-reason trailer.
 func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer) error {
 	ctx := srv.Context()
 	sess := s.newSession(ctx)
@@ -239,6 +242,8 @@ func (s *StreamingServer) process(
 
 	var st streamState
 	var respBodyMode engine.BodyMode
+	var evictionTrailer bool
+	var dropped errcommon.RequestDroppedReason
 	var headersReceived bool
 	var requestEnded bool
 
@@ -283,16 +288,29 @@ func (s *StreamingServer) process(
 			sess.RecordError(err)
 			return sendRequestError(ctx, srv, sess, logger, err)
 		case <-sessDone:
-			if reply := sess.EvictionReply(); reply != nil {
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+
+		// A frame and eviction may become ready together. Resolve eviction before
+		// processing a response header or completing the stream on that frame.
+		if sessDone != nil && sess.Context().Err() != nil {
+			if evictionTrailer && st.requestState == headerResponseResponseComplete {
+				dropped = sess.EvictionTrailerReason()
+			}
+			if dropped != "" {
+				// Release capacity while Envoy consumes the rest of the upstream stream.
+				sess.Close(ctx)
+			} else if reply := sess.EvictionReply(); reply != nil {
 				return srv.Send(localReplyToImmediateResponse(reply))
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			sessDone = nil
-			continue
-		case <-ctx.Done():
-			return ctx.Err()
+			if req == nil && recvErr == nil {
+				continue
+			}
 		}
 
 		if recvErr == io.EOF || status.Code(recvErr) == codes.Canceled {
@@ -307,6 +325,25 @@ func (s *StreamingServer) process(
 			(*extProcPb.ProcessingRequest_RequestTrailers)(nil), (*extProcPb.ProcessingRequest_ResponseHeaders)(nil),
 			(*extProcPb.ProcessingRequest_ResponseBody)(nil), (*extProcPb.ProcessingRequest_ResponseTrailers)(nil):
 			return status.Error(codes.InvalidArgument, "missing ext-proc request message")
+		}
+
+		if dropped != "" {
+			// Envoy only applies mutations to buffered trailers. Discard data
+			// until its trailer callback or a body-only end of stream.
+			if req.GetResponseTrailers() != nil {
+				set := map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(dropped)}
+				return srv.Send(&extProcPb.ProcessingResponse{
+					Response: &extProcPb.ProcessingResponse_ResponseTrailers{
+						ResponseTrailers: &extProcPb.TrailersResponse{HeaderMutation: &extProcPb.HeaderMutation{
+							SetHeaders: envoy.GenerateHeadersMutation(set),
+						}},
+					},
+				})
+			}
+			if req.GetResponseBody().GetEndOfStream() {
+				return srv.Send(generateResponseBodyResponses(nil, true, nil)[0])
+			}
+			continue
 		}
 
 		var err error
@@ -449,6 +486,7 @@ func (s *StreamingServer) process(
 				EndOfStream:   v.ResponseHeaders.GetEndOfStream(),
 			})
 			respBodyMode = action.BodyMode
+			evictionTrailer = action.EvictionTrailer
 			st.requestState = responseReceived
 			st.respHeaderResp = actionToResponseHeaderResponse(action)
 		case *extProcPb.ProcessingRequest_ResponseBody:

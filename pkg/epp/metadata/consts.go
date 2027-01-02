@@ -80,6 +80,11 @@ const (
 	// FlowQueueDurationHeaderKey is the response header carrying the time a request spent in flow control admission,
 	// as integer milliseconds. It is absent when flow control did not process the request.
 	FlowQueueDurationHeaderKey = "x-llm-d-flow-queue-duration-ms"
+	// TrailerHeaderKey announces response trailer names.
+	TrailerHeaderKey = "trailer"
+	// FlowSaturationStageHeaderKey carries the limiting stage and dispatch saturation.
+	// Values are clamped to [0, 9.99]. Missing, NaN and infinite samples are omitted.
+	FlowSaturationStageHeaderKey = "x-llm-d-flow-saturation-stage"
 	// FairnessIDTenantSeparator separates the tenant prefix from the program/session
 	// identity in a composed fairness ID: "<tenant>/<session>". The Director builds such
 	// IDs when requestHandler.composeFairnessIDs is enabled and the request carries a

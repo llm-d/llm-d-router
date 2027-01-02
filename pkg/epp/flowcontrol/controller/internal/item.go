@@ -70,6 +70,9 @@ type FlowItem struct {
 
 	// --- Synchronized State ---
 
+	// The processor writes this before finalization. Only a dispatched waiter reads it.
+	DispatchSaturation types.DispatchSaturation
+
 	// handle stores the types.QueueItemHandle atomically.
 	// Written by the Processor (SetHandle) when admitted.
 	// Read by Finalize to select the error family (Rejected vs. Evicted).

@@ -2064,7 +2064,7 @@ func TestSessionRequestOutcome(t *testing.T) {
 		},
 		{
 			name:        "evicted",
-			sess:        Session{bodyReceived: true, evicted: true, requestDroppedReason: errcommon.RequestDroppedReasonEvicted},
+			sess:        Session{bodyReceived: true, evicted: true, requestDroppedReason: new(errcommon.RequestDroppedReasonEvicted)},
 			wantOutcome: OutcomeEvicted,
 			wantReason:  string(errcommon.RequestDroppedReasonEvicted),
 			wantOK:      true,

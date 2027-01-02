@@ -125,6 +125,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdInferencePoolAvgRunningRequests)
 		metrics.Registry.MustRegister(llmdInferencePoolStdDevRunningRequests)
 		metrics.Registry.MustRegister(llmdInferencePoolReadyEndpoints)
+		metrics.Registry.MustRegister(llmdInferencePoolReadyEndpointsByRole)
 		metrics.Registry.MustRegister(llmdSchedulerE2ELatency)
 		metrics.Registry.MustRegister(llmdSchedulerAttemptsTotal)
 		metrics.Registry.MustRegister(llmdSchedulerFilterEliminatedTotal)
@@ -226,6 +227,7 @@ func Reset() {
 	llmdInferencePoolAvgRunningRequests.Reset()
 	llmdInferencePoolStdDevRunningRequests.Reset()
 	llmdInferencePoolReadyEndpoints.Reset()
+	llmdInferencePoolReadyEndpointsByRole.Reset()
 	llmdSchedulerE2ELatency.Reset()
 	llmdSchedulerAttemptsTotal.Reset()
 	llmdSchedulerFilterEliminatedTotal.Reset()
@@ -592,6 +594,19 @@ func RecordInferencePoolStdDevRunningRequests(name string, runningRequests float
 
 func RecordInferencePoolReadyPods(name string, runningPods float64) {
 	llmdInferencePoolReadyEndpoints.WithLabelValues(name).Set(runningPods)
+}
+
+// RecordInferencePoolReadyPodsByRole replaces every role count, including zeros.
+func RecordInferencePoolReadyPodsByRole(name string, prefill, decode, both, unknown int) {
+	llmdInferencePoolReadyEndpointsByRole.WithLabelValues(name, "prefill").Set(float64(prefill))
+	llmdInferencePoolReadyEndpointsByRole.WithLabelValues(name, "decode").Set(float64(decode))
+	llmdInferencePoolReadyEndpointsByRole.WithLabelValues(name, "both").Set(float64(both))
+	llmdInferencePoolReadyEndpointsByRole.WithLabelValues(name, "unknown").Set(float64(unknown))
+}
+
+// DeleteInferencePoolReadyPodsByRole removes the series owned by a pool refresher.
+func DeleteInferencePoolReadyPodsByRole(name string) {
+	llmdInferencePoolReadyEndpointsByRole.DeletePartialMatch(prometheus.Labels{"name": name})
 }
 
 // RecordSchedulerE2ELatency records the end-to-end scheduling latency.

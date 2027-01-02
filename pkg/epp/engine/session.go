@@ -42,6 +42,7 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http/httpguts"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -59,8 +60,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
@@ -255,6 +258,7 @@ type ResponseHeaderAction struct {
 	Mutations       HeaderMutations
 	BodyMode        BodyMode
 	LengthChanges   bool // the engine rewrites the body, so Content-Length is stale
+	EvictionTrailer bool // an eviction can terminate this stream with a trailer
 	FinishOnClose   bool // defer end-of-stream completion until caller closes the response body
 	DynamicMetadata *structpb.Struct
 }
@@ -284,7 +288,7 @@ type Session struct {
 
 	lastChunkReceivedTimestamp time.Time
 	responseStatusCode         string
-	requestDroppedReason       errcommon.RequestDroppedReason
+	requestDroppedReason       *errcommon.RequestDroppedReason // allocated only on eviction
 	runningRequestsGauge       prometheus.Gauge
 
 	disjointInput            fwkrh.DisjointInputTokens
@@ -1355,6 +1359,17 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 
 	action := ResponseHeaderAction{
 		Mutations: mutations,
+		EvictionTrailer: s.evictionBound && s.ModelServerStreaming && !in.EndOfStream &&
+			s.Response.Headers[reqcommon.PseudoHeaderStatus] == "200",
+	}
+	if action.EvictionTrailer {
+		trailers := s.Response.Headers[metadata.TrailerHeaderKey]
+		if !httpguts.HeaderValuesContainsToken([]string{trailers}, errcommon.RequestDroppedReasonHeaderKey) {
+			if trailers != "" {
+				trailers += ", "
+			}
+			action.Mutations.Set[metadata.TrailerHeaderKey] = trailers + errcommon.RequestDroppedReasonHeaderKey
+		}
 	}
 	switch {
 	case s.ModelServerStreaming:
@@ -1381,14 +1396,21 @@ func (s *Session) OnResponseHeaders(ctx context.Context, in ResponseHeadersInput
 }
 
 // buildResponseHeaderMutations computes response header additions and removals
-// relative to the given inbound response header snapshot, which holds the last
-// value of a name that arrived more than once. A name that no plugin changed
-// gets no mutation, so all of its values reach the client.
+// relative to the inbound snapshot. The adapters join Trailer declarations
+// and keep the last value for other repeated names. Unchanged headers pass
+// through with their original values.
 func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplicates sets.Set[string], synthesizedStatus string) HeaderMutations {
 	set := make(map[string]string, 4)
 	set["x-went-into-resp-headers"] = "true"
 	if s.FlowControlAdmitted {
 		set[metadata.FlowQueueDurationHeaderKey] = strconv.FormatInt(s.FlowControlQueueDuration.Milliseconds(), 10)
+	}
+	if sample := s.FlowControlSaturation; s.FlowControlAdmitted && sample != nil && metadata.IsFiniteFloat(sample.Value) {
+		switch sample.Stage {
+		case flowcontrol.SaturationStagePrefill, flowcontrol.SaturationStageDecode, types.SaturationStageEffective:
+			value := min(9.99, max(0.0, sample.Value))
+			set[metadata.FlowSaturationStageHeaderKey] = sample.Stage + ";sat=" + strconv.FormatFloat(value, 'f', 2, 64)
+		}
 	}
 	var respHeaders map[string]string
 	if s.Response != nil {
@@ -1414,6 +1436,9 @@ func (s *Session) buildResponseHeaderMutations(inbound map[string]string, duplic
 	var remove []string
 	if _, ok := respHeaders[routing.FailedStageHeader]; ok {
 		remove = []string{routing.FailedStageHeader}
+	}
+	if _, upstream := inbound[metadata.FlowSaturationStageHeaderKey]; upstream && set[metadata.FlowSaturationStageHeaderKey] == "" {
+		remove = append(remove, metadata.FlowSaturationStageHeaderKey)
 	}
 	return HeaderMutations{Set: set, Remove: remove}
 }
@@ -1687,6 +1712,21 @@ func recordUsageOnSpan(span trace.Span, s *Session, ttftRecorded bool) {
 	span.SetAttributes(attrs...)
 }
 
+// EvictionTrailerReason reports an eviction after the adapter sent headers
+// announcing an eviction trailer. The adapter owns all session calls.
+func (s *Session) EvictionTrailerReason() errcommon.RequestDroppedReason {
+	if s.responseComplete || context.Cause(s.ctx) != errEvicted {
+		return ""
+	}
+	if !s.evicted {
+		s.recordEviction(s.Request.ID)
+	}
+	if s.droppedReason() == "" {
+		return errcommon.RequestDroppedReasonEvicted
+	}
+	return s.droppedReason()
+}
+
 // EvictionReply returns the LocalReply for an evicted session, or nil when the
 // session was not evicted, skips response processing, or already completed its
 // response.
@@ -1722,15 +1762,22 @@ func (s *Session) recordEviction(reqID string) {
 		s.responseStatusCode = errcommon.ResourceExhausted
 	}
 	if s.deps.EvictionLookup != nil && s.evictionBound && reqID != "" {
-		s.requestDroppedReason = s.deps.EvictionLookup.GetReason(reqID)
+		s.requestDroppedReason = new(s.deps.EvictionLookup.GetReason(reqID))
 	}
+}
+
+func (s *Session) droppedReason() errcommon.RequestDroppedReason {
+	if s.requestDroppedReason == nil {
+		return ""
+	}
+	return *s.requestDroppedReason
 }
 
 func (s *Session) formatEvictionReply() *LocalReply {
 	evicted := errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "request evicted by flow control"}
 	s.responseStatusCode = evicted.Code
-	if s.requestDroppedReason != "" {
-		evicted.Headers = map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(s.requestDroppedReason)}
+	if reason := s.droppedReason(); reason != "" {
+		evicted.Headers = map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(reason)}
 	}
 	formatted, err := errcommon.FormatError(evicted, s.APIType(), s.RequestID())
 	if err != nil {
@@ -1866,7 +1913,7 @@ func (s *Session) requestOutcome(err, ctxErr error) (outcome, reason string, ok 
 	}
 	switch {
 	case s.evicted:
-		return OutcomeEvicted, string(s.requestDroppedReason), true
+		return OutcomeEvicted, string(s.droppedReason()), true
 	case err != nil:
 		if e, isErr := err.(errcommon.Error); isErr {
 			if dropped := e.Headers[errcommon.RequestDroppedReasonHeaderKey]; dropped != "" {

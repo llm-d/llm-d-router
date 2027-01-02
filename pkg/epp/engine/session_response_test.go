@@ -20,6 +20,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -56,6 +57,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
@@ -1406,6 +1408,63 @@ func TestSessionHandleResponseBody_RecordsUsageAndTTFTOnRequestSpan(t *testing.T
 			} else {
 				assert.Equal(t, attribute.EMPTY, ttft.Type(), "unexpected TTFT")
 			}
+		})
+	}
+}
+
+func TestEvictionTrailerAnnouncement(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, trailer string
+		status                     int
+		bound, end, want           bool
+	}{
+		{"disabled", "text/event-stream", "", http.StatusOK, false, false, false},
+		{"error", "text/event-stream", "", http.StatusBadGateway, true, false, false},
+		{"closed", "text/event-stream", "", http.StatusOK, true, true, false},
+		{"buffered", "application/json", "", http.StatusOK, true, false, false},
+		{"already_announced", "text/event-stream", "Other, X-Llm-D-Request-Dropped-Reason", http.StatusOK, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := NewSession(t.Context(), SessionDeps{Director: &noopDirector{}})
+			sess.evictionBound = tc.bound
+			headers := map[string]string{"content-type": tc.contentType, "trailer": tc.trailer}
+			action := sess.OnResponseHeaders(t.Context(), ResponseHeadersInput{StatusCode: tc.status, Headers: headers, EndOfStream: tc.end})
+			require.Equal(t, tc.want, action.EvictionTrailer)
+			require.NotContains(t, action.Mutations.Set, "trailer")
+		})
+	}
+}
+
+func TestFlowSaturationStageHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage string
+		value       float64
+		admitted    bool
+		want        string
+	}{
+		{"prefill", "prefill", 0.127, true, "prefill;sat=0.13"},
+		{"zero", "decode", 0, true, "decode;sat=0.00"},
+		{"negative", "effective", -0.3, true, "effective;sat=0.00"},
+		{"high", "decode", 12, true, "decode;sat=9.99"},
+		{"nan", "decode", math.NaN(), true, ""},
+		{"infinite", "decode", math.Inf(1), true, ""},
+		{"no_sample", "", 0, true, ""},
+		{"bypassed", "prefill", 0.9, false, ""},
+		{"invalid_stage", "other", 0.9, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := NewSession(t.Context(), SessionDeps{Director: &noopDirector{}})
+			sess.FlowControlAdmitted = tc.admitted
+			if tc.stage != "" {
+				sess.FlowControlSaturation = &types.DispatchSaturation{Stage: tc.stage, Value: tc.value}
+			}
+			key := "x-llm-d-flow-saturation-stage"
+			in := ResponseHeadersInput{StatusCode: http.StatusOK, Headers: map[string]string{key: "upstream"}}
+			mut := sess.OnResponseHeaders(t.Context(), in).Mutations
+			value, present := mut.Set[key]
+			require.Equal(t, tc.want != "", present)
+			require.Equal(t, tc.want, value)
+			require.Equal(t, !present, slices.Contains(mut.Remove, key))
 		})
 	}
 }
