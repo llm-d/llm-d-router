@@ -329,148 +329,32 @@ jobs:
           cache-job: e2e-coordinator
 
       - name: Download builder image
-        id: download-builder
         if: ${{ needs.check-changes.outputs.dockerfile-builder == 'true' }}
-        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: e2e-coord-image-builder
           path: ${{ runner.temp }}/e2e-images
 
-      - name: Warn on missing builder image artifact
-        if: ${{ steps.download-builder.outcome == 'failure' }}
-        shell: bash
-        run: echo "::warning::Artifact e2e-coord-image-builder could not be downloaded (likely expired); make image-build-builder will pull or build Dockerfile.builder locally."
-
       - name: Download coordinator image
-        id: download-coordinator
         if: ${{ matrix.gateway != 'router' }}
-        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: e2e-coord-image-coordinator
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download EPP image
-        id: download-epp
         if: ${{ matrix.gateway != 'router' }}
-        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: e2e-coord-image-epp
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download router image
-        id: download-router
         if: ${{ matrix.gateway == 'router' }}
-        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: e2e-coord-image-router
           path: ${{ runner.temp }}/e2e-images
-
-      - name: Prepare fallback image directory
-        if: >-
-          ${{
-            steps.download-coordinator.outcome == 'failure' ||
-            steps.download-epp.outcome == 'failure' ||
-            steps.download-router.outcome == 'failure'
-          }}
-        shell: bash
-        run: |
-          mkdir -p "${RUNNER_TEMP}/e2e-images"
-          echo "::warning::One or more E2E image artifacts could not be downloaded (likely expired); rebuilding missing images locally."
-
-      - name: Rebuild coordinator image (Dockerfile fallback)
-        if: ${{ steps.download-coordinator.outcome == 'failure' && needs.check-changes.outputs.dockerfile-coordinator == 'true' }}
-        uses: ./.github/actions/docker-build-and-push
-        with:
-          docker-file: Dockerfile.coordinator
-          image-name: llm-d-coordinator
-          tag: dev
-          registry: ghcr.io/llm-d
-          push: 'false'
-          buildx-outputs: type=docker,dest=${{ runner.temp }}/e2e-images/llm-d-coordinator.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-
-      - name: Rebuild coordinator Go image (fallback)
-        if: ${{ steps.download-coordinator.outcome == 'failure' && needs.check-changes.outputs.dockerfile-coordinator != 'true' }}
-        uses: ./.github/actions/e2e-go-image-build
-        with:
-          docker-file: Dockerfile.coordinator
-          builder-stage: builder
-          go-package: ./cmd/coordinator/...
-          binary-name: coordinator
-          version-package: github.com/llm-d/llm-d-router/version
-          extra-copy-dir: config/coordinator
-          image-name: llm-d-coordinator
-          tag: dev
-          registry: ghcr.io/llm-d
-          output-tar: ${{ runner.temp }}/e2e-images/llm-d-coordinator.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-          restore-mod-cache: 'false'
-
-      - name: Rebuild EPP image (Dockerfile fallback)
-        if: ${{ steps.download-epp.outcome == 'failure' && needs.check-changes.outputs.dockerfile-epp == 'true' }}
-        uses: ./.github/actions/docker-build-and-push
-        with:
-          docker-file: Dockerfile.epp
-          image-name: llm-d-router-endpoint-picker
-          tag: dev
-          registry: ghcr.io/llm-d
-          push: 'false'
-          buildx-outputs: type=docker,dest=${{ runner.temp }}/e2e-images/llm-d-router-endpoint-picker.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-
-      - name: Rebuild EPP Go image (fallback)
-        if: ${{ steps.download-epp.outcome == 'failure' && needs.check-changes.outputs.dockerfile-epp != 'true' }}
-        uses: ./.github/actions/e2e-go-image-build
-        with:
-          docker-file: Dockerfile.epp
-          builder-stage: go-builder
-          go-package: cmd/epp/main.go
-          binary-name: epp
-          version-package: github.com/llm-d/llm-d-router/version
-          image-name: llm-d-router-endpoint-picker
-          tag: dev
-          registry: ghcr.io/llm-d
-          output-tar: ${{ runner.temp }}/e2e-images/llm-d-router-endpoint-picker.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-          restore-mod-cache: 'false'
-
-      - name: Rebuild router image (Dockerfile fallback)
-        if: ${{ steps.download-router.outcome == 'failure' && needs.check-changes.outputs.dockerfile-router == 'true' }}
-        uses: ./.github/actions/docker-build-and-push
-        with:
-          docker-file: Dockerfile.router
-          image-name: llm-d-router
-          tag: dev
-          registry: ghcr.io/llm-d
-          push: 'false'
-          buildx-outputs: type=docker,dest=${{ runner.temp }}/e2e-images/llm-d-router.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-
-      - name: Rebuild router Go image (fallback)
-        if: ${{ steps.download-router.outcome == 'failure' && needs.check-changes.outputs.dockerfile-router != 'true' }}
-        uses: ./.github/actions/e2e-go-image-build
-        with:
-          docker-file: Dockerfile.router
-          builder-stage: go-builder
-          go-package: ./cmd/router
-          binary-name: router
-          version-package: github.com/llm-d/llm-d-router/version
-          image-name: llm-d-router
-          tag: dev
-          registry: ghcr.io/llm-d
-          output-tar: ${{ runner.temp }}/e2e-images/llm-d-router.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-          restore-mod-cache: 'false'
 
       - name: Load e2e images
         shell: bash

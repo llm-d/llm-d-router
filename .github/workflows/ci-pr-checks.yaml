@@ -621,101 +621,23 @@ jobs:
           cache-job: e2e-router
 
       - name: Download builder image
-        id: download-builder
         if: ${{ needs.check-changes.outputs.dockerfile-builder == 'true' }}
-        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: e2e-image-builder
           path: ${{ runner.temp }}/e2e-images
 
-      - name: Warn on missing builder image artifact
-        if: ${{ steps.download-builder.outcome == 'failure' }}
-        shell: bash
-        run: echo "::warning::Artifact e2e-image-builder could not be downloaded (likely expired); make image-build-builder will pull or build Dockerfile.builder locally."
-
       - name: Download EPP image
-        id: download-epp
-        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: e2e-image-epp
           path: ${{ runner.temp }}/e2e-images
 
       - name: Download sidecar image
-        id: download-sidecar
-        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: e2e-image-sidecar
           path: ${{ runner.temp }}/e2e-images
-
-      - name: Prepare fallback image directory
-        if: ${{ steps.download-epp.outcome == 'failure' || steps.download-sidecar.outcome == 'failure' }}
-        shell: bash
-        run: |
-          mkdir -p "${RUNNER_TEMP}/e2e-images"
-          echo "::warning::One or more E2E image artifacts could not be downloaded (likely expired); rebuilding missing images locally."
-
-      - name: Rebuild EPP image (Dockerfile fallback)
-        if: ${{ steps.download-epp.outcome == 'failure' && needs.check-changes.outputs.dockerfile-epp == 'true' }}
-        uses: ./.github/actions/docker-build-and-push
-        with:
-          docker-file: Dockerfile.epp
-          image-name: llm-d-router-endpoint-picker
-          tag: dev
-          registry: ghcr.io/llm-d
-          push: 'false'
-          buildx-outputs: type=docker,dest=${{ runner.temp }}/e2e-images/llm-d-router-endpoint-picker.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-
-      - name: Rebuild EPP Go image (fallback)
-        if: ${{ steps.download-epp.outcome == 'failure' && needs.check-changes.outputs.dockerfile-epp != 'true' }}
-        uses: ./.github/actions/e2e-go-image-build
-        with:
-          docker-file: Dockerfile.epp
-          builder-stage: go-builder
-          go-package: cmd/epp/main.go
-          binary-name: epp
-          version-package: github.com/llm-d/llm-d-router/version
-          image-name: llm-d-router-endpoint-picker
-          tag: dev
-          registry: ghcr.io/llm-d
-          output-tar: ${{ runner.temp }}/e2e-images/llm-d-router-endpoint-picker.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-          restore-mod-cache: 'false'
-
-      - name: Rebuild sidecar image (Dockerfile fallback)
-        if: ${{ steps.download-sidecar.outcome == 'failure' && needs.check-changes.outputs.dockerfile-sidecar == 'true' }}
-        uses: ./.github/actions/docker-build-and-push
-        with:
-          docker-file: Dockerfile.sidecar
-          image-name: llm-d-router-disagg-sidecar
-          tag: dev
-          registry: ghcr.io/llm-d
-          push: 'false'
-          buildx-outputs: type=docker,dest=${{ runner.temp }}/e2e-images/llm-d-router-disagg-sidecar.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-
-      - name: Rebuild sidecar Go image (fallback)
-        if: ${{ steps.download-sidecar.outcome == 'failure' && needs.check-changes.outputs.dockerfile-sidecar != 'true' }}
-        uses: ./.github/actions/e2e-go-image-build
-        with:
-          docker-file: Dockerfile.sidecar
-          builder-stage: builder
-          go-package: cmd/pd-sidecar/main.go
-          binary-name: pd-sidecar
-          version-package: github.com/llm-d/llm-d-router/pkg/sidecar/version
-          image-name: llm-d-router-disagg-sidecar
-          tag: dev
-          registry: ghcr.io/llm-d
-          output-tar: ${{ runner.temp }}/e2e-images/llm-d-router-disagg-sidecar.tar
-          commit-sha: ${{ github.sha }}
-          build-ref: ${{ github.head_ref || github.ref_name }}
-          restore-mod-cache: 'false'
 
       - name: Load e2e images
         shell: bash
