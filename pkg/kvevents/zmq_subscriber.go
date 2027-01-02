@@ -928,17 +928,15 @@ func (z *zmqSubscriber) fetchSnapshot(ctx context.Context) (int64, []byte, [][]b
 
 	req := zmq4.NewReq(ctx, zmq4.WithTimeout(z.pool.snapshotTimeout), zmq4.WithDialerMaxRetries(0))
 	defer req.Close()
-	if err := req.Dial(z.snapshotEndpoint); err != nil {
+	if err := dialSnapshot(ctx, req, z.snapshotEndpoint); err != nil {
 		return 0, nil, nil, err
 	}
-	// A REQ socket's Recv ignores ctx; closing the socket ends it.
-	defer context.AfterFunc(ctx, func() { _ = req.Close() })()
 	if err := req.Send(zmq4.NewMsgString(snapshotRequest)); err != nil {
 		return 0, nil, nil, err
 	}
 	msg, err := req.Recv()
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, nil, withCtxErr(ctx, err)
 	}
 	if len(msg.Frames) < 2 || len(msg.Frames[0]) != 8 || len(msg.Frames[1]) != publisherIDSize {
 		return 0, nil, nil, fmt.Errorf("malformed snapshot reply with %d frames", len(msg.Frames))
