@@ -40,6 +40,10 @@ type EventSource struct {
 	// It carries the engine's original timestamp, which describes when the
 	// batch was created rather than how current the index now is.
 	Replayed bool
+	// Evictor marks a batch of the endpoint's filesystem evictor, a stream of
+	// its own: Sequence does not count in the engine's stream, and the batch
+	// does not tell how current the index is.
+	Evictor bool
 }
 
 // EventConsumer receives decoded events in place of the pool's token-keyed
@@ -91,7 +95,7 @@ func (p *Pool) ProcessEvents(ctx context.Context, source EventSource, batch Even
 	// A consumer indexes into its own index, so it records the freshness of
 	// that index rather than of the subscribing pool's. The caller's span is
 	// the one that applied the batch, which is what a request trace links to.
-	if !source.Replayed {
+	if !source.Replayed && !source.Evictor {
 		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
 			p.eventFreshness.Record(source.Endpoint, eventTime, trace.SpanContextFromContext(ctx))
 		}

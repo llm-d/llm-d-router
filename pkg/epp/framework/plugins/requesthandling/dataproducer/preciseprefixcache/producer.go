@@ -103,6 +103,10 @@ type subscriberManager interface {
 		podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
 		remoteSocket bool,
 	) error
+	EnsureEvictorSubscriber(
+		ctx context.Context,
+		podIdentifier, sourceEndpoint, evictorEndpoint, deviceTier, topicFilter string,
+	) error
 	RemoveSubscriber(ctx context.Context, podIdentifier string) bool
 	GetActiveSubscribers() ([]string, []string)
 	Shutdown(ctx context.Context)

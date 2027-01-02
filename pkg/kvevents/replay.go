@@ -79,7 +79,8 @@ func newEventRecorder(path string) (*eventRecorder, error) {
 // live wire events: resync batches repeat stream history that the recording
 // already holds, and replaying them would deliver that history again as live.
 func (r *eventRecorder) record(msg *RawMessage) {
-	if msg.reset || msg.resync {
+	// A record has no tier, so an evictor's removals would replay as the engine's.
+	if msg.reset || msg.resync || msg.deviceTier != "" {
 		return
 	}
 	// Build the frame before taking the lock. The length prefix is filled

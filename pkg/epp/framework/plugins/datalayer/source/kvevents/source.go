@@ -102,8 +102,8 @@ type resyncState struct {
 	pending map[int]bool
 	// active consumers receive the running resync's rebuilt batches.
 	active map[int]bool
-	// skipThrough is the last shared sequence each resynced consumer's
-	// rebuild covers.
+	// skipThrough is the last shared sequence of the engine that each resynced
+	// consumer's rebuild covers.
 	skipThrough map[int]uint64
 }
 
@@ -114,6 +114,9 @@ func (r *resyncState) delivers(i int, source events.EventSource) bool {
 	}
 	if source.Resync {
 		return r.active[i]
+	}
+	if source.Evictor {
+		return true
 	}
 	if through, ok := r.skipThrough[i]; ok {
 		if source.Sequence <= through {
@@ -308,6 +311,12 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	if meta.Address == "" {
 		return nil
 	}
+	if evictor := EvictorEndpoint(meta, s.config); evictor != "" {
+		if err := s.subscribers.EnsureEvictorSubscriber(s.ctx, meta.ID.String(), PodIdentifier(meta), evictor,
+			s.config.PodDiscoveryConfig.EvictorDeviceTier, s.config.TopicFilter); err != nil {
+			return err
+		}
+	}
 	if meta.ZMQPort == 0 && s.config.PodDiscoveryConfig.GrpcBasePort > 0 {
 		ReconcileSubscriberGRPC(s.ctx, s.subscribers, meta, s.config)
 		return nil
@@ -315,6 +324,17 @@ func (s *Source) Extract(ctx context.Context, event fwkdl.EndpointEvent) error {
 	zmqEndpoint, snapshot := SubscriberEndpoints(meta, s.config.PodDiscoveryConfig)
 	return s.subscribers.EnsureSubscriber(s.ctx, key, PodIdentifier(meta),
 		zmqEndpoint, snapshot, s.config.TopicFilter, true)
+}
+
+// EvictorEndpoint returns the address of the filesystem evictor on the
+// endpoint's pod, or an empty string if evictorSocketPort is not set. The port
+// has no rank offset: one evictor serves every rank of the pod.
+func EvictorEndpoint(meta *fwkdl.EndpointMetadata, cfg *events.Config) string {
+	port := cfg.PodDiscoveryConfig.EvictorSocketPort
+	if port <= 0 {
+		return ""
+	}
+	return "tcp://" + net.JoinHostPort(meta.Address, strconv.Itoa(port))
 }
 
 // ReconcileSubscriberGRPC resolves the publisher rank without blocking Extract.

@@ -16,7 +16,11 @@ limitations under the License.
 
 package kvblock
 
-import "sync"
+import (
+	"maps"
+	"slices"
+	"sync"
+)
 
 // GroupID identifies a vLLM KV cache group.
 type GroupID int
@@ -63,6 +67,14 @@ func (c *GroupCatalog) Get(podID string, g GroupID) (GroupMetadata, bool) {
 	}
 	meta, ok := groups[g]
 	return meta, ok
+}
+
+// Groups returns the pod's known groups in ascending order.
+func (c *GroupCatalog) Groups(podID string) []GroupID {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return slices.Sorted(maps.Keys(c.entries[podID]))
 }
 
 // Clear drops all group metadata for a pod.

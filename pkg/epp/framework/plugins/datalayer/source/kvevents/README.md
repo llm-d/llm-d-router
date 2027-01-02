@@ -72,6 +72,13 @@ rebuild leaves the other consumers alone and is retried. Rebuilds for one endpoi
 are at least 30 seconds apart. Without `snapshotSocketPort`, the reset consumer
 rebuilds from live events alone.
 
+With `podDiscoveryConfig.evictorSocketPort`, the source also follows the pod's
+filesystem evictor, as described for the
+[precise producer](../../../requesthandling/dataproducer/preciseprefixcache/README.md).
+Its removals arrive in `ProcessEvents`. A gap or a reconnect of that stream
+arrives there too, as an `AllBlocksCleared` event that names the tier, and not
+in `Reset`.
+
 `socketPort` must be positive. The source's state dump lists the endpoints with
 an active subscriber and the plugins with a bound consumer.
 

@@ -42,10 +42,19 @@ type subscriberEntry struct {
 	endpoint         string
 	sourceEndpoint   string
 	snapshotEndpoint string
+	deviceTier       string
 	releaseMetrics   func()
 	// done is closed once the subscriber's goroutine has returned.
 	done chan struct{}
 }
+
+const (
+	// evictorKeySuffix sets a pod's evictor subscriber apart from the engine's.
+	evictorKeySuffix = "/evictor"
+	// defaultEvictorDeviceTier is the tier of the files that vLLM's fs tier
+	// writes.
+	defaultEvictorDeviceTier = "storage"
+)
 
 // SubscriberOption configures the receivers owned by a subscriber manager.
 type SubscriberOption func(*zmqSubscriber)
@@ -106,7 +115,7 @@ func (sm *SubscriberManager) FinishLookup(
 	}
 
 	return sm.ensureSubscriberLocked(subscriberCtx, podIdentifier,
-		sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, true)
+		sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, "", true)
 }
 
 // cancelLookupLocked requires sm.mu to be held.
@@ -131,13 +140,31 @@ func (sm *SubscriberManager) EnsureSubscriber(
 
 	sm.cancelLookupLocked(podIdentifier)
 	return sm.ensureSubscriberLocked(ctx, podIdentifier, sourceEndpoint,
-		endpoint, snapshotEndpoint, topicFilter, remoteSocket)
+		endpoint, snapshotEndpoint, topicFilter, "", remoteSocket)
+}
+
+// EnsureEvictorSubscriber ensures a second subscriber for the given pod, to the
+// filesystem evictor at evictorEndpoint. It indexes under the same source
+// endpoint as the pod's engine and changes nothing but deviceTier, which
+// defaults to the tier of vLLM's files. RemoveSubscriber removes both.
+func (sm *SubscriberManager) EnsureEvictorSubscriber(
+	ctx context.Context,
+	podIdentifier, sourceEndpoint, evictorEndpoint, deviceTier, topicFilter string,
+) error {
+	if deviceTier == "" {
+		deviceTier = defaultEvictorDeviceTier
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	return sm.ensureSubscriberLocked(ctx, podIdentifier+evictorKeySuffix,
+		sourceEndpoint, evictorEndpoint, "", topicFilter, normalizeDeviceTier(deviceTier), true)
 }
 
 // ensureSubscriberLocked requires sm.mu to be held.
 func (sm *SubscriberManager) ensureSubscriberLocked(
 	ctx context.Context,
-	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter string,
+	podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, deviceTier string,
 	remoteSocket bool,
 ) error {
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
@@ -174,6 +201,9 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 	subscriber := newZMQSubscriber(
 		sm.pool, podIdentifier, sourceEndpoint, endpoint, snapshotEndpoint, topicFilter, remoteSocket)
 	subscriber.replayTimers = sm.replayTimers
+	subscriber.deviceTier = deviceTier
+	// An evictor has no snapshot to repeat a missed removal.
+	subscriber.resetOnLoss = deviceTier != ""
 	for _, opt := range sm.options {
 		opt(subscriber)
 	}
@@ -183,7 +213,7 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 	done := make(chan struct{})
 	subscriberMetrics := metrics.RetainSubscriberMetrics(podIdentifier)
 	subscriber.subscriberMetrics = subscriberMetrics
-	if sm.pool.consumer != nil && sourceEndpoint != "" {
+	if sm.pool.consumer != nil && sourceEndpoint != "" && deviceTier == "" {
 		sm.pool.AddTask(&RawMessage{SourceEndpoint: sourceEndpoint, reset: true})
 	}
 	go func() {
@@ -198,6 +228,7 @@ func (sm *SubscriberManager) ensureSubscriberLocked(
 		endpoint:         endpoint,
 		sourceEndpoint:   sourceEndpoint,
 		snapshotEndpoint: snapshotEndpoint,
+		deviceTier:       deviceTier,
 		releaseMetrics:   subscriberMetrics.Release,
 		done:             done,
 	}
@@ -213,6 +244,9 @@ func (sm *SubscriberManager) RemoveSubscriber(ctx context.Context, podIdentifier
 	defer sm.mu.Unlock()
 
 	sm.cancelLookupLocked(podIdentifier)
+	if _, exists := sm.subscribers[podIdentifier+evictorKeySuffix]; exists {
+		sm.removeSubscriberLocked(ctx, podIdentifier+evictorKeySuffix)
+	}
 	return sm.removeSubscriberLocked(ctx, podIdentifier)
 }
 
@@ -252,12 +286,13 @@ func (sm *SubscriberManager) RequestResync(sourceEndpoint string) {
 
 // retireSubscriber stops a subscriber without waiting for its socket goroutine.
 // A source reset is only safe when no other subscriber still represents the
-// same serving endpoint.
+// same serving endpoint. An evictor's subscriber does not: its own reset clears
+// one tier, and the engine's must not be held back by it.
 func (sm *SubscriberManager) retireSubscriber(entry *subscriberEntry) {
 	resetSource := entry.sourceEndpoint != ""
-	if resetSource {
+	if resetSource && entry.deviceTier == "" {
 		for _, other := range sm.subscribers {
-			if other != entry && other.sourceEndpoint == entry.sourceEndpoint {
+			if other != entry && other.deviceTier == "" && other.sourceEndpoint == entry.sourceEndpoint {
 				resetSource = false
 				break
 			}
