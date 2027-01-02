@@ -62,6 +62,8 @@ import (
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/anthropic"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
@@ -850,17 +852,58 @@ func (s *Session) fallbackToRandomEndpoint(ctx context.Context) (RoutingDecision
 // OnRequestBody parses the complete request body, invokes the Director, binds
 // eviction cancellation, and returns the RoutingDecision.
 func (s *Session) OnRequestBody(ctx context.Context, body []byte, reqMetadata map[string]any) (RoutingDecision, error) {
-	return s.onRequestBody(ctx, body, body, reqMetadata)
+	return s.onRequestBody(ctx, body, body, nil, reqMetadata)
+}
+
+// ParsedSegments is a request body that ParseSegments read.
+type ParsedSegments struct {
+	result *fwkrh.ParseResult
+	size   int
+}
+
+// ParseSegments reads the body that a trusted in-process caller split with
+// reqcommon.MarshalRequestBodySegments, without joining the segments. It returns
+// nil when the caller must join them and call OnRequestBody.
+func (s *Session) ParseSegments(segments [][]byte) *ParsedSegments {
+	// The tool-calling telemetry compares the whole inbound body.
+	if len(segments) < 2 || !s.TrustedCaller || s.deps.ToolCallingTelemetryEnabled {
+		return nil
+	}
+	parser, err := s.getOrResolveParser()
+	if err != nil {
+		return nil
+	}
+	before := time.Now()
+	var result *fwkrh.ParseResult
+	var ok bool
+	switch p := parser.(type) {
+	case *openai.OpenAIParser:
+		result, ok = p.ParseSegments(segments, s.Request.Headers)
+	case *anthropic.AnthropicParser:
+		result, ok = p.ParseSegments(segments, s.Request.Headers)
+	}
+	if !ok {
+		return nil
+	}
+	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	return &ParsedSegments{result: result, size: int(reqcommon.SegmentsLen(segments))}
+}
+
+// OnParsedSegments is OnRequestBody for a body that ParseSegments read. Plugins
+// get the same typed body and payload, but no RawBody. When no plugin changes the
+// body, the decision's MutatedBody is nil and the caller forwards its segments.
+func (s *Session) OnParsedSegments(ctx context.Context, parsed *ParsedSegments, reqMetadata map[string]any) (RoutingDecision, error) {
+	return s.onRequestBody(ctx, nil, nil, parsed, reqMetadata)
 }
 
 // OnRequestBodyWithBaseline behaves like OnRequestBody while preserving baseline
 // as the unmodified comparison slice for tool-calling integrity telemetry when
 // the caller already holds a separate copy.
 func (s *Session) OnRequestBodyWithBaseline(ctx context.Context, body, baseline []byte, reqMetadata map[string]any) (RoutingDecision, error) {
-	return s.onRequestBody(ctx, body, baseline, reqMetadata)
+	return s.onRequestBody(ctx, body, baseline, nil, reqMetadata)
 }
 
-func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, reqMetadata map[string]any) (RoutingDecision, error) {
+func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, parsed *ParsedSegments, reqMetadata map[string]any) (RoutingDecision, error) {
 	ctx = s.activeContext(ctx)
 	logger := s.sessionLogger(ctx)
 
@@ -873,6 +916,9 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 	s.Request.Metadata = reqMetadata
 	s.Request.RawBody = body
 	s.RequestSize = len(inboundBody)
+	if parsed != nil {
+		s.RequestSize = parsed.size
+	}
 	s.bodyReceived = true
 
 	parser, resolveErr := s.getOrResolveParser()
@@ -889,9 +935,15 @@ func (s *Session) onRequestBody(ctx context.Context, body, inboundBody []byte, r
 		// mutating it in place, so inboundBody safely aliases body without copying.
 		apiType, hasToolCallingAPI = toolCallingAPIForPath(fwkrequest.GetRequestPath(s.Request.Headers))
 	}
-	before := time.Now()
-	parseResult, parseErr := parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
-	metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	var parseResult *fwkrh.ParseResult
+	var parseErr error
+	if parsed != nil {
+		parseResult = parsed.result
+	} else {
+		before := time.Now()
+		parseResult, parseErr = parser.ParseRequest(ctx, s.Request.RawBody, s.Request.Headers)
+		metrics.RecordPluginProcessingLatency(fwkrh.RequestParsingExtensionPoint, parser.TypedName().Type, parser.TypedName().Name, time.Since(before))
+	}
 
 	var inboundToolSnapshot toolcalling.RequestSnapshot
 	hasInboundToolSnapshot := false

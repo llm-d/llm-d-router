@@ -425,9 +425,9 @@ RequestHandler:
   `requestHandler.grpcAllowedMethods` without interpreting the payload.
 
 FlowControl:
-- The flow control admission layer itself is off by default; enable it with
-  `featureGates: ["flowControl"]` in the configuration, or with
-  `--feature-gates=flowControl=true` on the command line.
+- The flow control admission layer is on by default; turn it off with
+  `featureGates: ["flowControl=false"]` in the configuration, or with
+  `--feature-gates=flowControl=false` on the command line.
 - `fcfs-ordering-policy`, `global-strict-fairness-policy`, `static-usage-limit-policy`, and
   `strict-band-selection-policy` are configured when absent.
 - `utilization-detector` is configured as the saturation detector when none is set.

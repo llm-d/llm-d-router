@@ -141,7 +141,8 @@ type InferenceRequestBody struct {
 	Payload RequestPayload `json:"-"`
 	// RawBody retains the parser's JSON input for rendering: requestcontrol.Request.RawBody
 	// for HTTP, or embedded HttpBody.Data for Vertex AI. Repackaging updates the
-	// handler body while this snapshot remains unchanged.
+	// handler body while this snapshot remains unchanged. It is nil for a body that
+	// the parser read from segments. WirePayload returns the body in either case.
 	RawBody []byte `json:"-"`
 	// RenderRequest bypasses token production while retaining model routing.
 	RenderRequest bool `json:"-"`
@@ -331,14 +332,6 @@ type arrayInputResult struct {
 	TokenIDs [][]uint32
 }
 
-func parseTokenIDs(v []any, errorPrefix string) ([]uint32, error) {
-	ids, err := reqcommon.ParseTokenIDs(v)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", errorPrefix, err)
-	}
-	return ids, nil
-}
-
 func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 	if len(v) == 0 {
 		return arrayInputResult{}, nil
@@ -355,7 +348,7 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 		}
 		return arrayInputResult{Strings: strings}, nil
 	case float64:
-		ids, err := parseTokenIDs(v, errorPrefix)
+		ids, err := reqcommon.ParseTokenIDField(v, errorPrefix, true)
 		if err != nil {
 			return arrayInputResult{}, err
 		}
@@ -370,7 +363,7 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 			if len(inner) == 0 {
 				return arrayInputResult{}, fmt.Errorf("%s: empty sub-array at index %d", errorPrefix, i)
 			}
-			ids, err := parseTokenIDs(inner, errorPrefix)
+			ids, err := reqcommon.ParseTokenIDField(inner, errorPrefix, true)
 			if err != nil {
 				return arrayInputResult{}, err
 			}
@@ -384,7 +377,7 @@ func parseArrayInput(v []any, errorPrefix string) (arrayInputResult, error) {
 
 func (p *Prompt) UnmarshalJSON(data []byte) error {
 	*p = Prompt{}
-	tokenIDs, ok, err := parseCanonicalTokenIDArrays(data)
+	tokenIDs, ok, err := reqcommon.ParseTokenIDArrays(data)
 	if ok {
 		p.TokenIDs = tokenIDs
 		return nil
@@ -772,7 +765,7 @@ type EmbeddingsInput struct {
 
 func (e *EmbeddingsInput) UnmarshalJSON(data []byte) error {
 	*e = EmbeddingsInput{}
-	tokenIDs, ok, err := parseCanonicalTokenIDArrays(data)
+	tokenIDs, ok, err := reqcommon.ParseTokenIDArrays(data)
 	if ok {
 		e.TokenIDs = tokenIDs
 		return nil
@@ -871,7 +864,7 @@ func (e *EmbeddingsRequest) setInput(input json.RawMessage) error {
 		e.Messages = conversations
 		return nil
 	}
-	return json.Unmarshal(input, &e.Input)
+	return e.Input.UnmarshalJSON(input)
 }
 
 // EmbeddingsRequestFromEnvelope builds an EmbeddingsRequest from the top-level
@@ -952,7 +945,7 @@ func conversationsInput(data []byte) (EmbeddingsMessages, bool) {
 		return nil, false
 	}
 	var conversations EmbeddingsMessages
-	if err := json.Unmarshal(data, &conversations); err != nil || len(conversations) == 0 {
+	if err := conversations.UnmarshalJSON(data); err != nil || len(conversations) == 0 {
 		return nil, false
 	}
 	for _, conversation := range conversations {
@@ -1204,7 +1197,7 @@ type generateRequestCanonicalTokenIDs struct {
 
 func (t *generateRequestCanonicalTokenIDs) UnmarshalJSON(data []byte) error {
 	t.Seen = true
-	tokenIDs, ok, err := parseCanonicalTokenIDs(data, true)
+	tokenIDs, ok, err := reqcommon.ParseTokenIDList(data)
 	if ok {
 		t.Values = tokenIDs
 		return nil
@@ -1264,7 +1257,7 @@ func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 	// is rejected the way the fallback rejects it. Return the error without
 	// the []any fallback, keeping the cache_salt the decode read beside it;
 	// every other error keeps the fallback.
-	var invalid *invalidTokenIDsError
+	var invalid *reqcommon.InvalidTokenIDsError
 	if errors.As(err, &invalid) {
 		r.CacheSalt = raw.CacheSalt
 		return err
@@ -1282,7 +1275,7 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 		return err
 	}
 	r.CacheSalt = raw.CacheSalt
-	ids, err := parseTokenIDs(raw.TokenIDs, "token_ids")
+	ids, err := reqcommon.ParseTokenIDField(raw.TokenIDs, "token_ids", true)
 	if err != nil {
 		return err
 	}

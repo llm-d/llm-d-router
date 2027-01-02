@@ -1157,7 +1157,9 @@ func (d *Director) dataParallelRankRewriteIfNeeded(reqCtx *RequestContext, infer
 // originally received bytes are forwarded unchanged.
 func (d *Director) repackage(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) error {
 	if !inferenceRequestBody.Mutated {
-		reqCtx.RequestSize = len(reqCtx.Request.RawBody)
+		if reqCtx.Request.RawBody != nil {
+			reqCtx.RequestSize = len(reqCtx.Request.RawBody)
+		}
 		return nil
 	}
 	marshaler, ok := inferenceRequestBody.WirePayload().(fwkrequest.Marshaler)

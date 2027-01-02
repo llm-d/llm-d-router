@@ -89,7 +89,7 @@ func TestRecentWaitCountsExpired(t *testing.T) {
 	w.refresh(t0.Add(time.Second), []int{60})
 	band := w.values[60]
 	assert.Equal(t, uint64(100), band.WaitCount)
-	assert.Greater(t, band.WaitSum/float64(band.WaitCount), 10.0, "(90*20 + 10*0.5)/100 = 18.05s")
+	assert.InDelta(t, 18.05, band.recentWait(), 1e-9, "(90*20 + 10*0.5)/100")
 	dispatched := band.LastDispatch
 	assert.NotZero(t, dispatched)
 
@@ -98,9 +98,36 @@ func TestRecentWaitCountsExpired(t *testing.T) {
 	w.refresh(t0.Add(2*time.Second), []int{60})
 	assert.Equal(t, dispatched, w.values[60].LastDispatch, "an expiry or a cancellation is not progress")
 
+	record(types.QueueOutcomeEvictedContextCancelled, 50*time.Millisecond, 300)
+	w.refresh(t0.Add(2500*time.Millisecond), []int{60})
+	band = w.values[60]
+	sum, count := types.RecentWaitTotals(band.WaitSum, float64(band.WaitCount), band.CancelledSum, float64(band.CancelledCount))
+	assert.InDelta(t, 1305.0, sum, 1e-9, "65 expiries of 20 s and 10 dispatches of 0.5 s")
+	assert.InDelta(t, 75.0, count, 0, "all 335 cancels are dropped, so cancels of 50 ms do not pull the wait down (#5335)")
+	assert.InDelta(t, 17.4, band.recentWait(), 1e-9)
+
 	metrics.RecordFlowControlRequestQueueDuration(context.Background(), "f", "70", types.QueueOutcomeEvictedTTL.String(), "pool", "m", "m", time.Second)
 	w.refresh(t0.Add(3*time.Second), []int{60, 70})
 	assert.Zero(t, w.values[70].LastDispatch, "a band that never dispatched has no last dispatch")
+}
+
+// TestRecentWaitAcrossReplicas: cancels are kept or dropped on the sum over the replicas, not per
+// replica, so the gauge is the rule applied to the fleet's totals.
+func TestRecentWaitAcrossReplicas(t *testing.T) {
+	replica := func(sum float64, count uint64, cancelledSum float64, cancelledCount uint64) *bandSnapshot {
+		return &bandSnapshot{Bands: []bandState{{Priority: 60, WaitSum: sum, WaitCount: count,
+			CancelledSum: cancelledSum, CancelledCount: cancelledCount}}}
+	}
+	fleet := func(replicas ...any) float64 {
+		return aggregateBandSnapshot(replicas).(*bandSnapshot).Bands[0].recentWait()
+	}
+	// A: 10 expiries of 30 s and 20 cancels of 20 s. B: 40 dispatches of 1 s. The cancels are below
+	// A's own mean but above the fleet's, so they count.
+	assert.InDelta(t, 740.0/70, fleet(replica(700, 30, 400, 20), replica(40, 40, 0, 0)), 1e-9)
+	// A: only 300 cancels of 50 ms. B: 90 expiries of 20 s. A alone keeps its cancels; the fleet drops them.
+	assert.InDelta(t, 20.0, fleet(replica(15, 300, 15, 300), replica(1800, 90, 0, 0)), 1e-9)
+	// A replica without the cancelled fields counts all its requests.
+	assert.InDelta(t, 4.0, fleet(replica(8, 2, 0, 0)), 1e-9)
 }
 
 // peerSyncer behaves like RedisSyncer: Get aggregates the peer's value only for the IDs this
@@ -124,6 +151,18 @@ func (s *peerSyncer) Get(_ context.Context, spec fwkdl.CrossReplicaSpec, id stri
 	return spec.Aggregate([]any{s.peer[spec.StateKey], spec.Read(id)}), true, nil
 }
 
+// TestWaitWindowCancelsBeforeWindow: cancels from before the window start are not in the window.
+func TestWaitWindowCancelsBeforeWindow(t *testing.T) {
+	t0 := time.Unix(1_800_000_000, 0)
+	totals := map[int]waitTotals{40: {sum: 15, count: 300, cancelledSum: 15, cancelledCount: 300}}
+	w := &waitWindows{totals: func() map[int]waitTotals { return totals }}
+	w.refresh(t0, []int{40})
+	// In the window: 400 expiries of 20 s and 100 cancels of 50 ms.
+	totals[40] = waitTotals{sum: 15 + 8000 + 5, count: 800, cancelledSum: 20, cancelledCount: 400}
+	w.refresh(t0.Add(40*time.Second), []int{40})
+	assert.InDelta(t, 20.0, w.values[40].recentWait(), 1e-9)
+}
+
 // TestReplicasExporter: the gauges hold the sum over replicas, including a band only the peer has;
 // a failed read keeps the gauges, and a removed band's gauges go away.
 func TestReplicasExporter(t *testing.T) {
@@ -133,7 +172,7 @@ func TestReplicasExporter(t *testing.T) {
 	snapshot := newPriorityBandSnapshotSource(registry, "ns/pool", func() map[int]waitTotals { return totals }, time.Now)
 	syncer := &peerSyncer{fakeDemandSyncer: newFakeDemandSyncer(), peer: map[fwkdl.StateKey]fwkdl.Cloneable{
 		snapshot.spec.StateKey: &bandSnapshot{Bands: []bandState{
-			{Priority: 0, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
+			{Priority: 0, Requests: 2, WaitSum: 19, WaitCount: 301, CancelledSum: 15, CancelledCount: 300, LastDispatch: 7},
 			{Priority: 50, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
 			{Priority: 100, Requests: 2, WaitSum: 4, WaitCount: 1, LastDispatch: 7},
 		}},
@@ -154,7 +193,7 @@ func TestReplicasExporter(t *testing.T) {
 	p.publishAll(context.Background())
 	assert.Equal(t, band{held: 5, wait: 28.0 / 3, last: got["100"].last}, got["100"], "3+2 held; (24+4)/(2+1) waited")
 	assert.Greater(t, got["100"].last, 7.0, "this replica dispatched last")
-	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["0"], "the peer's alone")
+	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["0"], "the peer's alone, without its 300 fast cancels")
 	assert.Equal(t, band{held: 2, wait: 4, last: 7}, got["50"], "a band only the peer has")
 
 	before := maps.Clone(got)

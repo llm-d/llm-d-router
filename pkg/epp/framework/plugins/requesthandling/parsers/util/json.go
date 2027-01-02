@@ -55,28 +55,13 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 	}
 
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
-			return nil, fallbackErr
-		}
+	if err := Unmarshal(data, &fields); err != nil {
+		return nil, err
 	}
-	fallback := make(map[string]any, len(fields))
-	for key, raw := range fields {
-		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
-			fallback[key] = raw
-			continue
-		}
-		var value any
-		decode := Unmarshal
-		if raw[0] == '"' {
-			decode = json.Unmarshal
-		}
-		if err := decode(raw, &value); err != nil {
-			return nil, err
-		}
-		fallback[key] = value
+	if fields != nil {
+		return nil, errors.New("envelope scanner rejected a valid JSON object")
 	}
-	return fallback, nil
+	return map[string]any{}, nil
 }
 
 // UnmarshalStrictEnvelope is UnmarshalEnvelope for callers that decode a raw
@@ -96,22 +81,34 @@ func UnmarshalStrictEnvelopeFunc(data []byte, scan reqcommon.FieldScanner, rawFi
 	return result, strict
 }
 
+// UnmarshalSegmentedEnvelope is UnmarshalStrictEnvelope for a body that
+// reqcommon.MarshalRequestBodySegments split. The values that it split share
+// memory with segments and are not checked.
+func UnmarshalSegmentedEnvelope(segments [][]byte, rawFields ...string) (map[string]any, bool) {
+	result := make(map[string]any, 8)
+	ok, float64Safe, _ := reqcommon.VisitSegmentedJSONObject(segments, func(key []byte, raw json.RawMessage, plainASCII bool) error {
+		k := reqcommon.InternKey(key)
+		result[k] = envelopeValue(k, raw, plainASCII, rawFields)
+		return nil
+	})
+	return result, ok && float64Safe
+}
+
 // scanEnvelope reads the envelope in one pass. ok is false if data is not a valid
 // JSON object. strict is the condition of UnmarshalStrictEnvelope.
 func scanEnvelope(data []byte, scan reqcommon.FieldScanner, rawFields []string) (result map[string]any, strict, ok bool) {
-	result = make(map[string]any, 8)
-	keys := 0
-	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, scan, func(keyBytes []byte, raw json.RawMessage, plainASCII bool) error {
-		keys++
-		key := reqcommon.InternKey(keyBytes)
-		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
-			result[key] = raw
-			return nil
-		}
-		result[key] = DecodeValidScalar(raw, plainASCII)
-		return nil
+	return reqcommon.DecodeFields(data, scan, func(key string, raw json.RawMessage, plainASCII bool) any {
+		return envelopeValue(key, raw, plainASCII, rawFields)
 	})
-	return result, ok && float64Safe && keys == len(result), ok
+}
+
+// envelopeValue returns the envelope value of a top-level field: raw for
+// objects, arrays and rawFields, and the decoded scalar otherwise.
+func envelopeValue(key string, raw json.RawMessage, plainASCII bool, rawFields []string) any {
+	if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
+		return raw
+	}
+	return DecodeValidScalar(raw, plainASCII)
 }
 
 // DecodeValidScalar decodes a validated JSON scalar token (string, boolean,

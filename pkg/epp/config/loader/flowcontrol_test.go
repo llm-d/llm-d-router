@@ -191,8 +191,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 				assert.Equal(t, uint64(0), cfg.MaxRequests, "Default global request limit should be 0 (unlimited)")
 				require.NotNil(t, cfg.DefaultPriorityBand,
 					"Default priority band template should be initialized automatically")
-				assert.Equal(t, uint64(1_000_000_000) /* registry default: 1 GB */, cfg.DefaultPriorityBand.MaxBytes,
-					"Default template should use system default capacity")
+				assert.Zero(t, cfg.DefaultPriorityBand.MaxBytes,
+					"An unset byte capacity stays zero: it resolves at read time")
 				assert.Zero(t, cfg.DefaultPriorityBand.MaxRequests,
 					"An unset request-count capacity stays zero: it resolves from the live intake capacity at read time, falling back to 5000")
 			},
@@ -211,8 +211,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 			},
 			assertion: func(t *testing.T, cfg *registry.Config) {
 				require.Contains(t, cfg.PriorityBands, 1)
-				assert.Equal(t, uint64(1_000_000_000) /* registry default: 1 GB */, cfg.PriorityBands[1].MaxBytes,
-					"Omitted MaxBytes (nil) should result in system default capacity (1GB)")
+				assert.Zero(t, cfg.PriorityBands[1].MaxBytes,
+					"An unset byte capacity stays zero: it resolves at read time")
 			},
 		},
 		{
@@ -227,8 +227,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 			},
 			assertion: func(t *testing.T, cfg *registry.Config) {
 				require.Contains(t, cfg.PriorityBands, 1)
-				assert.Equal(t, uint64(1_000_000_000) /* registry default: 1 GB */, cfg.PriorityBands[1].MaxBytes,
-					"Explicit MaxBytes (0) should be treated as 'Use Default' (1GB)")
+				assert.Zero(t, cfg.PriorityBands[1].MaxBytes,
+					"An unset byte capacity stays zero: it resolves at read time")
 			},
 		},
 		{
@@ -240,8 +240,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 			},
 			assertion: func(t *testing.T, cfg *registry.Config) {
 				require.NotNil(t, cfg.DefaultPriorityBand)
-				assert.Equal(t, uint64(1_000_000_000) /* registry default: 1 GB */, cfg.DefaultPriorityBand.MaxBytes,
-					"Explicit 0 in DefaultPriorityBand template should be treated as 'Use Default'")
+				assert.Zero(t, cfg.DefaultPriorityBand.MaxBytes,
+					"An unset byte capacity stays zero: it resolves at read time")
 			},
 		},
 		{
@@ -368,8 +368,8 @@ func TestBuildRegistryConfig(t *testing.T) {
 
 				require.Contains(t, cfg.PriorityBands, 1)
 				band := cfg.PriorityBands[1]
-				assert.Equal(t, uint64(1_000_000_000) /* registry default: 1 GB */, band.MaxBytes,
-					"Band MaxBytes should fall back to system default when not configured")
+				assert.Zero(t, band.MaxBytes,
+					"An unset byte capacity stays zero: it resolves at read time")
 				assert.Equal(t, uint64(500), band.MaxRequests, "Band MaxRequests should be 500")
 			},
 		},

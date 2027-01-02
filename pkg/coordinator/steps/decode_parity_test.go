@@ -30,6 +30,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/gateway"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
@@ -517,33 +518,48 @@ func TestDecodeStep_PromptTokenParity_CompletionsLabels(t *testing.T) {
 	}
 }
 
-func TestDecodeStep_PromptTokenParity_CompletionsEchoLabel(t *testing.T) {
-	reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
-	var received map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &received)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"text": "hi ok"}},
-			"usage":   map[string]any{"prompt_tokens": 7, "completion_tokens": 1},
-		})
-	}))
-	defer server.Close()
+// Echo and suffix requests keep the client's prompt, so the label depends on the
+// type that DecodeRequestBody gives it.
+func TestDecodeStep_PromptTokenParity_CompletionsClientPromptLabel(t *testing.T) {
+	for _, tc := range []struct{ name, prompt, field, wantForwarded string }{
+		{name: "echo_text", prompt: `"hi"`, field: `"echo":true`, wantForwarded: "false"},
+		{name: "echo_token_ids", prompt: `[1,2,3]`, field: `"echo":true`, wantForwarded: "true"},
+		{name: "suffix_token_ids", prompt: `[1,2,3]`, field: `"suffix":"x"`, wantForwarded: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := metricstest.NewRegistry(t, coordmetrics.Register, coordmetrics.Reset)
+			var received struct {
+				Prompt json.RawMessage `json:"prompt"`
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(raw, &received)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"text": "hi ok"}},
+					"usage":   map[string]any{"prompt_tokens": 7, "completion_tokens": 1},
+				})
+			}))
+			defer server.Close()
 
-	step, reqCtx, _, err := parityRequest(server, map[string]any{}, []uint32{1, 2, 3}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reqCtx.OriginalPath = "/v1/completions"
-	reqCtx.Body = map[string]any{"model": "llama-3", "stream": false, "prompt": "hi", "echo": true}
-	if err := step.Execute(t.Context(), reqCtx); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if received["prompt"] != "hi" {
-		t.Fatalf("decode body must keep the string prompt for echo, got %#v", received["prompt"])
-	}
-	if got := counterValue(t, reg, parityMetric, map[string]string{"api_type": "completions", "ids_forwarded": "false"}); got != 1 {
-		t.Fatalf("mismatch counter{completions, ids_forwarded=false} = %v, want 1", got)
+			step, reqCtx, _, err := parityRequest(server, map[string]any{}, []uint32{1, 2, 3}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqCtx.OriginalPath = reqcommon.PathCompletions
+			body := `{"model":"llama-3","stream":false,"prompt":` + tc.prompt + `,` + tc.field + `}`
+			if reqCtx.Body, err = reqcommon.DecodeRequestBody([]byte(body), map[string]struct{}{"prompt": {}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := step.Execute(t.Context(), reqCtx); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if string(received.Prompt) != tc.prompt {
+				t.Fatalf("decode body must keep the client prompt %s, got %s", tc.prompt, received.Prompt)
+			}
+			if got := counterValue(t, reg, parityMetric, map[string]string{"api_type": "completions", "ids_forwarded": tc.wantForwarded}); got != 1 {
+				t.Fatalf("mismatch counter{completions, ids_forwarded=%s} = %v, want 1", tc.wantForwarded, got)
+			}
+		})
 	}
 }
 

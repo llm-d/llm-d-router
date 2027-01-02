@@ -67,10 +67,13 @@ type priorityBand struct {
 	activeQueues sync.Map
 }
 
-// capacityDimension returns this band's current occupancy against its configured limits. The
-// request-count capacity resolves from the band's configured value, else the published live
-// intake capacity, else the static default.
-func (b *priorityBand) capacityDimension(liveRequestCapacity uint64) contracts.CapacityDimension {
+// capacityDimension returns this band's current occupancy against its limits. The request-count
+// capacity resolves from the band's configured value, else the published live intake capacity,
+// else the static default. The byte capacity resolves from the band's configured value, else an
+// equal share of globalMaxBytes among bandCount bands, else the static default.
+func (b *priorityBand) capacityDimension(
+	liveRequestCapacity, globalMaxBytes uint64, bandCount int,
+) contracts.CapacityDimension {
 	requests := b.config.MaxRequests
 	if requests == 0 {
 		if liveRequestCapacity > 0 {
@@ -79,11 +82,21 @@ func (b *priorityBand) capacityDimension(liveRequestCapacity uint64) contracts.C
 			requests = defaultPriorityBandMaxRequests
 		}
 	}
+	maxBytes, isShare := b.config.MaxBytes, false
+	if maxBytes == 0 {
+		if globalMaxBytes > 0 {
+			// A share of 0 would mean no limit.
+			maxBytes, isShare = max(globalMaxBytes/uint64(max(bandCount, 1)), 1), true
+		} else {
+			maxBytes = defaultPriorityBandMaxBytes
+		}
+	}
 	return contracts.CapacityDimension{
-		Len:              clamp.Uint64(b.stats.len.Load()),
-		ByteSize:         clamp.Uint64(b.stats.byteSize.Load()),
-		CapacityRequests: requests,
-		CapacityBytes:    b.config.MaxBytes,
+		Len:                  clamp.Uint64(b.stats.len.Load()),
+		ByteSize:             clamp.Uint64(b.stats.byteSize.Load()),
+		CapacityRequests:     requests,
+		CapacityBytes:        maxBytes,
+		CapacityBytesIsShare: isShare,
 	}
 }
 

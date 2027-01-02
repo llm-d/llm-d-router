@@ -919,9 +919,8 @@ func DeleteFlowControlPoolSaturation(inferencePool, stage string) {
 	llmdFlowControlPoolSaturation.DeleteLabelValues(inferencePool, stage)
 }
 
-// RecordFlowControlStaleEndpoints records how many candidate endpoints the given saturation
-// detector scored as fully saturated because their metrics were missing or stale, for the
-// given pipeline stage (empty when unpartitioned).
+// RecordFlowControlStaleEndpoints records how many candidate endpoints of the given saturation
+// detector had missing or stale metrics, for the given pipeline stage (empty when unpartitioned).
 func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 	llmdFlowControlStaleEndpoints.WithLabelValues(detector, stage).Set(float64(count))
 }
@@ -1007,8 +1006,8 @@ func RecordFlowControlCapacityUtilizationRequests(priority, inferencePool string
 }
 
 // RecordFlowControlCapacityUtilizationBytes sets the byte-size capacity utilization ratio (occupancy/effective
-// capacity, 0.0-1.0) for a single priority band. The band denominator falls back to a default when unconfigured, so
-// every configured band reports a series.
+// capacity) for a single priority band. The band denominator falls back to the band's share of the global byte
+// limit when unconfigured, so every configured band reports a series.
 func RecordFlowControlCapacityUtilizationBytes(priority, inferencePool string, ratio float64) {
 	llmdFlowControlCapacityUtilizationBytes.WithLabelValues(priority, inferencePool).Set(ratio)
 }

@@ -156,17 +156,8 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 		}
 	}
 
-	result := &request.InferenceRequestBody{
-		Payload: request.PayloadMap(bodyMap),
-		RawBody: body,
-	}
-	if n, ok := reqcommon.OutputTokenLimit(bodyMap, reqcommon.APITypeMessages); ok {
-		result.MaxOutputTokens = ptr.To(int64(n))
-	}
-	if model, ok := bodyMap["model"].(string); ok {
-		result.Model = model
-	}
-
+	result := bodyFromEnvelope(bodyMap)
+	result.RawBody = body
 	if countTokens {
 		return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: true}, nil
 	}
@@ -187,6 +178,41 @@ func (p *AnthropicParser) ParseRequest(_ context.Context, body []byte, headers m
 	return &fwkrh.ParseResult{Body: result, JSONValidated: true, SkipResponseProcessing: false}, nil
 }
 
+// ParseSegments is ParseRequest for a /v1/messages body that
+// reqcommon.MarshalRequestBodySegments split. It neither joins the segments nor
+// scans the values that they split off. Messages, System, and Tools decode those
+// values when a plugin first reads them, and the model server rejects the
+// malformed ones. It returns false for a body that needs ParseRequest.
+func (p *AnthropicParser) ParseSegments(segments [][]byte, headers map[string]string) (*fwkrh.ParseResult, bool) {
+	if !request.MatchPathSuffix(request.GetRequestPath(headers), messagesAPI) {
+		return nil, false
+	}
+	bodyMap, ok := parserutil.UnmarshalSegmentedEnvelope(segments, reqcommon.FieldSystem)
+	if !ok {
+		return nil, false
+	}
+	body := bodyFromEnvelope(bodyMap)
+	var err error
+	if body.Messages, err = messagesFromEnvelope(bodyMap); body.Messages == nil || err != nil {
+		return nil, false
+	}
+	if body.Stream, err = reqcommon.StreamRequested(bodyMap); err != nil {
+		return nil, false
+	}
+	return &fwkrh.ParseResult{Body: body, JSONValidated: true}, true
+}
+
+func bodyFromEnvelope(bodyMap map[string]any) *request.InferenceRequestBody {
+	body := &request.InferenceRequestBody{Payload: request.PayloadMap(bodyMap)}
+	if n, ok := reqcommon.OutputTokenLimit(bodyMap, reqcommon.APITypeMessages); ok {
+		body.MaxOutputTokens = ptr.To(int64(n))
+	}
+	if model, ok := bodyMap["model"].(string); ok {
+		body.Model = model
+	}
+	return body
+}
+
 // parseMessagesEnvelope builds a /v1/messages request and its payload in one pass
 // over body, and leaves messages, system, and tools undecoded until they are read.
 // The request and error are nil if the result could differ from decodeMessages,
@@ -202,6 +228,13 @@ func parseMessagesEnvelope(body []byte) (map[string]any, *request.MessagesReques
 	if !ok {
 		return nil, nil, nil
 	}
+	req, err := messagesFromEnvelope(payload)
+	return payload, req, err
+}
+
+// messagesFromEnvelope returns a nil request and a nil error for a cache_salt of
+// the wrong type, which decodeMessages rejects.
+func messagesFromEnvelope(payload map[string]any) (*request.MessagesRequest, error) {
 	req := &request.MessagesRequest{}
 	// decodeMessages reports a cache_salt of the wrong type before empty messages.
 	switch salt := payload[reqcommon.FieldCacheSalt].(type) {
@@ -209,11 +242,11 @@ func parseMessagesEnvelope(body []byte) (map[string]any, *request.MessagesReques
 	case string:
 		req.CacheSalt = salt
 	default:
-		return nil, nil, nil
+		return nil, nil //nolint:nilnil
 	}
 	messages, ok := payload[reqcommon.FieldMessages].(json.RawMessage)
-	if !ok || len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 {
-		return nil, nil, errNoMessages
+	if !ok || messages[0] != '[' || len(bytes.TrimSpace(messages[1:len(messages)-1])) == 0 {
+		return nil, errNoMessages
 	}
 	req.WithRawMessages(messages)
 	if system, ok := payload[reqcommon.FieldSystem].(json.RawMessage); ok {
@@ -222,7 +255,7 @@ func parseMessagesEnvelope(body []byte) (map[string]any, *request.MessagesReques
 	if tools, ok := payload[reqcommon.FieldTools].(json.RawMessage); ok {
 		req.WithRawTools(tools)
 	}
-	return payload, req, nil
+	return req, nil
 }
 
 // decodeMessages decodes a whole /v1/messages body.

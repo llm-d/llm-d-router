@@ -93,6 +93,9 @@ func MarshalRequestBody(body map[string]any) ([]byte, error) {
 // json.Marshal fallback results) of at least segmentSplitThreshold bytes are
 // emitted as separate segments without copying them into a contiguous buffer.
 //
+// Every second segment is the whole value of one field, which
+// VisitSegmentedJSONObject relies on.
+//
 // Returned segments may alias json.RawMessage values in body. Callers must not
 // mutate those raw slices while the segments are in use.
 func MarshalRequestBodySegments(body map[string]any) ([][]byte, error) {

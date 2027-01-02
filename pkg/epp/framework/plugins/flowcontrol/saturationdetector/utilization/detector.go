@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,12 +97,13 @@ var (
 
 // Detector determines system saturation based on metrics of the given candidate pods.
 type Detector struct {
-	config              Config
-	typedName           fwkplugin.TypedName
-	inFlightLoadDataKey fwkplugin.DataKey
-	queueThresholdKey   fwkplugin.DataKey
-	kvThresholdKey      fwkplugin.DataKey
-	logger              logr.Logger
+	config                Config
+	typedName             fwkplugin.TypedName
+	inFlightLoadDataKey   fwkplugin.DataKey
+	engineCapacityDataKey fwkplugin.DataKey
+	queueThresholdKey     fwkplugin.DataKey
+	kvThresholdKey        fwkplugin.DataKey
+	logger                logr.Logger
 
 	// loggedThresholdFallback limits fallback logging to once per detector without tracking endpoints.
 	loggedThresholdFallback atomic.Bool
@@ -210,12 +212,13 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 	}
 
 	return &Detector{
-		config:              cfg,
-		typedName:           typedName,
-		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
-		queueThresholdKey:   attrmetrics.ScalarMetricDataKey(cfg.QueueDepthThresholdAttribute),
-		kvThresholdKey:      attrmetrics.ScalarMetricDataKey(cfg.KVCacheUtilThresholdAttribute),
-		logger:              pluginLogger,
+		config:                cfg,
+		typedName:             typedName,
+		inFlightLoadDataKey:   attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(cfg.InFlightLoadProducerName),
+		engineCapacityDataKey: attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(cfg.EngineCapacityExtractorName),
+		queueThresholdKey:     attrmetrics.ScalarMetricDataKey(cfg.QueueDepthThresholdAttribute),
+		kvThresholdKey:        attrmetrics.ScalarMetricDataKey(cfg.KVCacheUtilThresholdAttribute),
+		logger:                pluginLogger,
 	}
 }
 
@@ -227,9 +230,9 @@ func NewDetector(name string, cfg Config, logger logr.Logger) *Detector {
 // EngineCapacity is read by warnQueueCap when an engine-capacity-extractor is configured.
 func (d *Detector) Consumes() fwkplugin.DataDependencies {
 	optional := map[fwkplugin.DataKey]any{
-		d.inFlightLoadDataKey:                         attrconcurrency.InFlightLoad{},
-		attrmetrics.DeferredQueueSizeDataKey:          attrmetrics.ScalarMetricValue(0),
-		attrenginecapacity.EngineCapacityAttributeKey: attrenginecapacity.EngineCapacity{},
+		d.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
+		attrmetrics.DeferredQueueSizeDataKey: attrmetrics.ScalarMetricValue(0),
+		d.engineCapacityDataKey:              attrenginecapacity.EngineCapacity{},
 	}
 	if d.config.QueueDepthThresholdAttribute != "" {
 		optional[d.queueThresholdKey] = attrmetrics.ScalarMetricValue(0)
@@ -323,10 +326,12 @@ func (d *Detector) MetricsStalenessThreshold() time.Duration {
 // PreRequest has not published yet. Each one adds one request to the queues of the pods Filter
 // keeps. A pod whose KV term is above its queue ratio can take requests before its score rises, so
 // only the pending dispatches beyond that room raise the saturation. When Filter would exclude
-// every pod it returns them all, and the pending dispatches then count against every fresh pod.
+// every pod it returns them all, and the pending dispatches then count against every pod that is
+// scored from metrics.
 //
 // Pods with missing or stale metrics contribute 1.0 under the saturated policy, or are excluded
-// from the average under the ignore policy.
+// from the average under the ignore policy. Under the hold policy they are excluded too, except that
+// while no pod has fresh metrics, each is scored with its last ones for a bounded time.
 //
 // # Scrape-lag compensation
 //
@@ -391,31 +396,41 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	}
 
 	var totalScore, queueScore, kvScore, projectedScore, staleScore float64
-	var staleCount, atQueueThreshold, atKVThreshold, atProjectedCapacity int
+	var staleCount, excluded, measured, atQueueThreshold, atKVThreshold, atProjectedCapacity int
 	// With pending dispatches, routableQueueDepth sums the queues the pending requests can join,
 	// and blockedKVScore and blockedProjectedScore sum the KV terms of the endpoints Filter
 	// excludes for a KV term above their queue ratio.
 	var routableQueueDepth, blockedQueueDepth, blockedKVScore, blockedProjectedScore float64
 	var hasRoutableEndpoint bool
+	// Next to fresh endpoints, the last scores of pods that stopped answering would show room that
+	// the live pods do not have, and hold the gate open.
+	hold := d.config.StalenessPolicy == StalenessHold &&
+		!slices.ContainsFunc(candidates, func(e datalayer.Endpoint) bool { return d.fresh(e.GetMetrics()) })
 	var routableQueueRatio, blockedQueueRatio, freshQueueThresholdSum, uniformQueueThreshold float64
 	var freshCount int
 	heterogeneous := false
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
 
-		if podMetrics == nil || time.Since(podMetrics.UpdateTime) > d.config.MetricsStalenessThreshold {
-			if d.config.StalenessPolicy != StalenessIgnore {
-				// Saturated: an endpoint whose metrics are missing or stale scores as fully
-				// saturated. A fleet-wide metrics collection failure therefore halts dispatch
-				// entirely rather than admitting blind; the gauge and the rate-limited log below
-				// exist so operators can tell that stall apart from genuine overload (which
-				// typically scores above 1.0).
+		stale := !d.fresh(podMetrics)
+		if stale {
+			staleCount++
+			if d.config.StalenessPolicy != StalenessIgnore && d.config.StalenessPolicy != StalenessHold {
+				// An endpoint whose metrics are missing or stale scores as fully saturated. A
+				// fleet-wide metrics collection failure therefore halts dispatch entirely rather
+				// than admitting blind; the gauge and the rate-limited log below exist so
+				// operators can tell that stall apart from genuine overload (which typically
+				// scores above 1.0).
 				totalScore += 1.0
 				staleScore += 1.0
+				continue
 			}
-			staleCount++
-			continue
+			if !hold || !d.held(podMetrics) {
+				excluded++
+				continue
+			}
 		}
+		measured++
 
 		attrs := e.GetAttributes()
 		load := d.inFlightLoad(attrs)
@@ -456,7 +471,8 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			if d.hasThresholdAttributes() {
 				endpointQLimit, endpointKVLimit = d.routingLimitsFor(endpointQueueThreshold, endpointKVThreshold)
 			}
-			routable := withinRoutingLimits(depth, podMetrics.KVCacheUsagePercent, projected, endpointQLimit, endpointKVLimit)
+			routable := !stale &&
+				withinRoutingLimits(depth, podMetrics.KVCacheUsagePercent, projected, endpointQLimit, endpointKVLimit)
 			hasRoutableEndpoint = hasRoutableEndpoint || routable
 			switch {
 			case routable || qRatio >= max(kvRatio, projected):
@@ -474,7 +490,7 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		}
 	}
 
-	if pending > 0 && staleCount < len(candidates) {
+	if pending > 0 && measured > 0 {
 		if !hasRoutableEndpoint {
 			// Filter returns the original candidates when it would exclude them all, so the pending
 			// requests can join any of these queues.
@@ -505,14 +521,11 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		d.maybeLogStaleEndpoints(staleCount, len(candidates))
 	}
 
-	scored := float64(len(candidates))
-	// Under ignore, stale endpoints are out of the average; if every candidate is stale the pool
-	// scores 0.0 and dispatch continues, consistent with Filter's fail-open fallback.
-	if d.config.StalenessPolicy == StalenessIgnore {
-		scored -= float64(staleCount)
-		if scored == 0 {
-			return 0.0
-		}
+	// Excluded endpoints are out of the average. If every candidate is excluded the pool scores
+	// 0.0 and dispatch continues, consistent with Filter's fail-open fallback.
+	scored := float64(len(candidates) - excluded)
+	if scored == 0 {
+		return 0.0
 	}
 
 	saturation := totalScore / scored
@@ -535,6 +548,19 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		}
 	}
 	return saturation
+}
+
+// fresh reports whether an endpoint has metrics within the staleness threshold.
+func (d *Detector) fresh(podMetrics *datalayer.Metrics) bool {
+	return podMetrics != nil && time.Since(podMetrics.UpdateTime) <= d.config.MetricsStalenessThreshold
+}
+
+// held reports whether stale metrics are recent enough for the hold policy to score them. The
+// in-flight credit goes on counting the requests that were dispatched since the last scrape, so the
+// queue term follows new load during a hold.
+func (d *Detector) held(podMetrics *datalayer.Metrics) bool {
+	return podMetrics != nil && !podMetrics.UpdateTime.IsZero() &&
+		time.Since(podMetrics.UpdateTime) <= d.config.MetricsStalenessThreshold+d.config.StalenessHoldDuration
 }
 
 // termLogDue reports whether staleWarnInterval has passed since the last log of saturation terms
@@ -612,7 +638,7 @@ func (d *Detector) warnQueueCap(endpoint fwksched.Endpoint, qLimit, queueThresho
 		qLimit = queueLimit(queueThreshold, d.config.Headroom)
 	}
 	capacity, ok := datalayer.ReadAttribute[*attrenginecapacity.EngineCapacity](endpoint,
-		attrenginecapacity.EngineCapacityAttributeKey)
+		d.engineCapacityDataKey)
 	if !ok || capacity.MaxQueuedRequests == nil || float64(*capacity.MaxQueuedRequests) >= qLimit {
 		return
 	}

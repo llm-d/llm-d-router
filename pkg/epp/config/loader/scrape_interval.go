@@ -77,8 +77,8 @@ const chartSyncInterval = 20 * time.Millisecond
 // ValidateScrapeSharding rejects staleness thresholds that are not above the
 // fallback time of a sharded source. Up to that age a replica relies on the
 // scrapes of its peers, so a lower threshold would mark healthy endpoints stale,
-// and by default utilization-detector counts those as saturated. Call it when the
-// peer discovery reports the ID of the replica itself, without which every
+// and utilization-detector would score those by its stalenessPolicy. Call it when
+// the peer discovery reports the ID of the replica itself, without which every
 // replica scrapes every endpoint.
 func ValidateScrapeSharding(handle fwkplugin.Handle, sharded []datalayer.ShardedSource, metricsStalenessThreshold time.Duration) error {
 	if len(sharded) == 0 {

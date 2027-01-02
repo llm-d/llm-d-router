@@ -2118,8 +2118,8 @@ func TestDetector_Filter_EngineLimit(t *testing.T) {
 	}
 }
 
-// TestDetector_Filter_EngineLimitOfMixedPool logs each engine that accepts fewer requests than the ones
-// logged before.
+// TestDetector_Filter_EngineLimitOfMixedPool logs once for each distinct number of requests that an
+// engine accepts, also for a larger engine behind a smaller one.
 func TestDetector_Filter_EngineLimitOfMixedPool(t *testing.T) {
 	t.Parallel()
 
@@ -2131,7 +2131,7 @@ func TestDetector_Filter_EngineLimitOfMixedPool(t *testing.T) {
 	for range 2 {
 		d.Filter(t.Context(), nil, pool)
 	}
-	require.Equal(t, []string{"ns/slots-8 20 8+5", "ns/slots-4 20 4+5"}, warnings())
+	require.Equal(t, []string{"ns/slots-8 20 8+5", "ns/slots-10 20 10+5", "ns/slots-4 20 4+5"}, warnings())
 }
 
 // engineCapacityKey returns the EngineCapacity key the detector reads when the extractor
