@@ -624,8 +624,107 @@ flowControl:
 		require.ErrorContains(t, err, "address already in use")
 	})
 
+	t.Run("non_k8s_start_runs_cluster_free_peer_discovery", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		disc := &countingDiscovery{
+			name:  fwkplugin.TypedName{Type: "stub-disc", Name: "stub-disc"},
+			ready: make(chan struct{}),
+			block: true,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+		require.Equal(t, RunModeNonK8s, eng.RunMode())
+
+		startCtx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() { errCh <- eng.Start(startCtx) }()
+		select {
+		case <-curPeers.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("peer discovery did not start")
+		}
+		assert.NotNil(t, curSyncer.peerSource)
+		assert.Equal(t, int32(1), curSyncer.setPeerCount.Load())
+
+		cancel()
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("engine did not stop")
+		}
+	})
+
+	t.Run("non_k8s_start_returns_peer_discovery_error", func(t *testing.T) {
+		curSyncer, curPeers = newPair(nil)
+		curPeers.startErr = errors.New("lookup failed")
+		disc := &countingDiscovery{
+			name:  fwkplugin.TypedName{Type: "stub-disc", Name: "stub-disc"},
+			ready: make(chan struct{}),
+			block: true,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = fcOnlyWithPeers
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+
+		startCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		require.ErrorContains(t, eng.Start(startCtx), "peer-discovery: lookup failed")
+	})
+
+	t.Run("non_k8s_start_skips_k8s_peer_discovery_without_consumer", func(t *testing.T) {
+		// A config ported from Kubernetes mode: k8s-peer-discovery in another
+		// namespace than the pool, and a syncer that consumes no peer set.
+		const plainSyncerType = "test-engine-fc-only-ported-syncer"
+		syncer := newLifecycleSyncer(plainSyncerType, "fc-syncer")
+		fwkplugin.Register(plainSyncerType, fwkplugin.StabilityBeta, func(_ string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			return syncer, nil
+		})
+		t.Cleanup(func() {
+			delete(fwkplugin.Registry, plainSyncerType)
+			delete(fwkplugin.RegistryMetadata, plainSyncerType)
+		})
+		t.Setenv("NAMESPACE", "other")
+		cfgText := strings.Replace(fcOnlyWithPeers, syncerType, plainSyncerType, 1)
+		cfgText = strings.Replace(cfgText, "    type: "+peerType+"\n",
+			"    type: k8s-peer-discovery\n    parameters:\n      selector: app=epp\n      port: \"9002\"\n      namespace: other\n", 1)
+		disc := &countingDiscovery{
+			name:  fwkplugin.TypedName{Type: "stub-disc", Name: "stub-disc"},
+			ready: make(chan struct{}),
+			block: true,
+		}
+		eng, err := New(t.Context(), testConfig(func(c *Config) {
+			c.ConfigText = cfgText
+			c.PoolName = "pool-a"
+			c.PoolNamespace = "prod"
+			c.AllowExperimentalPlugins = true
+		}), WithEndpointDiscovery(disc), WithLogger(logr.Discard()))
+		require.NoError(t, err)
+		require.Equal(t, RunModeNonK8s, eng.RunMode())
+
+		startCtx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() { errCh <- eng.Start(startCtx) }()
+		require.Eventually(t, func() bool { return syncer.startCount.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
+
+		cancel()
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("engine did not stop")
+		}
+	})
+
 	t.Run("non_k8s_start_starts_flow_control_only_syncer_and_propagates_error", func(t *testing.T) {
-		// RunModeNonK8s rejects a PeerConsumer, so this syncer does not implement one.
+		// This syncer consumes no peer set, so the config needs no peer discovery.
 		const plainSyncerType = "test-engine-fc-only-plain-syncer"
 		syncer := newLifecycleSyncer(plainSyncerType, "fc-syncer")
 		syncer.startErr = errors.New("port busy")
@@ -844,6 +943,26 @@ func TestValidateConfig(t *testing.T) {
 			c.ConfigText = fileDiscoveryConfigYAML(endpointsPath)
 		})
 		require.NoError(t, ValidateConfig(t.Context(), cfg, WithLogger(logr.Discard())))
+	})
+
+	t.Run("file_discovery_scrape_sharding_with_stale_threshold", func(t *testing.T) {
+		// A replica relies on its peers' scrapes for longer than the threshold.
+		cfgText := strings.Replace(fileDiscoveryConfigYAML(endpointsPath), "  - name: random-picker\n",
+			"  - name: p2p\n    type: p2p-syncer\n    parameters:\n      port: \"9010\"\n"+
+				"  - name: peers\n    type: dns-peer-discovery\n    parameters:\n      hostname: epp-peers.default.svc\n      port: \"9010\"\n"+
+				"  - name: metrics-source\n    type: metrics-data-source\n"+
+				"  - name: metrics-extractor\n    type: core-metrics-extractor\n    parameters:\n      syncCrossReplicaState: true\n"+
+				"  - name: random-picker\n", 1) +
+			"    peers:\n      pluginRef: peers\n" +
+			"  crossReplica:\n    syncerPluginRef: p2p\n" +
+			"  sources:\n    - pluginRef: metrics-source\n      extractors:\n        - pluginRef: metrics-extractor\n"
+		cfg := testConfig(func(c *Config) {
+			c.ConfigText = cfgText
+			c.AllowExperimentalPlugins = true
+			c.MetricsStalenessThreshold = 100 * time.Millisecond
+		})
+		require.ErrorContains(t, ValidateConfig(t.Context(), cfg, WithLogger(logr.Discard())),
+			"--metrics-staleness-threshold is 100ms, but an EPP replica relies on its peers' scrapes")
 	})
 
 	t.Run("invalid_objectives_file", func(t *testing.T) {

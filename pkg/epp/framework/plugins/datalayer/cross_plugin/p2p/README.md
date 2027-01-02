@@ -17,8 +17,9 @@ The plugin does not support request-level coordination: `GetOrSet` returns
 
 Enable this Alpha plugin with `--allow-experimental-plugins=true`. The plugin
 needs peer discovery to find its peers, and EPP fails at startup when
-`dataLayer.discovery.peers` is not configured or a cluster-free discovery
-plugin, such as `file-discovery`, selects endpoints.
+`dataLayer.discovery.peers` is not configured. With a cluster-free endpoint
+discovery plugin, such as `file-discovery`, it also fails when the peer plugin
+is `k8s-peer-discovery`.
 
 ```yaml
 plugins:

@@ -358,18 +358,18 @@ func instantiateAndCheckConfig(
 			disc = da.extraDiscovery
 		}
 	}
+	var fcSyncer fwkplugin.Plugin
+	if eppConfig.FlowControlConfig != nil {
+		fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
+	}
 	var peers fwkdl.PeerDiscovery
 	if da.mode == RunModeK8s {
-		var fcSyncer fwkplugin.Plugin
-		if eppConfig.FlowControlConfig != nil {
-			fcSyncer = eppConfig.FlowControlConfig.CrossReplica.Syncer
-		}
 		if peers, err = ResolvePeerDiscovery(handle, rawConfig, da.gknn.Namespace, fcSyncer); err != nil {
 			return nil, err
 		}
 	}
 	if da.mode == RunModeNonK8s {
-		if err := rejectPeerConsumer(handle, eppConfig); err != nil {
+		if peers, err = nonK8sPeerDiscovery(handle, rawConfig, fcSyncer); err != nil {
 			return nil, err
 		}
 	}

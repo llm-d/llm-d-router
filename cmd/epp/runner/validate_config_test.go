@@ -222,13 +222,13 @@ func TestValidateConfig(t *testing.T) {
 			name:       "data_layer_p2p_syncer_with_file_discovery",
 			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, false),
 			allowAlpha: true,
-			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but dataLayer.discovery.peers is not configured`,
 		},
 		{
 			name:       "flow_control_p2p_syncer_with_file_discovery",
 			configText: fileDiscoverySyncerConfig(p2pSyncerPlugin, true),
 			allowAlpha: true,
-			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but peer discovery needs Kubernetes discovery`,
+			wantErr:    `cross-replica syncer "syncer" consumes the peer set, but dataLayer.discovery.peers is not configured`,
 		},
 		{
 			name:       "data_layer_redis_syncer_with_file_discovery",

@@ -31,7 +31,7 @@ Peer discovery mirrors the [endpoint discovery](discovery.md) plugin model:
 - Implementations are registered in the plugin registry and selected by name.
 - When omitted, peer discovery is disabled and no peer set is maintained,
   unless the configured cross-replica syncer implements `PeerConsumer` (such as
-  `p2p-syncer`), in which case Kubernetes mode fails at startup.
+  `p2p-syncer`), in which case the EPP fails at startup in both modes.
 
 ### Why PeerStore is separate from Datastore
 
@@ -141,9 +141,11 @@ the source rather than a snapshot, so peers discovered after startup are
 visible without re-wiring and departing replicas drop out of its view.
 
 With a cluster-free discovery plugin, such as `file-discovery` or
-`multicluster-file-discovery`, the EPP runs no peer discovery. Then
-`--validate-config` and startup fail when `dataLayer.crossReplica` or
-`flowControl.crossReplica` names a syncer that implements `PeerConsumer`.
+`multicluster-file-discovery`, the EPP has no Pod watch. It runs the configured
+peer discovery plugin the same way, unless that plugin is
+`k8s-peer-discovery`, which is skipped. Then `--validate-config` and startup
+fail when `dataLayer.crossReplica` or `flowControl.crossReplica` names a syncer
+that implements `PeerConsumer`.
 
 A syncer backed by its own store, such as `redis-syncer`, does not implement
 `PeerConsumer`. Peer discovery then still runs and the set is left unread; the
@@ -270,7 +272,7 @@ dataLayer:
 
 When `dataLayer.discovery.peers` is absent, peer discovery is disabled and no
 peer set is maintained (valid when no `PeerConsumer` cross-replica syncer is
-configured; otherwise Kubernetes mode fails at startup).
+configured; otherwise the EPP fails at startup in both modes).
 
 ---
 
