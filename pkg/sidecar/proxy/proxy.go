@@ -505,6 +505,31 @@ func (s *Server) Clone() *Server {
 	}
 }
 
+// Match httputil.ReverseProxy's default copy size. Pooling array pointers
+// avoids allocating a slice header each time a copy finishes.
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+const proxyBufferSize = 32 * 1024
+
+var sharedProxyBufferPool = &proxyBufferPool{pool: sync.Pool{
+	New: func() any {
+		return new([proxyBufferSize]byte)
+	},
+}}
+
+func (p *proxyBufferPool) Get() []byte {
+	return p.pool.Get().(*[proxyBufferSize]byte)[:]
+}
+
+func (p *proxyBufferPool) Put(buf []byte) {
+	if cap(buf) != proxyBufferSize {
+		return
+	}
+	p.pool.Put((*[proxyBufferSize]byte)(buf[:proxyBufferSize]))
+}
+
 // newProxyTransport returns an http.RoundTripper backed by an http.Transport
 // cloned from the default with connection-pool settings applied. If scheme is
 // schemeHTTPS the transport's TLSClientConfig is set accordingly. The transport
@@ -693,6 +718,7 @@ func (s *Server) createProxyHandler(
 
 	newProxy := httputil.NewSingleHostReverseProxy(u)
 	newProxy.Transport = s.newProxyTransport(u.Scheme, insecureSkipVerify)
+	newProxy.BufferPool = sharedProxyBufferPool
 	// The default handler answers with an empty 502, which the connectors relay
 	// to the client as the prefill response.
 	newProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {

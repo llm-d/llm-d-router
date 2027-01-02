@@ -176,6 +176,7 @@ func (s *Server) startHTTP(ctx context.Context) error {
 func (s *Server) createDecoderProxyHandler(decoderURL *url.URL, decoderInsecureSkipVerify bool) *httputil.ReverseProxy {
 	decoderProxy := httputil.NewSingleHostReverseProxy(decoderURL)
 	decoderProxy.Transport = headerTimeoutTransport{next: s.newProxyTransport(decoderURL.Scheme, decoderInsecureSkipVerify)}
+	decoderProxy.BufferPool = sharedProxyBufferPool
 	decoderProxy.ErrorHandler = func(res http.ResponseWriter, r *http.Request, err error) {
 
 		// Log errors from the decoder proxy
