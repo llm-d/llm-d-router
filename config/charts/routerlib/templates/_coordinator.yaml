@@ -34,9 +34,14 @@ The engine frontend as a native sidecar, after the init containers it needs.
   env:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- with $frontend.resources }}
+  {{- if $frontend.resources }}
   resources:
-    {{- toYaml . | nindent 4 }}
+    {{- toYaml $frontend.resources | nindent 4 }}
+  {{- else if hasKey $frontend "resources" }}
+  resources:
+    requests:
+      cpu: "4"
+      memory: 8Gi
   {{- end }}
   {{- with $frontend.volumeMounts }}
   volumeMounts:

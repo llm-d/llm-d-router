@@ -129,21 +129,27 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 
-# Checks the restart policy, ports and probes of the frontend sidecar, and server.loopback in the coordinator config.
+# Checks the frontend sidecar and server.loopback in the coordinator config.
 verify_coordinator_frontend() {
   local epp_yaml="$1" key="$2" frontend_summary loopback_config expected_summary expected_loopback
   frontend_summary="$("${YQ}" 'select(.kind == "Deployment" and .metadata.name == "release-name-coordinator") | .spec.template.spec' "${epp_yaml}" \
-    | "${YQ}" -o=json -I=0 '.initContainers[0] | [.restartPolicy, .ports, .startupProbe.exec.command[0], .livenessProbe.exec.command[0]]')"
+    | "${YQ}" -o=json -I=0 '(.initContainers | map(select(.name == "frontend")) | .[0]) | [.restartPolicy, .ports, .startupProbe.exec.command[0], .livenessProbe.exec.command[0], .resources]')"
   loopback_config="$("${YQ}" 'select(.kind == "ConfigMap" and .metadata.name == "release-name-coordinator") | .data["coordinator.yaml"]' "${epp_yaml}" | "${YQ}" -o=json -I=0 '.server.loopback')"
+  expected_loopback='{"callback_addr":"127.0.0.1:8001","engine":"vllm","frontend_addr":"127.0.0.1:8000","max_inflight":0}'
   case "${key}" in
     coordinator)
-      expected_summary='[null,null,null,null]'
+      expected_summary='[null,null,null,null,null]'
       expected_loopback='null' ;;
-    coordinator-loopback)
-      expected_summary='["Always",null,null,null]'
-      expected_loopback='{"callback_addr":"127.0.0.1:8001","engine":"vllm","frontend_addr":"127.0.0.1:8000","max_inflight":0}' ;;
+    coordinator-loopback|coordinator-loopback-empty-resources)
+      expected_summary='["Always",null,null,null,{"requests":{"cpu":"4","memory":"8Gi"}}]' ;;
+    coordinator-loopback-limits-only)
+      expected_summary='["Always",null,null,null,{"limits":{"cpu":"1","memory":"2Gi"}}]' ;;
+    coordinator-loopback-sparse-requests)
+      expected_summary='["Always",null,null,null,{"requests":{"memory":"2Gi"}}]' ;;
+    coordinator-loopback-null-resources)
+      expected_summary='["Always",null,null,null,null]' ;;
     coordinator-loopback-sglang)
-      expected_summary='["Always",null,"/probe","/probe"]'
+      expected_summary='["Always",null,"/probe","/probe",{"requests":{"cpu":"4","memory":"8Gi"}}]'
       expected_loopback='{"callback_addr":"127.0.0.1:8101","engine":"sglang","frontend_addr":"127.0.0.1:8100","max_inflight":16}' ;;
   esac
   if [ "${frontend_summary}" != "${expected_summary}" ] || [ "${loopback_config}" != "${expected_loopback}" ]; then
@@ -547,6 +553,10 @@ test_cases_llm_d_router_standalone["coordinator-per-role"]="${coordinator_base_f
 test_cases_llm_d_router_standalone["coordinator-per-role-pool"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.eppTopology=perRole --set router.inferencePool.create=true --set router.inferenceObjectives[0].name=batch --set router.inferenceObjectives[0].priority=1"
 test_cases_llm_d_router_standalone["coordinator-render-service"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth --set router.coordinator.renderService.enabled=true --set router.coordinator.config.pipeline.steps[0].type=render --set router.coordinator.config.pipeline.steps[1].type=prefill --set router.coordinator.config.pipeline.steps[2].type=decode"
 test_cases_llm_d_router_standalone["coordinator-loopback"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.config.pipeline.worker_protocol=grpc"
+test_cases_llm_d_router_standalone["coordinator-loopback-empty-resources"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set-json router.coordinator.frontend.resources={}"
+test_cases_llm_d_router_standalone["coordinator-loopback-limits-only"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set-string router.coordinator.frontend.resources.limits.cpu=1 --set router.coordinator.frontend.resources.limits.memory=2Gi"
+test_cases_llm_d_router_standalone["coordinator-loopback-sparse-requests"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set router.coordinator.frontend.resources.requests.memory=2Gi"
+test_cases_llm_d_router_standalone["coordinator-loopback-null-resources"]="${test_cases_llm_d_router_standalone[coordinator-loopback]} --set router.coordinator.frontend.resources=null"
 test_cases_llm_d_router_standalone["coordinator-loopback-sglang"]="${coordinator_base_flags} --set router.callerAuth.secretName=caller-auth ${coordinator_frontend_flags} --set router.coordinator.frontend.engine=sglang --set router.coordinator.config.pipeline.kv_connector=kv-sglang --set router.coordinator.frontend.port=8100 --set router.coordinator.frontend.callbackPort=8101 --set router.coordinator.frontend.maxInflight=16 --set router.coordinator.frontend.startupProbe.exec.command[0]=/probe --set router.coordinator.frontend.livenessProbe.exec.command[0]=/probe"
 test_cases_llm_d_router_standalone["tokenizer-rust"]="--set router.modelServers.matchLabels.app=llm-instance-gateway --set router.inferencePool.create=false --set router.tokenizer.enabled=true --set router.tokenizer.flavor=rust --set router.tokenizer.modelName=test-model"
 
@@ -703,9 +713,10 @@ for key in "${!test_cases_llm_d_router_standalone[@]}"; do
     fi
   fi
 
-  if [ "${key}" == "coordinator" ] || [ "${key}" == "coordinator-loopback" ] || [ "${key}" == "coordinator-loopback-sglang" ]; then
-    verify_coordinator_frontend "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "${key}"
-  fi
+  case "${key}" in
+    coordinator|coordinator-loopback|coordinator-loopback-*)
+      verify_coordinator_frontend "${output_dir}/llm-d-router-standalone/templates/epp.yaml" "${key}" ;;
+  esac
 
   if [ "${key}" == "coordinator-trust-caller" ]; then
     epp_yaml="${output_dir}/llm-d-router-standalone/templates/epp.yaml"
