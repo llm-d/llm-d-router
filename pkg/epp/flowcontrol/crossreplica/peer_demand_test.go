@@ -32,6 +32,7 @@ import (
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -85,6 +86,31 @@ func TestPeerDemand_ReportsPeersOnly(t *testing.T) {
 	queued, ok = view.QueuedRequests(0)
 	assert.True(t, ok)
 	assert.Zero(t, queued)
+}
+
+func TestPeerWaitingRequests(t *testing.T) {
+	p, syncer, clk := newPeerTestPublisher(t)
+	syncer.peer["100"] = &bandDemand{Requests: 5, Dispatching: 2}
+	syncer.peer["0"] = &bandDemand{Dispatching: 3}
+	view, ok := p.PeerDemand().(flowcontrol.PeerWaitingDemand)
+	require.True(t, ok)
+	_, ok = view.PeerWaitingRequests(100)
+	assert.False(t, ok)
+	p.publishAll(t.Context())
+	for _, tc := range []struct {
+		priority        int
+		waiting, queued uint64
+	}{{100, 5, 7}, {0, 0, 3}, {-1, 0, 0}} {
+		waiting, fresh := view.PeerWaitingRequests(tc.priority)
+		assert.True(t, fresh)
+		assert.Equal(t, tc.waiting, waiting)
+		queued, fresh := view.QueuedRequests(tc.priority)
+		assert.True(t, fresh)
+		assert.Equal(t, tc.queued, queued)
+	}
+	clk.Step(peerDemandMaxAgeIntervals*view.SyncInterval() + time.Nanosecond)
+	_, ok = view.PeerWaitingRequests(100)
+	assert.False(t, ok)
 }
 
 func TestPeerDemand_DispatchingRequestsSumsPeerBands(t *testing.T) {

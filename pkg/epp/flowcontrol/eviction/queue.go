@@ -19,6 +19,7 @@ package eviction
 import (
 	"container/heap"
 	"fmt"
+	"maps"
 	"runtime/debug"
 	"sync"
 
@@ -40,6 +41,8 @@ const (
 type heapEntry struct {
 	item  *flowcontrol.EvictionItem
 	index int
+	// Track may reuse the item with a different priority.
+	countedPriority int
 	// failed is set on both entries of a comparison the ordering policy panicked in. A failed entry sorts
 	// behind all others without another policy call until settle removes it from the heap.
 	failed bool
@@ -56,6 +59,9 @@ type EvictionQueue struct {
 	handles     map[string]*heapEntry                // requestID → heap entry (for O(log n) removal)
 	allInFlight map[string]*flowcontrol.EvictionItem // all tracked requests
 	filter      flowcontrol.EvictionFilterPolicy
+
+	// evictableByPriority counts only entries in handles, under mu.
+	evictableByPriority map[int]int
 }
 
 // NewEvictionQueue creates a queue with the given ordering and filter policies.
@@ -67,6 +73,8 @@ func NewEvictionQueue(
 		handles:     make(map[string]*heapEntry),
 		allInFlight: make(map[string]*flowcontrol.EvictionItem),
 		filter:      filter,
+
+		evictableByPriority: make(map[int]int),
 	}
 	q.h = evictionHeap{
 		entries: make([]*heapEntry, 0),
@@ -85,15 +93,16 @@ func (q *EvictionQueue) Track(item *flowcontrol.EvictionItem) {
 	// Remove existing entry if re-tracked with the same ID.
 	if existing, ok := q.handles[item.RequestID]; ok {
 		heap.Remove(&q.h, existing.index)
-		delete(q.handles, item.RequestID)
+		q.removeHandle(existing)
 	}
 
 	q.allInFlight[item.RequestID] = item
 
 	if q.accept(item) {
-		e := &heapEntry{item: item}
+		e := &heapEntry{item: item, countedPriority: item.Priority}
 		heap.Push(&q.h, e)
 		q.handles[item.RequestID] = e
+		q.evictableByPriority[e.countedPriority]++
 	}
 	q.settle()
 }
@@ -110,7 +119,7 @@ func (q *EvictionQueue) Untrack(requestID string) {
 
 	if e, ok := q.handles[requestID]; ok {
 		heap.Remove(&q.h, e.index)
-		delete(q.handles, requestID)
+		q.removeHandle(e)
 		q.settle()
 	}
 
@@ -128,10 +137,19 @@ func (q *EvictionQueue) PopIfBelow(priorityBound int) *flowcontrol.EvictionItem 
 		return nil
 	}
 	e := heap.Pop(&q.h).(*heapEntry)
-	delete(q.handles, e.item.RequestID)
+	q.removeHandle(e)
 	delete(q.allInFlight, e.item.RequestID)
 	q.settle()
 	return e.item
+}
+
+// removeHandle accounts for an entry leaving the heap. The caller holds mu.
+func (q *EvictionQueue) removeHandle(e *heapEntry) {
+	delete(q.handles, e.item.RequestID)
+	priority := e.countedPriority
+	if q.evictableByPriority[priority]--; q.evictableByPriority[priority] == 0 {
+		delete(q.evictableByPriority, priority)
+	}
 }
 
 // settle removes the failed entries from the heap and restores its order. More can fail while it does, so it
@@ -142,7 +160,7 @@ func (q *EvictionQueue) settle() {
 		kept := 0
 		for _, e := range q.h.entries {
 			if e.failed {
-				delete(q.handles, e.item.RequestID)
+				q.removeHandle(e)
 				continue
 			}
 			e.index = kept
@@ -173,6 +191,12 @@ func (q *EvictionQueue) EvictableLen() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.h.Len()
+}
+
+func (q *EvictionQueue) evictableCounts() map[int]int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return maps.Clone(q.evictableByPriority)
 }
 
 // InFlightLen returns the total number of tracked in-flight requests.

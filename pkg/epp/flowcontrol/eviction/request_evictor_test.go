@@ -138,6 +138,40 @@ func TestRequestEvictor_EvictN_ClosesEvictChannel(t *testing.T) {
 		"EvictN should store the removal reason in the registry")
 }
 
+func TestRequestEvictor_EvictableByPriority(t *testing.T) {
+	re := NewRequestEvictor(&testOrdering{}, &testFilter{}, &NoOpEvictor{})
+	q := re.queue
+	assert.Empty(t, re.EvictableByPriority())
+	a := newItem("a", -1, 0)
+	q.Track(a)
+	q.Track(newItem("b", -1, 0))
+	q.Track(newItem("c", -2, 0))
+	counts := re.EvictableByPriority()
+	require.Equal(t, map[int]int{-1: 2, -2: 1}, counts)
+	counts[-1] = 0
+	assert.Nil(t, q.PopIfBelow(-2))
+	assert.Equal(t, map[int]int{-1: 2, -2: 1}, re.EvictableByPriority())
+	a.Priority = -2
+	q.Track(a)
+	q.Track(newItem("b", 0, 0))
+	assert.Equal(t, map[int]int{-2: 2}, re.EvictableByPriority())
+	q.Untrack("a")
+	q.Untrack("a")
+	assert.Equal(t, map[int]int{-2: 1}, re.EvictableByPriority())
+	require.Equal(t, "c", q.PopIfBelow(0).RequestID)
+	assert.Empty(t, re.EvictableByPriority())
+}
+
+func TestRequestEvictor_EvictableByPriorityAfterOrderingPanic(t *testing.T) {
+	order := &panicOrdering{bad: map[string]bool{"bad": true}}
+	re := NewRequestEvictor(order, &testFilter{}, &NoOpEvictor{})
+	re.queue.Track(newItem("a", -2, 0))
+	re.queue.Track(newItem("b", -1, 0))
+	re.queue.Track(newItem("bad", -3, 0))
+	assert.Equal(t, map[int]int{-1: 1}, re.EvictableByPriority())
+	assert.Equal(t, 3, re.queue.InFlightLen())
+}
+
 func TestRequestEvictor_EvictN_ReTracksOnFailure(t *testing.T) {
 	t.Parallel()
 	re := NewRequestEvictor(&testOrdering{}, &acceptAllFilter{}, &failingEvictor{})
@@ -150,6 +184,7 @@ func TestRequestEvictor_EvictN_ReTracksOnFailure(t *testing.T) {
 	assert.Empty(t, evicted)
 
 	assert.Equal(t, 1, re.queue.EvictableLen())
+	assert.Equal(t, map[int]int{-1: 1}, re.EvictableByPriority())
 }
 
 func TestRequestEvictor_RaceBetweenEvictAndCompletion(t *testing.T) {
