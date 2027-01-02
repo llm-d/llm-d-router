@@ -19,9 +19,12 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -160,4 +163,111 @@ func TestServe_FailureDuringDrainIsReturned(t *testing.T) {
 	}}
 	err := serve(ctx, srv, cfg, lis, nil, func() { close(draining) }, failing)
 	require.ErrorIs(t, err, errBoom)
+}
+
+type errListener struct{ err error }
+
+func (l errListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l errListener) Close() error              { return nil }
+func (l errListener) Addr() net.Addr            { return &net.TCPAddr{} }
+
+func waitRecv[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(ch) > 0 }, 5*time.Second, 2*time.Millisecond)
+	return <-ch
+}
+
+func assertNoServeMetricsGoroutine(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	stack := func() string { return string(buf[:runtime.Stack(buf, true)]) }
+	require.EventuallyWithT(t, func(c *assert.CollectT) { assert.NotContains(c, stack(), "serveMetricsWithTimeout.func") }, time.Second, 5*time.Millisecond)
+}
+
+func TestServeMetrics_ShutdownDrain(t *testing.T) {
+	const wantBody = "router_test_metric 1\n"
+	for _, tc := range []struct {
+		name         string
+		timeout      time.Duration
+		releaseFirst bool
+	}{
+		{"drains_in_flight_request", 5 * time.Second, true},
+		{"shutdown_timeout_bounds_drain", 50 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			url := "http://" + lis.Addr().String()
+			started, serveDone, reqBody := make(chan struct{}, 1), make(chan error, 1), make(chan string, 1)
+			blocked, release := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancel(t.Context())
+			mux := http.NewServeMux()
+			mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+				started <- struct{}{}
+				<-blocked.Done()
+				_, _ = io.WriteString(w, wantBody)
+			})
+			var wg sync.WaitGroup
+			wg.Go(func() { serveDone <- serveMetricsWithTimeout(ctx, "", lis, mux, tc.timeout) })
+			wg.Go(func() {
+				var body []byte
+				if resp, getErr := noKeepAlive.Get(url + "/metrics"); getErr == nil {
+					body, _ = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+				}
+				reqBody <- string(body)
+			})
+			t.Cleanup(func() { release(); cancel(); wg.Wait() })
+			waitRecv(t, started)
+			start := time.Now()
+			cancel()
+			if tc.releaseFirst {
+				require.EventuallyWithT(t, func(c *assert.CollectT) { assert.Zero(c, readyzStatus(url)) }, 2*time.Second, 5*time.Millisecond)
+				require.Never(t, func() bool { return len(serveDone) > 0 }, 50*time.Millisecond, 5*time.Millisecond)
+				release()
+				require.NoError(t, waitRecv(t, serveDone))
+			} else {
+				require.NoError(t, waitRecv(t, serveDone))
+				assert.GreaterOrEqual(t, time.Since(start), 40*time.Millisecond)
+				require.Empty(t, reqBody)
+				release()
+			}
+			assert.Equal(t, wantBody, waitRecv(t, reqBody))
+			assertNoServeMetricsGoroutine(t)
+		})
+	}
+}
+
+func TestServeMetrics_ExitPaths(t *testing.T) {
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = blocker.Close() })
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name, addr string
+		ctx        context.Context
+		lis        net.Listener
+		wantErr    error
+	}{
+		{"pre_canceled_context", "127.0.0.1:0", canceledCtx, nil, nil},
+		{"bind_failure_with_live_context", blocker.Addr().String(), t.Context(), nil, syscall.EADDRINUSE},
+		{"unexpected_server_closed_with_live_context", "", t.Context(), errListener{http.ErrServerClosed}, http.ErrServerClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			if tc.lis != nil {
+				go func() { done <- serveMetricsWithTimeout(tc.ctx, "", tc.lis, http.NewServeMux(), time.Second) }()
+			} else {
+				go func() { done <- serveMetrics(tc.ctx, tc.addr, http.NewServeMux()) }()
+			}
+			serveErr := waitRecv(t, done)
+			require.ErrorIs(t, serveErr, tc.wantErr)
+			if tc.wantErr != nil {
+				assert.ErrorContains(t, serveErr, "metrics server:")
+				assert.NoError(t, tc.ctx.Err())
+			}
+			assertNoServeMetricsGoroutine(t)
+		})
+	}
 }
