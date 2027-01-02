@@ -125,6 +125,7 @@ schedulingProfiles:
 		{name: "disagg_profiles_prefill_undefined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{prefill: prefil}", wantErr: "invalid profiles.prefill of the 'disagg-profile-handler' profile handler - scheduling profile 'prefil' is not defined"},
 		{name: "disagg_profiles_encode_defined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{encode: prefill}"},
 		{name: "disagg_profiles_encode_undefined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{encode: prefil}", wantErr: "invalid profiles.encode of the 'disagg-profile-handler' profile handler - scheduling profile 'prefil' is not defined"},
+		{name: "disagg_profiles_fallback_undefined", pluginType: "disagg-profile-handler", param: "profiles", profile: "{fallback: missing}", wantErr: "invalid profiles.fallback of the 'disagg-profile-handler' profile handler - scheduling profile 'missing' is not defined"},
 		{name: "disagg_profiles_unset", pluginType: "disagg-profile-handler", param: "profiles", profile: "{}"},
 	}
 	for _, tt := range tests {

@@ -249,6 +249,23 @@ func createModelServersPDSharedStorage(decodeReplicas int) {
 	createModelServersPDWithConnector(1, decodeReplicas, constants.KVConnectorSharedStorage)
 }
 
+// The EPD fixture omits the routing sidecar so the fallback simulator runs locally.
+func createModelServersPDWithFallback() {
+	createModelServersPDSharedStorage(1)
+	createModelServersFromKustomize(epdDeploymentDir, map[string]string{
+		"${VLLM_REPLICA_COUNT_D}": "1",
+		"${DECODE_ROLE}":          "prefill-decode",
+	}, func(obj *unstructured.Unstructured) {
+		if obj.GetKind() != "Deployment" {
+			return
+		}
+		obj.SetName("vllm-fallback")
+		for _, labels := range [][]string{{"spec", "selector", "matchLabels"}, {"spec", "template", "metadata", "labels"}} {
+			gomega.Expect(unstructured.SetNestedField(obj.Object, "fallback", append(labels, "llm-d.ai/component")...)).To(gomega.Succeed())
+		}
+	})
+}
+
 func createModelServersPDMooncake(decodeReplicas int) {
 	createModelServersPDWithConnector(1, decodeReplicas, constants.KVConnectorMooncake)
 }

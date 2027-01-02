@@ -28,12 +28,12 @@ Orchestrates up to three scheduling stages per request — decode (always), and 
 
 #### What it does
 
-Runs each scheduling stage in sequence and assembles the final result from all stages that ran.
+The default stage order is `decode-first`.
 
 1. Run the decode profile (always).
 2. If a prefill decider is configured and approves the request, run the prefill profile.
 3. If an encode decider is configured and approves the request, run the encode profile.
-4. Return the assembled scheduling result with decode as the primary profile.
+4. Use the decode profile as the primary profile unless [aggregated P/D fallback](#experimental-aggregated-pd-fallback) selects a backup worker.
 
 With `stageOrder: prefill-first`, the prefill profile runs before the decode profile. The encode profile runs last in both orders, so that the endpoint that reads the encoder output is known when it runs: the prefill endpoint, or the decode endpoint when no prefill stage runs. The handler publishes that endpoint to the encode profile as the `peer-endpoint` request attribute. With [`topology-affinity-filter`](../../filter/topologyaffinity/README.md) or [`topology-affinity-scorer`](../../scorer/topologyaffinity/README.md) in the encode profile, the encode endpoint is picked close to it.
 
@@ -41,7 +41,7 @@ The prefill profile runs only for a request whose path is one of the inference A
 
 #### How It Works
 
-The handler is invoked repeatedly by the framework until all stages are complete. Each optional stage is gated by a decider: if the decider returns false for a request, the stage is marked as skipped so the handler doesn't revisit it on the next invocation. If the decode stage finds no suitable endpoint, all remaining stages are skipped and the request fails.
+The framework calls the handler until all stages are complete. When a decider skips an optional stage, the handler does not revisit it for that request. By default, the request fails if Decode or a required Prefill stage finds no eligible endpoint.
 
 #### Inputs consumed
 
@@ -56,6 +56,7 @@ The handler is invoked repeatedly by the framework until all stages are complete
 | `profiles.decode` | `string` | No | `"decode"` | Name of the decode scheduling profile. An explicit name must match a configured scheduling profile. |
 | `profiles.prefill` | `string` | No | `"prefill"` | Name of the prefill scheduling profile. An explicit name must match a configured scheduling profile. |
 | `profiles.encode` | `string` | No | `"encode"` | Name of the encode scheduling profile. An explicit name must match a configured scheduling profile. |
+| `profiles.fallback` | `string` | No | - | Name of a separate aggregated scheduling profile for `decode-first`. |
 | `deciders.prefill` | `string` | No | — | Name of the prefill decider plugin. When set, enables P/D disaggregation (`decode-first` only). |
 | `deciders.encode` | `string` | No | — | Name of the encode decider plugin. When set, enables E disaggregation. |
 | `reportPrefillRank` | `bool` | No | `false` | Send the prefill endpoint `RankIndex` in `x-llm-d-prefiller-data-parallel-rank` even when `RankByHeader` is false. Set to `true` for multi-port SGLang prefill pools so the sidecar sets `disagg_prefill_dp_rank` on both legs. |
@@ -91,7 +92,21 @@ plugins:
 
 - Without a configured decider, the corresponding stage is disabled for all requests — this is a static decision at startup, not per-request.
 - The names in `deciders.prefill` and `deciders.encode` must match plugin names declared earlier in the same configuration.
-- When using P/D disaggregation, a `PrefixCachePlugin` must be configured in the prefill and decode scheduling profiles.
+- `prefix-based-pd-decider` requires prefix cache data on the selected decode endpoint.
+
+#### Experimental Aggregated P/D Fallback
+
+In `decode-first` mode, set `profiles.fallback` to a separate scheduling profile. If filters leave no eligible endpoint for Decode or required Prefill, the handler tries the fallback profile once before forwarding the request. This includes capacity filters such as `utilization-filter` with `fallbackOnEmpty: false`. Each new request starts with Decode.
+
+If `prefix-based-pd-decider` declines a busy Prefill worker after selection, Decode runs Prefill locally. Skipping Prefill, an unavailable Encode stage alone, and admission or flow control rejections before scheduling do not trigger fallback. The handler does not retry requests after forwarding.
+
+Fallback skips the encode profile. Choose backup workers in the same InferencePool that can run Prefill and Decode locally, plus Encode for multimodal requests. Both `decode-filter` and `prefill-filter` match `prefill-decode` workers. Use `label-selector-filter` to exclude backup workers from both normal profiles, as in the [example configuration](../../../../../../../test/e2e/testdata/configs/aggregated-fallback.yaml).
+
+For `Prefer: if-available` requests, `prefix-based-pd-decider` checks the selected backup worker's prefix cache.
+
+The loader adds the configured saturation detector to every profile only if it implements `Filter`. With [`max-saturation-detector`](../../../flowcontrol/saturationdetector/composite/README.md), list the child filters explicitly in each profile that needs them, including fallback.
+
+If fallback also fails, the request returns `429 rejected-saturated` only when saturation detectors removed the last candidate from every failed profile. Otherwise, filtering failures return `503 rejected-no-endpoints`.
 
 ---
 
