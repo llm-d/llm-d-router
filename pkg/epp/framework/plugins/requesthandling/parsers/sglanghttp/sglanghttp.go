@@ -221,7 +221,7 @@ func (p *SGLangHTTPParser) parseGenerateRequest(ctx context.Context, rawBody []b
 func decodeGenerateEnvelope(rawBody []byte) (bodyMap map[string]any, tokenIDs []uint32, strict bool, err error) {
 	bodyMap, strict = parserutil.UnmarshalStrictEnvelopeFunc(rawBody, func(key []byte, i int) (int, bool) {
 		if string(key) == reqcommon.FieldInputIDs {
-			if ids, end, ok := request.ScanCanonicalTokenIDs(rawBody, i); ok {
+			if ids, end, ok := reqcommon.ScanCanonicalTokenIDs(rawBody, i); ok {
 				tokenIDs = ids
 				return end, true
 			}
@@ -312,7 +312,7 @@ func parseText(data json.RawMessage) (string, error) {
 }
 
 // parseInputIDs decodes a flat input_ids array. tryCanonical is false if the
-// caller has already tried request.ParseCanonicalTokenIDs on it.
+// caller has already tried reqcommon.ParseCanonicalTokenIDs on it.
 func parseInputIDs(data json.RawMessage, tryCanonical bool) ([]uint32, error) {
 	// Strict on purpose: the fallback is a []uint32 decode, which refuses every
 	// decimal form, and the raw input_ids are forwarded to SGLang either way.
@@ -320,7 +320,7 @@ func parseInputIDs(data json.RawMessage, tryCanonical bool) ([]uint32, error) {
 	// still refuse "1e0", so the two paths would disagree on which decimals a
 	// client may send.
 	if tryCanonical {
-		if ids, ok := request.ParseCanonicalTokenIDs(data); ok {
+		if ids, ok := reqcommon.ParseCanonicalTokenIDs(data); ok {
 			return ids, nil
 		}
 	}

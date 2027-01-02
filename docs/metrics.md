@@ -731,6 +731,8 @@ when the producer is created; observations require prefix lookups.
 | `llm_d_epp_prefix_indexer_hit_ratio` | Histogram | `plugin_name`, `plugin_type` | Prefix-match hit ratio. |
 | `llm_d_epp_prefix_indexer_hit_bytes` | Histogram | `plugin_name`, `plugin_type` | Bytes matched per lookup. |
 
+The hit metrics are recorded for the same endpoint as the [prefix cache prediction](#prefix-cache-prediction).
+
 ### Prefix cache prediction
 
 The `approx-prefix-cache-producer` and the `precise-prefix-cache-producer` emit these metrics,
@@ -1495,8 +1497,11 @@ These metrics are owned by the EPP Flow Control layer.
 *   **Type:** Gauge
 *   **Labels:** `priority`, `inference_pool`
 *   **Description:** Byte-size counterpart of `llm_d_epp_flow_control_capacity_utilization_requests`: the
-    fraction of a priority band's effective byte-size capacity currently occupied (0.0-1.0),
-    aggregated over every flow in the band, with the same default-denominator fallback.
+    fraction of a priority band's effective byte-size capacity currently occupied,
+    aggregated over every flow in the band. For a band that does not configure `maxBytes`, the
+    denominator is its share of the global `flowControl.maxBytes`, so the ratio moves when
+    a band is added or removed. It can exceed 1.0 when that share shrinks below the queued bytes, or
+    when an empty band accepts a request larger than its share.
 *   **Usage:** Memory-pressure equivalent of the request-count ratio; a band can hit its `maxBytes`
     ceiling long before its `maxRequests` one when payloads are large. The same global-cap caveat
     applies — compare against `llm_d_epp_flow_control_global_capacity_utilization_bytes`.

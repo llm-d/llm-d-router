@@ -514,7 +514,9 @@ func (p *Processor) hasCapacity(flowQueue flowcontrol.FlowQueueAccessor, itemByt
 	if global.CapacityRequests > 0 && global.Len+1 > global.CapacityRequests {
 		return false, false, snapshot, nil
 	}
-	if band.CapacityBytes > 0 && band.ByteSize+itemByteSize > band.CapacityBytes {
+	// Without this exception, a request larger than the band's share could never be queued.
+	fitsEmptyBand := band.CapacityBytesIsShare && band.Len == 0
+	if !fitsEmptyBand && band.CapacityBytes > 0 && band.ByteSize+itemByteSize > band.CapacityBytes {
 		return false, false, snapshot, nil
 	}
 	if band.CapacityRequests > 0 && band.Len+1 > band.CapacityRequests {
@@ -574,8 +576,8 @@ func (p *Processor) recordPoolCapacity(pool []fwkdl.Endpoint) {
 // is configured. It reads one CapacitySnapshot per configured band; the metric contract (names, labels, semantics)
 // is defined by #2102.
 //
-// Band capacities always resolve to a value (applyDefaults supplies a fallback), so every configured band reports.
-// Global capacity is optional, so its series is omitted when unset rather than reported as a misleading 0.
+// Band capacities always resolve to a value (the registry supplies a fallback for unset limits), so every configured
+// band reports. Global capacity is optional, so its series is omitted when unset rather than reported as a misleading 0.
 func (p *Processor) recordCapacityUtilization() {
 	var global contracts.CapacityDimension
 	for _, priority := range p.registry.AllOrderedPriorityLevels() {

@@ -22,8 +22,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-
-	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 )
 
 // isTokenIDStart reports whether c can begin a JSON number in the form the
@@ -35,15 +33,15 @@ func isTokenIDStart(c byte, allowNonCanonical bool) bool {
 	return (c >= '0' && c <= '9') || (allowNonCanonical && c == '-')
 }
 
-// parseCanonicalTokenIDArrays parses a non-empty JSON array of token-ID
+// ParseTokenIDArrays parses a non-empty JSON array of token IDs or of token-ID
 // arrays. It reads the non-canonical number forms ParseTokenIDList reads,
-// because both of its callers fall back through reqcommon.ParseTokenIDs.
+// because its callers fall back through ParseTokenIDs.
 //
 // ok is false when data is not token IDs. err is non-nil only when data opens
 // an array whose first element is a number and a later element is not a token
 // ID: the error is the one the []any fallback produces for that element, so
 // the caller can return it without that decode.
-func parseCanonicalTokenIDArrays(data []byte) ([][]uint32, bool, error) {
+func ParseTokenIDArrays(data []byte) ([][]uint32, bool, error) {
 	i := skipJSONSpace(data, 0)
 	if i >= len(data) || data[i] != '[' {
 		return nil, false, nil
@@ -120,64 +118,59 @@ func ParseCanonicalTokenIDs(data []byte) ([]uint32, bool) {
 // ParseTokenIDList parses a non-empty JSON array of token IDs in any number
 // form encoding/json reads — the canonical integers, plus whole decimals
 // ("12345.0") and exponents ("1e0") — and keeps the values
-// reqcommon.ParseTokenIDs keeps: an integral number in [0, MaxUint32].
+// ParseTokenIDs keeps: an integral number in [0, MaxUint32].
 //
 // It is for a caller whose fallback reads those forms too, which is a
-// fallback through reqcommon.ParseTokenIDs. A caller whose fallback decodes
+// fallback through ParseTokenIDs. A caller whose fallback decodes
 // into []uint32 rejects every other form, so reading one here would pass on
 // input it would otherwise have refused, and it must keep using
 // ParseCanonicalTokenIDs.
-func ParseTokenIDList(data []byte) ([]uint32, bool) {
-	tokenIDs, ok, _ := parseCanonicalTokenIDs(data, true)
-	return tokenIDs, ok
+//
+// ok is false unless data is a non-empty flat array of token IDs. err is
+// non-nil only when an element is not a token ID: it is an
+// InvalidTokenIDsError that wraps the error ParseTokenIDs returns for it.
+func ParseTokenIDList(data []byte) ([]uint32, bool, error) {
+	return parseCanonicalTokenIDs(data, true)
 }
 
 // ScanTokenIDList is ParseTokenIDList for an array that starts at data[i], with
 // the rest of the request body after it. It also returns the index after the
-// array, so that a reqcommon.FieldScanner can read the IDs while the body is
+// array, so that a FieldScanner can read the IDs while the body is
 // validated. ok is false when the value there is not such an array.
 func ScanTokenIDList(data []byte, i int) (tokenIDs []uint32, end int, ok bool) {
-	return scanTokenIDs(data, i, true)
+	tokenIDs, end, ok, _ = scanTokenIDs(data, i, true)
+	return tokenIDs, end, ok
 }
 
 // ScanCanonicalTokenIDs is ScanTokenIDList for the IDs that
 // ParseCanonicalTokenIDs reads.
 func ScanCanonicalTokenIDs(data []byte, i int) (tokenIDs []uint32, end int, ok bool) {
-	return scanTokenIDs(data, i, false)
+	tokenIDs, end, ok, _ = scanTokenIDs(data, i, false)
+	return tokenIDs, end, ok
 }
 
-func scanTokenIDs(data []byte, i int, allowNonCanonical bool) ([]uint32, int, bool) {
+func scanTokenIDs(data []byte, i int, allowNonCanonical bool) ([]uint32, int, bool, error) {
 	if i >= len(data) || data[i] != '[' {
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 	i = skipJSONSpace(data, i+1)
 	if i >= len(data) || !isTokenIDStart(data[i], allowNonCanonical) {
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
 	// Token IDs hold no bracket, so the array ends at the first one.
 	length := bytes.IndexByte(data[i:], ']')
 	if length < 0 {
-		return nil, 0, false
+		return nil, 0, false, nil
 	}
-	tokenIDs, end, ok, _ := parseCanonicalTokenIDArray(data, i, make([]uint32, 0, jsonTokenCount(data[i:i+length])), allowNonCanonical)
-	return tokenIDs, end, ok
+	return parseCanonicalTokenIDArray(data, i, make([]uint32, 0, jsonTokenCount(data[i:i+length])), allowNonCanonical)
 }
 
 // parseCanonicalTokenIDs parses one flat array. ok is false when data is not
 // one; err is non-nil only when the array opened with a number and a later
 // element is not a token ID, the error the []any fallback produces.
 func parseCanonicalTokenIDs(data []byte, allowNonCanonical bool) ([]uint32, bool, error) {
-	i := skipJSONSpace(data, 0)
-	if i >= len(data) || data[i] != '[' {
-		return nil, false, nil
-	}
-	i = skipJSONSpace(data, i+1)
-	if i >= len(data) || data[i] == ']' || data[i] == '[' || !isTokenIDStart(data[i], allowNonCanonical) {
-		return nil, false, nil
-	}
-
-	tokenIDs, i, ok, err := parseCanonicalTokenIDArray(data, i, make([]uint32, 0, jsonTokenCount(data[i:])), allowNonCanonical)
-	if !ok || skipJSONSpace(data, i) != len(data) {
+	tokenIDs, end, ok, err := scanTokenIDs(data, skipJSONSpace(data, 0), allowNonCanonical)
+	if !ok || skipJSONSpace(data, end) != len(data) {
 		return nil, false, err
 	}
 	return tokenIDs, true, nil
@@ -187,7 +180,7 @@ func parseCanonicalTokenIDs(data []byte, allowNonCanonical bool) ([]uint32, bool
 // tokenIDs, starting at data[i] and returning the offset just past the
 // closing ']'. The canonical form is a plain decimal integer; with
 // allowNonCanonical the other JSON number forms are read where the scanner
-// meets them, with the values reqcommon.ParseTokenIDs keeps, so a client
+// meets them, with the values ParseTokenIDs keeps, so a client
 // that serializes token IDs from float data ("12345.0") or writes an
 // exponent ("1e0") costs no more than an integer client.
 //
@@ -264,9 +257,9 @@ func parseCanonicalTokenIDArray(data []byte, i int, tokenIDs []uint32, allowNonC
 			}
 		}
 		if routed {
-			id, end, ok := parseJSONNumberTokenID(data, start)
+			id, end, ok, err := parseJSONNumberTokenID(data, start, index)
 			if !ok {
-				return nil, 0, false, invalidTokenIDError(data, start, index)
+				return nil, 0, false, err
 			}
 			tokenIDs = append(tokenIDs, id)
 			i = end
@@ -289,24 +282,33 @@ func parseCanonicalTokenIDArray(data []byte, i int, tokenIDs []uint32, allowNonC
 	}
 }
 
-// parseJSONNumberTokenID reads the JSON number at data[start] and reports
-// whether its value is a token ID: an integral number in [0, MaxUint32],
-// the values reqcommon.ParseTokenIDs keeps. It returns the offset of the
-// first byte past the literal.
-func parseJSONNumberTokenID(data []byte, start int) (uint32, int, bool) {
-	end := start
+// parseJSONNumberTokenID reads the JSON number at data[start] as a token ID: an
+// integral number in [0, MaxUint32], the values ParseTokenIDs keeps. It also
+// returns the offset of the first byte past the literal. err is the error
+// ParseTokenIDs produces for the element at index. It is nil when json.Unmarshal
+// reports the problem instead: a literal that is not valid JSON, or a value no
+// float64 holds.
+func parseJSONNumberTokenID(data []byte, start, index int) (id uint32, end int, ok bool, err error) {
+	end = start
 	for end < len(data) && !isJSONNumberDelimiter(data[end]) {
 		end++
 	}
 	raw := data[start:end]
 	if !json.Valid(raw) {
-		return 0, 0, false
+		return 0, 0, false, nil
 	}
-	v, err := strconv.ParseFloat(string(raw), 64)
-	if err != nil || v < 0 || v != math.Trunc(v) || v > math.MaxUint32 || v > float64(math.MaxInt) {
-		return 0, 0, false
+	v, parseErr := strconv.ParseFloat(string(raw), 64)
+	if parseErr != nil {
+		return 0, 0, false, nil
 	}
-	return uint32(v), end, true //#nosec G115 -- integral and in [0, MaxUint32] above
+	if v >= 0 && v == math.Trunc(v) && v <= math.MaxUint32 && v <= float64(math.MaxInt) {
+		return uint32(v), end, true, nil //#nosec G115 -- integral and in [0, MaxUint32] above
+	}
+	n, err := NonNegativeInt(v)
+	if err != nil {
+		return 0, 0, false, &InvalidTokenIDsError{fmt.Errorf("token id at index %d: %w", index, err)}
+	}
+	return 0, 0, false, &InvalidTokenIDsError{fmt.Errorf("token id at index %d is above the uint32 range: %d", index, n)}
 }
 
 // isJSONNumberDelimiter reports whether c can follow a JSON number inside an
@@ -319,58 +321,20 @@ func isJSONNumberDelimiter(c byte) bool {
 	return false
 }
 
-// invalidTokenIDsError reports that a JSON array whose first element is a
+// InvalidTokenIDsError reports that a JSON array whose first element is a
 // number holds an element that is not a token ID. It wraps the error the
-// []any fallback produces for that element, so an owner can return it
-// without that fallback's per-token allocation; GenerateRequest tells it
-// from the other decode errors with errors.As and skips its own fallback.
-type invalidTokenIDsError struct {
+// []any fallback produces for that element, so a caller that finds it with
+// errors.As can skip that fallback and its per-token allocation.
+type InvalidTokenIDsError struct {
 	err error
 }
 
-func (e *invalidTokenIDsError) Error() string { return e.err.Error() }
-func (e *invalidTokenIDsError) Unwrap() error { return e.err }
-
-// invalidTokenIDError reports the error reqcommon.ParseTokenIDs produces for
-// the JSON number at data[start] at the given index, or nil when the fallback
-// reports something else instead: a literal that is not valid JSON, or a
-// value no float64 holds, which json.Unmarshal reports.
-func invalidTokenIDError(data []byte, start, index int) error {
-	end := start
-	for end < len(data) && !isJSONNumberDelimiter(data[end]) {
-		end++
-	}
-	raw := data[start:end]
-	if !json.Valid(raw) {
-		return nil
-	}
-	v, err := strconv.ParseFloat(string(raw), 64)
-	if err != nil {
-		return nil
-	}
-	if n, err := reqcommon.NonNegativeInt(v); err != nil {
-		return &invalidTokenIDsError{fmt.Errorf("token id at index %d: %w", index, err)}
-	} else if int64(n) > math.MaxUint32 {
-		return &invalidTokenIDsError{fmt.Errorf("token id at index %d is above the uint32 range: %d", index, n)}
-	}
-	return nil
-}
+func (e *InvalidTokenIDsError) Error() string { return e.err.Error() }
+func (e *InvalidTokenIDsError) Unwrap() error { return e.err }
 
 // jsonTokenCount is an upper bound on the elements of a token-ID array: its
 // comma count plus one. Commas inside a string element only size the result
 // larger.
 func jsonTokenCount(data []byte) int {
 	return bytes.Count(data, []byte{','}) + 1
-}
-
-func skipJSONSpace(data []byte, i int) int {
-	for i < len(data) {
-		switch data[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
 }

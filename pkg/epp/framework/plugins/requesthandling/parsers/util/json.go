@@ -55,28 +55,13 @@ func UnmarshalEnvelope(data []byte, rawFields ...string) (map[string]any, error)
 	}
 
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		if fallbackErr := Unmarshal(data, &fields); fallbackErr != nil {
-			return nil, fallbackErr
-		}
+	if err := Unmarshal(data, &fields); err != nil {
+		return nil, err
 	}
-	fallback := make(map[string]any, len(fields))
-	for key, raw := range fields {
-		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
-			fallback[key] = raw
-			continue
-		}
-		var value any
-		decode := Unmarshal
-		if raw[0] == '"' {
-			decode = json.Unmarshal
-		}
-		if err := decode(raw, &value); err != nil {
-			return nil, err
-		}
-		fallback[key] = value
+	if fields != nil {
+		return nil, errors.New("envelope scanner rejected a valid JSON object")
 	}
-	return fallback, nil
+	return map[string]any{}, nil
 }
 
 // UnmarshalStrictEnvelope is UnmarshalEnvelope for callers that decode a raw
@@ -99,19 +84,12 @@ func UnmarshalStrictEnvelopeFunc(data []byte, scan reqcommon.FieldScanner, rawFi
 // scanEnvelope reads the envelope in one pass. ok is false if data is not a valid
 // JSON object. strict is the condition of UnmarshalStrictEnvelope.
 func scanEnvelope(data []byte, scan reqcommon.FieldScanner, rawFields []string) (result map[string]any, strict, ok bool) {
-	result = make(map[string]any, 8)
-	keys := 0
-	ok, float64Safe, _ := reqcommon.VisitJSONObjectNumbers(data, scan, func(keyBytes []byte, raw json.RawMessage, plainASCII bool) error {
-		keys++
-		key := reqcommon.InternKey(keyBytes)
+	return reqcommon.DecodeFields(data, scan, func(key string, raw json.RawMessage, plainASCII bool) any {
 		if raw[0] == '{' || raw[0] == '[' || slices.Contains(rawFields, key) {
-			result[key] = raw
-			return nil
+			return raw
 		}
-		result[key] = DecodeValidScalar(raw, plainASCII)
-		return nil
+		return DecodeValidScalar(raw, plainASCII)
 	})
-	return result, ok && float64Safe && keys == len(result), ok
 }
 
 // DecodeValidScalar decodes a validated JSON scalar token (string, boolean,

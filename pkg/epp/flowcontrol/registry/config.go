@@ -43,8 +43,8 @@ const (
 )
 
 const (
-	// defaultPriorityBandMaxBytes is the default byte-size capacity for a priority band if not explicitly
-	// configured. It is set to 1 GB.
+	// defaultPriorityBandMaxBytes is the default byte-size capacity for a priority band if neither the band nor
+	// the global byte limit is set. It is set to 1 GB.
 	defaultPriorityBandMaxBytes uint64 = 1_000_000_000
 	// defaultPriorityBandMaxRequests is the default request-count capacity for a priority band if not
 	// explicitly configured. Together with the default request TTL (60s), it only binds when a band's
@@ -147,9 +147,9 @@ type PriorityBandConfig struct {
 	FairnessPolicy flowcontrol.FairnessPolicy
 
 	// MaxBytes defines the maximum total byte size for this priority band.
-	// Optional: Defaults to defaultPriorityBandMaxBytes (1 GB). A value of 0 is treated as unset and receives the
-	// default; per-band limits are always bounded, unlike the optional global limits. To effectively remove the
-	// bound, set an explicit large value.
+	// Optional: A value of 0 is treated as unset and resolves at read time, see priorityBand.capacityDimension.
+	// Per-band limits are always bounded, unlike the optional global limits. To effectively remove the bound, set
+	// an explicit large value.
 	MaxBytes uint64
 
 	// MaxRequests defines the maximum total request count for this priority band.
@@ -455,9 +455,6 @@ func (p *PriorityBandConfig) applyDefaults(defaults PriorityBandPolicyDefaults) 
 			return fmt.Errorf("no default ordering policy provided and none set on band %d", p.Priority)
 		}
 		p.OrderingPolicy = defaults.OrderingPolicy
-	}
-	if p.MaxBytes == 0 {
-		p.MaxBytes = defaultPriorityBandMaxBytes
 	}
 	if p.FairnessPolicy == nil {
 		if defaults.FairnessPolicy == nil {
