@@ -82,13 +82,17 @@ func (it *ecMooncakeItem) transferItem() map[string]any {
 	return map[string]any{ecMooncakeFieldMMHash: it.ecMMHash, ecMooncakeFieldTransferID: it.transferID}
 }
 
+func (s *Server) ecMooncakeConsumerHost(prefillEndPoint string) string {
+	if prefillEndPoint != "" {
+		return routing.ExtractHost(prefillEndPoint)
+	}
+	return s.config.ECMooncakePodIP
+}
+
 // ecMooncakeConsumerZMQ returns the TP-rank-0 control address of the EC
 // consumer for a request routed to prefillEndPoint.
 func (s *Server) ecMooncakeConsumerZMQ(prefillEndPoint string) (string, error) {
-	host := s.config.ECMooncakePodIP
-	if prefillEndPoint != "" {
-		host = routing.ExtractHost(prefillEndPoint)
-	}
+	host := s.ecMooncakeConsumerHost(prefillEndPoint)
 	if host == "" {
 		return "", errors.New("no ec-mooncake consumer address: request has no prefiller and --ec-mooncake-pod-ip is unset")
 	}
@@ -414,6 +418,15 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 				fail(fmt.Errorf("failed to rewrite request after encoder: %w", err))
 				return
 			}
+			pushes := &ecMooncakePushes{
+				host:        s.ecMooncakeConsumerHost(prefillEndPoint),
+				port:        s.config.ECMooncakePort,
+				transferIDs: make([]string, len(items)),
+			}
+			for i := range items {
+				pushes.transferIDs[i] = items[i].transferID
+			}
+			r = r.WithContext(context.WithValue(r.Context(), ecMooncakePushesKey, pushes))
 			if transfers < len(items) {
 				logger.Info("warning: some multimodal items have no ec-mooncake transfer; the consumer processes them itself",
 					"requestID", requestID, "transfers", transfers, "items", len(items))

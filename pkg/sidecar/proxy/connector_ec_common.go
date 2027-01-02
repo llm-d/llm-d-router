@@ -407,5 +407,6 @@ func (s *Server) runPDPipeline(
 	observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
 	if decodeStatus.failed() {
 		observeStageError(r.Context(), routing.StageDecode)
+		cancelRejectedECMooncake(r.Context(), decodeStatus.statusCode)
 	}
 }
