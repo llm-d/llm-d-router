@@ -248,11 +248,10 @@ func (s *ReplaceMediaURLsStep) Execute(ctx context.Context, reqCtx *pipeline.Req
 		return fmt.Errorf("too many multimodal entries: got %d, max %d: %w", len(refs), s.maxMultimodalEntries, pipeline.ErrBadRequest)
 	}
 
-	// Every inline input_audio ref is validated before any download starts:
-	// these checks are local, so a request that will be rejected anyway does not
-	// first pull megabytes for its audio_url / video_url refs. Checking inside
-	// the download loop would let a late inline ref land after earlier downloads
-	// had already started.
+	// Local checks (inline input_audio and data: URIs) run before any download
+	// starts, so a request that will be rejected anyway does not pull remote
+	// URLs first. Inline input_audio runs ahead of data: URIs so its validation
+	// errors take precedence when both are invalid.
 	for _, ref := range refs {
 		if !ref.isInline {
 			continue
@@ -262,10 +261,21 @@ func (s *ReplaceMediaURLsStep) Execute(ctx context.Context, reqCtx *pipeline.Req
 		}
 	}
 
-	// Cancel any in-flight downloads when Execute returns early (cancelled
-	// context or a rejected data URI), so goroutines do not outlive the step.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ref.isInline || !isDataURI(ref.url) {
+			continue
+		}
+		if err := s.validateDataURI(ref); err != nil {
+			return err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(s.maxConcurrentDownloads)
@@ -279,22 +289,7 @@ func (s *ReplaceMediaURLsStep) Execute(ctx context.Context, reqCtx *pipeline.Req
 		if err := gCtx.Err(); err != nil {
 			break
 		}
-		if ref.isInline {
-			continue
-		}
-		if isDataURI(ref.url) {
-			// Validate only: the slot is already the payload.
-			contentType, b64, err := parseDataURI(ref.url)
-			if err != nil {
-				return fmt.Errorf("parsing data URI at %s: %w: %w", ref.location, err, pipeline.ErrBadRequest)
-			}
-			if !s.allowedContentTypeForModality(contentType, ref.modality) {
-				return fmt.Errorf("data URI content type %q not allowed for %s at %s: %w", contentType, ref.modality, ref.location, pipeline.ErrBadRequest)
-			}
-			if s.enforceInlineSize(ref.modality) && s.inlineSizeExceeded(b64, ref.modality) {
-				return fmt.Errorf("data URI at %s exceeds size limit for %s: %w",
-					ref.location, ref.modality, pipeline.ErrBadRequest)
-			}
+		if ref.isInline || isDataURI(ref.url) {
 			continue
 		}
 		downloadCount++
@@ -505,6 +500,24 @@ func (s *ReplaceMediaURLsStep) validateInlineAudio(ref mediaRef) error {
 	}
 	if s.inlineSizeExceeded(ref.data, ref.modality) {
 		return fmt.Errorf("input_audio at %s exceeds size limit: %w", ref.location, pipeline.ErrBadRequest)
+	}
+	return nil
+}
+
+// validateDataURI checks one data: URI ref: a valid base64 data URI, a MIME
+// allowed for the ref's modality, and a payload within the modality's inline
+// cap when enforced.
+func (s *ReplaceMediaURLsStep) validateDataURI(ref mediaRef) error {
+	contentType, b64, err := parseDataURI(ref.url)
+	if err != nil {
+		return fmt.Errorf("parsing data URI at %s: %w: %w", ref.location, err, pipeline.ErrBadRequest)
+	}
+	if !s.allowedContentTypeForModality(contentType, ref.modality) {
+		return fmt.Errorf("data URI content type %q not allowed for %s at %s: %w", contentType, ref.modality, ref.location, pipeline.ErrBadRequest)
+	}
+	if s.enforceInlineSize(ref.modality) && s.inlineSizeExceeded(b64, ref.modality) {
+		return fmt.Errorf("data URI at %s exceeds size limit for %s: %w",
+			ref.location, ref.modality, pipeline.ErrBadRequest)
 	}
 	return nil
 }
