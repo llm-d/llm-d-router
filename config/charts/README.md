@@ -506,7 +506,9 @@ OOM kills during large or concurrent uploads.
   bytes across all active requests. The default is one sixteenth of
   `GOMEMLIMIT`, or `256MiB` when `GOMEMLIMIT` is unset. Peak Go heap during
   parsing, rewriting, and serialization is several times the buffered body
-  bytes, so leave headroom for the Go runtime, plugins, and responses. When
+  bytes, so leave headroom for the Go runtime, plugins, and responses. A
+  response that is not streamed is buffered outside this budget, up to `32MiB`
+  or half of this limit, whichever is smaller. When
   concurrent requests exhaust this budget, the EPP returns HTTP 429. If flow
   control queueing is enabled, queued requests hold their bodies until dispatch
   or rejection, so size flow-control queue `maxBytes` within this limit.

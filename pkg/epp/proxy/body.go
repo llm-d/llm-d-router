@@ -192,7 +192,7 @@ type eppResponseBody struct {
 	upstream io.ReadCloser
 	resp     *http.Response
 	mode     engine.BodyMode
-	// hold buffers a body the engine rewrites until io.EOF.
+	// hold withholds a body the engine rewrites until the session returns it.
 	hold bool
 	// finishOnClose defers end-of-stream completion until Close so an
 	// in-process caller scanning SSE can finish processing the final chunk
@@ -234,7 +234,9 @@ func (b *eppResponseBody) read(p []byte) (int, error) {
 	for {
 		if len(b.pending) > 0 {
 			n := copy(p, b.pending)
-			b.pending = b.pending[n:]
+			if b.pending = b.pending[n:]; len(b.pending) == 0 {
+				b.pending = nil // an empty slice would keep the array of an oversized body
+			}
 			return n, nil
 		}
 		if b.err != nil {
@@ -245,15 +247,13 @@ func (b *eppResponseBody) read(p []byte) (int, error) {
 		m := copy(p, out)
 		b.pending = append(b.pending, out[m:]...)
 		if err == io.EOF {
-			switch {
-			case b.finishOnClose:
+			if b.finishOnClose {
 				b.eof = true
 				b.eofAt = time.Now()
-			case b.hold:
-				// chunk returned nothing, so pending is empty.
-				b.pending = b.finish()
-			default:
-				b.pending = append(b.pending, b.finish()...)
+			} else if rest := b.finish(); len(b.pending) == 0 {
+				b.pending = rest
+			} else {
+				b.pending = append(b.pending, rest...)
 			}
 		}
 		if err != nil {
@@ -271,11 +271,8 @@ func (b *eppResponseBody) chunk(data []byte) []byte {
 		return nil
 	}
 	out, _ := b.c.sess.OnResponseBodyChunk(b.c.callCtx, data, false)
-	if b.mode == engine.BodyModeBuffer {
-		// The session copies a buffered body and returns it at the end.
-		if b.hold {
-			return nil
-		}
+	if b.mode == engine.BodyModeBuffer && !b.hold {
+		// The session buffers a copy to parse and returns it later.
 		out = data
 	}
 	b.c.sess.ObserveForwardedResponse(out, false)

@@ -454,7 +454,7 @@ func (s *StreamingServer) process(
 		case *extProcPb.ProcessingRequest_ResponseBody:
 			endOfStream := v.ResponseBody.GetEndOfStream()
 			out, dynMeta := sess.OnResponseBodyChunk(ctx, v.ResponseBody.GetBody(), endOfStream)
-			if respBodyMode == engine.BodyModeStream || respBodyMode == engine.BodyModeOpaque || endOfStream {
+			if respBodyMode == engine.BodyModeStream || respBodyMode == engine.BodyModeOpaque || endOfStream || len(out) > 0 {
 				st.respBodyResp = generateResponseBodyResponses(out, endOfStream, dynMeta)
 			}
 		case *extProcPb.ProcessingRequest_ResponseTrailers:

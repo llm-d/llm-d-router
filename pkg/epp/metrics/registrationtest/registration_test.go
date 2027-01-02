@@ -66,7 +66,22 @@ func TestRegisterWithOptionsReachesTheScrape(t *testing.T) {
 	require.Equal(t, []uint64{1, 2}, cumulativeCounts(itl))
 }
 
+func TestOversizedResponsesReachTheScrape(t *testing.T) {
+	metrics.Register()
+	const name = "llm_d_epp_response_oversized_total"
+	before := gatherMetric(t, name).GetCounter().GetValue()
+	metrics.RecordOversizedResponse()
+	require.Equal(t, before+1, gatherMetric(t, name).GetCounter().GetValue())
+}
+
 func gatherHistogram(t *testing.T, name string) *dto.Histogram {
+	t.Helper()
+	histogram := gatherMetric(t, name).GetHistogram()
+	require.NotNil(t, histogram)
+	return histogram
+}
+
+func gatherMetric(t *testing.T, name string) *dto.Metric {
 	t.Helper()
 	families, err := ctrlmetrics.Registry.Gather()
 	require.NoError(t, err)
@@ -75,9 +90,7 @@ func gatherHistogram(t *testing.T, name string) *dto.Histogram {
 			continue
 		}
 		require.Len(t, family.GetMetric(), 1)
-		histogram := family.GetMetric()[0].GetHistogram()
-		require.NotNil(t, histogram)
-		return histogram
+		return family.GetMetric()[0]
 	}
 	t.Fatalf("metric family %q not gathered", name)
 	return nil
