@@ -405,6 +405,13 @@ type Pool struct {
 	// loggedSkewedPods holds the pods whose batches arrived stamped ahead of
 	// this host's clock, so that is logged once per pod rather than per batch.
 	loggedSkewedPods sync.Map
+
+	// baseModels is the list given to SetBaseModels.
+	baseModels []string
+
+	// loggedBaseModels holds the topic model names missing from baseModels
+	// that were already logged, so each is logged once per pool.
+	loggedBaseModels sync.Map
 }
 
 // NewPool creates a Pool with a sharded worker setup.
@@ -554,6 +561,28 @@ func (p *Pool) addQueueDepth(delta int64) {
 // so setting it on both would record one batch twice, under two spans.
 func (p *Pool) SetEventFreshness(freshness *kvcache.EventFreshness) {
 	p.eventFreshness = freshness
+}
+
+// SetBaseModels gives the served names of the base model. Blocks stored without
+// a LoRA name are then hashed under the first one, whatever model name the topic
+// carries. Requests have to be hashed the same way. Call it before the first
+// batch.
+func (p *Pool) SetBaseModels(names []string) {
+	p.baseModels = names
+}
+
+// baseModelName returns the model name to hash blocks without a LoRA name under.
+func (p *Pool) baseModelName(ctx context.Context, topicModel string) string {
+	if len(p.baseModels) == 0 {
+		return topicModel
+	}
+	if topicModel != "" && !slices.Contains(p.baseModels, topicModel) {
+		if _, logged := p.loggedBaseModels.LoadOrStore(topicModel, struct{}{}); !logged {
+			log.FromContext(ctx).Info("KV event topic names a base model that is not in baseModels, so requests for that name do not match its blocks",
+				"modelName", topicModel, "baseModels", p.baseModels)
+		}
+	}
+	return p.baseModels[0]
 }
 
 // GroupCatalog returns the KV cache group metadata learned from events.
@@ -1674,6 +1703,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 		"modelName", modelName,
 		"eventCount", len(batch.Events))
 	modelSeed := xxhash.Sum64String(modelName)
+	baseModel := p.baseModelName(ctx, modelName)
 
 	prefixIndex := &batchIndex{}
 	prefixIndex.Index, prefixIndex.flush = kvblock.BatchWrites(p.indexFor(ctx))
@@ -1709,7 +1739,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 
 			// Use LoRA name as model identifier if available, otherwise fall back to base model name.
-			effectiveModelName := modelName
+			effectiveModelName := baseModel
 			if ev.LoraName != nil && *ev.LoraName != "" {
 				effectiveModelName = *ev.LoraName
 			}

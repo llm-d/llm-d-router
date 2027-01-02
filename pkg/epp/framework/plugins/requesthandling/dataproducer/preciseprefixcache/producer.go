@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -66,6 +67,11 @@ type PluginConfig struct {
 	TokenProcessorConfig     *kvblock.TokenProcessorConfig `json:"tokenProcessorConfig"`
 	IndexerConfig            *kvcache.Config               `json:"indexerConfig"`
 	KVEventsConfig           *kvevents.Config              `json:"kvEventsConfig"`
+	// BaseModels lists the served names of the pool's base model. Requests for
+	// any of them, or without a model, match the blocks the engines stored
+	// without a LoRA name. When empty, a request matches only blocks stored
+	// under its own target model.
+	BaseModels []string `json:"baseModels,omitempty"`
 	// SpeculativeIndexing hints the request's blocks as held by the selected
 	// endpoint(s) immediately after a routing decision, so the next
 	// same-prefix request matches them without waiting for engine
@@ -139,6 +145,7 @@ type Producer struct {
 	seedDecode                  bool
 
 	blockSizeTokens int
+	baseModels      []string
 
 	// Plugin-lifetime, not request-scoped: SubscriberManager binds each
 	// subscriber's goroutine to the ctx passed at registration.
@@ -182,6 +189,9 @@ func ConfigParser(rawParameters *json.Decoder, _ plugin.Handle) (any, error) {
 	}
 	if parameters.IndexerConfig == nil {
 		return nil, errors.New("indexerConfig is required")
+	}
+	if slices.Contains(parameters.BaseModels, "") {
+		return nil, errors.New("baseModels must not contain empty strings")
 	}
 	if index := parameters.IndexerConfig.KVBlockIndexConfig; parameters.SharedCPUEventsSourceRef != "" && index != nil && index.RedisConfig != nil {
 		return nil, errors.New("sharedCPUEventsSourceRef cannot be used with indexerConfig.kvBlockIndexConfig.redisConfig")
@@ -315,6 +325,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 	var subscribersManager *kvevents.SubscriberManager
 	if shared {
 		sharedEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
+		sharedEvents.SetBaseModels(config.BaseModels)
 		indexer.SetCacheFormats(sharedEvents.CacheFormats())
 		sharedEvents.SetEventFreshness(indexer.EventFreshness())
 	} else {
@@ -331,6 +342,7 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		if err != nil {
 			return nil, fmt.Errorf("failed to create KV-events pool: %w", err)
 		}
+		pool.SetBaseModels(config.BaseModels)
 		indexer.SetCacheFormats(pool.CacheFormats())
 		pool.SetEventFreshness(indexer.EventFreshness())
 		pool.Start(ctx)
@@ -381,10 +393,12 @@ func New(ctx context.Context, name string, config PluginConfig) (*Producer, erro
 		speculativeLifecycleRelease: config.SpeculativeLifecycleRelease,
 		seedDecode:                  config.SeedDecodeWhenDisaggregated,
 		blockSizeTokens:             tokenProcessor.BlockSize(),
+		baseModels:                  config.BaseModels,
 		subscriberCtx:               ctx,
 	}
 	if config.SharedCPUEventsSourceRef != "" {
 		producer.poolEvents = kvevents.NewIndexConsumer(indexer.KVBlockIndex(), tokenProcessor)
+		producer.poolEvents.SetBaseModels(config.BaseModels)
 		producer.poolEvents.SetEventFreshness(indexer.EventFreshness())
 	}
 	if subscribersManager != nil {
@@ -505,6 +519,12 @@ var internalSpanOpts = []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKind
 // retains or mutates this map.
 var emptyTierMap = map[string]int{}
 
+// isBaseModel reports whether model names the base model under BaseModels. A
+// request without a model names no adapter.
+func (p *Producer) isBaseModel(model string) bool {
+	return len(p.baseModels) > 0 && (model == "" || slices.Contains(p.baseModels, model))
+}
+
 // Produce hashes the request's TokenizedRequest into KV-block keys, matches
 // them against the per-endpoint KV-block index and the speculative hints, and
 // writes PrefixCacheMatchInfo to each candidate endpoint. No-op when the
@@ -535,6 +555,12 @@ func (p *Producer) Produce(ctx context.Context,
 			span.SetAttributes(semconv.LLMDEPPProducerResult("skipped_no_tokens"))
 		}
 		return nil
+	}
+
+	model := request.TargetModel
+	if p.isBaseModel(model) {
+		// The name kvevents.Pool.SetBaseModels hashes base-model blocks under.
+		model = p.baseModels[0]
 	}
 
 	maskMM := hasLabeledMMFeatures(request)
@@ -573,7 +599,7 @@ func (p *Producer) Produce(ctx context.Context,
 
 	var keysByFormat map[kvblock.CacheFormat][][]kvblock.BlockHash
 	if multiGroups == nil {
-		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, firstFormat)
+		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, model, firstFormat)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -602,7 +628,7 @@ func (p *Producer) Produce(ctx context.Context,
 	hasKeys := false
 	results := make([]endpointResult, 0, len(endpoints))
 	for format, group := range multiGroups {
-		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, format)
+		perPromptKeys, perPromptMMContent, perPromptServable, err := computeBlockKeys(ctx, p.kvCacheIndexer, request, model, format)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return fmt.Errorf("failed to compute block keys: %w", err)
@@ -708,10 +734,15 @@ func (p *Producer) matchFormatPrompts(ctx context.Context, span trace.Span,
 	endpointSet := extractEndpointSet(endpoints)
 	if p.sharedCPU != nil && format.BlockSize == p.blockSizeTokens && !format.Bigram && !format.MaskMMTokens &&
 		request.Body.TokenizedRequest.CacheSalt == "" && !hasLabeledMMFeatures(request) {
+		model := request.TargetModel
+		if p.isBaseModel(model) {
+			// The source indexes no adapter blocks, so its model is the base model.
+			model = p.sharedCPU.ModelName()
+		}
 		version := p.sharedCPU.Version()
 		var readers map[string]kvcache.SharedCPUReader
 		for _, ep := range endpoints {
-			if reader, ok := p.sharedCPU.Reader(ep.endpoint.GetMetadata(), request.TargetModel, format.BlockSize); ok {
+			if reader, ok := p.sharedCPU.Reader(ep.endpoint.GetMetadata(), model, format.BlockSize); ok {
 				if readers == nil {
 					readers = make(map[string]kvcache.SharedCPUReader)
 				}

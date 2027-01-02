@@ -44,6 +44,7 @@ no `TokenizedPrompt` is a no-op.
 | `tokenProcessorConfig` | object | `kvblock.DefaultTokenProcessorConfig()` | KV-block hashing for the EPP-recomputed keys (block size, hash seed). |
 | `indexerConfig` | object | `kvcache.NewDefaultConfig()` | `kvcache.Indexer` config. |
 | `kvEventsConfig` | object | `kvevents.DefaultConfig()` | KV-events pool config. |
+| `baseModels` | list of strings | _(none)_ | The served names of the pool's base model. See [Base model names](#base-model-names). |
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
 | `sharedCPUEventsSourceRef` | string | _(none)_ | Name of a [`shared-cpu-events-source`](../../../datalayer/source/kvevents/README.md#shared-cpu-event-publishers). Pool hits extend a reader's confirmed GPU prefix. Incompatible with `indexerConfig.kvBlockIndexConfig.redisConfig` because Redis retains subscription IDs after the EPP exits. The `node_cpu` tier has default weight 0.8 and stays separate from private `cpu` hits used for P2P. An explicit `indexerConfig.kvCacheBackendConfigs` list must include `node_cpu` with positive weight. |
 | `speculativeIndexing` | bool | `false` | Hint the selected endpoint(s) as holding the request's blocks on routing decisions, so a same-prefix request matches them before the engine's KV-events arrive. A hint scores as the `speculative` tier and covers only whole engine blocks of the block size the endpoint reports in its metrics. An endpoint that reports none gets every router block. Hints are held in EPP memory next to the KV-block index, so they are not shared between EPP replicas. With `sharedCPUEventsSourceRef`, the factory rejects hints when `minLoadTokens` exceeds one router block. |
@@ -61,7 +62,7 @@ publishers. In SGLang's `--kv-events-config`, set `topic` to
 `kv@<model-name>` for pod discovery, or `kv@<pod-id>@<model-name>` for
 `zmqEndpoint`. Keep `kvEventsConfig.topicFilter` at `kv@`. Without
 `@<model-name>`, the adapter records an empty model name and lookups miss
-stored blocks.
+stored blocks unless `baseModels` is set.
 
 The producer subscribes to each discovered endpoint's event socket and
 attributes events to the endpoint it dialed. `kvEventsConfig.zmqEndpoint` is a
@@ -172,6 +173,35 @@ for a slot, and a snapshot's timeout starts once it holds one.
 
 See [llm-d-kv-cache/docs/configuration.md](https://github.com/llm-d/llm-d-kv-cache/blob/main/docs/configuration.md)
 for nested parameter details.
+
+## Base model names
+
+The model name is part of every block key. An engine publishes its events under
+the one model name in its topic, and blocks of a LoRA adapter under the adapter
+name. A request is looked up under its target model. Without `baseModels`, these
+requests match no blocks, although the engine shares its prefix cache with them:
+
+- requests for a second served name (vLLM `--served-model-name a b`)
+- requests without a model, which are native generate requests and gRPC requests
+  whose parser sets none
+
+Set `baseModels` to every name clients use for the base model:
+
+```yaml
+- type: precise-prefix-cache-producer
+  parameters:
+    baseModels: ["qwen-main", "qwen-alias"]
+```
+
+Requests for a listed name and requests without a model then match the blocks
+stored without a LoRA name, whatever model name the topic carries. A request for
+any other name is a LoRA adapter request and matches only the blocks of that
+adapter. The producer logs a topic model name that is not in the list once,
+because requests for that name do not match.
+
+All base-model blocks are hashed under the first name in the list. EPP replicas
+that share a Redis index need the same first name. Listing the topic's model name
+first keeps the keys of an existing Redis index valid.
 
 ## Engine compatibility
 

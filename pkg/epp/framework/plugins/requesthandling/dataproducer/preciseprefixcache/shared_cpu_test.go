@@ -55,6 +55,11 @@ type poolFixture struct {
 
 func newPoolFixture(t *testing.T, minimum, gpu, prompt int) *poolFixture {
 	t.Helper()
+	return newPoolFixtureWithBaseModels(t, minimum, gpu, prompt, "[]")
+}
+
+func newPoolFixtureWithBaseModels(t *testing.T, minimum, gpu, prompt int, baseModels string) *poolFixture {
+	t.Helper()
 	handle, engines := newHandle(t)
 	ctx := handle.Context()
 	pub := zmq4.NewPub(ctx)
@@ -69,7 +74,7 @@ func newPoolFixture(t *testing.T, minimum, gpu, prompt int) *poolFixture {
 	handle.AddPlugin("pools", source)
 	instance, err := PluginFactory("cache", json.NewDecoder(strings.NewReader(`{
  "kvEventsSourceRef":"events","sharedCPUEventsSourceRef":"pools",
- "tokenProcessorConfig":{"blockSizeTokens":16}
+ "baseModels":`+baseModels+`,"tokenProcessorConfig":{"blockSizeTokens":16}
  }`)), handle)
 	require.NoError(t, err)
 	h := &poolFixture{producer: instance.(*Producer), pools: source.(*srckvevents.SharedCPU), req: tokenizedRequest("shared", prompt), pub: pub}
@@ -185,6 +190,17 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 			require.Equal(t, tt.wantA, max(tt.gpu, end))
 		})
 	}
+}
+
+func TestSharedCPUBaseModels(t *testing.T) {
+	h := newPoolFixtureWithBaseModels(t, 1, 17, 513, `["alias","model"]`)
+	h.warm(t, false)
+	for _, target := range []string{"model", "alias", ""} {
+		h.req.TargetModel = target
+		h.check(t, 32, 32, 17)
+	}
+	h.req.TargetModel = "adapter"
+	h.check(t, 0, 0, 0)
 }
 
 func TestSharedCPUTierClear(t *testing.T) {

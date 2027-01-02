@@ -68,7 +68,7 @@ type mmPromptContent struct {
 // prompt_len - 1 raw tokens before taking the bigram view (see
 // servableBlockKeys).
 func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
-	request *scheduling.InferenceRequest, format kvblock.CacheFormat,
+	request *scheduling.InferenceRequest, model string, format kvblock.CacheFormat,
 ) ([][]kvblock.BlockHash, []*mmPromptContent, []int, error) {
 	if request == nil || request.Body == nil {
 		return nil, nil, nil, nil
@@ -85,7 +85,7 @@ func computeBlockKeys(ctx context.Context, idx kvCacheIndexer,
 		if len(p.TokenIDs) == 0 {
 			continue
 		}
-		keys, mm, err := computeBlockKeysForTokens(ctx, idx, p.TokenIDs, p.MultiModalFeatures, tp.CacheSalt, request.TargetModel, format)
+		keys, mm, err := computeBlockKeysForTokens(ctx, idx, p.TokenIDs, p.MultiModalFeatures, tp.CacheSalt, model, format)
 		if err != nil {
 			return nil, nil, nil, err
 		}
