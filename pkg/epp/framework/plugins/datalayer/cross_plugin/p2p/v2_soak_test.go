@@ -231,11 +231,12 @@ func (n *soakNet) keepUp(t *testing.T, except ...[2]string) {
 			}
 		}
 	}, soakWait, tick)
-	silent := func(from, to *soakNode) bool { return slices.Contains(except, [2]string{from.name, to.name}) }
+	seenLoad := map[[2]string]bool{}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for _, from := range n.nodes {
 			for _, to := range n.nodes {
-				if from == to || silent(from, to) {
+				pair := [2]string{from.name, to.name}
+				if from == to || slices.Contains(except, pair) {
 					continue
 				}
 				got := to.received(from)
@@ -243,7 +244,14 @@ func (n *soakNet) keepUp(t *testing.T, except ...[2]string) {
 				for id, window := range got {
 					assert.GreaterOrEqual(c, window.SequenceTip(), after[from][id].SequenceTip(), "window of %s from %s on %s", id, from.name, to.name)
 				}
-				assert.Positive(c, to.receivedLoad(from), "in-flight load from %s on %s", from.name, to.name)
+				load := to.receivedLoad(from)
+				if to.syncer.maxEntriesPerKey < soakEndpoints {
+					// At the limit, one sender's update can evict another's last positive load.
+					seenLoad[pair] = seenLoad[pair] || load > 0
+					assert.True(c, seenLoad[pair], "no in-flight load from %s on %s during this phase", from.name, to.name)
+				} else {
+					assert.Positive(c, load, "in-flight load from %s on %s", from.name, to.name)
+				}
 			}
 		}
 	}, soakWait, tick)
