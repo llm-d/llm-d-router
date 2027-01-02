@@ -1741,3 +1741,111 @@ func TestProduceThenPreRequest_AllocationCeiling(t *testing.T) {
 	assert.LessOrEqual(t, allocs, float64(maxAllocs),
 		"Produce+PreRequest for %d candidates allocated %.0f times, ceiling is %d", candidates, allocs, maxAllocs)
 }
+
+type countingMetadataEndpoint struct {
+	scheduling.Endpoint
+	metadataReads int
+}
+
+func (e *countingMetadataEndpoint) GetMetadata() *datalayer.EndpointMetadata {
+	e.metadataReads++
+	return e.Endpoint.GetMetadata()
+}
+
+func assertPredictionAndGPUMiss(t *testing.T, req *scheduling.InferenceRequest, name string, wantPred [3]int, wantMiss [5]int) prefixmetrics.Outcome {
+	t.Helper()
+	for i, metric := range []string{predictedCachedTokensMetric, bestPredictedMetric, bestAvailableMetric} {
+		assert.Equal(t, float64(wantPred[i]*testBlockSize), sharedPrefixHistogram(t, metric, name, prefixmetrics.RoleDecode).GetSampleSum(), metric)
+	}
+	outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+	require.True(t, ok)
+	assert.Equal(t, prefixmetrics.Prediction{Selected: wantPred[0] * testBlockSize, BestPredicted: wantPred[1] * testBlockSize, BestAvailable: wantPred[2] * testBlockSize, PromptTokens: 8 * testBlockSize}, outcome.Prediction)
+	for i, reason := range []string{prefixmetrics.GPUMissFiltered, prefixmetrics.GPUMissNotPicked, prefixmetrics.GPUMissLowerTier, prefixmetrics.GPUMissPeerLowerTier, prefixmetrics.GPUMissUncached} {
+		assert.Equal(t, float64(wantMiss[i]*testBlockSize), gpuMissTokens(t, name, reason), reason)
+	}
+	return outcome
+}
+
+func TestPreRequest_MissingStateFallback(t *testing.T) {
+	ctx, name := t.Context(), uniqueName("precise-missing-state-fallback")
+	prefixmetrics.Register()
+	p := newNamedProducerForPreRequest(ctx, name, false, &fakeKVBlockIndex{})
+	endpoints := freshEndpoints()
+	chosen, warmer := endpoints[0], &countingPeekEndpoint{Endpoint: endpoints[1]}
+	chosen.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(2, 8, testBlockSize).WithCachedBlockCount(2).WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 1, kvcache.CPUTier: 2}))
+	warmer.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(6, 8, testBlockSize).WithCachedBlockCount(6).WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 5, kvcache.CPUTier: 6}))
+	req := tokenizedRequest("req-missing-state", 8*testBlockSize)
+	require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", chosen, nil, scheduling.NewEndpoint(nil, nil, nil), chosen, warmer)))
+	assert.Equal(t, 1, warmer.peeks)
+	assert.Zero(t, warmer.gets)
+	assert.Empty(t, assertPredictionAndGPUMiss(t, req, name, [3]int{2, 6, 6}, [5]int{0, 0, 1, 0, 6}).BestHolders)
+}
+
+func TestProduceThenPreRequest_CandidateScan(t *testing.T) {
+	prefixmetrics.Register()
+	const candNil, candNoMeta, candAbsent = -1, -2, -3
+	tests := []struct {
+		name                string
+		pods                [][2]int
+		scored, wantHolders []int
+		aliasKey            plugin.DataKey
+		wantPred            [3]int
+		wantMiss            [5]int
+	}{
+		{"no_scored_candidates", [][2]int{{1, 3}, {6, 7}}, nil, nil, plugin.DataKey{}, [3]int{3, 3, 3}, [5]int{0, 0, 2, 0, 5}},
+		{"nil_metadata_and_filtered_ties", [][2]int{{1, 2}, {3, 4}, {5, 7}, {2, 7}}, []int{candNil, candNoMeta, 0, 1}, []int{2, 3}, attrprefix.PrefixCacheMatchInfoDataKey, [3]int{2, 4, 7}, [5]int{2, 2, 0, 2, 1}},
+		{"only_nil_candidates_floors_selected", [][2]int{{2, 3}, {4, 5}}, []int{candNil, candNoMeta}, []int{1}, plugin.DataKey{}, [3]int{3, 3, 5}, [5]int{2, 0, 0, 1, 3}},
+		{"duplicate_and_absent_ids", [][2]int{{1, 2}, {4, 5}, {6, 7}}, []int{0, 1, 1, candAbsent}, []int{2}, plugin.DataKey{}, [3]int{2, 5, 7}, [5]int{2, 3, 0, 1, 1}},
+		{"absent_candidate_floors_selected", [][2]int{{2, 3}, {4, 5}}, []int{candAbsent}, []int{1}, plugin.DataKey{}, [3]int{3, 3, 5}, [5]int{2, 0, 0, 1, 3}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, name := t.Context(), uniqueName("precise-scan-"+tc.name)
+			endpoints := append(freshEndpoints(), endpointWithMetrics("pod-c", "10.0.0.3", nil), endpointWithMetrics("pod-d", "10.0.0.4", nil))[:len(tc.pods)]
+			matches := make(map[string]kvcache.PodMatch, len(tc.pods))
+			for i, pm := range tc.pods {
+				matches[endpointPodID(endpoints[i])] = kvcache.PodMatch{WeightedScore: float64(pm[1]), MatchedBlocks: pm[1], ConfirmedBlocks: pm[1], BlocksByTier: map[string]int{kvcache.GPUTier: pm[0], kvcache.CPUTier: pm[1]}}
+			}
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(context.Context, []uint32, string, []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					return keyRange(1, 8), nil
+				},
+				matchBlockKeys: func(context.Context, []kvblock.BlockHash, sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return matches, nil
+				},
+			}
+			p := newProducerForProduceAndPreRequest(ctx, name, idx)
+			p.EnableDefaultKeyAlias(tc.aliasKey)
+			req := tokenizedRequest("req-"+tc.name, 8*testBlockSize)
+			req.TargetModel = "test-model"
+			require.NoError(t, p.Produce(ctx, req, endpoints))
+			absentEp := endpointWithMetrics("pod-absent", "10.0.0.9", nil)
+			absentEp.Put(p.dk, attrprefix.NewPrefixCacheMatchInfo(8, 8, testBlockSize).WithCachedBlockCount(8).WithCachedBlocksByTier(map[string]int{kvcache.GPUTier: 8}))
+			cands := make([]scheduling.Endpoint, len(tc.scored))
+			counted := make([]*countingMetadataEndpoint, 0, len(tc.scored))
+			for i, s := range tc.scored {
+				if s == candNoMeta {
+					cands[i] = scheduling.NewEndpoint(nil, nil, nil)
+				} else if s != candNil {
+					c := &countingMetadataEndpoint{Endpoint: absentEp}
+					if s >= 0 {
+						c.Endpoint = endpoints[s]
+					}
+					counted = append(counted, c)
+					cands[i] = c
+				}
+			}
+			require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], cands...)))
+			for _, c := range counted {
+				assert.Equal(t, 1, c.metadataReads)
+			}
+			outcome := assertPredictionAndGPUMiss(t, req, name, tc.wantPred, tc.wantMiss)
+			assert.Equal(t, tc.aliasKey, outcome.AliasMatchKey)
+			wantHolders := sets.New[datalayer.ID]()
+			for _, h := range tc.wantHolders {
+				wantHolders.Insert(endpoints[h].GetMetadata().ID)
+			}
+			assert.True(t, outcome.BestHolders.Equal(wantHolders), "holders=%v want=%v", outcome.BestHolders, wantHolders)
+		})
+	}
+}
