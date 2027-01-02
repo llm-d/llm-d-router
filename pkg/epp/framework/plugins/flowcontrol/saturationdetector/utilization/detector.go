@@ -407,7 +407,8 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 	hold := d.config.StalenessPolicy == StalenessHold &&
 		!slices.ContainsFunc(candidates, func(e datalayer.Endpoint) bool { return d.fresh(e.GetMetrics()) })
 	var routableQueueRatio, blockedQueueRatio, freshQueueThresholdSum, uniformQueueThreshold float64
-	var freshCount int
+	var routableQueueThresholdSum, uniformRoutableQueueThreshold float64
+	var freshCount, routableCount int
 	heterogeneous := false
 	for _, e := range candidates {
 		podMetrics := e.GetMetrics()
@@ -473,6 +474,13 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			}
 			routable := !stale &&
 				withinRoutingLimits(depth, podMetrics.KVCacheUsagePercent, projected, endpointQLimit, endpointKVLimit)
+			if routable {
+				if routableCount == 0 {
+					uniformRoutableQueueThreshold = endpointQueueThreshold
+				}
+				routableCount++
+				routableQueueThresholdSum += endpointQueueThreshold
+			}
 			hasRoutableEndpoint = hasRoutableEndpoint || routable
 			switch {
 			case routable || qRatio >= max(kvRatio, projected):
@@ -498,6 +506,13 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 			routableQueueRatio += blockedQueueRatio
 			blockedKVScore, blockedProjectedScore = 0, 0
 		}
+		// Pending requests go only to endpoints Filter keeps, unless Filter would exclude every
+		// endpoint and fails open.
+		thresholdSum, thresholdCount := freshQueueThresholdSum, freshCount
+		if routableCount > 0 {
+			thresholdSum, thresholdCount = routableQueueThresholdSum, routableCount
+			uniformQueueThreshold = uniformRoutableQueueThreshold
+		}
 		// Depths are summed before the division because summed per-endpoint ratios can round below
 		// 1.0 for a pool at its threshold, which lets one more request through.
 		pendingThreshold := queueThreshold
@@ -506,9 +521,9 @@ func (d *Detector) Saturation(ctx context.Context, candidates []datalayer.Endpoi
 		}
 		pendingQueueScore := (routableQueueDepth + float64(pending)) / pendingThreshold
 		if heterogeneous {
-			// Pending requests spread in proportion to the endpoints' queue thresholds, so the
-			// sum of those thresholds saturates an otherwise empty pool.
-			pendingQueueScore = routableQueueRatio + float64(pending)/(freshQueueThresholdSum/float64(freshCount))
+			// Pending requests spread in proportion to the queue thresholds of the endpoints that
+			// can take them.
+			pendingQueueScore = routableQueueRatio + float64(pending)/(thresholdSum/float64(thresholdCount))
 		}
 		if withPending := staleScore + blockedKVScore + blockedProjectedScore + pendingQueueScore; withPending > totalScore {
 			totalScore = withPending

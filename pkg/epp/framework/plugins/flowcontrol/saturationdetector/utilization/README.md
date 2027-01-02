@@ -142,7 +142,7 @@ For each endpoint and each signal, the detector resolves the threshold in this o
 
 A queue depth threshold attribute is valid when it is a positive finite number. A KV cache threshold attribute is valid when it is in (0, 1]. A missing, zero, negative, NaN, or infinite value, a KV cache value above 1, or a value of another type falls back to the detector threshold. The detector logs the first fallback once. `headroom` applies to the resolved thresholds, and the Filter KV cache limit remains capped at 1.0.
 
-When endpoints have different queue thresholds, each endpoint's queue is divided by its own threshold, and requests waiting for placement are spread in proportion to the queue thresholds of the fresh endpoints. Leaving both attribute parameters empty keeps the configured thresholds for every endpoint.
+When endpoints have different queue thresholds, each endpoint's queue is divided by its own threshold, and requests waiting for placement are spread in proportion to the queue thresholds of the fresh endpoints that Filter keeps, or of all measured endpoints when none is routable. Leaving both attribute parameters empty keeps the configured thresholds for every endpoint.
 
 Example for custom model servers that publish their limits as gauges:
 

@@ -211,6 +211,32 @@ func TestDetector_EndpointThresholdsPendingDispatches(t *testing.T) {
 			want:    (1.4 + 1.0) / 2,
 		},
 		{
+			name: "heterogeneous_queue_excludes_endpoint",
+			// The second endpoint is full: 60 >= 45*(1+0.25). Only the first can take the
+			// pending requests, which spread over its threshold of 5.
+			pool:    []fwksched.Endpoint{thresholdEndpoint(0, 0, v(5), v(1)), thresholdEndpoint(60, 0, v(45), v(1))},
+			pending: 5,
+			want:    (60.0/45.0 + 5.0/5.0) / 2,
+		},
+		{
+			name: "heterogeneous_kv_excludes_endpoint",
+			// The second endpoint is blocked by its KV cache. The pending requests still go
+			// only to the first endpoint.
+			pool:    []fwksched.Endpoint{thresholdEndpoint(0, 0, v(5), v(1)), thresholdEndpoint(0, 1, v(45), v(0.5))},
+			pending: 20,
+			want:    (2.0 + 20.0/5.0) / 2,
+		},
+		{
+			name: "heterogeneous_two_routable_endpoints",
+			pool: []fwksched.Endpoint{
+				thresholdEndpoint(0, 0, v(4), v(1)),
+				thresholdEndpoint(0, 0, v(12), v(1)),
+				thresholdEndpoint(60, 0, v(40), v(1)),
+			},
+			pending: 8,
+			want:    (60.0/40.0 + 8.0/8.0) / 3,
+		},
+		{
 			name: "heterogeneous_fail_open",
 			// Both endpoints are blocked by KV cache. With no routable endpoint the queues of both count.
 			pool:    []fwksched.Endpoint{thresholdEndpoint(0, 0.9, v(4), v(0.5)), thresholdEndpoint(0, 0.9, v(12), v(0.5))},
