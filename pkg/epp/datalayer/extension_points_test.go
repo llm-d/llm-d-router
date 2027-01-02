@@ -312,9 +312,7 @@ func TestResolveDataProducerPhasesIgnoresPreRequestOnlyDependencies(t *testing.T
 	// declares decides. Both readers name PreRequest, which runs after
 	// scheduling, so neither can pull the producer before the screeners.
 	gate := fwkplugin.NewDataKey("gate", "mock")
-	gateProducer := func() *mockDataProducerP {
-		return &mockDataProducerP{name: "gate-producer", produces: map[fwkplugin.DataKey]any{gate: nil}}
-	}
+	gateProducer := &mockDataProducerP{name: "gate-producer", produces: map[fwkplugin.DataKey]any{gate: nil}}
 	readAtPreRequest := map[fwkplugin.DataKey]any{
 		gate: fwkplugin.ConsumedData{Type: nil, ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint}},
 	}
@@ -323,13 +321,13 @@ func TestResolveDataProducerPhasesIgnoresPreRequestOnlyDependencies(t *testing.T
 		reader := &mockProducerPreRequest{mockDataProducerP{name: "late-reader", optional: readAtPreRequest}}
 		seeded := map[string]fwkrh.DataProducerPhase{"late-reader": fwkrh.DataProducerPhaseRequestHandling}
 		assert.Equal(t, fwkrh.DataProducerPhaseScheduling,
-			ResolveDataProducerPhases([]fwkplugin.Plugin{gateProducer(), reader}, seeded)["gate-producer"])
+			ResolveDataProducerPhases([]fwkplugin.Plugin{gateProducer, reader}, seeded)["gate-producer"])
 	})
 
 	t.Run("a_multi_hook_screener_reading_only_at_prerequest_promotes_nothing", func(t *testing.T) {
 		reader := &mockScreenerPreRequest{mockScreener{name: "gate-screener", optional: readAtPreRequest}}
 		assert.Equal(t, fwkrh.DataProducerPhaseScheduling,
-			ResolveDataProducerPhases([]fwkplugin.Plugin{gateProducer(), reader}, nil)["gate-producer"])
+			ResolveDataProducerPhases([]fwkplugin.Plugin{gateProducer, reader}, nil)["gate-producer"])
 	})
 }
 
