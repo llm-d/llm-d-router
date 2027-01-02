@@ -22,7 +22,9 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -464,6 +466,92 @@ func TestRecentWindowConcurrentAccess(t *testing.T) {
 	require.LessOrEqual(t, total, w.max)
 }
 
+func TestRecentWindowConcurrentFirstRecords(t *testing.T) {
+	const records = 64
+	w := newRecentWindow(records)
+	var started, recorded sync.WaitGroup
+	started.Add(records)
+	// Unlocking mu releases the waiting records together, so several of them
+	// find the endpoint missing.
+	w.mu.Lock()
+	for i := range records {
+		recorded.Go(func() {
+			started.Done()
+			w.record("ep", []blockHash{blockHash(i)})
+		})
+	}
+	started.Wait()
+	w.mu.Unlock()
+	recorded.Wait()
+	require.Len(t, w.snapshot("ep"), records)
+}
+
+func TestRecentWindowEndpointsDoNotBlockEachOther(t *testing.T) {
+	w := newRecentWindow(8)
+	w.record("busy", []blockHash{1})
+	entry := w.record("other", []blockHash{2})
+
+	// Hold what a record on busy holds while it appends.
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	busy := w.pending["busy"]
+	busy.mu.Lock()
+	defer busy.mu.Unlock()
+
+	requireCompletes(t, func() {
+		w.record("other", []blockHash{3})
+		w.replace("other", entry, []blockHash{4})
+		w.removePrompt("other", []blockHash{3})
+		w.keySet("other", nil)
+		w.sequenced("other")
+	})
+}
+
+func TestRecentWindowCopyDoesNotBlockEndpointChanges(t *testing.T) {
+	const copies = 16
+	w := newRecentWindow(8)
+	w.record("copied", []blockHash{1})
+	w.record("removed", []blockHash{2})
+
+	// Every copy waits for this lock, holding whatever else it holds.
+	copied := w.pending["copied"]
+	copied.mu.Lock()
+	defer copied.mu.Unlock()
+	var started sync.WaitGroup
+	started.Add(2 * copies)
+	for range copies {
+		go func() {
+			started.Done()
+			w.sequenced("copied")
+		}()
+		go func() {
+			started.Done()
+			w.keySet("copied", nil)
+		}()
+	}
+	started.Wait()
+
+	requireCompletes(t, func() {
+		w.record("added", []blockHash{3})
+		w.forget("removed")
+	})
+}
+
+// requireCompletes fails the test when work does not return.
+func requireCompletes(t *testing.T, work func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		work()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked by the window of another endpoint")
+	}
+}
+
 func BenchmarkRecentWindowRecord(b *testing.B) {
 	for _, promptHashes := range []int{1, 64} {
 		for _, budget := range []int{256, 4096, defaultLRUCapacityPerServer} {
@@ -615,12 +703,19 @@ func TestRecentWindowKeySetConcurrentWithWrites(t *testing.T) {
 			}
 		})
 	}
-	wg.Go(func() {
-		for range 600 {
+	// The reader runs until the writers finish, so the race detector sees both
+	// read paths against every kind of write.
+	var written atomic.Bool
+	var reader sync.WaitGroup
+	reader.Go(func() {
+		for !written.Load() {
 			keySetOf(w, "ep")
+			w.sequenced("ep")
 		}
 	})
 	wg.Wait()
+	written.Store(true)
+	reader.Wait()
 
 	want := map[string]struct{}{}
 	for _, prompt := range w.snapshot("ep") {
@@ -635,7 +730,7 @@ func TestRecentWindowKeySetConcurrentWithWrites(t *testing.T) {
 
 // BenchmarkRecentWindowRecordDuringKeySet measures record on one endpoint while
 // another goroutine keeps building the key set of a full default window on a
-// different endpoint. The endpoints share the window mutex.
+// different endpoint.
 func BenchmarkRecentWindowRecordDuringKeySet(b *testing.B) {
 	w := newRecentWindow(defaultLRUCapacityPerServer)
 	const prompts = 4
@@ -647,16 +742,34 @@ func BenchmarkRecentWindowRecordDuringKeySet(b *testing.B) {
 		w.record("full", prompt)
 	}
 
+	var scratch []byte
+	benchmarkRecordDuring(b, w, func() { _, scratch = w.keySet("full", scratch) })
+}
+
+// BenchmarkRecentWindowRecordDuringPublish measures record on one endpoint while
+// another goroutine keeps reading the value the cross-replica publisher sends
+// for a full default window of one-block prompts on a different endpoint.
+func BenchmarkRecentWindowRecordDuringPublish(b *testing.B) {
+	w := newRecentWindow(defaultLRUCapacityPerServer)
+	for range defaultLRUCapacityPerServer {
+		w.record("full", []blockHash{1})
+	}
+
+	benchmarkRecordDuring(b, w, func() { w.sequenced("full") })
+}
+
+// benchmarkRecordDuring measures record on an endpoint of its own while another
+// goroutine keeps calling read.
+func benchmarkRecordDuring(b *testing.B, w *recentWindow, read func()) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		var scratch []byte
 		for {
 			select {
 			case <-stop:
 				return
 			default:
-				_, scratch = w.keySet("full", scratch)
+				read()
 			}
 		}
 	})

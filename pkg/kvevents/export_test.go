@@ -18,6 +18,7 @@ package kvevents
 
 import (
 	"context"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -36,13 +37,29 @@ func (p *Pool) ProcessRawMessageForTest(ctx context.Context, msg *RawMessage) {
 	p.processRawMessage(ctx, msg)
 }
 
+// NewPoolWithSnapshotTimeoutForTest creates a Pool whose snapshot loads give up
+// after timeout, for external package tests. Zero keeps the default.
+func NewPoolWithSnapshotTimeoutForTest(
+	cfg *Config, index kvblock.Index, tokenProcessor kvblock.TokenProcessor,
+	adapter EngineAdapter, timeout time.Duration,
+) (*Pool, error) {
+	pool, err := NewPool(cfg, index, tokenProcessor, adapter)
+	if err != nil {
+		return nil, err
+	}
+	if timeout > 0 {
+		pool.snapshotTimeout = timeout
+	}
+	return pool, nil
+}
+
 // ReplayTimersForTest exposes replayTimers to external package tests.
 type ReplayTimersForTest = replayTimers
 
 // NewSubscriberManagerWithReplayTimersForTest creates a SubscriberManager with
 // overridden replay timers for external package tests.
-func NewSubscriberManagerWithReplayTimersForTest(pool *Pool, timers ReplayTimersForTest) *SubscriberManager {
-	sm := NewSubscriberManager(pool)
+func NewSubscriberManagerWithReplayTimersForTest(pool *Pool, timers ReplayTimersForTest, options ...SubscriberOption) *SubscriberManager {
+	sm := NewSubscriberManager(pool, options...)
 	sm.replayTimers = timers.withDefaults()
 	return sm
 }

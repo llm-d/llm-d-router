@@ -39,3 +39,24 @@ func ParseTokenIDs(values []any) ([]uint32, error) {
 	}
 	return ids, nil
 }
+
+// ParseTokenIDField converts a decoded JSON array to token IDs. value is
+// []uint32 if DecodeRequestBody read it as token IDs, and []any otherwise.
+// Errors name field.
+func ParseTokenIDField(value any, field string, allowEmpty bool) ([]uint32, error) {
+	ids, ok := value.([]uint32)
+	if !ok {
+		arr, isArray := value.([]any)
+		if !isArray {
+			return nil, fmt.Errorf("%s must be an array", field)
+		}
+		var err error
+		if ids, err = ParseTokenIDs(arr); err != nil {
+			return nil, fmt.Errorf("%s: %w", field, err)
+		}
+	}
+	if !allowEmpty && len(ids) == 0 {
+		return nil, fmt.Errorf("%s must not be empty", field)
+	}
+	return ids, nil
+}

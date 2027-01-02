@@ -300,7 +300,7 @@ var (
 	burstSustained = burstShape{name: "sustained", hpCount: 300, serviceTime: 250 * time.Millisecond, window: 3 * time.Second}
 )
 
-// matchedGrace is the grace a deployment would pair with each sensor profile per the design doc.
+// matchedGrace is the grace the simulation pairs with each sensor profile.
 func matchedGrace(p sensorProfile) time.Duration {
 	if p.freeVisibilityLag == 0 {
 		return 50 * time.Millisecond
@@ -416,7 +416,12 @@ func BenchmarkEvictionDynamics(b *testing.B) {
 		b.Run(sc.name(), func(b *testing.B) {
 			agg := &scenarioAgg{}
 			for range b.N {
-				agg.add(runScenario(b, sc))
+				res := runScenario(b, sc)
+				// The pool starts full, so the first dispatch requires an eviction.
+				if !sc.evictionOff && res.evictConfirmed == 0 {
+					b.Errorf("no eviction confirmed in %s", res.elapsed)
+				}
+				agg.add(res)
 			}
 			agg.report(b, sc.name())
 		})

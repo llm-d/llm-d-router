@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -72,6 +73,11 @@ type RenderStep struct {
 }
 
 func NewRenderStep(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
+	if err := rejectUnknownParams(RenderStepName, params, "address", "timeout", "max_idle_conns_per_host",
+		"idle_conn_timeout", "max_total_tokens", "max_total_placeholder_tokens", "mm_payload"); err != nil {
+		return nil, err
+	}
+
 	timeout := 30 * time.Second
 	if v, ok, err := paramDuration(params, "timeout"); err != nil {
 		return nil, err
@@ -215,9 +221,9 @@ func (s *RenderStep) Execute(ctx context.Context, reqCtx *pipeline.RequestContex
 func (s *RenderStep) executeGenerate(ctx context.Context, reqCtx *pipeline.RequestContext) error {
 	logger := log.FromContext(ctx).WithName(RenderStepName)
 
-	tokenIDs, err := extractTokenIDs(reqCtx.Body["token_ids"])
+	tokenIDs, err := reqcommon.ParseTokenIDField(reqCtx.Body["token_ids"], "token_ids", false)
 	if err != nil {
-		return fmt.Errorf("render: %w", err)
+		return fmt.Errorf("render: %w: %w", err, pipeline.ErrBadRequest)
 	}
 	if err := s.checkTokenLimit(len(tokenIDs)); err != nil {
 		return err
@@ -304,6 +310,9 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(tokenIDs))
 		return nil
 
+	case []uint32:
+		return s.usePromptTokenIDs(logger, reqCtx, p)
+
 	case []any:
 		// OpenAI /v1/completions accepts four prompt shapes: string, []string,
 		// []int (token IDs), [][]int (batched token IDs). The first three are
@@ -317,7 +326,7 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 		}
 		switch p[0].(type) {
 		case float64, json.Number:
-			// Reject oversized arrays before iterating: parseTokenIDs does an
+			// Reject oversized arrays before iterating: ParseTokenIDField does an
 			// O(n) type-assert per element, so for a runaway prompt the
 			// length check saves real work.
 			if err := s.checkTokenLimit(len(p)); err != nil {
@@ -326,14 +335,11 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 			// Convert to token IDs for downstream steps and validate every
 			// element is numeric; a heterogeneous array fails fast here rather
 			// than reaching vLLM as garbage tokens.
-			tokenIDs, err := parseTokenIDs(p)
+			tokenIDs, err := reqcommon.ParseTokenIDField(p, reqcommon.FieldPrompt, false)
 			if err != nil {
-				return fmt.Errorf("render: %w", err)
+				return fmt.Errorf("render: %w: %w", err, pipeline.ErrBadRequest)
 			}
-			reqCtx.TokenIDs = tokenIDs
-			reqCtx.PreTokenized = nil
-			logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", len(tokenIDs))
-			return nil
+			return s.usePromptTokenIDs(logger, reqCtx, tokenIDs)
 		case string:
 			return fmt.Errorf("render: batched string prompts ([]string) are not supported: %w", pipeline.ErrBadRequest)
 		case []any:
@@ -345,6 +351,18 @@ func (s *RenderStep) executeCompletions(ctx context.Context, reqCtx *pipeline.Re
 	default:
 		return fmt.Errorf("render: prompt must be a string or token array, got %T: %w", prompt, pipeline.ErrBadRequest)
 	}
+}
+
+// usePromptTokenIDs takes the token IDs the client sent as the prompt, which need
+// no render.
+func (s *RenderStep) usePromptTokenIDs(logger logr.Logger, reqCtx *pipeline.RequestContext, tokenIDs []uint32) error {
+	if err := s.checkTokenLimit(len(tokenIDs)); err != nil {
+		return err
+	}
+	reqCtx.TokenIDs = tokenIDs
+	reqCtx.PreTokenized = nil
+	logger.V(logutil.DEFAULT).Info("prompt is token array, skipping render", "token_ids_len", len(tokenIDs))
+	return nil
 }
 
 // executeRender posts the client body to the render service under path and
@@ -499,7 +517,12 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 		if !omitted {
 			reqCtx.MultimodalEntries[i].KwargsData = kwargs[idx]
 		}
-		reqCtx.MultimodalEntries[i].Placeholder = placeholders[idx]
+		ph := placeholders[idx]
+		isEmbed, err := reqcommon.PlaceholderIsEmbed(ph.IsEmbed, ph.Length)
+		if err != nil {
+			return fmt.Errorf("render response mm_placeholders[%s][%d].is_embed %w", mod, idx, err)
+		}
+		reqCtx.MultimodalEntries[i].Placeholder = pipeline.PlaceholderRange{Offset: ph.Offset, Length: ph.Length, IsEmbed: isEmbed}
 		if idx < len(metadata) {
 			reqCtx.MultimodalEntries[i].MMMetadata = metadata[idx]
 		}
@@ -512,11 +535,28 @@ func (s *RenderStep) applyRenderResponse(ctx context.Context, reqCtx *pipeline.R
 		reqCtx.MMPayload = s.mmPayload
 	}
 
-	logger.V(logutil.DEBUG).Info("response",
-		"mm_hashes", renderResp.Features.MMHashes,
-		"mm_placeholders", renderResp.Features.MMPlaceholders,
-		"kwargs_data_len", totalKwargs,
-		"mm_metadata_len", totalMetadata)
+	if v := logger.V(logutil.DEBUG); v.Enabled() {
+		// A video mask has one element per token, so log how many are set.
+		spans := make([]map[string]int, len(reqCtx.MultimodalEntries))
+		for i, entry := range reqCtx.MultimodalEntries {
+			p := entry.Placeholder
+			embeds := p.Length
+			if p.IsEmbed != nil {
+				embeds = 0
+				for _, set := range p.IsEmbed {
+					if set {
+						embeds++
+					}
+				}
+			}
+			spans[i] = map[string]int{"offset": p.Offset, "length": p.Length, "embeds": embeds}
+		}
+		v.Info("response",
+			"mm_hashes", renderResp.Features.MMHashes,
+			"mm_placeholders", spans,
+			"kwargs_data_len", totalKwargs,
+			"mm_metadata_len", totalMetadata)
+	}
 	logger.V(logutil.DEFAULT).Info("complete", "token_ids_len", len(renderResp.TokenIDs), "mm_entries", totalHashes)
 	return nil
 }
@@ -651,10 +691,18 @@ type renderResponse struct {
 }
 
 type renderFeatures struct {
-	MMHashes       map[reqcommon.Modality][]string                    `json:"mm_hashes"`
-	MMPlaceholders map[reqcommon.Modality][]pipeline.PlaceholderRange `json:"mm_placeholders"`
-	KwargsData     map[reqcommon.Modality][]string                    `json:"kwargs_data"`
-	MMMetadata     map[reqcommon.Modality][]string                    `json:"mm_metadata"`
+	MMHashes       map[reqcommon.Modality][]string            `json:"mm_hashes"`
+	MMPlaceholders map[reqcommon.Modality][]renderPlaceholder `json:"mm_placeholders"`
+	KwargsData     map[reqcommon.Modality][]string            `json:"kwargs_data"`
+	MMMetadata     map[reqcommon.Modality][]string            `json:"mm_metadata"`
+}
+
+// renderPlaceholder keeps is_embed untyped so it is checked by the same rule
+// as a client mask; decoding into []bool would turn a null entry into false.
+type renderPlaceholder struct {
+	Offset  int `json:"offset"`
+	Length  int `json:"length"`
+	IsEmbed any `json:"is_embed"`
 }
 
 // completionsRenderResponse is a minimal view of the per-prompt object returned

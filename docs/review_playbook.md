@@ -47,11 +47,11 @@ When building P/D transfer params: set required keys (vLLM NIXL: `remote_request
 
 ### ZMQ KV-events sequence gaps and worker epoch resets
 
-When consuming ZMQ KV-events: purge stale entries before snapshot load on epoch resets (`seq < lastSeq`) or active replay/snapshot recovery; keep pod state on unrecovered forward gaps (`seq > lastSeq && seq-lastSeq > 1`). Skip unknown msgpack tags per event with a signal.
+When consuming ZMQ KV-events: purge the pod at once on epoch resets (`seq < lastSeq`); on forward gaps (`seq > lastSeq && seq-lastSeq > 1`) keep pod state until a snapshot loads, then purge right before its batches. Skip unknown msgpack tags per event with a signal.
 
-- **Why it matters:** Purging on unrecovered forward PUB/SUB gaps wipes warm prefix indexes and shared consumers, lastSeq+1 overflows uint64, failing to purge before snapshot load leaves stale blocks if snapshot fails, and dropping whole batches on unknown msgpack tags breaks forward compatibility.
+- **Why it matters:** Purging on a forward PUB/SUB gap before a snapshot loads wipes warm prefix indexes and shared consumers if the load fails, keeping pod state after an epoch reset scores blocks of the old process, lastSeq+1 overflows uint64, and dropping whole batches on unknown msgpack tags breaks forward compatibility.
 - **Settled decision:** [DataLayer extractor validation and typed KV-event consumer registration](review/decisions/datalayer_validation_and_typed_kv_event_consumers.md).
-- **Examples:** Observed in 33 PRs: [#4982](https://github.com/llm-d/llm-d-router/pull/4982#discussion_r4814143159), [#4942](https://github.com/llm-d/llm-d-router/pull/4942#discussion_r4810516528), [#1887](https://github.com/llm-d/llm-d-router/pull/1887#discussion_r3684757376)
+- **Examples:** Observed in 33 PRs: [#6188](https://github.com/llm-d/llm-d-router/pull/6188#issuecomment-8149194798), [#4942](https://github.com/llm-d/llm-d-router/pull/4942#discussion_r4810516528), [#1887](https://github.com/llm-d/llm-d-router/pull/1887#discussion_r3684757376)
 
 ### vLLM and SGLang prefix-cache hit caps and hybrid residency
 
@@ -70,7 +70,7 @@ Non-local concurrency, Envoy ext_proc skip-path, SSE chunk-boundary accumulation
 When writing `DataProducer` plugins around `dataProducerPluginsWithTimeout`: timeout does not join the producer, so check `ctx.Err()` before writes, replace structs instead of mutating shared `*InferenceRequestBody` or `TokenizedRequest` slices in place, and never recycle aliased `sync.Pool` buffers.
 
 - **Why it matters:** Mutating shared *InferenceRequestBody fields or shallow-copied TokenizedRequest slices after DataProducer timeout causes data races with unjoined producer goroutines.
-- **Open question:** Whether the plugin framework recovers plugin panics at the invocation boundary and reports them per request ([#2105](https://github.com/llm-d/llm-d-router/issues/2105)) or lets a panicking plugin stop the process ([#2098](https://github.com/llm-d/llm-d-router/issues/2098#issuecomment-5032265086)) ([details](review/open_questions/plugin_panic_isolation.md)).
+- **Settled decision:** [Isolate per-request plugin panics and fail-stop on shared loops](review/decisions/plugin_panic_isolation.md).
 - **Examples:** Observed in 46 PRs: [#4732](https://github.com/llm-d/llm-d-router/pull/4732#discussion_r4736740625), [#3884](https://github.com/llm-d/llm-d-router/pull/3884#discussion_r4451933613), [#822](https://github.com/llm-d/llm-d-router/pull/822#discussion_r3182740756)
 
 ### Envoy ext_proc early header-skip metrics and decode-pod filtering
@@ -116,9 +116,9 @@ Release deprecation policy, plugin graduation tiers and frozen Stable v1 fixture
 
 ### N+2 deprecation for shipped surfaces and zero shims for unshipped surfaces
 
-When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), migrate configs and new tests to `llm-d.ai/v1`, pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
+When adding, renaming, or removing CLI flags, config API versions, fields, plugin types, headers, or metrics: keep `N+2` shims with startup warnings for shipped surfaces (check `IsSet` under Viper), pair `llm-d/llm-d` `main` default changes with a guide PR, and change unshipped surfaces with zero shim.
 
-- **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, new tests on v1alpha1 delay deprecation, and uncoordinated default changes break llm-d/llm-d main guides.
+- **Why it matters:** Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, and uncoordinated default changes break llm-d/llm-d main guides.
 - **Reviewers accept:** Failing closed behind an opt-in flag for a shipped security exposure ([#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4516280144), [#4106](https://github.com/llm-d/llm-d-router/pull/4106#discussion_r4614940274)).
 - **Settled decisions:** [Two-release deprecation shims required even during pre-1.0 config refactors](review/decisions/two_release_deprecation_shims_for_pre_v1_config.md), [Delete stranded deprecation helpers in the removal pull request](review/decisions/delete_stranded_deprecation_helpers_immediately.md).
 - **Examples:** Observed in 73 PRs: [#4676](https://github.com/llm-d/llm-d-router/pull/4676#discussion_r4810159731), [#4583](https://github.com/llm-d/llm-d-router/pull/4583#discussion_r4744035343), [#3535](https://github.com/llm-d/llm-d-router/pull/3535#discussion_r4427213643)

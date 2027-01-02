@@ -85,7 +85,7 @@ func (s *Server) sglangCallbackHandler(gw *gateway.Client) http.Handler {
 	r.Get(pathSGLangHealth, s.handleHealth)
 	r.Get(pathSGLangHealthGenerate, callback.healthGenerate)
 	r.Post(pathSGLangAbort, callback.abort)
-	return otelHandler(r)
+	return s.joinCallback(r)
 }
 
 func (c *sglangCallback) generate(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +150,7 @@ func (c *sglangCallback) execute(parent context.Context, w *countingResponseWrit
 
 	err := c.server.pipeline.Execute(ctx, req)
 	if ctx.Err() != nil && (err == nil || pipeline.IsClientCancellation(ctx, err)) {
-		if parent.Err() == nil && w.status == 0 && w.BytesWritten() == 0 {
+		if w.status == 0 && w.BytesWritten() == 0 {
 			w.WriteHeader(http.StatusRequestTimeout)
 		}
 		return nil

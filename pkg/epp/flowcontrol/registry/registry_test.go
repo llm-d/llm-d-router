@@ -538,7 +538,7 @@ func TestFlowRegistry_DynamicProvisioning(t *testing.T) {
 		band, exists := h.fr.config.PriorityBands[negativePrio]
 		h.fr.mu.RUnlock()
 		require.True(t, exists, "Negative priority band should still be provisioned")
-		assert.Equal(t, defaultPriorityBandMaxBytes, band.MaxBytes,
+		assert.Zero(t, band.MaxBytes,
 			"Without negative template, should fall back to default band's MaxBytes")
 	})
 
@@ -569,7 +569,7 @@ func TestFlowRegistry_DynamicProvisioning(t *testing.T) {
 		band, exists := h.fr.config.PriorityBands[positivePrio]
 		h.fr.mu.RUnlock()
 		require.True(t, exists, "Positive priority band should be provisioned")
-		assert.Equal(t, defaultPriorityBandMaxBytes, band.MaxBytes,
+		assert.Zero(t, band.MaxBytes,
 			"Positive priorities should use DefaultPriorityBand, not the negative template")
 	})
 }
@@ -1574,9 +1574,9 @@ func TestFlowRegistry_FlowIdleTimeStartsWhenConnectionCloses(t *testing.T) {
 }
 
 // TestFlowRegistry_LiveRequestCapacity covers the queue capacities that follow the pool's live
-// intake request capacity: limits left unset resolve from the published capacity, explicitly
-// configured limits stay authoritative, and without a published capacity the static defaults
-// apply.
+// intake request capacity: an unset band limit resolves from the published capacity, the global
+// limit stays as configured, explicitly configured limits stay authoritative, and without a
+// published capacity the static defaults apply.
 func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 	t.Parallel()
 
@@ -1585,19 +1585,44 @@ func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 		cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(),
 			WithMaxRequests(globalMaxRequests),
 			WithPriorityBand(&PriorityBandConfig{Priority: highPriority, MaxRequests: bandMaxRequests}),
+			WithPriorityBand(&PriorityBandConfig{Priority: lowPriority}),
 		)
 		require.NoError(t, err)
 		return newRegistryTestHarness(t, harnessOptions{config: cfg})
 	}
 
-	t.Run("unset limits follow the published live capacity", func(t *testing.T) {
+	t.Run("unset band limit follows the published live capacity", func(t *testing.T) {
 		t.Parallel()
 		h := newRegistry(t, 0, 0)
 		h.fr.SetLiveRequestCapacity(768)
 		snapshot, err := h.fr.CapacitySnapshot(highPriority)
 		require.NoError(t, err)
-		require.Equal(t, uint64(768), snapshot.Global.CapacityRequests)
+		require.Zero(t, snapshot.Global.CapacityRequests, "an unset global limit stays unlimited")
 		require.Equal(t, uint64(768), snapshot.Band.CapacityRequests)
+	})
+
+	t.Run("lower_band_backlog_leaves_higher_band_room", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, 0, 0)
+		h.fr.SetLiveRequestCapacity(2)
+		lowKey := flowcontrol.FlowKey{ID: "backlog-flow", Priority: lowPriority}
+		h.openConnectionOnFlow(lowKey)
+		mq, err := h.fr.ManagedQueue(lowKey)
+		require.NoError(t, err)
+		require.NoError(t, mq.Add(mocks.NewMockQueueItemAccessor(10, "req1", lowKey)))
+		require.NoError(t, mq.Add(mocks.NewMockQueueItemAccessor(10, "req2", lowKey)))
+
+		low, err := h.fr.CapacitySnapshot(lowPriority)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), low.Band.Len)
+		require.Equal(t, uint64(2), low.Band.CapacityRequests, "the lower band is full at the live capacity")
+
+		high, err := h.fr.CapacitySnapshot(highPriority)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), high.Global.Len)
+		require.Zero(t, high.Global.CapacityRequests, "the global limit must not cap the higher band")
+		require.Zero(t, high.Band.Len)
+		require.Equal(t, uint64(2), high.Band.CapacityRequests)
 	})
 
 	t.Run("configured limits stay authoritative", func(t *testing.T) {
@@ -1628,5 +1653,69 @@ func TestFlowRegistry_LiveRequestCapacity(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, snapshot.Global.CapacityRequests)
 		require.Equal(t, defaultPriorityBandMaxRequests, snapshot.Band.CapacityRequests)
+	})
+}
+
+func TestFlowRegistry_BandByteShare(t *testing.T) {
+	t.Parallel()
+
+	const globalMaxBytes = 120
+
+	newRegistry := func(t *testing.T, opts ...ConfigOption) *registryTestHarness {
+		t.Helper()
+		cfg, err := NewConfig(newTestPriorityBandPolicyDefaults(), opts...)
+		require.NoError(t, err)
+		return newRegistryTestHarness(t, harnessOptions{config: cfg})
+	}
+	requireBytes := func(t *testing.T, h *registryTestHarness, priority int, want uint64, wantShare bool) {
+		t.Helper()
+		snapshot, err := h.fr.CapacitySnapshot(priority)
+		require.NoError(t, err)
+		require.Equal(t, want, snapshot.Band.CapacityBytes)
+		require.Equal(t, wantShare, snapshot.Band.CapacityBytesIsShare)
+		require.Equal(t, snapshot.Band, h.fr.Stats().PerPriorityBand[priority])
+	}
+
+	t.Run("single_band_keeps_the_global_limit", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(globalMaxBytes))
+		requireBytes(t, h, 0, globalMaxBytes, true)
+	})
+
+	t.Run("share_follows_bands_added_and_removed_at_runtime", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(globalMaxBytes))
+		h.fr.ApplyDesiredPriorities(map[int]struct{}{100: {}, -10: {}})
+		for _, priority := range []int{100, 0, -10} {
+			requireBytes(t, h, priority, 40, true)
+		}
+		h.fr.ApplyDesiredPriorities(map[int]struct{}{100: {}, 50: {}, -10: {}})
+		for _, priority := range []int{100, 50, 0, -10} {
+			requireBytes(t, h, priority, 30, true)
+		}
+		h.fr.ApplyDesiredPriorities(map[int]struct{}{100: {}})
+		for _, priority := range []int{100, 0} {
+			requireBytes(t, h, priority, 60, true)
+		}
+	})
+
+	t.Run("configured_band_limit_is_kept", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(globalMaxBytes),
+			WithPriorityBand(&PriorityBandConfig{Priority: highPriority, MaxBytes: 100}))
+		requireBytes(t, h, highPriority, 100, false)
+		requireBytes(t, h, 0, 60, true)
+	})
+
+	t.Run("share_is_never_zero", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t, WithMaxBytes(1), WithPriorityBand(&PriorityBandConfig{Priority: highPriority}))
+		requireBytes(t, h, highPriority, 1, true)
+	})
+
+	t.Run("without_a_global_limit_the_static_default_applies", func(t *testing.T) {
+		t.Parallel()
+		h := newRegistry(t)
+		requireBytes(t, h, 0, defaultPriorityBandMaxBytes, false)
 	})
 }

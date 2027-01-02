@@ -34,7 +34,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
-	"github.com/llm-d/llm-d-router/pkg/common/usage"
 )
 
 const (
@@ -75,10 +74,11 @@ func prefillDPRank(r *http.Request) int {
 var concurrentPrefillGrace = 30 * time.Second
 
 // runConcurrentPD dispatches prefill and decode in parallel and relays decode to w.
-// When reportPrefillCachedTokens is set, it reports prefill's cache hits instead
-// of counting the transferred KV blocks as decode cache hits. Streaming waits
-// for prefill before committing; non-streaming uses the count only if prefill
-// has already completed when decode returns.
+// When reportPrefillCachedTokens is set, it reports prefill's cache counts
+// (cached_tokens and created_cache_tokens / cache_write_tokens) instead of
+// decode's counts from the transferred KV blocks. Streaming waits for prefill
+// before committing; non-streaming uses the counts only if prefill has already
+// completed when decode returns.
 func (s *Server) runConcurrentPD(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -145,10 +145,11 @@ func (s *Server) runConcurrentPD(
 		prefillSpan.SetAttributes(semconv.LLMDPDProxyRequestID(requestID))
 	}
 	prefillStart := time.Now()
-	// prefillCached is the cached-token count the prefill response reported, nil
-	// when it reported none. The prefill goroutine sets it before prefillDone
-	// closes, so a reader must first observe prefillDone.
-	var prefillCached *int
+	// prefillCached and prefillCreated are the cache-hit and cache-write counts
+	// the prefill response reported, each nil when unreported. The prefill
+	// goroutine sets them before prefillDone closes, so a reader must first
+	// observe prefillDone.
+	var prefillCached, prefillCreated *int
 	flushUsage := func(finish func() error) error {
 		err := finish()
 		if err != nil {
@@ -211,7 +212,7 @@ func (s *Server) runConcurrentPD(
 				}
 			}
 		}()
-		// HTTP success needs only its status unless cached_tokens must be read
+		// HTTP success needs only its status unless cache counts must be read
 		// from the prefill usage block. The gRPC path also inspects the finish
 		// frame and trailers.
 		pw := &bufferedResponseWriter{discardSuccess: !isGRPCRequest(prefillReq) && !reportPrefillCachedTokens}
@@ -238,15 +239,15 @@ func (s *Server) runConcurrentPD(
 				failPrefill(nil)
 			} else {
 				if reportPrefillCachedTokens && prefillErr == nil {
-					prefillCached, _ = prefillCacheCounts(log.FromContext(prefillCtx), pw.bodyBytes())
+					prefillCached, prefillCreated = prefillCacheCounts(log.FromContext(prefillCtx), pw.bodyBytes())
 				}
 				if streaming {
-					// Prefill is done, so the count is known: decode's held output
-					// reaches the client through a writer that applies it.
+					// Prefill is done, so the counts are known: decode's held output
+					// reaches the client through a writer that applies them.
 					dst := w
 					var finish func() error
-					if prefillCached != nil {
-						dst, finish = usage.NewCachedTokensResponseWriter(w, *prefillCached, true)
+					if prefillCached != nil || prefillCreated != nil {
+						dst, finish = decodeResponseWriter(w, prefillCached, prefillCreated, true)
 					}
 					if deferred.commitWithFinish(dst, finish) {
 						prefillResult <- nil
@@ -318,14 +319,14 @@ func (s *Server) runConcurrentPD(
 	}
 	decodeReturned = true
 	if usageHold != nil {
-		// Prefill's count is usable only if prefill has already completed;
-		// decode's response is never held back for it.
+		// Prefill's counts are usable only if prefill has already completed;
+		// decode's response is never held back for them.
 		dst := w
 		var finish func() error
 		select {
 		case <-prefillDone:
-			if prefillCached != nil {
-				dst, finish = usage.NewCachedTokensResponseWriter(w, *prefillCached, false)
+			if prefillCached != nil || prefillCreated != nil {
+				dst, finish = decodeResponseWriter(w, prefillCached, prefillCreated, false)
 			}
 		default:
 		}
@@ -337,6 +338,11 @@ func (s *Server) runConcurrentPD(
 			decodeStatus.writeFailed = true
 		}
 	}
+	// When the client gets the prefill failure in place of decode's response,
+	// decode's outcome is not charged to the decode stage. A non-streaming decode
+	// can answer before prefill fails, so the cancel cause alone is not enough.
+	var prefillFailure *prefillFailedError
+	prefillReplacedDecode := !streaming && errors.As(context.Cause(ctx), &prefillFailure) && prefillFailure.relayed
 	if streaming {
 		// Decode errors can end the request without waiting for prefill. A
 		// gRPC error status comes with HTTP 200, in the headers of a
@@ -394,13 +400,18 @@ func (s *Server) runConcurrentPD(
 		// Decode's trailers, such as a gRPC status, are buffered when decode
 		// finished before the commit.
 		deferred.flushTrailers()
+		// Prefill fails a stream only while decode output is still held, so
+		// decode output that finished before prefill failed is discarded too.
+		prefillReplacedDecode = errors.As(context.Cause(ctx), &prefillFailure)
 	}
 
 	decodeDuration := time.Since(decodeStart)
-	observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
-	if decodeFailed() {
-		observeStageError(r.Context(), routing.StageDecode)
-		decodeSpan.SetStatus(codes.Error, "decode request failed")
+	if !prefillReplacedDecode {
+		observeStageDuration(r.Context(), routing.StageDecode, decodeDuration)
+		if decodeFailed() {
+			observeStageError(r.Context(), routing.StageDecode)
+			decodeSpan.SetStatus(codes.Error, "decode request failed")
+		}
 	}
 	decodeSpan.SetAttributes(
 		semconv.LLMDPDProxyDecodeDurationMs(float64(decodeDuration.Milliseconds())),
@@ -433,6 +444,9 @@ func (s *Server) runConcurrentPD(
 // with when prefill fails. The decoder proxy returns its response to the client.
 type prefillFailedError struct {
 	response *bufferedResponseWriter
+	// relayed is set when the decoder proxy writes response in place of
+	// decode's. Only the goroutine that serves decode accesses it.
+	relayed bool
 }
 
 func (s *Server) concurrentPrefillFailed(prefillReq *http.Request, pw *bufferedResponseWriter, prefillErr error) (bool, *bufferedResponseWriter) {

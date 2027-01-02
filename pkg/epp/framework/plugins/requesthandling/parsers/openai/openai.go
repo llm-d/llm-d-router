@@ -159,6 +159,16 @@ func (p *OpenAIParser) WithName(name string) *OpenAIParser {
 }
 
 // ParseRequest parses the request body and headers and returns a map representation.
+//
+// Some parsed values point into body instead of copying it: the json.RawMessage
+// values in the payload map; for /v1/responses, Tools and the undecoded input;
+// and, for /v1/chat/completions, the Tools and Documents elements, message
+// ToolCalls elements (which stay views after Messages returns), plain-ASCII
+// media strings (image_url, audio_url, and video_url URLs and input_audio data),
+// and long texts until the first Messages call. Callers must leave body unchanged
+// while any of these values is in use. A plugin that keeps one beyond the request must
+// copy it with strings.Clone or bytes.Clone, because a view keeps the whole body
+// in memory.
 func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers map[string]string) (*fwkrh.ParseResult, error) {
 	path := request.GetRequestPath(headers)
 	if request.MatchPathSuffix(path, chatCompletionsAPI+"/render") || request.MatchPathSuffix(path, completionsAPI+"/render") ||
@@ -178,32 +188,41 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	if apiType == request.DecisionsPathSuffix {
 		return parseDecisionsRequest(body)
 	}
-	extractedBody, err := extractRequestBody(apiType, body)
-	if err != nil {
-		return nil, fmt.Errorf("error extracting request body: %w", err)
-	}
-
+	var extractedBody *request.InferenceRequestBody
 	var bodyMap request.PayloadMap
-	if rawFields, ok := envelopeRawFields[apiType]; ok {
-		var payload map[string]any
-		payload, err = parserutil.UnmarshalEnvelope(body, rawFields...)
-		bodyMap = request.PayloadMap(payload)
-		extractedBody.RawBody = body
-	} else if rawField := tokenInputField(extractedBody); rawField == "" {
-		bodyMap = make(request.PayloadMap)
-		err = parserutil.Unmarshal(body, &bodyMap)
-	} else {
-		var payload map[string]any
-		payload, err = parserutil.UnmarshalMapWithRawField(body, rawField)
-		bodyMap = request.PayloadMap(payload)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
-	}
-	if apiType == completionsAPI {
-		if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+	var err error
+	if apiType == chatCompletionsAPI {
+		extractedBody, bodyMap, err = parseChatCompletionsBodyAndEnvelope(body)
+		if err != nil {
 			return nil, fmt.Errorf("error extracting request body: %w", err)
 		}
+		extractedBody.RawBody = body
+	} else {
+		extractedBody, err = extractRequestBody(apiType, body)
+		if err != nil {
+			return nil, fmt.Errorf("error extracting request body: %w", err)
+		}
+
+		if payload, ok := extractedBody.Payload.(request.PayloadMap); ok {
+			bodyMap = payload
+		} else {
+			var payload map[string]any
+			payload, err = parserutil.UnmarshalEnvelope(body, envelopeRawFields[apiType]...)
+			if err != nil {
+				return nil, fmt.Errorf("error unmarshaling request bodyMap: %w", err)
+			}
+			bodyMap = request.PayloadMap(payload)
+		}
+		extractedBody.RawBody = body
+		if apiType == completionsAPI {
+			if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+				return nil, fmt.Errorf("error extracting request body: %w", err)
+			}
+		}
+	}
+
+	if err := applyExtraKeyCacheSalt(apiType, extractedBody, bodyMap); err != nil {
+		return nil, fmt.Errorf("error composing cache salt: %w", err)
 	}
 
 	extractedBody.Payload = bodyMap
@@ -213,6 +232,13 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	extractedBody.TruncatePromptTokens = bodyMap[reqcommon.FieldTruncatePromptTokens] != nil ||
 		(apiType == responsesAPI && hasResponsesTruncation(bodyMap))
 	extractedBody.MaxOutputTokens = maxOutputTokensForAPI(apiType, bodyMap)
+	if apiType == chatCompletionsAPI {
+		if raw := bodyMap[reqcommon.FieldN]; raw != nil {
+			if n, err := reqcommon.NonNegativeInt(raw); err == nil && n > 1 {
+				extractedBody.OutputChoiceCount = n
+			}
+		}
+	}
 	stream, err := isStreamingRequest(apiType, bodyMap)
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s stream field: %w", apiType, err)
@@ -225,12 +251,13 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 	return result, nil
 }
 
-// envelopeRawFields lists the APIs whose payload map holds only the routing
-// envelope, and the string fields each keeps opaque. Prompt content is decoded
-// once into the typed body; the original bytes are forwarded unless mutated.
+// envelopeRawFields lists the string fields that the payload map of an API keeps
+// opaque, next to all objects and arrays. Prompt content is decoded once into the
+// typed body; the original bytes are forwarded unless mutated.
 var envelopeRawFields = map[string][]string{
 	chatCompletionsAPI: {reqcommon.FieldPrompt},
 	completionsAPI:     {reqcommon.FieldPrompt},
+	embeddingsAPI:      {reqcommon.FieldInput},
 	responsesAPI:       {reqcommon.FieldInput, reqcommon.FieldInstructions},
 	// input and instructions are decoded once into the typed body; ref_audio_2
 	// can be a large inline data URI, and the object and array conditioning
@@ -262,15 +289,6 @@ func isStreamingRequest(apiType string, bodyMap map[string]any) (bool, error) {
 	}
 	streamFormat, _ := bodyMap["stream_format"].(string)
 	return streamFormat == "sse" || streamFormat == "audio", nil
-}
-
-func tokenInputField(body *request.InferenceRequestBody) string {
-	switch {
-	case body.Embeddings != nil && len(body.Embeddings.Input.TokenIDs) > 0:
-		return "input"
-	default:
-		return ""
-	}
 }
 
 // RewriteModelName writes the resolved model into the request payload map.
@@ -403,40 +421,17 @@ func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse,
 	usage := extractUsageStreaming(chunk)
 	return &fwkrh.ParsedResponse{
 		Usage:          usage,
-		StreamedEvents: countStreamEvents(chunk),
+		StreamedEvents: reqcommon.CountSSEDataEvents(chunk),
 	}, nil
 }
 
-// countStreamEvents counts the SSE data events in a chunk, excluding the terminator. An event
-// split across two chunks is counted with the half that carries the prefix; a split inside the
-// prefix drops the event and a split inside the terminator counts it, both a one-event error.
-func countStreamEvents(chunk []byte) int {
-	count := 0
-	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
-		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
-		if ok && !reqcommon.SSEIsDone(payload) {
-			count++
-		}
-	}
-	return count
-}
-
 func responseMediaType(headers map[string]string) string {
-	value, ok := headerValue(headers, reqcommon.HeaderContentType)
+	value, ok := request.HeaderValue(headers, reqcommon.HeaderContentType)
 	if !ok {
 		return ""
 	}
 	mediaType, _, _ := strings.Cut(value, ";")
 	return strings.ToLower(strings.TrimSpace(mediaType))
-}
-
-func headerValue(headers map[string]string, name string) (string, bool) {
-	for key, value := range headers {
-		if strings.EqualFold(key, name) {
-			return value, true
-		}
-	}
-	return "", false
 }
 
 func extractUsageHeaders(headers map[string]string) *request.Usage {
@@ -448,7 +443,7 @@ func extractUsageHeaders(headers map[string]string) *request.Usage {
 		vllmOmniOutputTokensHeader: &usage.CompletionTokens,
 		vllmOmniTotalTokensHeader:  &usage.TotalTokens,
 	} {
-		value, ok := headerValue(headers, header)
+		value, ok := request.HeaderValue(headers, header)
 		if !ok {
 			continue
 		}
@@ -521,13 +516,17 @@ func determineAPITypeFromPath(path string) string {
 }
 
 // extractRequestBody extracts the InferenceRequestBody from the given raw body
-// for the already-resolved API type.
+// for the already-resolved API type. Chat completions are parsed by
+// parseChatCompletionsBodyAndEnvelope instead.
 func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceRequestBody, error) {
 	switch apiType {
 	case conversationsAPI:
+		if body, ok := parseConversationsEnvelope(rawBody); ok {
+			return body, nil
+		}
 		validationErr := errors.New("invalid conversations request: must have items field")
 		var conversations request.ConversationsRequest
-		if err := json.Unmarshal(rawBody, &conversations); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &conversations); err != nil {
 			return nil, requestBodyDecodeError(err, "conversations", validationErr)
 		}
 		if len(conversations.Items) == 0 {
@@ -537,16 +536,22 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 
 	case responsesAPI:
 		validationErr := errors.New("invalid responses request: must have input field")
+		if body, ok := parseResponsesEnvelope(rawBody); ok {
+			return body, nil
+		}
 		var responses request.ResponsesRequest
-		if err := json.Unmarshal(rawBody, &responses); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &responses); err != nil {
 			return nil, requestBodyDecodeError(err, "responses", validationErr)
 		}
-		if responses.Input == nil {
+		if responses.Input() == nil {
 			return nil, validationErr
 		}
 		return &request.InferenceRequestBody{Responses: &responses}, nil
 
 	case audioSpeechAPI:
+		if body, ok := parseSpeechEnvelope(rawBody); ok {
+			return body, nil
+		}
 		var speechRequest struct {
 			Input            *string         `json:"input"`
 			Instructions     string          `json:"instructions,omitempty"`
@@ -564,7 +569,7 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			SpeakerEmbedding json.RawMessage `json:"speaker_embedding,omitempty"`
 			XVectorOnlyMode  *bool           `json:"x_vector_only_mode,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &speechRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &speechRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "text to speech", errors.New("invalid text to speech request: input, instructions, ref_text, and cache_salt must be strings and x_vector_only_mode a boolean"))
 		}
 		if speechRequest.Input == nil {
@@ -610,11 +615,14 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		}, nil
 
 	case audioGenerateAPI:
+		if body, ok := parseAudioGenerateEnvelope(rawBody); ok {
+			return body, nil
+		}
 		var generateRequest struct {
 			Input          *string `json:"input"`
 			NegativePrompt string  `json:"negative_prompt,omitempty"`
 		}
-		if err := json.Unmarshal(rawBody, &generateRequest); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &generateRequest); err != nil {
 			return nil, requestBodyDecodeError(err, "audio generate", errors.New("invalid audio generate request: input and negative_prompt must be strings"))
 		}
 		if generateRequest.Input == nil {
@@ -624,18 +632,10 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 			AudioGenerate: &request.AudioGenerateRequest{Input: *generateRequest.Input, NegativePrompt: generateRequest.NegativePrompt},
 		}, nil
 
-	case chatCompletionsAPI:
-		validationErr := errors.New("invalid chat completions request: must have valid messages field")
-		var chatCompletions request.ChatCompletionsRequest
-		if err := request.UnmarshalExactCase(rawBody, &chatCompletions); err != nil {
-			return nil, requestBodyDecodeError(err, "chat completions", validationErr)
-		}
-		if err := validateChatCompletionsMessages(chatCompletions.Messages); err != nil {
-			return nil, validationErr
-		}
-		return &request.InferenceRequestBody{ChatCompletions: &chatCompletions}, nil
-
 	case completionsAPI:
+		if body, ok := parseCompletionsEnvelope(rawBody); ok {
+			return body, nil
+		}
 		// Prompt is decoded after UnmarshalEnvelope from exact-case bodyMap["prompt"]
 		// so encoding/json case-insensitive matching cannot let a case-variant key
 		// populate Prompt.TokenIDs when the engine reads exact-case "prompt".
@@ -655,8 +655,13 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 
 	case embeddingsAPI:
 		validationErr := errors.New("invalid embeddings request: must have input or messages field")
+		if payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[embeddingsAPI]...); ok {
+			if embeddings, ok := request.EmbeddingsRequestFromEnvelope(payload); ok && !embeddings.IsEmpty() {
+				return &request.InferenceRequestBody{Embeddings: embeddings, Payload: request.PayloadMap(payload)}, nil
+			}
+		}
 		var embeddings request.EmbeddingsRequest
-		if err := json.Unmarshal(rawBody, &embeddings); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &embeddings); err != nil {
 			return nil, requestBodyDecodeError(err, "embeddings", validationErr)
 		}
 		if embeddings.IsEmpty() {
@@ -665,9 +670,12 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 		return &request.InferenceRequestBody{Embeddings: &embeddings}, nil
 
 	case imagesGenerationsAPI:
+		if body, ok := parseImagesGenerationsEnvelope(rawBody); ok {
+			return body, nil
+		}
 		validationErr := errors.New("invalid images generations request: must have prompt field")
 		var images request.ImagesGenerationsRequest
-		if err := json.Unmarshal(rawBody, &images); err != nil {
+		if err := request.UnmarshalExactCase(rawBody, &images); err != nil {
 			return nil, requestBodyDecodeError(err, "images generations", validationErr)
 		}
 		if images.Prompt == "" {
@@ -677,6 +685,249 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 	default:
 		return nil, errors.New("unsupported API endpoint")
 	}
+}
+
+// parseResponsesEnvelope builds a /v1/responses body and its payload from the
+// request envelope, and leaves input undecoded until ResponsesRequest.Input is
+// called. It returns false when the result could differ from decoding rawBody
+// with UnmarshalExactCase, which merges repeated keys and rejects numbers outside
+// the float64 range. The caller then runs that decode, which also produces the
+// error for an invalid body.
+func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[responsesAPI]...)
+	if !ok || payload[reqcommon.FieldInput] == nil {
+		return nil, false
+	}
+	responses := &request.ResponsesRequest{}
+	for key, value := range payload {
+		raw, isRaw := value.(json.RawMessage)
+		var ok bool
+		switch key {
+		case reqcommon.FieldInput:
+			ok = raw[0] != 'n'
+			responses.WithRawInput(raw)
+		case reqcommon.FieldInstructions:
+			responses.WithRawInstructions(raw)
+			ok = true
+		case reqcommon.FieldTools:
+			if value == nil {
+				raw, isRaw = jsonNullBytes, true
+			}
+			ok = isRaw
+			responses.Tools = raw
+		case reqcommon.FieldCacheSalt:
+			responses.CacheSalt, ok = stringOrNull(value)
+		case reqcommon.FieldPreviousResponseID:
+			responses.PreviousResponseID, ok = stringOrNull(value)
+		case reqcommon.FieldConversation:
+			if isRaw {
+				ok = json.Unmarshal(raw, &responses.Conversation) == nil
+				break
+			}
+			// The envelope keeps a number as json.Number.
+			_, isNumber := value.(json.Number)
+			ok = !isNumber
+			responses.Conversation = value
+		default:
+			ok = true
+		}
+		if !ok {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{Responses: responses, Payload: request.PayloadMap(payload)}, true
+}
+
+// parseCompletionsEnvelope builds a /v1/completions body and its payload from the
+// request envelope, except for the prompt, which decodeCompletionsPrompt decodes.
+// It returns false on the conditions of parseResponsesEnvelope.
+func parseCompletionsEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[completionsAPI]...)
+	if !ok {
+		return nil, false
+	}
+	completions := &request.CompletionsRequest{}
+	if completions.CacheSalt, ok = stringOrNull(payload[reqcommon.FieldCacheSalt]); !ok {
+		return nil, false
+	}
+	if value, present := payload["echo"]; present {
+		echo, ok := value.(bool)
+		if !ok {
+			return nil, false
+		}
+		completions.Echo = strconv.AppendBool(nil, echo)
+	}
+	return &request.InferenceRequestBody{Completions: completions, Payload: request.PayloadMap(payload)}, true
+}
+
+func stringOrNull(value any) (string, bool) {
+	s, ok := value.(string)
+	return s, ok || value == nil
+}
+
+// parseConversationsEnvelope builds a /v1/conversations body and its payload from
+// the request envelope. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseConversationsEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	if !ok {
+		return nil, false
+	}
+	conversations := &request.ConversationsRequest{}
+	if conversations.CacheSalt, ok = stringOrNull(payload[reqcommon.FieldCacheSalt]); !ok {
+		return nil, false
+	}
+	items, _ := payload["items"].(json.RawMessage)
+	if request.UnmarshalExactCase(items, &conversations.Items) != nil || len(conversations.Items) == 0 {
+		return nil, false
+	}
+	if metadata := payload["metadata"]; metadata != nil {
+		raw, _ := metadata.(json.RawMessage)
+		if request.UnmarshalExactCase(raw, &conversations.Metadata) != nil {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{Conversations: conversations, Payload: request.PayloadMap(payload)}, true
+}
+
+// parseSpeechEnvelope builds a /v1/audio/speech body and its payload from the
+// request envelope. The reference audio and the other conditioning fields share
+// memory with rawBody. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseSpeechEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[audioSpeechAPI]...)
+	if !ok || payload[reqcommon.FieldInput] == nil {
+		return nil, false
+	}
+	speech := &request.TextToSpeechRequest{}
+	for key, value := range payload {
+		var ok bool
+		switch key {
+		case reqcommon.FieldInput:
+			raw, _ := value.(json.RawMessage)
+			ok = raw[0] == '"'
+			speech.Input = reqcommon.DecodeValidJSONString(raw, false)
+		case reqcommon.FieldInstructions:
+			raw, _ := value.(json.RawMessage)
+			ok = raw[0] == '"' || raw[0] == 'n'
+			speech.Instructions = reqcommon.DecodeValidJSONString(raw, false)
+		case "ref_text":
+			speech.RefText, ok = stringOrNull(value)
+		case reqcommon.FieldCacheSalt:
+			speech.CacheSalt, ok = stringOrNull(value)
+		case "language":
+			speech.Language, ok = stringOrNull(value)
+		case "task_type":
+			speech.TaskType, ok = stringOrNull(value)
+		case "voice", "speaker":
+			// speaker counts only without a voice, as in the typed decode.
+			if _, hasVoice := payload["voice"]; key == "speaker" && hasVoice {
+				ok = true
+				break
+			}
+			if raw, isRaw := value.(json.RawMessage); isRaw {
+				var err error
+				speech.Voice, err = voiceField(raw)
+				ok = err == nil
+				break
+			}
+			speech.Voice, ok = stringOrNull(value)
+		case "ref_audio":
+			speech.RefAudio, ok = rawOrNull(value)
+		case "ref_audio_2":
+			speech.RefAudio2, ok = rawOrNull(value)
+		case "references":
+			speech.References, ok = rawOrNull(value)
+		case "ref_audio_codes":
+			speech.RefAudioCodes, ok = rawOrNull(value)
+		case "extra_params":
+			speech.ExtraParams, ok = rawOrNull(value)
+		case "speaker_embedding":
+			speech.SpeakerEmbedding, ok = rawOrNull(value)
+		case "x_vector_only_mode":
+			var only bool
+			if only, ok = value.(bool); ok {
+				speech.XVectorOnlyMode = &only
+			}
+			ok = ok || value == nil
+		default:
+			ok = true
+		}
+		if !ok {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{TextToSpeech: speech, Payload: request.PayloadMap(payload)}, true
+}
+
+// parseAudioGenerateEnvelope builds a /v1/audio/generate body and its payload from
+// the request envelope. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseAudioGenerateEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	if !ok {
+		return nil, false
+	}
+	input, isString := payload[reqcommon.FieldInput].(string)
+	negativePrompt, ok := stringOrNull(payload["negative_prompt"])
+	if !isString || !ok {
+		return nil, false
+	}
+	return &request.InferenceRequestBody{
+		AudioGenerate: &request.AudioGenerateRequest{Input: input, NegativePrompt: negativePrompt},
+		Payload:       request.PayloadMap(payload),
+	}, true
+}
+
+// parseImagesGenerationsEnvelope builds a /v1/images/generations body and its
+// payload from the request envelope. It returns false on the conditions of
+// parseResponsesEnvelope.
+func parseImagesGenerationsEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
+	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody)
+	if !ok || payload[reqcommon.FieldPrompt] == nil || payload[reqcommon.FieldPrompt] == "" {
+		return nil, false
+	}
+	images := &request.ImagesGenerationsRequest{}
+	for key, value := range payload {
+		var ok bool
+		switch key {
+		case reqcommon.FieldPrompt:
+			images.Prompt, ok = value.(string)
+		case "size":
+			images.Size, ok = stringOrNull(value)
+		case "negative_prompt":
+			images.NegativePrompt, ok = stringOrNull(value)
+		case reqcommon.FieldN:
+			images.N, ok = int64OrNull(value)
+		case "num_inference_steps":
+			images.NumInferenceSteps, ok = int64OrNull(value)
+		case "layers":
+			images.Layers, ok = int64OrNull(value)
+		case "resolution":
+			images.Resolution, ok = int64OrNull(value)
+		default:
+			ok = true
+		}
+		if !ok {
+			return nil, false
+		}
+	}
+	return &request.InferenceRequestBody{Images: images, Payload: request.PayloadMap(payload)}, true
+}
+
+func int64OrNull(value any) (*int64, bool) {
+	if value == nil {
+		return nil, true
+	}
+	number, _ := value.(json.Number)
+	n, err := number.Int64()
+	return &n, err == nil
+}
+
+// rawOrNull returns a value that the envelope keeps as raw JSON.
+func rawOrNull(value any) (json.RawMessage, bool) {
+	raw, ok := value.(json.RawMessage)
+	return rawFieldOrNull(raw), ok || value == nil
 }
 
 // parseDecisionsRequest reads the routing envelope of a /v1/decisions request.
@@ -710,7 +961,7 @@ func parseMultipartFields(body []byte, headers map[string]string, kind string, v
 // no callback accepts are drained without capture.
 func parseMultipartForm(body []byte, headers map[string]string, kind string, visit func(string, []byte) error,
 	wantFile func(name string) bool, visitFile func(name string, media request.UploadedMedia) error) error {
-	contentTypeValue, _ := headerValue(headers, reqcommon.HeaderContentType)
+	contentTypeValue, _ := request.HeaderValue(headers, reqcommon.HeaderContentType)
 	mediaType, params, err := mime.ParseMediaType(contentTypeValue)
 	if err != nil || mediaType != "multipart/form-data" {
 		return fmt.Errorf("%s request must have a multipart/form-data content-type", kind)
@@ -917,7 +1168,9 @@ var errInvalidCompletionsPrompt = errors.New("invalid completions request: must 
 // prompt or vLLM's prompt_embeds is non-empty.
 func decodeCompletionsPrompt(req *request.CompletionsRequest, bodyMap request.PayloadMap) error {
 	if rawPrompt, ok := bodyMap[reqcommon.FieldPrompt].(json.RawMessage); ok {
-		if err := req.Prompt.UnmarshalJSON(rawPrompt); err != nil {
+		if rawPrompt[0] == '"' {
+			req.Prompt.Raw = reqcommon.DecodeValidJSONString(rawPrompt, false)
+		} else if err := req.Prompt.UnmarshalJSON(rawPrompt); err != nil {
 			return requestBodyDecodeError(err, "completions", errInvalidCompletionsPrompt)
 		}
 	}
@@ -1081,42 +1334,15 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	if fields == nil {
 		return nil
 	}
-
-	usage := request.Usage{}
-
-	// Chat/Completions APIs use prompt_tokens. Responses/Conversations APIs use input_tokens.
-	for _, inputTokens := range []string{reqcommon.FieldPromptTokens, reqcommon.FieldInputTokens} {
-		if v, ok := fields[inputTokens]; ok && v != nil {
-			usage.PromptTokens, _ = usagecommon.Count(v)
-			break
-		}
+	tokens := usagecommon.OpenAITokens(fields)
+	usage := request.Usage{
+		PromptTokens:     tokens.PromptTokens,
+		CompletionTokens: tokens.CompletionTokens,
+		TotalTokens:      tokens.TotalTokens,
 	}
-
-	// Chat/Completions APIs use completion_tokens. Responses/Conversations APIs use output_tokens.
-	for _, outputTokens := range []string{reqcommon.FieldCompletionTokens, reqcommon.FieldOutputTokens} {
-		if v, ok := fields[outputTokens]; ok && v != nil {
-			usage.CompletionTokens, _ = usagecommon.Count(v)
-			break
-		}
+	if tokens.HasCachedTokens {
+		usage.PromptTokenDetails = &request.PromptTokenDetails{CachedTokens: tokens.CachedTokens}
 	}
-
-	// Chat/Completions APIs use prompt_tokens_details. Responses/Conversations APIs use input_tokens_details.
-	for _, details := range []string{reqcommon.FieldPromptTokensDetails, reqcommon.FieldInputTokensDetails} {
-		if detailsMap, ok := fields[details].(map[string]any); ok {
-			if cachedTokens, ok := detailsMap[reqcommon.FieldCachedTokens]; ok {
-				cached, _ := usagecommon.Count(cachedTokens)
-				usage.PromptTokenDetails = &request.PromptTokenDetails{
-					CachedTokens: cached,
-				}
-			}
-		}
-	}
-
-	// total_tokens field name is consistent across all API types.
-	if v, ok := fields[reqcommon.FieldTotalTokens]; ok && v != nil {
-		usage.TotalTokens, _ = usagecommon.Count(v)
-	}
-
 	return &usage
 }
 
@@ -1205,8 +1431,8 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 		}
 		// Standard ChatCompletion / vLLM usage format
 		if len(streamResponse.Usage) > 0 {
-			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
-				if streamResponse.Type == "speech.audio.done" {
+			if strings.HasPrefix(streamResponse.Type, reqcommon.SpeechAudioEventPrefix) {
+				if streamResponse.Type == reqcommon.SpeechAudioEventDone {
 					if bytes.Equal(streamResponse.Usage, jsonNull) {
 						return nil
 					}
@@ -1221,25 +1447,13 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			}
 		}
 		// Responses API streaming format
-		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
+		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && reqcommon.IsResponsesTerminalEvent(streamResponse.Type) {
 			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
 				result = usage
 			}
 		}
 	}
 	return result
-}
-
-// isResponsesTerminalEvent reports whether a Responses API stream event ends
-// the stream and carries the final response. The in-progress snapshots carry a
-// usage field too, with no final counts.
-func isResponsesTerminalEvent(eventType string) bool {
-	switch eventType {
-	case "response.completed", "response.incomplete", "response.failed":
-		return true
-	default:
-		return false
-	}
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {
@@ -1260,4 +1474,29 @@ func parseFormBool(value []byte) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("invalid boolean %q", value)
+}
+
+// applyExtraKeyCacheSalt combines SGLang's extra_key with cache_salt on OpenAI
+// chat and completions routes so prefix-cache identity matches sglanghttp-parser.
+// The wire payload fields remain unchanged.
+func applyExtraKeyCacheSalt(apiType string, body *request.InferenceRequestBody, bodyMap request.PayloadMap) error {
+	extraKey, ok := bodyMap[reqcommon.FieldExtraKey].(string)
+	if !ok || extraKey == "" {
+		return nil
+	}
+	switch apiType {
+	case chatCompletionsAPI:
+		composed, err := parsers.ComposeSGLangCacheSalt(extraKey, body.ChatCompletions.CacheSalt)
+		if err != nil {
+			return err
+		}
+		body.ChatCompletions.CacheSalt = composed
+	case completionsAPI:
+		composed, err := parsers.ComposeSGLangCacheSalt(extraKey, body.Completions.CacheSalt)
+		if err != nil {
+			return err
+		}
+		body.Completions.CacheSalt = composed
+	}
+	return nil
 }

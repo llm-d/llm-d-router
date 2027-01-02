@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: "Flow control remains opt-in by default until standalone default-on graduation"
-description: "Flow control ships with GA code maturity while remaining gated off by default so baseline deployments incur zero queueing change without explicit opt-in."
+description: "Flow control shipped with GA code maturity but gated off by default, until a graduation change of its own turned the gate on."
 tags: ["maintainer-vs-maintainer", "mvm-23"]
 status: stable
 sources:
@@ -20,7 +20,7 @@ Maintainers debated enabling flow control by default upon GA code maturity versu
 
 # Outcome
 
-Merged GA stability improvements with the `flowControl` gate off by default, deferring default-on activation to a dedicated graduation issue.
+Merged GA stability improvements with the `flowControl` gate off by default, deferring default-on activation to a dedicated graduation issue. That graduation is `#6144`, and `#6178` turns the gate on by default. `flowControl=false` keeps the previous admission path.
 
 [^pr-2180-ic-5119639333]: [#2180](https://github.com/llm-d/llm-d-router/pull/2180#issuecomment-5119639333) (human:ahg-g)
 [^pr-2180-r3692815708]: [#2180](https://github.com/llm-d/llm-d-router/pull/2180#discussion_r3692815708) (human:liu-cong)

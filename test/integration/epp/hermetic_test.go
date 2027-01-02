@@ -21,6 +21,7 @@ package epp
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -81,9 +82,9 @@ func TestFullDuplexStreamed_KubeInferenceObjectiveRequest(t *testing.T) {
 					name:     "select lora despite higher kv cache (affinity)",
 					requests: fwkepp.ReqLLM(eppharness.Logger(), "test3", modelSQLLora, modelSQLLoraTarget),
 					pods: []eppharness.PodState{
-						eppharness.P(0, 10, 0.2, "foo", "bar"),
-						eppharness.P(1, 10, 0.4, "foo", modelSQLLoraTarget), // Winner (Affinity overrides KV)
-						eppharness.P(2, 10, 0.3, "foo"),
+						eppharness.P(0, 4, 0.2, "foo", "bar"),
+						eppharness.P(1, 4, 0.4, "foo", modelSQLLoraTarget), // Winner (Affinity overrides KV)
+						eppharness.P(2, 4, 0.3, "foo"),
 					},
 					wantResponses: ExpectRouteTo("192.168.1.2:8000", modelSQLLoraTarget, "test3", prio(2)),
 					wantMetrics: map[string]string{
@@ -150,11 +151,12 @@ dataLayer:
 					},
 				},
 				{
-					name:     "do not shed requests by default",
-					requests: fwkepp.ReqLLM(eppharness.Logger(), "test4", modelSQLLora, modelSQLLoraTarget),
+					name:               "do not shed requests without flow control",
+					withoutFlowControl: true,
+					requests:           fwkepp.ReqLLM(eppharness.Logger(), "test4", modelSQLLora, modelSQLLoraTarget),
 					pods: []eppharness.PodState{
 						eppharness.P(0, 6, 0.2, "foo", "bar", modelSQLLoraTarget), // Winner (Lowest saturated)
-						eppharness.P(1, 0, 0.85, "foo"),
+						eppharness.P(1, 0, 1.0, "foo"),
 						eppharness.P(2, 10, 0.9, "foo"),
 					},
 					wantResponses: ExpectRouteTo("192.168.1.1:8000", modelSQLLoraTarget, "test4", prio(2)),
@@ -354,7 +356,8 @@ dataLayer:
 				{
 					// The rejection must carry the no-endpoints dropped-reason,
 					// like the body path's.
-					name: "protocol: websocket upgrade with no backend pods",
+					name:               "protocol: websocket upgrade with no backend pods",
+					withoutFlowControl: true,
 					requests: fwkepp.ReqRaw(map[string]string{
 						":method":                    "GET",
 						reqcommon.RequestIDHeaderKey: "test-request-id",
@@ -449,6 +452,9 @@ dataLayer:
 					if tc.configText != "" {
 						harnessOpts = append(harnessOpts, eppharness.WithConfigText(tc.configText))
 					}
+					if tc.withoutFlowControl {
+						harnessOpts = append(harnessOpts, eppharness.WithFeatureGates("flowControl=false"))
+					}
 
 					h = eppharness.NewTestHarness(ctx, t, harnessOpts...)
 
@@ -478,6 +484,7 @@ dataLayer:
 						removeW3CTraceContextHeaders(responses)
 						asUntracedAttributionHandoff(responses[0])
 					}
+					removeFlowQueueDuration(responses)
 
 					if diff := cmp.Diff(tc.wantResponses, responses,
 						protocmp.Transform(),
@@ -629,6 +636,18 @@ func removeW3CTraceContextHeaders(responses []*extProcPb.ProcessingResponse) {
 		}
 		if mutation := resp.GetImmediateResponse().GetHeaders(); mutation != nil {
 			mutation.SetHeaders = filterOutW3CTraceContextHeaders(mutation.GetSetHeaders())
+		}
+	}
+}
+
+// removeFlowQueueDuration removes the response header with the time that the
+// request spent in flow control, because the value differs between runs.
+func removeFlowQueueDuration(responses []*extProcPb.ProcessingResponse) {
+	for _, resp := range responses {
+		if mutation := resp.GetResponseHeaders().GetResponse().GetHeaderMutation(); mutation != nil {
+			mutation.SetHeaders = slices.DeleteFunc(mutation.GetSetHeaders(), func(h *configPb.HeaderValueOption) bool {
+				return h.GetHeader().GetKey() == metadata.FlowQueueDurationHeaderKey
+			})
 		}
 	}
 }

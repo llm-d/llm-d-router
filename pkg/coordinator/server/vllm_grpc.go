@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
@@ -40,6 +42,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	coordmetrics "github.com/llm-d/llm-d-router/pkg/coordinator/metrics"
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/steps"
 )
 
 var errNumSequencesUnsupported = errors.New("num_sequences > 1 is not supported")
@@ -125,7 +128,10 @@ var (
 		"request_id":                        {},
 		reqcommon.FieldPrompt:               {},
 		"token_ids":                         {},
+		"token_offsets":                     {},
 		reqcommon.FieldSamplingParams:       {},
+		"reasoning_ended":                   {},
+		"reasoning_parser_kwargs":           {},
 		"features":                          {},
 		"content_parts":                     {},
 		reqcommon.FieldStream:               {},
@@ -140,6 +146,8 @@ var (
 		"watermarking":                      {},
 		"structured_outputs":                {},
 		"output_mode":                       {},
+		"parse_context":                     {},
+		"return_prompt_features":            {},
 		reqcommon.FieldReturnTokenIDs:       {},
 		reqcommon.FieldECTransferParams:     {},
 		reqcommon.FieldKVTransferParams:     {},
@@ -148,6 +156,10 @@ var (
 	allowedStreamOptionsFields = map[string]struct{}{
 		reqcommon.FieldIncludeUsage:         {},
 		reqcommon.FieldContinuousUsageStats: {},
+	}
+
+	allowedReasoningParserFields = map[string]struct{}{
+		reqcommon.FieldChatTemplateKwargs: {},
 	}
 
 	allowedSamplingParamsFields = map[string]struct{}{
@@ -184,7 +196,14 @@ var (
 		reqcommon.FieldPromptLogprobs:        {},
 		reqcommon.FieldPromptLogprobTokenIDs: {},
 		reqcommon.FieldTruncatePromptTokens:  {},
-		"vllm_xargs":                         {},
+		reqcommon.FieldVLLMXArgs:             {},
+		reqcommon.FieldExtraArgs:             {},
+
+		"output_kind":                         {},
+		"output_text_buffer_length":           {},
+		"skip_clone":                          {},
+		reqcommon.FieldSkipReadingPrefixCache: {},
+		"stream_interval":                     {},
 	}
 
 	allowedStructuredOutputsFields = map[string]struct{}{
@@ -194,6 +213,12 @@ var (
 		"grammar":        {},
 		"json_object":    {},
 		"structural_tag": {},
+
+		"_backend":                      {},
+		"_backend_was_auto":             {},
+		"disable_any_whitespace":        {},
+		"disable_additional_properties": {},
+		"whitespace_pattern":            {},
 	}
 
 	allowedVLLMXargsFields = map[string]struct{}{
@@ -314,6 +339,12 @@ func prepareVLLMGenerateFromHTTP(parsed map[string]any, fallbackRequestID string
 	if err != nil {
 		return httpVLLMGenerateResult{}, err
 	}
+	if err := validateHTTPRenderMetadata(parsed, tokenCount); err != nil {
+		return httpVLLMGenerateResult{}, err
+	}
+	if err := applyHTTPReasoningGate(&pbReq, parsed); err != nil {
+		return httpVLLMGenerateResult{}, err
+	}
 
 	returnTokenIDs, _, err := decodeOptionalBoolField(parsed, reqcommon.FieldReturnTokenIDs)
 	if err != nil {
@@ -369,7 +400,7 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 		return 0, errors.New("cannot specify both token_ids and prompt")
 	}
 	if rawTokens != nil {
-		ids, err := parseUint32Array(rawTokens, "token_ids", false)
+		ids, err := reqcommon.ParseTokenIDField(rawTokens, "token_ids", false)
 		if err != nil {
 			return 0, err
 		}
@@ -383,8 +414,8 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 		case string:
 			pbReq.Prompt = &vllmpb.GenerateRequest_Text{Text: p}
 			return -1, nil
-		case []any:
-			ids, err := parseUint32Array(p, "prompt", false)
+		case []any, []uint32:
+			ids, err := reqcommon.ParseTokenIDField(p, "prompt", false)
 			if err != nil {
 				return 0, err
 			}
@@ -397,6 +428,73 @@ func applyHTTPPrompt(pbReq *vllmpb.GenerateRequest, parsed map[string]any) (int,
 		}
 	}
 	return 0, errors.New("token_ids or prompt is required")
+}
+
+// Prompt offsets and response parsing context stay with the render client.
+func validateHTTPRenderMetadata(parsed map[string]any, tokenCount int) error {
+	if features, _, err := decodeOptionalBoolField(parsed, "return_prompt_features"); err != nil {
+		return err
+	} else if features {
+		return errors.New("return_prompt_features is not supported with worker_protocol=grpc")
+	}
+	if _, _, err := decodeOptionalObjectField(parsed, "parse_context"); err != nil {
+		return err
+	}
+	offsets, ok, err := decodeOptionalArrayField(parsed, "token_offsets")
+	if err != nil || !ok {
+		return err
+	}
+	if tokenCount < 0 {
+		return errors.New("token_offsets requires token_ids or a token array in prompt")
+	}
+	if len(offsets) != tokenCount {
+		return errors.New("token_offsets must match the number of prompt tokens")
+	}
+	for i, raw := range offsets {
+		pair, ok := raw.([]any)
+		if !ok || len(pair) != 2 {
+			return fmt.Errorf("token_offsets[%d] must be a pair", i)
+		}
+		start, startOK := parseInt64(pair[0])
+		end, endOK := parseInt64(pair[1])
+		if !startOK || !endOK || start < 0 || start > end {
+			return fmt.Errorf("token_offsets[%d] must satisfy 0 <= start <= end", i)
+		}
+	}
+	return nil
+}
+
+func applyHTTPReasoningGate(pbReq *vllmpb.GenerateRequest, parsed map[string]any) error {
+	ended, hasEnded, err := decodeOptionalBoolField(parsed, "reasoning_ended")
+	if err != nil {
+		return err
+	}
+	kwargs, hasParser, err := decodeOptionalObjectField(parsed, "reasoning_parser_kwargs")
+	if err != nil || (!hasEnded && !hasParser) {
+		return err
+	}
+	gate := &vllmpb.EngineReasoningGate{}
+	if hasEnded {
+		gate.ReasoningEnded = &ended
+	}
+	if hasParser {
+		if err := validateKnownKeys(kwargs, "reasoning_parser_kwargs", allowedReasoningParserFields); err != nil {
+			return err
+		}
+		raw, present := kwargs[reqcommon.FieldChatTemplateKwargs]
+		template, ok := raw.(map[string]any)
+		if present && !ok {
+			return errors.New("reasoning_parser_kwargs.chat_template_kwargs must be an object")
+		}
+		// vLLM v0.35 reads only the Struct field, even for templates with large integers.
+		fields, err := structpb.NewStruct(template)
+		if err != nil {
+			return errors.New("reasoning_parser_kwargs.chat_template_kwargs numbers must fit in float64")
+		}
+		gate.ChatTemplateKwargsEncoding = &vllmpb.EngineReasoningGate_ChatTemplateKwargs{ChatTemplateKwargs: fields}
+	}
+	pbReq.EngineReasoningGate = gate
+	return nil
 }
 
 func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any, returnTokenIDs bool, outputMode string) (bool, error) {
@@ -456,6 +554,34 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 		}
 		if err := validateKnownKeys(sp, "sampling_params", allowedSamplingParamsFields); err != nil {
 			return false, err
+		}
+		if interval, ok, err := decodeOptionalUint32Field(sp, "stream_interval"); err != nil {
+			return false, fmt.Errorf("sampling_params.%w", err)
+		} else if ok {
+			if interval == 0 {
+				return false, errors.New("sampling_params.stream_interval must be at least 1")
+			}
+			pbReq.StreamInterval = &interval
+		}
+		// vLLM serializes RequestOutputKind as cumulative (0), delta (1), or final only (2).
+		if kind, _, err := decodeOptionalUint32Field(sp, "output_kind"); err != nil {
+			return false, fmt.Errorf("sampling_params.%w", err)
+		} else if kind > 2 {
+			return false, errors.New("sampling_params.output_kind out of range")
+		}
+		if length, _, err := decodeOptionalInt64Field(sp, "output_text_buffer_length"); err != nil {
+			return false, fmt.Errorf("sampling_params.%w", err)
+		} else if length < 0 {
+			return false, errors.New("sampling_params.output_text_buffer_length must be non-negative")
+		}
+		if _, _, err := decodeOptionalBoolField(sp, "skip_clone"); err != nil {
+			return false, fmt.Errorf("sampling_params.%w", err)
+		}
+		if skip, _, err := decodeOptionalBoolField(sp, reqcommon.FieldSkipReadingPrefixCache); err != nil {
+			return false, fmt.Errorf("sampling_params.%w", err)
+		} else if skip {
+			bypassPrefixCache = true
+			hasKV = true
 		}
 
 		if spTruncate, hasSPTruncate, err := decodeOptionalUint32Field(sp, reqcommon.FieldTruncatePromptTokens); err != nil {
@@ -547,7 +673,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			hasDecoding = true
 		}
 		if rawAllowed, present := sp["allowed_token_ids"]; present && rawAllowed != nil {
-			allowedIDs, err := parseUint32Array(rawAllowed, "sampling_params.allowed_token_ids", true)
+			allowedIDs, err := reqcommon.ParseTokenIDField(rawAllowed, "sampling_params.allowed_token_ids", true)
 			if err != nil {
 				return false, err
 			}
@@ -599,7 +725,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			}
 		}
 		if rawStopIDs, present := sp["stop_token_ids"]; present && rawStopIDs != nil {
-			stopIDs, err := parseUint32Array(rawStopIDs, "sampling_params.stop_token_ids", true)
+			stopIDs, err := reqcommon.ParseTokenIDField(rawStopIDs, "sampling_params.stop_token_ids", true)
 			if err != nil {
 				return false, err
 			}
@@ -653,12 +779,29 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			promptTokenIDsOpt = true
 		}
 
-		if rawXargs, present := sp["vllm_xargs"]; present && rawXargs != nil {
-			xargs, ok, err := decodeOptionalObjectField(sp, "vllm_xargs")
-			if err != nil || !ok {
-				return false, errors.New("sampling_params.vllm_xargs must be an object")
+		for _, key := range []string{reqcommon.FieldExtraArgs, reqcommon.FieldVLLMXArgs} {
+			xargs, ok, err := decodeOptionalObjectField(sp, key)
+			if err != nil {
+				return false, fmt.Errorf("sampling_params.%w", err)
 			}
-			if err := validateKnownKeys(xargs, "sampling_params.vllm_xargs", allowedVLLMXargsFields); err != nil {
+			if !ok {
+				continue
+			}
+			if key == reqcommon.FieldExtraArgs {
+				// Keep cache controls and router-owned transfer fields out of custom arguments.
+				custom := maps.Clone(xargs)
+				for field := range allowedVLLMXargsFields {
+					delete(custom, field)
+				}
+				delete(custom, reqcommon.FieldKVCacheReportMode)
+				if len(custom) > 0 {
+					encoded, err := json.Marshal(custom)
+					if err != nil {
+						return false, errors.New("failed to encode sampling_params.extra_args")
+					}
+					pbReq.ExtraArgsJson = proto.String(string(encoded))
+				}
+			} else if err := validateKnownKeys(xargs, "sampling_params.vllm_xargs", allowedVLLMXargsFields); err != nil {
 				return false, err
 			}
 			if _, hasKVTransfer := xargs[reqcommon.FieldKVTransferParams]; hasKVTransfer {
@@ -669,7 +812,7 @@ func applyHTTPSamplingAndKV(pbReq *vllmpb.GenerateRequest, parsed map[string]any
 			}
 			if cs, ok, err := decodeOptionalStringField(xargs, reqcommon.FieldCacheSalt); err != nil {
 				return false, err
-			} else if ok && cs != "" {
+			} else if ok && cs != "" && (key == reqcommon.FieldVLLMXArgs || cacheSalt == "") {
 				cacheSalt = cs
 				hasKV = true
 			}
@@ -781,7 +924,7 @@ func extractPromptLogprobs(sp map[string]any) (bool, *vllmpb.CandidateTokens, er
 			return false, nil, errors.New("sampling_params.prompt_logprob_token_ids must be an array")
 		}
 		if hasVal {
-			ids, err := parseUint32Array(val, "sampling_params.prompt_logprob_token_ids", false)
+			ids, err := reqcommon.ParseTokenIDField(val, "sampling_params.prompt_logprob_token_ids", false)
 			if err != nil {
 				return false, nil, err
 			}
@@ -892,7 +1035,7 @@ func parseTokenIDSequenceList(m map[string]any, field, qualified string, rejectS
 				return nil, false, fmt.Errorf("%s requires token ID sequences (use bad_words_token_ids)", qualified)
 			}
 		}
-		seq, seqErr := parseUint32Array(elem, fmt.Sprintf("%s[%d]", qualified, i), false)
+		seq, seqErr := reqcommon.ParseTokenIDField(elem, fmt.Sprintf("%s[%d]", qualified, i), false)
 		if seqErr != nil {
 			return nil, false, seqErr
 		}
@@ -911,6 +1054,23 @@ func applyStructuredOutputMap(decoding *vllmpb.DecodingParameters, m map[string]
 	}
 	if err := validateKnownKeys(obj, qualified, allowedStructuredOutputsFields); err != nil {
 		return false, err
+	}
+	// Render serializes the constraint with backend and formatting defaults
+	// that have no equivalent in the worker request.
+	for _, key := range []string{"_backend", "whitespace_pattern"} {
+		if obj[key] != nil {
+			return false, fmt.Errorf("%s.%s must be null", qualified, key)
+		}
+	}
+	for _, key := range []string{"disable_any_whitespace", "disable_additional_properties"} {
+		if value, present := obj[key]; present && value != false {
+			return false, fmt.Errorf("%s.%s must be false", qualified, key)
+		}
+	}
+	if value, present := obj["_backend_was_auto"]; present {
+		if _, ok := value.(bool); !ok {
+			return false, fmt.Errorf("%s._backend_was_auto must be a boolean", qualified)
+		}
 	}
 
 	applied := false
@@ -1172,9 +1332,24 @@ func extractHTTPMediaItems(parsed map[string]any, tokenCount int) ([]*vllmpb.Med
 	return items, imageCount, otherCount, nil
 }
 
+// checkMediaHashed runs the HTTP path's CheckModalitiesHashed on the
+// modalities mm_hashes names, rejecting fields that name another modality.
+func checkMediaHashed(features, hashesMap map[string]any) error {
+	hashed := make([]reqcommon.Modality, 0, len(hashesMap))
+	for mod, v := range hashesMap {
+		if v != nil {
+			hashed = append(hashed, reqcommon.Modality(mod))
+		}
+	}
+	return steps.CheckModalitiesHashed(features, hashed)
+}
+
 func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vllmpb.MediaItem, int, int, error) {
 	hashesMap, ok, err := decodeOptionalObjectField(features, "mm_hashes")
 	if err != nil {
+		return nil, 0, 0, err
+	}
+	if err := checkMediaHashed(features, hashesMap); err != nil {
 		return nil, 0, 0, err
 	}
 	if !ok || len(hashesMap) == 0 {
@@ -1217,6 +1392,11 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 		}
 		n := len(rawHashes)
 		if n == 0 {
+			for _, m := range []map[string]any{placeholdersMap, kwargsMap} {
+				if arr, isArr := m[modKey].([]any); m[modKey] != nil && (!isArr || len(arr) != 0) {
+					return nil, 0, 0, errors.New("features.mm_placeholders and kwargs_data length must match mm_hashes")
+				}
+			}
 			continue
 		}
 		if !hasPlaceholders {
@@ -1253,6 +1433,10 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 			if err != nil {
 				return nil, 0, 0, errors.New("features.mm_placeholders.length must be a non-negative integer")
 			}
+			isEmbed, err := reqcommon.PlaceholderIsEmbed(pMap["is_embed"], length)
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("features.mm_placeholders[%s][%d].is_embed: %w", modKey, i, err)
+			}
 			if tokenCount >= 0 && (offset >= tokenCount || length > tokenCount-offset) {
 				return nil, 0, 0, errors.New("features.mm_placeholders span exceeds token_ids length")
 			}
@@ -1286,6 +1470,7 @@ func convertHTTPFeaturesToMedia(features map[string]any, tokenCount int) ([]*vll
 						Offset:     uint64(offset), //#nosec G115 -- NonNegativeInt verified >= 0
 						Length:     uint64(length), //#nosec G115 -- NonNegativeInt verified >= 0
 						MmHash:     proto.String(hash),
+						IsEmbed:    isEmbed,
 					},
 				},
 			})
@@ -1326,21 +1511,6 @@ func partTypeToProtoModality(partType string) (vllmpb.Modality, bool, error) {
 	default:
 		return vllmpb.Modality_MODALITY_UNSPECIFIED, false, errors.New("unsupported content_parts type")
 	}
-}
-
-func parseUint32Array(raw any, fieldName string, allowEmpty bool) ([]uint32, error) {
-	arr, ok := raw.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%s must be an array", fieldName)
-	}
-	if !allowEmpty && len(arr) == 0 {
-		return nil, fmt.Errorf("%s must not be empty", fieldName)
-	}
-	ids, err := reqcommon.ParseTokenIDs(arr)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", fieldName, err)
-	}
-	return ids, nil
 }
 
 func parseStopStrings(raw any) ([]string, error) {
@@ -1509,24 +1679,29 @@ func decodeOptionalInt64Field(m map[string]any, field string) (int64, bool, erro
 	if !hasVal {
 		return 0, false, nil
 	}
+	i, ok := parseInt64(val)
+	if !ok {
+		return 0, false, fmt.Errorf("%s must be an integer", field)
+	}
+	return i, true, nil
+}
+
+func parseInt64(val any) (int64, bool) {
 	switch n := val.(type) {
 	case int:
-		return int64(n), true, nil
+		return int64(n), true
 	case int64:
-		return n, true, nil
+		return n, true
 	case float64:
 		if n != math.Trunc(n) || n < math.MinInt64 || n >= math.MaxInt64 {
-			return 0, false, fmt.Errorf("%s must be an integer", field)
+			return 0, false
 		}
-		return int64(n), true, nil
+		return int64(n), true
 	case json.Number:
 		i, err := n.Int64()
-		if err != nil {
-			return 0, false, fmt.Errorf("%s must be an integer", field)
-		}
-		return i, true, nil
+		return i, err == nil
 	default:
-		return 0, false, fmt.Errorf("%s must be an integer", field)
+		return 0, false
 	}
 }
 

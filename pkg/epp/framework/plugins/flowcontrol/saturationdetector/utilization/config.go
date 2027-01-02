@@ -30,10 +30,13 @@ const (
 	// DefaultQueueDepthThreshold is the default waiting queue size threshold.
 	DefaultQueueDepthThreshold int = 5
 	// DefaultKVCacheUtilThreshold is the default KV cache utilization (0.0 to 1.0) threshold.
-	DefaultKVCacheUtilThreshold float64 = 0.8
+	DefaultKVCacheUtilThreshold float64 = 0.95
 	// DefaultMetricsStalenessThreshold defines how old metrics can be before they are considered
 	// stale.
 	DefaultMetricsStalenessThreshold time.Duration = 200 * time.Millisecond
+	// DefaultStalenessHoldDuration is how long the StalenessHold policy keeps scoring an endpoint
+	// with its last metrics by default.
+	DefaultStalenessHoldDuration time.Duration = 5 * time.Second
 	// defaultHeadroom is the default burst allowance (0%).
 	defaultHeadroom float64 = 0.0
 )
@@ -53,6 +56,10 @@ const (
 	// availability cost of a metrics collection outage outweighs the risk of driving stale,
 	// possibly overloaded endpoints.
 	StalenessIgnore StalenessPolicy = "ignore"
+	// StalenessHold excludes an endpoint as StalenessIgnore does, except while no endpoint has fresh
+	// metrics: then each is scored with its last metrics for a bounded time after they went stale. An
+	// endpoint that never had metrics is excluded from the start.
+	StalenessHold StalenessPolicy = "hold"
 )
 
 // apiConfig represents the external configuration schema for the utilization detector.
@@ -78,7 +85,7 @@ type apiConfig struct {
 	// a roofline model, taking the maximum of either the QueueDepth ratio or the KVCache ratio to
 	// determine the endpoint's true saturation score.
 	//
-	// Defaults to 0.8 (80%) if unset.
+	// Defaults to 0.95 (95%) if unset.
 	KVCacheUtilThreshold *float64 `json:"kvCacheUtilThreshold,omitempty"`
 
 	// MetricsStalenessThreshold defines how old an endpoint's metrics can be before they are
@@ -94,11 +101,18 @@ type apiConfig struct {
 	MetricsStalenessThreshold *metav1.Duration `json:"metricsStalenessThreshold,omitempty"`
 
 	// StalenessPolicy selects how endpoints with missing or stale metrics contribute to pool
-	// saturation: "saturated" scores them as fully saturated, and "ignore" excludes them from
-	// the saturation average.
+	// saturation: "saturated" scores them as fully saturated, "ignore" excludes them from
+	// the saturation average, and "hold" excludes them too, except that while no endpoint has fresh
+	// metrics it scores each with its last ones for StalenessHoldDuration.
 	//
-	// Defaults to "saturated" if unset.
+	// Defaults to "hold" if unset.
 	StalenessPolicy *StalenessPolicy `json:"stalenessPolicy,omitempty"`
+
+	// StalenessHoldDuration is how long past MetricsStalenessThreshold the "hold" policy keeps
+	// scoring an endpoint with its last metrics. The other policies reject it.
+	//
+	// Defaults to 5s if unset.
+	StalenessHoldDuration *metav1.Duration `json:"stalenessHoldDuration,omitempty"`
 
 	// Headroom defines the allowed burst capacity above the ideal thresholds, expressed as a
 	// multiplier (e.g., 0.2 for 20%).
@@ -121,19 +135,27 @@ type apiConfig struct {
 	// InFlightLoadProducerName selects which inflight-load-producer's InFlightLoad
 	// attribute supplies the in-flight request count used for scrape-lag
 	// compensation (see Detector.Saturation). Empty selects the default producer.
-	// When no such producer is configured the compensation is skipped and the
-	// detector relies solely on the scraped WaitingQueueSize.
+	// Flow control counts each request through a dispatch reservation until
+	// PreRequest. Without the selected producer, the queue estimate after that uses
+	// engine metrics only.
 	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
+
+	// EngineCapacityExtractorName selects the engine-capacity-extractor whose EngineCapacity
+	// attribute Filter compares with the queue limit. Empty selects the instance with the default
+	// name.
+	EngineCapacityExtractorName string `json:"engineCapacityExtractorName,omitempty"`
 }
 
 // Config is the internal, fully-validated configuration used by the detector.
 type Config struct {
-	QueueDepthThreshold       int
-	KVCacheUtilThreshold      float64
-	MetricsStalenessThreshold time.Duration
-	Headroom                  float64
-	StalenessPolicy           StalenessPolicy
-	InFlightLoadProducerName  string
+	QueueDepthThreshold         int
+	KVCacheUtilThreshold        float64
+	MetricsStalenessThreshold   time.Duration
+	Headroom                    float64
+	StalenessPolicy             StalenessPolicy
+	StalenessHoldDuration       time.Duration
+	InFlightLoadProducerName    string
+	EngineCapacityExtractorName string
 }
 
 // buildConfig applies the configuration lifecycle (defaulting and validation) and translates the
@@ -151,13 +173,19 @@ func buildConfig(apiCfg *apiConfig) (*Config, error) {
 		return nil, fmt.Errorf("invalid utilization detector configuration: %w", err)
 	}
 
+	var hold time.Duration
+	if safeCfg.StalenessHoldDuration != nil {
+		hold = safeCfg.StalenessHoldDuration.Duration
+	}
 	return &Config{
-		QueueDepthThreshold:       *safeCfg.QueueDepthThreshold,
-		KVCacheUtilThreshold:      *safeCfg.KVCacheUtilThreshold,
-		MetricsStalenessThreshold: safeCfg.MetricsStalenessThreshold.Duration,
-		Headroom:                  *safeCfg.Headroom,
-		StalenessPolicy:           *safeCfg.StalenessPolicy,
-		InFlightLoadProducerName:  safeCfg.InFlightLoadProducerName,
+		QueueDepthThreshold:         *safeCfg.QueueDepthThreshold,
+		KVCacheUtilThreshold:        *safeCfg.KVCacheUtilThreshold,
+		MetricsStalenessThreshold:   safeCfg.MetricsStalenessThreshold.Duration,
+		Headroom:                    *safeCfg.Headroom,
+		StalenessPolicy:             *safeCfg.StalenessPolicy,
+		StalenessHoldDuration:       hold,
+		InFlightLoadProducerName:    safeCfg.InFlightLoadProducerName,
+		EngineCapacityExtractorName: safeCfg.EngineCapacityExtractorName,
 	}, nil
 }
 
@@ -176,7 +204,10 @@ func applyDefaults(cfg *apiConfig) {
 		cfg.Headroom = ptr.To(defaultHeadroom)
 	}
 	if cfg.StalenessPolicy == nil {
-		cfg.StalenessPolicy = ptr.To(StalenessSaturated)
+		cfg.StalenessPolicy = ptr.To(StalenessHold)
+	}
+	if cfg.StalenessHoldDuration == nil && *cfg.StalenessPolicy == StalenessHold {
+		cfg.StalenessHoldDuration = &metav1.Duration{Duration: DefaultStalenessHoldDuration}
 	}
 }
 
@@ -199,9 +230,17 @@ func validateConfig(cfg *apiConfig) error {
 		errs = append(errs, fmt.Errorf("headroom must be a non-negative value, got %f", *cfg.Headroom))
 	}
 	if cfg.StalenessPolicy != nil && *cfg.StalenessPolicy != StalenessSaturated &&
-		*cfg.StalenessPolicy != StalenessIgnore {
-		errs = append(errs, fmt.Errorf("stalenessPolicy must be %q or %q, got %q",
-			StalenessSaturated, StalenessIgnore, *cfg.StalenessPolicy))
+		*cfg.StalenessPolicy != StalenessIgnore && *cfg.StalenessPolicy != StalenessHold {
+		errs = append(errs, fmt.Errorf("stalenessPolicy must be %q, %q or %q, got %q",
+			StalenessSaturated, StalenessIgnore, StalenessHold, *cfg.StalenessPolicy))
+	}
+	if cfg.StalenessHoldDuration != nil {
+		if cfg.StalenessHoldDuration.Duration <= 0 {
+			errs = append(errs, fmt.Errorf("stalenessHoldDuration must be strictly positive, got %v", cfg.StalenessHoldDuration.Duration))
+		}
+		if cfg.StalenessPolicy != nil && *cfg.StalenessPolicy != StalenessHold {
+			errs = append(errs, fmt.Errorf("stalenessHoldDuration needs stalenessPolicy %q, got %q", StalenessHold, *cfg.StalenessPolicy))
+		}
 	}
 
 	return errors.Join(errs...)

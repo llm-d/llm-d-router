@@ -433,6 +433,14 @@ func TestDrainEstimator_Projection(t *testing.T) {
 			want:      0,
 		},
 		{
+			name: "oversized_for_share_waits_for_empty_band",
+			snap: contracts.CapacitySnapshot{Band: contracts.CapacityDimension{
+				Len: 3, ByteSize: 300, CapacityBytes: 500, CapacityBytesIsShare: true,
+			}},
+			itemBytes: 600,
+			want:      6 * time.Second,
+		},
+		{
 			name: "oversized_for_global_omits_hint",
 			snap: contracts.CapacitySnapshot{
 				Band:   contracts.CapacityDimension{Len: 2, CapacityRequests: 2, CapacityBytes: 2000},

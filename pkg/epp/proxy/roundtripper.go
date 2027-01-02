@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -49,6 +50,17 @@ import (
 // ErrResponseHeaderTimeout reports that the response headers did not arrive
 // within Config.HeaderTimeout of RoundTrip entry.
 var ErrResponseHeaderTimeout = errors.New("timeout awaiting response headers")
+
+// inputControlKeys maps the request.InputControlHeaders to the names
+// http.Header stores them under. Header.Del would build most of them again for
+// every pod call.
+var inputControlKeys = func() map[string]string {
+	keys := make(map[string]string, request.InputControlHeaders.Len())
+	for name := range request.InputControlHeaders {
+		keys[name] = http.CanonicalHeaderKey(name)
+	}
+	return keys
+}()
 
 // errBodyReleased reports a GetBody call after the upload body was released.
 var errBodyReleased = errors.New("request body already released")
@@ -128,7 +140,10 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.sess = rt.engine.NewSession(ctx)
 	c.callCtx = ctx
 
+	returned := false
+	defer c.endOnPanic(&returned, nil)
 	resp, err := c.run()
+	returned = true
 	if err != nil || resp.Body == nil || isReply(resp) {
 		c.end()
 	}
@@ -196,6 +211,25 @@ func (c *call) run() (*http.Response, error) {
 	return c.send(&decision)
 }
 
+// loadSegmentedBody reserves the declared length of an in-memory body that
+// reqcommon.SegmentedBody returned and uses its segments without reading
+// req.Body: a single non-empty segment in place, several joined into one
+// buffer. Parsers may return strings that point into a segment used in
+// place, so the caller must not modify it while the request is live.
+func (c *call) loadSegmentedBody(segs [][]byte) error {
+	total := c.req.ContentLength
+	if total > math.MaxInt {
+		return errcommon.Error{Code: errcommon.PayloadTooLarge, Msg: "request body too large"}
+	}
+	added, err := c.rt.engine.ReserveRequestBodyChunk(0, int(total))
+	if err != nil {
+		return err
+	}
+	c.reserved = added
+	c.body = reqcommon.JoinSegments(segs)
+	return nil
+}
+
 // bodyRead is the result of readBody. engineErr is a limit the engine answers;
 // readErr is a failed read.
 type bodyRead struct {
@@ -207,9 +241,22 @@ type bodyRead struct {
 // awaitBody reads the request body on its own goroutine, so the header timer
 // and a client disconnect end a stalled upload. When c.ctx ends first, it
 // closes the body to unblock the read and returns err; the unbuffered channel
-// leaves the reservation with the read goroutine, which releases it.
+// leaves the reservation with the read goroutine, which releases it. An
+// in-memory body from reqcommon.SegmentedBody is loaded on the calling
+// goroutine, with c.ctx checked before and after the load.
 func (c *call) awaitBody() (engineErr, readErr, err error) {
 	c.bodyRead = true
+	if segs, ok := reqcommon.SegmentedBody(c.req); ok {
+		defer c.closeReqBody()
+		if c.ctx.Err() != nil {
+			return nil, context.Cause(c.ctx), nil
+		}
+		engineErr = c.loadSegmentedBody(segs)
+		if c.ctx.Err() != nil {
+			return nil, context.Cause(c.ctx), nil
+		}
+		return engineErr, nil, nil
+	}
 	done := make(chan bodyRead)
 	budget := c.rt.engine.RequestBodyBudget()
 	go func() {
@@ -224,8 +271,8 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 	}()
 	select {
 	case r := <-done:
-		c.closeReqBody()
 		c.body, c.reserved = r.body, r.reserved
+		c.closeReqBody()
 		return r.engineErr, r.readErr, nil
 	case <-c.ctx.Done():
 		// An HTTP/1 server body blocks Close behind a pending Read.
@@ -239,7 +286,9 @@ func (c *call) awaitBody() (engineErr, readErr, err error) {
 
 // readBody buffers the request body against the engine's size limit and shared
 // body budget, and stops once ctx ends. It touches no session state, so it can
-// run on its own goroutine.
+// run on its own goroutine. Parsers may return strings that point into the
+// returned body without copying, so the body must not be pooled, reused, or
+// modified while the request is live.
 func readBody(ctx context.Context, eng *engine.Engine, req *http.Request) bodyRead {
 	r := io.Reader(req.Body)
 	// maxBuf bounds buffer growth: the declared length, or one byte past the
@@ -346,13 +395,30 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	}
 	c.body = nil
 
+	// A transport panic can leave even a retry reader open. Once the
+	// transport returns, the upload may still be running over HTTP/2.
+	var upstream io.ReadCloser
+	defer func() {
+		if up != nil {
+			up.abort()
+		}
+		if upstream != nil {
+			_ = upstream.Close()
+		}
+	}()
 	c.sess.MarkRequestSent()
+	sentAt := time.Now()
 	resp, err := c.rt.cfg.PodTransport.RoundTrip(out)
+	if err == nil {
+		upstream = resp.Body
+	}
 	if up != nil {
 		up.roundTripDone()
+		up = nil
 	}
 	timerStopped := c.stopTimer()
 	if err == nil && !timerStopped {
+		upstream = nil
 		_ = resp.Body.Close()
 		err = ErrResponseHeaderTimeout
 	}
@@ -367,6 +433,15 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 			return nil, fmt.Errorf("sending request to %s: %w", target, err)
 		}
 		c.sess.RecordError(err)
+		if !d.SkipResponseProcessing {
+			// The response plugins get the status Envoy answers a failed upstream
+			// call with, so retry-avoidance-filter and endpoint-health-filter
+			// charge the pod.
+			c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
+				StatusCode:     http.StatusServiceUnavailable,
+				ServedEndpoint: target,
+			})
+		}
 		if c.grpc {
 			return c.grpcReply(codes.Unavailable, upstreamConnectError, nil), nil
 		}
@@ -376,11 +451,15 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 
 	if d.SkipResponseProcessing {
 		resp.Body = newSkipBody(c, resp)
+		upstream = nil
 		return resp, nil
 	}
 
 	gs, hasGS := grpcframe.Status(resp.Header)
 	headers, duplicates := lowerHeaders(resp.Header)
+	// For the plugins, as behind Envoy. The client does not get it, because the
+	// mutations leave out a header that arrives with the response.
+	headers[reqcommon.HeaderEnvoyUpstreamServiceTime] = strconv.FormatInt(time.Since(sentAt).Milliseconds(), 10)
 	action := c.sess.OnResponseHeaders(c.callCtx, engine.ResponseHeadersInput{
 		StatusCode:     resp.StatusCode,
 		Headers:        headers,
@@ -403,6 +482,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		resp.Header.Del("Content-Length")
 	}
 	resp.Body = newResponseBody(c, resp, action)
+	upstream = nil
 	return resp, nil
 }
 
@@ -413,6 +493,10 @@ func (c *call) outbound(d *engine.RoutingDecision, target string) (*http.Request
 	out.URL.Host = target
 	out.Host = ""
 	for _, k := range d.HeaderMutations.Remove {
+		if key, ok := inputControlKeys[k]; ok {
+			delete(out.Header, key)
+			continue
+		}
 		out.Header.Del(k)
 	}
 	for k, v := range d.HeaderMutations.Set {
@@ -483,10 +567,21 @@ func (c *call) fail(err error) (*http.Response, error) {
 
 // timeoutError records the header timeout on the session and returns it.
 func (c *call) timeoutError() error {
-	err := fmt.Errorf("%w after %s", ErrResponseHeaderTimeout, c.rt.cfg.HeaderTimeout)
+	err := headerTimeoutError{after: c.rt.cfg.HeaderTimeout}
 	c.sess.RecordError(errcommon.Error{Code: errcommon.RequestTimeout, Msg: err.Error()})
 	return err
 }
+
+// headerTimeoutError is ErrResponseHeaderTimeout with the time that ran out.
+// Timeout reports true, as it does for the header timeout of net/http.
+type headerTimeoutError struct{ after time.Duration }
+
+func (e headerTimeoutError) Error() string {
+	return fmt.Sprintf("%v after %s", ErrResponseHeaderTimeout, e.after)
+}
+
+func (headerTimeoutError) Unwrap() error { return ErrResponseHeaderTimeout }
+func (headerTimeoutError) Timeout() bool { return true }
 
 // replyBody marks a synthetic response so RoundTrip ends the call at once.
 type replyBody struct{ io.Reader }
@@ -566,16 +661,48 @@ func (c *call) setCorrelationHeaders(h http.Header) {
 	}
 }
 
-// end closes the session, then frees the buffered body and the call context.
-// Session cleanup hooks run while the body is still reserved. The session sees
-// the caller context, so a timeout or drain cancel of c.ctx does not read as a
-// client disconnect.
+// end ends a call whose response finished or failed. The session sees the
+// caller context, so a header timeout of c.ctx does not read as a client
+// disconnect.
 func (c *call) end() {
+	c.endWith(false, nil)
+}
+
+// abandon ends a call whose caller stopped reading before the response ended. The session sees a cancelled
+// context, as in cmd/epp when the client of the gateway goes away.
+func (c *call) abandon() {
+	c.endWith(true, nil)
+}
+
+// A panic during a body read can also unwind through the caller's deferred
+// Close. End the session first so Close cannot drain or abandon the response.
+func (c *call) endOnPanic(returned *bool, body io.Closer) {
+	if *returned {
+		return
+	}
+	if body != nil {
+		defer body.Close()
+	}
+	c.endWith(false, errcommon.Error{Code: errcommon.Internal, Msg: "internal error"})
+}
+
+// endWith closes the session, then frees the buffered body and the call context.
+// Session cleanup hooks run while the body is still reserved.
+func (c *call) endWith(abandoned bool, failure error) {
 	c.endOnce.Do(func() {
+		defer c.cancel(nil)
+		defer c.releaseBody()
 		c.stopTimer()
-		c.sess.Close(c.req.Context())
-		c.releaseBody()
-		c.cancel(nil)
+		ctx := c.req.Context()
+		if abandoned {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			cancel()
+		}
+		defer c.sess.Close(ctx)
+		if failure != nil {
+			c.sess.RecordError(failure)
+		}
 	})
 }
 
@@ -676,9 +803,10 @@ func requestHeaders(req *http.Request, trustToken string) (engine.RequestHeaders
 }
 
 // lowerHeaders converts h into lowercase keys with the last value of a
-// repeated header, and the set of repeated keys.
+// repeated header, and the set of repeated keys. The map has room for
+// HeaderEnvoyUpstreamServiceTime, which the caller adds.
 func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
-	out := make(map[string]string, len(h))
+	out := make(map[string]string, len(h)+1)
 	var duplicates sets.Set[string]
 	for k, vals := range h {
 		if len(vals) == 0 {

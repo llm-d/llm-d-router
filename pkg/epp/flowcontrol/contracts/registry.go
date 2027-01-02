@@ -65,10 +65,10 @@ type FlowRegistryBackground interface {
 
 // DynamicCapacityReceiver is an optional interface on the FlowRegistry that receives the pool's
 // live intake request capacity from the Processor at startup and on each dispatch tick.
-// Registry capacity limits left unset follow this value.
+// Priority band request limits left unset follow this value.
 type DynamicCapacityReceiver interface {
 	// SetLiveRequestCapacity publishes the latest sample. Zero clears the published capacity,
-	// so unset limits fall back to their static defaults.
+	// so unset band limits fall back to their static default.
 	SetLiveRequestCapacity(capacity uint64)
 }
 
@@ -142,8 +142,11 @@ type CapacityDimension struct {
 	ByteSize uint64
 	// CapacityRequests is the configured maximum total request count for this scope.
 	CapacityRequests uint64
-	// CapacityBytes is the configured maximum total byte size for this scope.
+	// CapacityBytes is the maximum total byte size for this scope.
 	CapacityBytes uint64
+	// CapacityBytesIsShare reports that CapacityBytes is derived from the global byte limit because the band sets no
+	// limit. The share does not refuse a request while the band is empty.
+	CapacityBytesIsShare bool
 }
 
 // CapacitySnapshot is a near-consistent view of queue occupancy against configured limits, for one priority band and

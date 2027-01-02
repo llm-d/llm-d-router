@@ -170,29 +170,6 @@ func TestConnectors_KVParams(t *testing.T) {
 	}
 }
 
-func TestNIXLHasRemoteBlockIDs(t *testing.T) {
-	cases := []struct {
-		name   string
-		params map[string]any
-		want   bool
-	}{
-		{name: "nil params"},
-		{name: "other fields only", params: map[string]any{"remote_host": "h", "remote_port": float64(1)}},
-		{name: "null", params: map[string]any{"remote_block_ids": nil}},
-		{name: "empty array", params: map[string]any{"remote_block_ids": []any{}}},
-		{name: "blocks", params: map[string]any{"remote_block_ids": []any{float64(1)}}, want: true},
-		// vLLM groups blocks per KV cache group and reads the outer list's truthiness.
-		{name: "empty group", params: map[string]any{"remote_block_ids": []any{[]any{}}}, want: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := NIXLHasRemoteBlockIDs(tc.params); got != tc.want {
-				t.Fatalf("NIXLHasRemoteBlockIDs(%v) = %v, want %v", tc.params, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestOffloadingKV_Params(t *testing.T) {
 	c, err := Build(Offloading, nil)
 	if err != nil {

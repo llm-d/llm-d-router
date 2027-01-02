@@ -678,6 +678,52 @@ func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
 }
 
+// segmentedBodyTransport records whether the in-process RoundTripper could take
+// each request body without copying.
+type segmentedBodyTransport struct {
+	segmented []bool
+}
+
+func (rt *segmentedBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	_, ok := reqcommon.SegmentedBody(req)
+	rt.segmented = append(rt.segmented, ok)
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+}
+
+func TestClient_SetSegmentedBodyInProcessOnly(t *testing.T) {
+	tests := []struct {
+		name      string
+		inProcess bool
+	}{
+		{name: "in_process", inProcess: true},
+		{name: "remote", inProcess: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &segmentedBodyTransport{}
+			c := newClient(rt, "http://epp.local", tc.inProcess)
+			resp, err := c.Post(t.Context(), "/v1/completions", []byte(`{}`), nil)
+			if err != nil {
+				t.Fatalf("Post: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp, err = c.StreamGRPC(t.Context(), "/vllm.Inference/Generate", nil, []byte{0, 0, 0, 0, 0}); err != nil {
+				t.Fatalf("StreamGRPC: %v", err)
+			}
+			_ = resp.Body.Close()
+
+			want := []bool{tc.inProcess, tc.inProcess}
+			if !reflect.DeepEqual(rt.segmented, want) {
+				t.Errorf("SegmentedBody per call = %v, want %v", rt.segmented, want)
+			}
+		})
+	}
+}
+
 func TestClient_InProcessTrustTokenOnEveryCall(t *testing.T) {
 	const token = "process-token"
 	const revisionHeader = "x-rollout-revision"

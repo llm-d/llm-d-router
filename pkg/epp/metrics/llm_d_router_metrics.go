@@ -314,6 +314,16 @@ var (
 		[]string{"extension_point", "plugin_type", "plugin_name", "access"},
 	)
 
+	llmdPluginPanics = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "plugin_panics_total",
+			Help: metricsutil.HelpMsgWithStability("Total number of plugin panics recovered, by extension point, "+
+				"plugin type and plugin name.", compbasemetrics.ALPHA),
+		},
+		[]string{"extension_point", "plugin_type", "plugin_name"},
+	)
+
 	llmdRequestProcessingLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -434,6 +444,18 @@ var (
 		append([]string{"fairness_id", "priority", "inference_pool"}, modelLabels...),
 	)
 
+	llmdFlowControlOldestQueuedRequestAge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_oldest_queued_request_age_seconds",
+			Help: metricsutil.HelpMsgWithStability(
+				"Time since the oldest request still held in a priority band's Flow Control queues was enqueued, "+
+					"as of the most recent queue scan; 0 when the band holds none.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"priority", "inference_pool"},
+	)
+
 	llmdFlowControlPeerQueuedRequests = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -476,6 +498,19 @@ var (
 		[]string{"detector"},
 	)
 
+	llmdConcurrencyDetectorFilterFailOpenTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "concurrency_detector_filter_fail_open_total",
+			Help: metricsutil.HelpMsgWithStability(
+				"Number of Filter calls in which no candidate endpoint passed the concurrency detector's limits, "+
+					"so the filter returned all candidates. Includes calls made by a prefix-cache-aware admitter "+
+					"that references the detector.",
+				compbasemetrics.ALPHA),
+		},
+		[]string{"detector"},
+	)
+
 	llmdFlowControlStaleEndpoints = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
@@ -483,7 +518,9 @@ var (
 			Help: metricsutil.HelpMsgWithStability(
 				"Number of candidate endpoints whose metrics are missing or older than the staleness threshold, as of "+
 					"the most recent saturation evaluation. Recorded by the utilization saturation detector, which scores "+
-					"these endpoints according to stalenessPolicy: saturated by default or excluded under ignore. A nonzero "+
+					"these endpoints according to stalenessPolicy: as fully saturated under saturated, or not at all under "+
+					"ignore and hold (default). While no endpoint has fresh metrics, hold uses the last ones of each for "+
+					"stalenessHoldDuration. A nonzero "+
 					"value during a dispatch stall indicates a metrics collection problem rather than genuine overload. "+
 					"Labeled by the pipeline stage ('prefill' or 'decode') whose endpoints were evaluated; the stage "+
 					"label is empty when the detector is evaluated without stage partitioning.",
@@ -616,9 +653,10 @@ var (
 			Name:      "flow_control_capacity_utilization_bytes",
 			Help: metricsutil.HelpMsgWithStability(
 				"Fraction of a priority band's effective byte-size capacity currently occupied, aggregated over every "+
-					"flow in the band (0.0-1.0). The denominator falls back to a default when the band does not "+
-					"configure one, so every configured band reports a series. The all-bands rollup is a separate "+
-					"metric, flow_control_global_capacity_utilization_bytes.",
+					"flow in the band. The denominator falls back to the band's share of the global byte limit "+
+					"when the band does not configure one, so every configured band reports a series. The value can "+
+					"exceed 1.0 when the share shrinks or an empty band accepts a request larger than its share. The "+
+					"all-bands rollup is a separate metric, flow_control_global_capacity_utilization_bytes.",
 				compbasemetrics.ALPHA),
 		},
 		[]string{"priority", "inference_pool"},

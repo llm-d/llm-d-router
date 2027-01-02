@@ -108,6 +108,12 @@ func TestDecodeRequestBody(t *testing.T) {
 			},
 		},
 		{
+			name:      "inspected_strings_decoded",
+			raw:       "{\"model\":\"a\\u00e9\\n\",\"user\":\"\xff\"}",
+			inspected: map[string]struct{}{"model": {}, "user": {}},
+			want:      map[string]any{"model": "aé\n", "user": "\ufffd"},
+		},
+		{
 			name:      "duplicate_inspected_overflow_then_valid",
 			raw:       `{"model":1e1000,"model":"ok"}`,
 			inspected: map[string]struct{}{"model": {}},
@@ -123,6 +129,27 @@ func TestDecodeRequestBody(t *testing.T) {
 			name:      "inspected_field_overflow_errors",
 			raw:       `{"model":1e1000}`,
 			inspected: map[string]struct{}{"model": {}},
+			wantErr:   true,
+		},
+		{
+			name:      "inspected_token_ids_decode_to_uint32",
+			raw:       `{"a":[1,2.0,3e0],"b":[],"c":[1,-1],"d":[[1]],"e":["x"],"raw":[1]}`,
+			inspected: map[string]struct{}{"a": {}, "b": {}, "c": {}, "d": {}, "e": {}},
+			want: map[string]any{
+				"a": []uint32{1, 2, 3}, "b": []any{}, "c": []any{1.0, -1.0}, "d": []any{[]any{1.0}}, "e": []any{"x"},
+				"raw": json.RawMessage(`[1]`),
+			},
+		},
+		{
+			name:      "duplicate_overflow_keeps_token_ids",
+			raw:       `{"a":[1,2],"model":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"a": {}, "model": {}},
+			want:      map[string]any{"a": []uint32{1, 2}, "model": "ok"},
+		},
+		{
+			name:      "replaced_failure_does_not_hide_another",
+			raw:       `{"stream":1e1000,"model":1e1000,"model":"ok"}`,
+			inspected: map[string]struct{}{"model": {}, "stream": {}},
 			wantErr:   true,
 		},
 		{name: "array body errors", raw: `[1,2]`, wantErr: true},
@@ -227,6 +254,21 @@ func TestDecodeRequestBodyAllocationsConstantAcrossPayloadSizes(t *testing.T) {
 	}
 }
 
+func TestDecodeRequestBodyTokenIDsDoNotAllocatePerToken(t *testing.T) {
+	inspected := map[string]struct{}{"token_ids": {}}
+	measure := func(n int) float64 {
+		data := []byte(`{"token_ids":[` + strings.Repeat("42,", n-1) + `42]}`)
+		return testing.AllocsPerRun(50, func() {
+			if _, err := DecodeRequestBody(data, inspected); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if one, many := measure(1), measure(4096); many != one {
+		t.Fatalf("allocations grew with the token count: 1 = %.0f, 4096 = %.0f", one, many)
+	}
+}
+
 func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
 	inspected := map[string]struct{}{"model": {}, "stream": {}, "max_tokens": {}}
 	for _, input := range []string{
@@ -234,6 +276,7 @@ func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
 		`{"model":"a","model":"b","a":1,"a":2}`,
 		`{"model":1e1000}`,
 		`{"model":1e1000,"model":"ok"}`,
+		`{"model":[1,2.0,3e0],"stream":[1,-1],"max_tokens":[[1]]}`,
 		`{"\u006dodel":1e1000,"model":"ok"}`,
 		`{"\u006dodel":"x","é":1,"\ud800":2}`,
 		"{\"k\xff\":1}",
@@ -262,6 +305,11 @@ func FuzzDecodeRequestBodyMatchesUnmarshal(f *testing.F) {
 			var decoded any
 			if err := json.Unmarshal(v, &decoded); err != nil {
 				return nil, err
+			}
+			if values, ok := decoded.([]any); ok && len(values) > 0 {
+				if ids, err := ParseTokenIDs(values); err == nil {
+					decoded = ids
+				}
 			}
 			parsed[k] = decoded
 		}
@@ -293,16 +341,21 @@ func BenchmarkDecodeRequestBody(b *testing.B) {
 		FieldECTransferParams: {},
 		FieldSamplingParams:   {},
 	}
+	const english = "Summarize the distributed systems latency budget and tail behavior across replication groups. "
 	for _, tc := range []struct {
 		name string
+		// unit is repeated to fill the system prompt; it is already JSON-escaped.
+		unit string
 		size int
 	}{
-		{name: "Chat1KiB", size: 1 << 10},
-		{name: "Chat64KiB", size: 64 << 10},
-		{name: "Chat512KiB", size: 512 << 10},
+		{name: "Chat1KiB", unit: english, size: 1 << 10},
+		{name: "Chat64KiB", unit: english, size: 64 << 10},
+		{name: "Chat512KiB", unit: english, size: 512 << 10},
+		{name: "EscapedJSON1MiB", unit: `{\"tool\":\"search\",\"args\":{\"q\":\"pods\",\"n\":3}}\n`, size: 1 << 20},
+		{name: "CJK1MiB", unit: "路由器把请求发送到负载最低的节点。", size: 1 << 20},
 	} {
 		raw := []byte(`{"model":"Qwen/Qwen3-32B","stream":true,"stream_options":{"include_usage":true},"temperature":0.2,"top_p":0.95,"max_tokens":256,"messages":[{"role":"system","content":"` +
-			strings.Repeat("Summarize the distributed systems latency budget and tail behavior across replication groups. ", tc.size/94+1) +
+			strings.Repeat(tc.unit, tc.size/len(tc.unit)+1) +
 			`"},{"role":"user","content":"Provide a concise summary."}]}`)
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
@@ -315,5 +368,17 @@ func BenchmarkDecodeRequestBody(b *testing.B) {
 				_ = out
 			}
 		})
+	}
+}
+
+func BenchmarkDecodeRequestBodyTokenIDs(b *testing.B) {
+	inspected := map[string]struct{}{FieldPrompt: {}}
+	raw := []byte(`{"model":"m","prompt":[` + strings.Repeat("12345,", 32767) + `12345]}`)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	for b.Loop() {
+		if _, err := DecodeRequestBody(raw, inspected); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

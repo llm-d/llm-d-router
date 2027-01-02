@@ -115,6 +115,21 @@ func TestDetector_DynamicBudget(t *testing.T) {
 	}
 }
 
+// TestDetector_DynamicBudgetEngineAcceptsNothing keeps requests away from a vLLM pod with
+// --max-num-queued-reqs 0, which rejects each of them.
+func TestDetector_DynamicBudgetEngineAcceptsNothing(t *testing.T) {
+	t.Parallel()
+	cfg, err := buildConfig(&apiConfig{DynamicBudget: ptr.To(true), ExpectedReplicas: ptr.To(2), FailOpen: ptr.To(false)})
+	require.NoError(t, err)
+	d := newBudgetDetector(t, *cfg, nil, fakeLocalLoad{})
+	none := newLimitedEndpoint("none", ptr.To[int64](0), ptr.To[int64](0))
+	some := newLimitedEndpoint("some", ptr.To[int64](1), ptr.To[int64](0))
+	for _, endpoint := range []fwksched.Endpoint{none, some} {
+		endpoint.Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{})
+	}
+	require.Equal(t, []fwksched.Endpoint{some}, d.Filter(t.Context(), nil, []fwksched.Endpoint{none, some}))
+}
+
 func TestDetector_DynamicBudgetKeepsLastReplicaCountAndIgnoresPeerDispatches(t *testing.T) {
 	t.Parallel()
 	counter := &fakeReplicaCounter{count: 2, ok: true}

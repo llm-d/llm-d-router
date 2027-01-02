@@ -100,6 +100,8 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 		// requiresCRDs indicates that this test case relies on specific Gateway API CRD features (like
 		// InferenceModelRewrite) which are not available in Standalone runMode without CRD.
 		requiresCRDs bool
+		// withoutFlowControl turns flow control off, which would queue the request.
+		withoutFlowControl bool
 		// ignoreErrorMessage compares the immediate response body without its error message.
 		ignoreErrorMessage bool
 	}{
@@ -147,11 +149,12 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 			},
 		},
 		{
-			name:     "do not shed requests by default",
-			requests: fwkepp.ReqGRPCLLM(eppharness.Logger(), "test2", "", fwkepp.GenerateGRPCMethodName),
+			name:               "do not shed requests without flow control",
+			withoutFlowControl: true,
+			requests:           fwkepp.ReqGRPCLLM(eppharness.Logger(), "test2", "", fwkepp.GenerateGRPCMethodName),
 			pods: []eppharness.PodState{
 				eppharness.P(0, 6, 0.2, "foo", "bar"), // Winner (Lowest saturated)
-				eppharness.P(1, 0, 0.85, "foo"),
+				eppharness.P(1, 0, 1.0, "foo"),
 				eppharness.P(2, 10, 0.9, "foo"),
 			},
 			wantResponses: ExpectGRPCRouteTo("192.168.1.1:8000", "test2", fwkepp.GenerateGRPCMethodName),
@@ -424,7 +427,11 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 
-			h := eppharness.NewTestHarness(ctx, t, eppharness.WithStandardMode(), eppharness.WithConfigText(testConfigWithVllmGRPCParser)).WithBaseResources()
+			opts := []eppharness.HarnessOption{eppharness.WithStandardMode(), eppharness.WithConfigText(testConfigWithVllmGRPCParser)}
+			if tc.withoutFlowControl {
+				opts = append(opts, eppharness.WithFeatureGates("flowControl=false"))
+			}
+			h := eppharness.NewTestHarness(ctx, t, opts...).WithBaseResources()
 
 			h.WithPods(tc.pods).WaitForSync(len(tc.pods), modelMyModel)
 			if len(tc.pods) > 0 {
@@ -433,6 +440,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 
 			responses, err := fwkepp.StreamedRequest(t, h.Client, tc.requests, len(tc.wantResponses))
 			require.NoError(t, err)
+			removeFlowQueueDuration(responses)
 
 			if diff := cmp.Diff(tc.wantResponses, responses,
 				protocmp.Transform(),
@@ -627,6 +635,7 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
+		removeFlowQueueDuration(responses)
 		if diff := cmp.Diff(wantResponses, responses,
 			protocmp.Transform(),
 			protocmp.SortRepeated(func(a, b *configPb.HeaderValueOption) bool {
@@ -885,6 +894,7 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
+		removeFlowQueueDuration(responses)
 		if diff := cmp.Diff(wantResponses, responses,
 			protocmp.Transform(),
 			protocmp.SortRepeated(func(a, b *configPb.HeaderValueOption) bool {

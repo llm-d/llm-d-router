@@ -16,8 +16,8 @@ handling requests. This is insufficient and leads to significant problems:
 The Flow Controller is a sophisticated library designed to solve these problems. It acts as a crucial gatekeeper that
 decides *if* and *when* a request should proceed to be scheduled. Its primary mission is to enable predictable, fair,
 and efficient utilization of shared backend resources by enforcing prioritization, applying fairness policies, managing
-request queuing under saturation, and orchestrating displacement (the eviction of lower-priority queued items to make
-space for higher-priority ones).
+request queuing under saturation with capacity-limit admission rejection, and optionally evicting lower-priority
+in-flight dispatched requests when higher-priority bands are head-of-line blocked on a non-empty pool.
 
 It is designed for extensibility, allowing custom logic for policies and queuing mechanisms to be plugged into a robust,
 high-performance orchestration engine.
@@ -32,40 +32,44 @@ high load.
 
 ### Enabling, disabling, and tuning
 
-Flow control is disabled by default and is enabled explicitly, via the `flowControl` feature gate
-in the EPP config:
+Flow control is on by default. The `flowControl` feature gate in the EPP config turns it off:
 
 ```yaml
-featureGates: ["flowControl"]
+featureGates: ["flowControl=false"]
 ```
 
 With the gate off, the legacy saturation-only admission path is used. With it on, saturation no
 longer pushes excess requests into each model server's local queue: they wait in the EPP and
 dispatch by priority as capacity frees, with queue wait bounded by a TTL. Sheddable
 (negative-priority) requests buffer under the same TTL and capacity rules instead of being
-rejected immediately on saturation. Enabling the layer changes queueing behavior under load, so
-review the tuning knobs below as part of turning it on.
+rejected immediately on saturation. A deployment that ran without the gate queues differently under
+load after an upgrade, so review the tuning knobs below first.
 
 Setting a `flowControl:` config section while the gate is disabled logs a warning: everything in it
 except `saturationDetector` (which the legacy admission path also uses) is ignored.
 
 Operationally, dispatch decisions depend on fresh endpoint metrics: saturation detection reads the
-model-server metrics that the EPP's own data layer scrapes from endpoints. Endpoints whose metrics
-are older than the detector's `metricsStalenessThreshold` count as fully saturated, so if the EPP
-loses its scrape path to all endpoints (network policy, metrics port change, a starved refresh
-loop), dispatch halts and queued requests eventually shed at their TTL. Keep the refresh interval
-comfortably inside the staleness threshold and monitor scrape health when running with flow
-control on.
+model-server metrics that the EPP's own data layer scrapes from endpoints. By default,
+`utilization-detector` doesn't count an endpoint whose metrics are older than
+`metricsStalenessThreshold`. Only while those of all endpoints are, it keeps their last scores for
+`stalenessHoldDuration`. So if the EPP loses its scrape path to all endpoints (network policy, metrics
+port change, a starved refresh loop), it dispatches without backpressure after that time. With
+`stalenessPolicy: "saturated"`, such endpoints count as fully saturated (`1.0`) instead: dispatch halts
+and queued requests eventually shed at their TTL. Keep the refresh interval comfortably inside the
+staleness threshold and monitor scrape health.
 
 Tuning knobs, all under the `flowControl:` config section:
 
 * Per-band `maxRequests` / `maxBytes` — the shedding knobs. Lower them to reject excess load at the
   queue boundary instead of buffering it (for example, to approximate the legacy immediate-shed
-  behavior for sheddable traffic). An unset `maxRequests` (per band, or `flowControl.maxRequests`
-  globally) follows the pool's live intake request capacity reported by the saturation detector.
-  The processor samples capacity at startup and on each dispatch tick (1ms with queued work,
-  100ms when idle). Without a reported capacity the static defaults apply (5000 per band, unlimited global).
-  An explicitly configured value is authoritative.
+  behavior for sheddable traffic). An unset per-band `maxRequests` follows the pool's live intake
+  request capacity reported by the saturation detector. The processor samples capacity at startup
+  and on each dispatch tick (1ms with queued work, 100ms when idle). Without a reported capacity
+  the band default of 5000 applies. An explicitly configured value is authoritative. The global
+  `flowControl.maxRequests` applies only when configured, so a backlog in one band does not use up
+  the queue room of another. An unset per-band `maxBytes` is an equal share of the
+  global `flowControl.maxBytes`, recomputed on each read because bands come and go at runtime; see
+  [Memory Allocation](../../../docs/operations.md#memory-allocation).
 * Per-band `maxRequestsPerFlow` / `maxBytesPerFlow` bound each flow's queued requests and bytes.
   Each limit is disabled when omitted or zero. Both limits must permit admission, including at the
   exact boundary; aggregate band and global limits still apply. Dispatch and cleanup release queue
@@ -262,11 +266,13 @@ the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster
 replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
 last values.
 
-Two plugins read the published peer band demand to coordinate dispatch across replicas:
+Three plugins read the published peer band demand to coordinate dispatch across replicas:
 [`peer-demand-holdback-policy`](../framework/plugins/flowcontrol/usagelimits/peerdemand/README.md)
 gates lower priority bands while any peer replica has higher-priority demand queued or recently
-dispatched, and [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
-counts peer dispatching requests as reservations against pool concurrency capacity. Queues,
+dispatched, [`concurrency-detector`](../framework/plugins/flowcontrol/saturationdetector/concurrency/README.md)
+counts peer dispatching requests as reservations against pool concurrency capacity, and
+[`utilization-detector`](../framework/plugins/flowcontrol/saturationdetector/utilization/README.md)
+counts them as reservations in its queue estimate. Queues,
 per-replica queue capacity limits, and intra-band fairness accounting remain per replica as
 described above. Publish outcomes and staleness are reported under the state key by the
 [cross-replica sync metrics](../../../docs/metrics.md#cross-replica-state-sync).
@@ -318,7 +324,7 @@ graph LR
             D(Contracts) -- "abstracts state" --> E(Flow Registry);
             D -- "abstracts load" --> SD(Saturation Detector);
             E -- "configures" --> F(Framework);
-            F -- "defines" --> P(Plugins: Queues & Policies);
+            F -- "defines" --> P(Policies);
         end
 
         C -- "Orchestrates via<br>abstractions" --> D;
@@ -356,18 +362,22 @@ their justifications, please refer to the detailed documentation within the rele
     requests to the backends. Its design focuses on high throughput and backpressure.
 
 2.  **Pluggable `Policy` Contracts (`/pkg/epp/framework/interface/flowcontrol`)**: The plugin SDK defines the core
-    interfaces for all pluggable logic. It features a two-tier policy system for `Fairness` (decisions *between*
-    different flows) and `Ordering` (decisions *within* a single flow) logic, covering both request dispatch and
-    displacement.
+    interfaces for pluggable flow-control logic. Dispatch combines `BandSelectionPolicy` (ordering priority bands),
+    `UsageLimitPolicy` and `SaturationDetector` (gating bands by pool load), `FairnessPolicy` (selecting among flows
+    within a band), and `OrderingPolicy` (ranking requests within a flow tier). In-flight request eviction uses separate
+    `EvictionFilterPolicy` and `EvictionOrderingPolicy` interfaces.
 
 3.  **The `SafeQueue` (`./contracts`, `./queue`)**: The `contracts.SafeQueue` interface defines concurrent-safe
-    request storage, and `./queue` provides the priority-queue implementation whose dispatch order is determined by
-    the flow's configured `OrderingPolicy`.
+    request storage, and `./queue` provides the priority-queue implementation, which orders resumed items
+    (`FlowControlRequest.Resumed() == true`) ahead of fresh items and applies the band's configured `OrderingPolicy`
+    within each tier.
 
 4.  **The `FlowRegistry` (`./registry`, `./contracts`)**: This is the stateful control plane of the system. It manages
     the configuration and lifecycle of all flows, policies, and queues. It presents a view of its state to the
     `FlowController` worker.
 
-5.  **Core Types and Service Contracts (`./types`, `./contracts`)**: These packages define the foundational data
-    structures (e.g., `FlowControlRequest`), errors, and service interfaces that decouple the engine from its
-    dependencies, following a "Ports and Adapters" architectural style.
+5.  **Core Types and Service Contracts (`./types`, `./contracts`)**: `./types` defines request outcomes
+    (`QueueOutcome`) and rejection/eviction errors, while `./contracts` defines the service interfaces
+    (`FlowRegistry`, `ManagedQueue`, `SafeQueue`, `EndpointCandidates`) and lookup/handle errors that decouple the
+    engine from its dependencies, following a "Ports and Adapters" architectural style (while request contracts such as
+    `FlowControlRequest` live in `/pkg/epp/framework/interface/flowcontrol`).
