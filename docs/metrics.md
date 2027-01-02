@@ -1304,11 +1304,13 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 ### Flow control
 
-Flow Control is enabled by default. Queue, dispatch, pool-capacity, capacity-utilization, and
-revocation metrics are not exposed when the `flowControl` feature gate is disabled with
-`featureGates: ["flowControl=false"]`. Saturation-detector and detector-filter metrics are still
-recorded with `flowControl` disabled when the configured detector runs on the default admission
-path, in `prefix-cache-aware-admitter`, or as a scheduling filter.
+Flow Control is enabled by default. Queue, dispatch, pool-saturation
+(`llm_d_epp_flow_control_pool_saturation`), pool-capacity, capacity-utilization, request-outcome,
+cross-replica, and revocation metrics are not exposed when the `flowControl` feature gate is
+disabled with `featureGates: ["flowControl=false"]`. Saturation-detector and detector-filter
+metrics are still recorded with `flowControl` disabled when the configured detector runs in the
+legacy admission path (`LegacyAdmissionController`) for sheddable requests (`priority < 0`), in
+`prefix-cache-aware-admitter`, or as a scheduling filter.
 
 These metrics are owned by the EPP Flow Control layer.
 
