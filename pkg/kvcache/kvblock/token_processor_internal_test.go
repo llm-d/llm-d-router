@@ -28,7 +28,7 @@ import (
 // for every CBOR head size of the parent, of each token, and of the token
 // count.
 func TestHashCBORFNVBlockMatchesMarshaledHash(t *testing.T) {
-	processor, err := NewChunkedTokenDatabase(nil)
+	processor, err := NewChunkedTokenDatabase(&TokenProcessorConfig{HashAlgorithm: HashAlgorithmCBORFNV})
 	require.NoError(t, err)
 	db := processor.(*chunkedTokenDatabase)
 
@@ -51,11 +51,11 @@ func TestHashCBORFNVBlockMatchesMarshaledHash(t *testing.T) {
 	}
 }
 
-// The default chain must produce the keys of a chain built only from the
+// The cbor-fnv chain must produce the keys of a chain built only from the
 // marshaled hash, across text-only blocks, blocks with empty extra features,
 // and multimodal blocks.
 func TestTokensToKVBlockKeysCBORFNVMatchesMarshaledChain(t *testing.T) {
-	processor, err := NewChunkedTokenDatabase(&TokenProcessorConfig{BlockSizeTokens: 4})
+	processor, err := NewChunkedTokenDatabase(&TokenProcessorConfig{BlockSizeTokens: 4, HashAlgorithm: HashAlgorithmCBORFNV})
 	require.NoError(t, err)
 	db := processor.(*chunkedTokenDatabase)
 

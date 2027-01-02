@@ -41,7 +41,7 @@ no `TokenizedPrompt` is a no-op.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `tokenProcessorConfig` | object | `kvblock.DefaultTokenProcessorConfig()` | KV-block hashing for the EPP-recomputed keys (block size, hash seed). |
+| `tokenProcessorConfig` | object | `kvblock.DefaultTokenProcessorConfig()` | KV-block hashing for the EPP-recomputed keys (block size, hash seed, hash algorithm). |
 | `indexerConfig` | object | `kvcache.NewDefaultConfig()` | `kvcache.Indexer` config. |
 | `kvEventsConfig` | object | `kvevents.DefaultConfig()` | KV-events pool config. |
 | `kvEventsSourceRef` | string | _(none)_ | Name of a `kv-events-source` whose decoded batches this producer indexes. The producer then opens no subscribers of its own, and `kvEventsConfig` is rejected. |
@@ -180,6 +180,14 @@ multimodal features, cache salt) on both the lookup path and the KV-event
 ingestion path, using this plugin's `tokenProcessorConfig`. The engine's own
 block hashes serve only as opaque keys for the engine-to-request mapping, so
 `blockSizeTokens`/`hashSeed` need not match the engine.
+
+`tokenProcessorConfig.hashAlgorithm` selects the hash of the recomputed keys:
+`xxh64` (default) or `cbor-fnv`. EPPs that share an index through Redis must use
+the same algorithm. An index that has keys of both does not recover with new
+traffic, because the blocks that follow a stored one are chained on its key. To
+change the algorithm of a Redis index, stop every EPP that uses it, flush the
+index, start the EPPs with the new algorithm, and reset the prefix caches of the
+engines once the EPPs receive their events.
 
 The cross-engine requirement is that the engine emits, in its KV-events, the
 hash-affecting inputs the EPP hashes: `token_ids`, and `extra_keys` carrying
