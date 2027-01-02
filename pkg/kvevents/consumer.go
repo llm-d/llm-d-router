@@ -18,12 +18,20 @@ package kvevents
 
 import (
 	"context"
+	"errors"
 
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/metrics"
 )
+
+// ErrIndexWrite marks a batch whose block removals or clears the index refused.
+// It also marks a failed write of a queued batch, even one that holds stores only.
+// The batch's other events are still attempted, and a store that the index
+// refuses before it is queued is only logged.
+// The index can hold blocks the engine no longer has.
+var ErrIndexWrite = errors.New("KV block index write failed")
 
 // EventSource identifies a decoded batch's serving endpoint and wire sequence.
 type EventSource struct {
@@ -46,6 +54,8 @@ type EventSource struct {
 // index path. Calls are ordered per source endpoint and concurrent across
 // endpoints. Implementations must not mutate batches. An error from
 // ProcessEvents resets that source.
+// The kv-events-source delays the reset for ErrIndexWrite until a snapshot is
+// there to rebuild the consumer from.
 type EventConsumer interface {
 	// ProcessEvents delivers one decoded batch, including wire
 	// AllBlocksCleared events.
@@ -86,21 +96,26 @@ func NewIndexConsumer(index kvblock.Index, tokenProcessor kvblock.TokenProcessor
 
 // ProcessEvents indexes a decoded batch using this pool's token processor.
 // The caller must serialize batches and resets for each endpoint.
+// The error wraps ErrIndexWrite and joins the removals and clears that failed.
+// The batch's other events are still attempted.
 func (p *Pool) ProcessEvents(ctx context.Context, source EventSource, batch EventBatch) error {
-	p.processEventBatch(ctx, &batch, source.Endpoint, source.ModelName)
+	err := p.indexEventBatch(ctx, &batch, source.Endpoint, source.ModelName)
 	// A consumer indexes into its own index, so it records the freshness of
 	// that index rather than of the subscribing pool's. The caller's span is
 	// the one that applied the batch, which is what a request trace links to.
-	if !source.Replayed {
+	// Freshness is the age of the newest applied batch, and a batch with a failed
+	// removal was not applied whole.
+	// A later batch that succeeds is recorded.
+	if err == nil && !source.Replayed {
 		if eventTime, ok := eventBatchTime(batch.Timestamp); ok {
 			p.eventFreshness.Record(source.Endpoint, eventTime, trace.SpanContextFromContext(ctx))
 		}
 	}
-	return nil
+	return err
 }
 
 // Reset clears indexed residency and, for retired endpoints, learned formats.
+// The pool's own state is cleared even when the index returns an error.
 func (p *Pool) Reset(ctx context.Context, source EventSource) error {
-	p.clearPod(ctx, source.Endpoint, source.Retired)
-	return nil
+	return p.clearPod(ctx, source.Endpoint, source.Retired)
 }

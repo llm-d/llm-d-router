@@ -19,14 +19,19 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	miniredisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/go-zeromq/zmq4"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,6 +39,7 @@ import (
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	events "github.com/llm-d/llm-d-router/pkg/kvevents"
 )
 
@@ -123,6 +129,7 @@ type recordingConsumer struct {
 	operations []string
 	sequences  []uint64
 	err        error
+	resetErr   error
 	panics     bool
 }
 
@@ -143,7 +150,18 @@ func (r *recordingConsumer) Reset(_ context.Context, source events.EventSource) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.operations = append(r.operations, "reset:"+source.Endpoint)
-	return nil
+	return r.resetErr
+}
+func (r *recordingConsumer) resets() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	resets := 0
+	for _, operation := range r.operations {
+		if strings.HasPrefix(operation, "reset:") {
+			resets++
+		}
+	}
+	return resets
 }
 func (r *recordingConsumer) lastSequence() uint64 {
 	r.mu.Lock()
@@ -159,7 +177,7 @@ func TestSourceIsolatesConsumerFailures(t *testing.T) {
 		t.Run(strconv.FormatBool(panics), func(t *testing.T) {
 			bad := &recordingConsumer{name: "bad", err: errors.New("failed"), panics: panics}
 			good := &recordingConsumer{name: "good"}
-			s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, subscribers: events.NewSubscriberManager(nil)}
+			s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, requestResync: func(string) {}}
 			source := events.EventSource{Endpoint: "engine:8000", Sequence: 2}
 			require.NoError(t, s.ProcessEvents(t.Context(), source, events.EventBatch{}))
 			require.Equal(t, []string{"batch:engine:8000", "reset:engine:8000"}, bad.operations)
@@ -173,7 +191,7 @@ func TestSourceIsolatesConsumerFailures(t *testing.T) {
 func TestSourceResyncReachesOnlyTheFailedConsumer(t *testing.T) {
 	bad := &recordingConsumer{name: "bad", err: errors.New("failed")}
 	good := &recordingConsumer{name: "good"}
-	s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, subscribers: events.NewSubscriberManager(nil)}
+	s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: good.TypedName(), EventConsumer: good}}, requestResync: func(string) {}}
 	ctx := t.Context()
 	at := func(seq uint64, resync bool) events.EventSource {
 		return events.EventSource{Endpoint: "engine:8000", Sequence: seq, Resync: resync}
@@ -211,7 +229,7 @@ func TestSourceResyncRecovery(t *testing.T) {
 	setup := func(t *testing.T) (*Source, *recordingConsumer, *recordingConsumer) {
 		bad := &recordingConsumer{name: "bad", err: errors.New("failed")}
 		other := &recordingConsumer{name: "other"}
-		s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: other.TypedName(), EventConsumer: other}}, subscribers: events.NewSubscriberManager(nil)}
+		s := &Source{consumers: []consumer{{owner: bad.TypedName(), EventConsumer: bad}, {owner: other.TypedName(), EventConsumer: other}}, requestResync: func(string) {}}
 		require.NoError(t, s.ProcessEvents(ctx, at(2, false), events.EventBatch{}))
 		bad.err = nil
 		bad.operations, other.operations, bad.sequences, other.sequences = nil, nil, nil, nil
@@ -237,6 +255,25 @@ func TestSourceResyncRecovery(t *testing.T) {
 		}
 		require.Equal(t, []uint64{7, 8, 9}, bad.sequences, "each consumer skips up to its own rebuild")
 		require.Equal(t, []uint64{5, 0, 9}, other.sequences)
+	})
+
+	t.Run("failed_reset_waits_for_next_resync", func(t *testing.T) {
+		s, bad, other := setup(t)
+		var requests []string
+		s.requestResync = func(endpoint string) { requests = append(requests, endpoint) }
+		bad.resetErr = errors.New("refused")
+		require.ErrorIs(t, s.Reset(ctx, at(4, true)), bad.resetErr)
+		// Without a request, the subscriber would load no further snapshot.
+		require.Equal(t, []string{"engine:8000"}, requests)
+		bad.resetErr = nil
+		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
+		require.NoError(t, s.Reset(ctx, at(6, true)))
+		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
+		require.Equal(t, []string{reset, batch, reset, batch}, bad.operations)
+		require.Empty(t, other.operations)
+		require.NoError(t, s.Reset(ctx, at(8, true)))
+		require.Len(t, bad.operations, 4, "a consumer that was reset waits for no further resync")
+		require.Len(t, requests, 1, "a reset that succeeded requests no resync")
 	})
 
 	t.Run("a consumer that fails during a resync waits for the next one", func(t *testing.T) {
@@ -489,6 +526,317 @@ func TestSourceResyncsEndpointAfterConsumerFailure(t *testing.T) {
 		return bad.lastSequence() > resumeFrom && bad.lastSequence() == good.lastSequence()
 	}, 5*time.Second, 20*time.Millisecond)
 	require.Equal(t, int32(2), snapshots.Load())
+}
+
+// A reset that fails when the first snapshot loads asks for a second snapshot.
+func TestSourceResyncsEndpointAfterFailedReset(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pub, rep := zmq4.NewPub(ctx), zmq4.NewRep(ctx)
+	defer pub.Close()
+	defer rep.Close()
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	require.NoError(t, rep.Listen("tcp://127.0.0.1:0"))
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.SocketPort = listenPort(t, pub.Addr())
+	cfg.PodDiscoveryConfig.SnapshotSocketPort = listenPort(t, rep.Addr())
+	var seq atomic.Uint64
+	var snapshots atomic.Int32
+	go func() {
+		for {
+			if _, err := rep.Recv(); err != nil {
+				return
+			}
+			snapshots.Add(1)
+			cut := make([]byte, 8)
+			binary.BigEndian.PutUint64(cut, seq.Load())
+			if err := rep.Send(zmq4.NewMsgFrom(cut, make([]byte, 16))); err != nil {
+				return
+			}
+		}
+	}()
+
+	s, err := New(ctx, "events", cfg)
+	require.NoError(t, err)
+	index, other := &recordingConsumer{name: "index", resetErr: errors.New("refused")}, &recordingConsumer{name: "other"}
+	require.NoError(t, s.AddConsumer(index.TypedName(), index))
+	require.NoError(t, s.AddConsumer(other.TypedName(), other))
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "engine"}, Address: "127.0.0.1", Port: "8000"}, nil)
+	require.NoError(t, s.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	payload, err := msgpack.Marshal([]any{1.0, []any{}, nil})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		frame := make([]byte, 8)
+		binary.BigEndian.PutUint64(frame, seq.Add(1))
+		require.NoError(c, pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)))
+		// A lost frame would reset every consumer and not only the one that waits.
+		require.Equal(c, int32(2), snapshots.Load())
+		require.Equal(c, other.resets()+1, index.resets())
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+// After the shared index refuses a removal, the consumer keeps its entries until
+// the snapshot loads, and the resync rebuilds the endpoint from it.
+func TestSourceRebuildsIndexAfterFailedRemoval(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	redisServer := miniredis.RunT(t)
+	var refuse atomic.Bool
+	var refused atomic.Int32
+	redisServer.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, _ ...string) bool {
+		if command != "HDEL" || !refuse.Load() {
+			return false
+		}
+		refused.Add(1)
+		peer.WriteError("MISCONF Errors writing to the AOF file")
+		return true
+	})
+	index, err := kvblock.NewRedisIndex(&kvblock.RedisIndexConfig{Address: redisServer.Addr()})
+	require.NoError(t, err)
+	tokens, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 16, HashSeed: "test"})
+	require.NoError(t, err)
+
+	payload := func(rawEvents ...any) []byte {
+		out, err := msgpack.Marshal([]any{1.0, rawEvents, nil})
+		require.NoError(t, err)
+		return out
+	}
+	blockTokens := func(hash uint64) []uint32 {
+		out := make([]uint32, 16)
+		for i := range out {
+			out[i] = uint32(hash)*100 + uint32(i) //#nosec G115 -- test data, hash is small
+		}
+		return out
+	}
+	stored := func(hash uint64) any {
+		return []any{string(events.EventTypeBlockStored), []uint64{hash}, uint64(0), blockTokens(hash), 16}
+	}
+	resident := func(t require.TestingT, hash uint64) bool {
+		keys, err := tokens.TokensToKVBlockKeys(kvblock.EmptyBlockHash, blockTokens(hash), "model", nil)
+		require.NoError(t, err)
+		hits, err := index.Lookup(ctx, keys, nil)
+		require.NoError(t, err)
+		return len(hits[keys[0]]) > 0
+	}
+
+	pub, rep := zmq4.NewPub(ctx), zmq4.NewRep(ctx)
+	defer pub.Close()
+	defer rep.Close()
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	require.NoError(t, rep.Listen("tcp://127.0.0.1:0"))
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.SocketPort = listenPort(t, pub.Addr())
+	cfg.PodDiscoveryConfig.SnapshotSocketPort = listenPort(t, rep.Addr())
+
+	// Block 3 appears only from the second snapshot on, so only a rebuild indexes it.
+	// Each snapshot is cut at the latest published sequence.
+	firstSnapshot, laterSnapshot := payload(stored(2)), payload(stored(2), stored(3))
+	var seq atomic.Uint64
+	var snapshots atomic.Int32
+	go func() {
+		for {
+			if _, err := rep.Recv(); err != nil {
+				return
+			}
+			snapshot := laterSnapshot
+			if snapshots.Add(1) == 1 {
+				snapshot = firstSnapshot
+			}
+			cut := make([]byte, 8)
+			binary.BigEndian.PutUint64(cut, seq.Load())
+			if err := rep.Send(zmq4.NewMsgFrom(cut, make([]byte, 16), snapshot)); err != nil {
+				return
+			}
+		}
+	}()
+
+	s, err := New(ctx, "events", cfg)
+	require.NoError(t, err)
+	owner := plugin.TypedName{Type: "index", Name: "index"}
+	require.NoError(t, s.AddConsumer(owner, events.NewIndexConsumer(index, tokens)))
+	other := &recordingConsumer{name: "other"}
+	require.NoError(t, s.AddConsumer(other.TypedName(), other))
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "engine"}, Address: "127.0.0.1", Port: "8000"}, nil)
+	require.NoError(t, s.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	send := func(t require.TestingT, payload []byte) {
+		frame := make([]byte, 8)
+		binary.BigEndian.PutUint64(frame, seq.Add(1))
+		require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)))
+	}
+	// A startup frame that is still on its way could start another rebuild, which
+	// would drop block 1, so the last frame sent must have arrived.
+	// The consumer never sees a frame that the snapshot covers, so another follows.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if resident(c, 2) && other.lastSequence() == seq.Load() {
+			return
+		}
+		send(c, payload())
+		require.Fail(c, "the last frame sent has not arrived")
+	}, 5*time.Second, 20*time.Millisecond)
+	// Block 1 is stored once, since the pool holds back a removal until every
+	// store of the block is matched.
+	send(t, payload(stored(1)))
+	require.EventuallyWithT(t, func(c *assert.CollectT) { require.True(c, resident(c, 1)) }, 5*time.Second, time.Millisecond)
+	require.Equal(t, int32(1), snapshots.Load())
+
+	otherResets := other.resets()
+	refuse.Store(true)
+	send(t, payload([]any{string(events.EventTypeBlockRemoved), []uint64{1}}))
+	// The other consumer gets the batch after the index consumer's error is handled.
+	require.Eventually(t, func() bool { return other.lastSequence() == seq.Load() }, 5*time.Second, time.Millisecond)
+	require.Equal(t, int32(1), refused.Load())
+	refuse.Store(false)
+	// The index keeps its entries until the snapshot is there.
+	require.Equal(t, int32(1), snapshots.Load())
+	require.True(t, resident(t, 1))
+	require.True(t, resident(t, 2))
+	require.False(t, resident(t, 3))
+
+	// The subscriber checks for a requested resync only when a frame arrives.
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		send(c, payload())
+		require.True(c, resident(c, 3))
+	}, 5*time.Second, 20*time.Millisecond)
+	// The endpoint's messages are processed in order, so a later live store is
+	// indexed after the whole rebuild.
+	send(t, payload(stored(4)))
+	require.EventuallyWithT(t, func(c *assert.CollectT) { require.True(c, resident(c, 4)) }, 5*time.Second, time.Millisecond)
+	require.False(t, resident(t, 1))
+	require.True(t, resident(t, 2))
+	require.True(t, resident(t, 3))
+	require.Equal(t, int32(2), snapshots.Load())
+	// A lost frame would reset every consumer and not only the index.
+	require.Equal(t, otherResets, other.resets())
+}
+
+// A reset before a snapshot is there would drop the pod's other entries for a
+// few removals the index refused.
+func TestSourceResetsAfterFailedRemovalOnlyForResync(t *testing.T) {
+	ctx := t.Context()
+	at := func(seq uint64, resync bool) events.EventSource {
+		return events.EventSource{Endpoint: "engine:8000", Sequence: seq, Resync: resync}
+	}
+	batch, reset := "batch:engine:8000", "reset:engine:8000"
+	refused := fmt.Errorf("%w: refused", events.ErrIndexWrite)
+	setup := func() (*Source, *recordingConsumer, *recordingConsumer) {
+		index, other := &recordingConsumer{name: "index", err: refused}, &recordingConsumer{name: "other"}
+		return &Source{
+			consumers:     []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
+			requestResync: func(string) {},
+		}, index, other
+	}
+
+	t.Run("live_batch", func(t *testing.T) {
+		s, index, other := setup()
+		require.NoError(t, s.ProcessEvents(ctx, at(1, false), events.EventBatch{}))
+		index.err = nil
+		require.NoError(t, s.ProcessEvents(ctx, at(2, false), events.EventBatch{}))
+		require.Equal(t, []string{batch, batch}, index.operations)
+
+		require.NoError(t, s.Reset(ctx, at(2, true)))
+		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
+		require.Equal(t, []string{batch, batch, reset, batch}, index.operations)
+		require.Equal(t, []uint64{1, 2}, other.sequences)
+	})
+
+	t.Run("rebuild_batch", func(t *testing.T) {
+		s, index, _ := setup()
+		var requests []string
+		s.requestResync = func(endpoint string) { requests = append(requests, endpoint) }
+		require.NoError(t, s.ProcessEvents(ctx, at(1, false), events.EventBatch{}))
+		require.NoError(t, s.Reset(ctx, at(1, true)))
+		require.Len(t, requests, 1)
+		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
+		// The running rebuild has used up the first request.
+		require.Equal(t, []string{"engine:8000", "engine:8000"}, requests)
+		index.err, index.operations = nil, nil
+		// The rest of the rebuild still arrives, and the next resync repeats it.
+		require.NoError(t, s.ProcessEvents(ctx, at(0, true), events.EventBatch{}))
+		require.NoError(t, s.Reset(ctx, at(2, true)))
+		require.Equal(t, []string{batch, reset}, index.operations)
+	})
+}
+
+// A failed startup or gap reset leaves entries behind, so its consumer waits for
+// the next resync, which no other consumer sees.
+func TestSourceResyncsOnlyTheConsumerWhoseFullResetFailed(t *testing.T) {
+	ctx := t.Context()
+	index, other := &recordingConsumer{name: "index", resetErr: errors.New("refused")}, &recordingConsumer{name: "other"}
+	s := &Source{
+		consumers: []consumer{{owner: index.TypedName(), EventConsumer: index}, {owner: other.TypedName(), EventConsumer: other}},
+	}
+	var requests []string
+	s.requestResync = func(endpoint string) { requests = append(requests, endpoint) }
+	require.ErrorIs(t, s.Reset(ctx, events.EventSource{Endpoint: "engine:8000"}), index.resetErr)
+	require.Equal(t, []string{"engine:8000"}, requests)
+	index.resetErr = nil
+
+	require.NoError(t, s.Reset(ctx, events.EventSource{Endpoint: "engine:8000", Sequence: 1, Resync: true}))
+	require.NoError(t, s.ProcessEvents(ctx, events.EventSource{Endpoint: "engine:8000", Resync: true}, events.EventBatch{}))
+	batch, reset := "batch:engine:8000", "reset:engine:8000"
+	require.Equal(t, []string{reset, reset, batch}, index.operations)
+	require.Equal(t, []string{reset}, other.operations)
+}
+
+// No snapshot can replace the entries of a live-only endpoint, so a refused
+// removal must not drop them.
+func TestSourceKeepsLiveOnlyEndpointAfterFailedRemoval(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pub := zmq4.NewPub(ctx)
+	defer pub.Close()
+	require.NoError(t, pub.Listen("tcp://127.0.0.1:0"))
+	cfg := events.DefaultConfig()
+	cfg.PodDiscoveryConfig.PodLabelSelector = ""
+	cfg.PodDiscoveryConfig.SocketPort = listenPort(t, pub.Addr())
+	cfg.PodDiscoveryConfig.SnapshotSocketPort = 0
+	s, err := New(ctx, "events", cfg)
+	require.NoError(t, err)
+	index, other := &recordingConsumer{name: "index"}, &recordingConsumer{name: "other"}
+	require.NoError(t, s.AddConsumer(index.TypedName(), index))
+	require.NoError(t, s.AddConsumer(other.TypedName(), other))
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "engine"}, Address: "127.0.0.1", Port: "8000"}, nil)
+	require.NoError(t, s.Extract(ctx, fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	payload, err := msgpack.Marshal([]any{1.0, []any{}, nil})
+	require.NoError(t, err)
+	var seq uint64
+	send := func(t require.TestingT) {
+		seq++
+		frame := make([]byte, 8)
+		binary.BigEndian.PutUint64(frame, seq)
+		require.NoError(t, pub.Send(zmq4.NewMsgFrom([]byte("kv@wire:8000@model"), frame, payload)))
+	}
+	delivered := func(sequence uint64) func() bool {
+		return func() bool { return index.lastSequence() >= sequence && other.lastSequence() >= sequence }
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		send(c)
+		require.True(c, delivered(1)())
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Eventually(t, delivered(seq), 5*time.Second, time.Millisecond)
+	resets := index.resets()
+
+	setErr := func(err error) {
+		index.mu.Lock()
+		defer index.mu.Unlock()
+		index.err = err
+	}
+	setErr(fmt.Errorf("%w: refused", events.ErrIndexWrite))
+	send(t)
+	require.Eventually(t, delivered(seq), 5*time.Second, time.Millisecond)
+	setErr(nil)
+	send(t)
+	require.Eventually(t, delivered(seq), 5*time.Second, time.Millisecond)
+	require.Equal(t, resets, index.resets())
+}
+
+func TestSourceForgetsRetiredEndpointAfterFailedReset(t *testing.T) {
+	index := &recordingConsumer{name: "index", resetErr: errors.New("refused")}
+	s := &Source{consumers: []consumer{{owner: index.TypedName(), EventConsumer: index}}, requestResync: func(string) {}}
+	require.ErrorIs(t, s.Reset(t.Context(), events.EventSource{Endpoint: "engine:8000", Retired: true}), index.resetErr)
+	require.Empty(t, s.resyncs)
 }
 
 func TestSourceRankEndpointUsesRankOffsetAndRankIdentifier(t *testing.T) {

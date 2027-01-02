@@ -244,6 +244,32 @@ func TestProcessEventBatch_RedisLearnsFormatAfterWrite(t *testing.T) {
 	require.True(t, ok)
 }
 
+// The stores of a refused batch are not known to be missing, so requests still
+// look the pod's blocks up under its format.
+func TestProcessEventBatch_RedisLearnsFormatAfterRefusedWrite(t *testing.T) {
+	pool, _, _ := newTestPool(t, 16)
+	index, server := newRedisIndexForPool(t)
+	pool.index = index
+	const pod = "10.0.0.1:8000"
+	server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, _ ...string) bool {
+		if command != "HSET" {
+			return false
+		}
+		peer.WriteError("MISCONF Errors writing to the AOF file")
+		return true
+	})
+
+	batch := EventBatch{Events: []GenericEvent{
+		&BlockStoredEvent{BlockHashes: []uint64{100}, Tokens: makeTokens(16), BlockSize: 16},
+	}}
+	require.False(t, pool.processEventBatch(t.Context(), &batch, pod, "test-model"))
+	// A consumer hears of a refused write that holds no removal too.
+	require.ErrorIs(t, pool.ProcessEvents(t.Context(), EventSource{Endpoint: pod, ModelName: "test-model"}, batch), ErrIndexWrite)
+
+	_, ok := pool.CacheFormats().Get(pod)
+	require.True(t, ok)
+}
+
 func TestProcessEventBatch_RedisResolvesWindowStores(t *testing.T) {
 	pool, _, tp := newWindowTestPool(t)
 	index, _ := newRedisIndexForPool(t)

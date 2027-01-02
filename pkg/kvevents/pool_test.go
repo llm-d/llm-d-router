@@ -184,10 +184,10 @@ func TestBigramStoreValidationAndFormatLifecycle(t *testing.T) {
 	format, ok := pool.CacheFormats().Get("pod")
 	require.True(t, ok)
 	require.Equal(t, kvblock.CacheFormat{Bigram: true, BlockSize: 2}, format)
-	pool.clearPod(t.Context(), "pod", false)
+	require.NoError(t, pool.clearPod(t.Context(), "pod", false))
 	_, ok = pool.CacheFormats().Get("pod")
 	require.True(t, ok)
-	pool.clearPod(t.Context(), "pod", true)
+	require.NoError(t, pool.clearPod(t.Context(), "pod", true))
 	_, ok = pool.CacheFormats().Get("pod")
 	require.False(t, ok)
 }
@@ -4600,6 +4600,6 @@ func TestClearPod_ForgetsFreshness(t *testing.T) {
 	pool.processRawMessage(ctx, &RawMessage{Topic: "kv@pod-a@test-model"})
 	require.Equal(t, 1, freshness.Observe(sets.New("pod-a")).Known)
 
-	pool.clearPod(ctx, "pod-a", true)
+	require.NoError(t, pool.clearPod(ctx, "pod-a", true))
 	assert.Zero(t, freshness.Observe(sets.New("pod-a")).Known)
 }

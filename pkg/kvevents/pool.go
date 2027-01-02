@@ -639,18 +639,21 @@ func (p *Pool) learnStoreFormat(index *batchIndex, podIdentifier string, format 
 	}
 }
 
-func (p *Pool) flushIndex(ctx context.Context, index *batchIndex, podIdentifier string) {
+// flushIndex sends the queued writes, stores and removals alike.
+// Its error does not say which of them failed.
+func (p *Pool) flushIndex(ctx context.Context, index *batchIndex, podIdentifier string) error {
 	if index.flush == nil {
-		return
+		return nil
 	}
-	if err := index.flush(ctx); err != nil {
-		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to write an event batch to the index",
-			"podIdentifier", podIdentifier)
+	err := index.flush(ctx)
+	if err != nil {
+		err = fmt.Errorf("write an event batch: %w", err)
 	}
 	for _, format := range index.formats {
 		p.learnCacheFormat(podIdentifier, format)
 	}
 	index.formats = nil
+	return err
 }
 
 // Start begins the worker pool.
@@ -782,7 +785,9 @@ func (p *Pool) resetSource(ctx context.Context, msg *RawMessage) {
 		}
 		return
 	}
-	p.clearPod(ctx, podID, msg.retire)
+	if err := p.clearPod(ctx, podID, msg.retire); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to clear pod from index", "podIdentifier", podID)
+	}
 }
 
 // processRawMessage decodes the raw message payload using the adapter and processes the resulting event batch.
@@ -871,11 +876,13 @@ func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
 		}
 		if err := p.consumer.ProcessEvents(ctx, source, batch); err != nil {
 			logger.Error(err, "Failed to consume KV events", "endpoint", podID)
-			p.clearPod(ctx, podID, false)
+			if err := p.clearPod(ctx, podID, false); err != nil {
+				logger.Error(err, "Failed to reset KV event consumer", "endpoint", podID)
+			}
 			applied = false
 		}
 	} else {
-		p.processEventBatch(ctx, &batch, podID, modelName)
+		applied = p.processEventBatch(ctx, &batch, podID, modelName)
 	}
 
 	// Lag is the age of the index for this pod, so it is measured once the
@@ -989,27 +996,25 @@ func (p *Pool) decode(ctx context.Context, msg *RawMessage) (string, string, Eve
 	return podID, modelName, batch, nil
 }
 
-func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) {
+// clearPod drops the pod's state.
+// The pool's own state is dropped even when the index write fails.
+// The caller logs or propagates the returned error.
+func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) error {
 	// The pod's blocks leave the index on both paths below, so its recorded
 	// freshness goes with them: an entry left behind reports an age that only
 	// grows, for blocks the index can no longer match.
 	p.eventFreshness.Forget(podIdentifier)
 
 	if p.consumer != nil {
-		if err := p.consumer.Reset(ctx, EventSource{Endpoint: podIdentifier, Retired: retire}); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podIdentifier)
-		}
-		return
+		return p.consumer.Reset(ctx, EventSource{Endpoint: podIdentifier, Retired: retire})
 	}
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+	var errs []error
 	if err := p.index.Clear(ctx, podIdentifier); err != nil {
-		debugLogger.Error(err, "Failed to clear pod from index",
-			"podIdentifier", podIdentifier)
+		errs = append(errs, fmt.Errorf("clear pod from index: %w", err))
 	}
 	if p.windowIndex != nil {
 		if err := p.windowIndex.Clear(ctx, podIdentifier); err != nil {
-			debugLogger.Error(err, "Failed to clear pod from the sliding-window index",
-				"podIdentifier", podIdentifier)
+			errs = append(errs, fmt.Errorf("clear pod from the sliding-window index: %w", err))
 		}
 	}
 	p.dedup.clear(podIdentifier)
@@ -1018,20 +1023,20 @@ func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) 
 		p.groupCatalog.Clear(podIdentifier)
 		p.cacheFormats.Clear(podIdentifier)
 	}
+	return errors.Join(errs...)
 }
 
 // clearTier drops what the pod holds on one device tier. The pod's other tiers
 // stay in the index, so its recorded freshness stays too.
-func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, modelSeed uint64) {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+// Like clearPod, it drops the pool's own state even when the index write fails.
+func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, modelSeed uint64) error {
+	var errs []error
 	if err := p.index.Clear(ctx, podIdentifier, deviceTier); err != nil {
-		debugLogger.Error(err, "Failed to clear device tier from index",
-			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+		errs = append(errs, fmt.Errorf("clear device tier %s from index: %w", deviceTier, err))
 	}
 	if p.windowIndex != nil {
 		if err := p.windowIndex.Clear(ctx, podIdentifier, deviceTier); err != nil {
-			debugLogger.Error(err, "Failed to clear device tier from the sliding-window index",
-				"podIdentifier", podIdentifier, "deviceTier", deviceTier)
+			errs = append(errs, fmt.Errorf("clear device tier %s from the sliding-window index: %w", deviceTier, err))
 		}
 	}
 	hasAnchors := p.anchors.hasPod(podIdentifier)
@@ -1041,6 +1046,7 @@ func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, 
 		// these blocks, so there are no dependents to evict.
 		p.anchors.remove(podIdentifier, modelSeed, released, nil, p.tokenProcessor.BlockSize())
 	}
+	return errors.Join(errs...)
 }
 
 // realignExtraFeatures converts per-engine-block extra features to per-canonical-block
@@ -1666,8 +1672,24 @@ func (p *Pool) resumeParent(
 	return residual{key: key}, nil
 }
 
-// processEventBatch processes a batch of events using type switches.
-func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) {
+// processEventBatch indexes a batch for a pool without a consumer, where a
+// failed write has no caller to report to.
+// It reports whether indexEventBatch returned no error.
+func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) bool {
+	if err := p.indexEventBatch(ctx, batch, podIdentifier, modelName); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to write KV block events to index", "podIdentifier", podIdentifier)
+		return false
+	}
+	return true
+}
+
+// indexEventBatch processes a batch of events using type switches.
+// A failed removal does not stop the batch, so later events still reach the index.
+// The returned error wraps ErrIndexWrite and joins the failed removals.
+// A store that the index refuses before it is queued is only logged, and a
+// failed write of queued stores is part of the error.
+func (p *Pool) indexEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) error {
+	var errs []error
 	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
 	log.FromContext(ctx).V(logging.TRACE).Info("Processing event batch",
 		"podID", podIdentifier,
@@ -2048,15 +2070,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				engineKeys[i] = namespacedEngineKey(modelSeed, hash)
 			}
 			if err := index.Evict(ctx, kvblock.EngineKey, engineKeys, podEntries); err != nil {
-				debugLogger.Error(err, "Failed to evict engine keys from index",
-					"podIdentifier", podIdentifier, "keyCount", len(engineKeys))
+				errs = append(errs, fmt.Errorf("evict %d engine keys: %w", len(engineKeys), err))
 			}
 			// Request keys completed over a removed engine block by a later
 			// store are not mapped from that block's engine key.
 			if len(dependents) > 0 {
 				if err := prefixIndex.Evict(ctx, kvblock.RequestKey, dependents, podEntries); err != nil {
-					debugLogger.Error(err, "Failed to evict dependent request keys from index",
-						"podIdentifier", podIdentifier, "keyCount", len(dependents))
+					errs = append(errs, fmt.Errorf("evict %d dependent request keys: %w", len(dependents), err))
 				}
 			}
 
@@ -2067,7 +2087,9 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				"modelName", modelName)
 
 			// The clear bypasses the queued writes of earlier events.
-			p.flushIndex(ctx, prefixIndex, podIdentifier)
+			if err := p.flushIndex(ctx, prefixIndex, podIdentifier); err != nil {
+				errs = append(errs, err)
+			}
 
 			// An event that names a tier clears that tier alone. Without one,
 			// AllBlocksCleared is pod-wide: vLLM reset its entire prefix cache
@@ -2075,13 +2097,17 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			// across all tiers. vLLM and SGLang both emit it with no tier annotation.
 			if ev.DeviceTier != "" {
 				tier := normalizeDeviceTier(ev.DeviceTier)
-				p.clearTier(ctx, podIdentifier, tier, modelSeed)
+				if err := p.clearTier(ctx, podIdentifier, tier, modelSeed); err != nil {
+					errs = append(errs, err)
+				}
 				windowStores = slices.DeleteFunc(windowStores, func(s windowStore) bool {
 					return s.scope.deviceTier == tier
 				})
 				continue
 			}
-			p.clearPod(ctx, podIdentifier, false)
+			if err := p.clearPod(ctx, podIdentifier, false); err != nil {
+				errs = append(errs, err)
+			}
 			windowStores = nil
 
 		default:
@@ -2089,7 +2115,13 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 		}
 	}
 	p.addWindowStores(ctx, prefixIndex, windowStores, podIdentifier, modelSeed)
-	p.flushIndex(ctx, prefixIndex, podIdentifier)
+	if err := p.flushIndex(ctx, prefixIndex, podIdentifier); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%w: %w", ErrIndexWrite, errors.Join(errs...))
+	}
+	return nil
 }
 
 // resolvedEngineKeys returns the engine keys whose request keys
