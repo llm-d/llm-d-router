@@ -258,13 +258,14 @@ flowControl:
 Each replica also publishes a snapshot of all its bands under one ID, `all`, in the state key
 `flowcontrol-priorityband-snapshot:<namespace>/<name>`: per band, the requests held, the queue
 time and count of the requests dispatched, expired (`EvictedTTL`) or cancelled while queued
-(`EvictedContextCancelled`) in the last 30 s, and when the
+(`EvictedContextCancelled`) in the last 30 s, the cancelled part of them, and when the
 last one was dispatched.
 Every replica then calls `Get` on that ID once per cycle and exports the sum over the replicas,
 including bands only its peers have, as the `llm_d_epp_flow_control_replicas_*` gauges labeled with
 the bare `<name>` (see [the metrics](../../../docs/metrics.md)). A multi-cluster hub scrapes one
-replica and still sees the queues of all of them. When `Get` fails, the gauges keep their
-last values.
+replica and still sees the queues of all of them. The recent wait gauge counts the cancelled
+requests of all replicas only when they raise the mean of the summed totals. When `Get` fails, the
+gauges keep their last values.
 
 Three plugins read the published peer band demand to coordinate dispatch across replicas:
 [`peer-demand-holdback-policy`](../framework/plugins/flowcontrol/usagelimits/peerdemand/README.md)

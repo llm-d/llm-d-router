@@ -421,7 +421,7 @@ var (
 		prometheus.GaugeOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "flow_control_replicas_recent_wait_seconds",
-			Help:      metricsutil.HelpMsgWithStability("Mean queue time of the requests that left the Flow Control queues of all EPP replicas sharing the cross-replica syncer in the last 30 seconds, dispatched, expired or cancelled; 0 when none.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Mean queue time of the requests that left the Flow Control queues of all EPP replicas sharing the cross-replica syncer in the last 30 seconds, dispatched or expired, and cancelled when that raises the mean; 0 when none.", compbasemetrics.ALPHA),
 		},
 		[]string{"priority", "inference_pool"},
 	)
