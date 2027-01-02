@@ -272,7 +272,9 @@ func validateHandoffs(pipelineSteps []pipeline.Step, workerProtocol string) erro
 				return handoffError(steps.ParamECConnector, steps.EncodeStepName, encodeEC, s.Name(), s.ECConnectorName())
 			}
 			pendingEC = false
-			if workerProtocol == config.WorkerProtocolGRPC && prefillKV == kv.NIXL && s.KVConnectorName() == kv.SGLang {
+			// Native SGLang gRPC also serves a kv-sglang decode, either alone or
+			// after a kv-sglang prefill.
+			if workerProtocol == config.WorkerProtocolGRPC && prefillKV != "" && prefillKV != kv.SGLang && s.KVConnectorName() == kv.SGLang {
 				return fmt.Errorf("worker_protocol=%s cannot use %s on %q after %s on %q: vLLM gRPC rejects the decode connector",
 					workerProtocol, kv.SGLang, s.Name(), prefillKV, steps.PrefillStepName)
 			}
