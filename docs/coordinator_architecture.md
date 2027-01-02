@@ -375,8 +375,13 @@ draining.
    client status (`classifyPipelineError`):
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
-     the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
-   - an `UpstreamError` carrying `503` (a service or worker did not take the request, a
+     the Gateway) is forwarded with that same `4xx` and the message from its JSON error
+     envelope, if present;
+   - a media download whose final response is `404` returns `422 Unprocessable Entity`; any
+     other final non-`200` response returns `502 Bad Gateway`. Neither includes the media
+     host's error message. Error metrics record a host `4xx` as `upstream_4xx`, a `5xx` as
+     `upstream_5xx` and any other status as `internal`;
+   - a render or worker `UpstreamError` carrying `503` (a service refused the request, a
      gRPC worker answered `UNAVAILABLE`, or an HTTP `prefill` leg with `kv-nixl` finished as
      `abort` without a KV handoff; see [Step re-runs](#step-re-runs)), and a step error
      wrapping `ErrServiceUnavailable` (the `render` step could not connect to the render
