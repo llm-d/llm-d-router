@@ -168,18 +168,22 @@ func (k *Indexer) ComputeBlockKeysForFormat(ctx context.Context, tokens []uint32
 func (k *Indexer) ComputeBlockKeysFromTokens(ctx context.Context, tokens []uint32, modelName string,
 	extraFeatures []*kvblock.BlockExtraFeatures,
 ) ([]kvblock.BlockHash, error) {
-	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvcache.ComputeBlockKeysFromTokens")
-
 	blockKeys, err := k.tokenProcessor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, tokens, modelName, extraFeatures)
+	const name = "kvcache.ComputeBlockKeysFromTokens"
 	if err != nil {
-		traceLogger.Error(err, "blockKey conversion failed")
+		log.FromContext(ctx).WithName(name).Error(err, "blockKey conversion failed")
 		return nil, fmt.Errorf("blockKey conversion failed: %w", err)
 	}
+	traceLogger := logging.FromContext(ctx).V(logging.TRACE)
 	if len(blockKeys) == 0 {
-		traceLogger.Info("no block keys found")
+		if traceLogger.Enabled() {
+			traceLogger.WithName(name).Info("no block keys found")
+		}
 		return nil, nil
 	}
-	traceLogger.Info("computed block keys", "tokens", tokens, "block-keys", blockKeys)
+	if traceLogger.Enabled() {
+		traceLogger.WithName(name).Info("computed block keys", "tokens", tokens, "block-keys", blockKeys)
+	}
 
 	return blockKeys, nil
 }

@@ -34,7 +34,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/semaphore"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
@@ -644,7 +643,7 @@ func (p *Pool) flushIndex(ctx context.Context, index *batchIndex, podIdentifier 
 		return
 	}
 	if err := index.flush(ctx); err != nil {
-		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to write an event batch to the index",
+		logging.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to write an event batch to the index",
 			"podIdentifier", podIdentifier)
 	}
 	for _, format := range index.formats {
@@ -656,7 +655,7 @@ func (p *Pool) flushIndex(ctx context.Context, index *batchIndex, podIdentifier 
 // Start begins the worker pool.
 // It is non-blocking.
 func (p *Pool) Start(ctx context.Context) {
-	logger := log.FromContext(ctx)
+	logger := logging.FromContext(ctx)
 	logger.Info("Starting sharded event processing pool", "workers", p.concurrency)
 
 	metrics.PoolCapacity.Set(float64(p.concurrency))
@@ -670,7 +669,7 @@ func (p *Pool) Start(ctx context.Context) {
 
 // Shutdown gracefully stops the pool and its global subscriber if present.
 func (p *Pool) Shutdown(ctx context.Context) {
-	logger := log.FromContext(ctx)
+	logger := logging.FromContext(ctx)
 	logger.Info("Shutting down event processing pool...")
 
 	for _, queue := range p.queues {
@@ -778,7 +777,7 @@ func (p *Pool) resetSource(ctx context.Context, msg *RawMessage) {
 			Resync: msg.resync,
 		}
 		if err := p.consumer.Reset(ctx, source); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podID)
+			logging.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podID)
 		}
 		return
 	}
@@ -787,7 +786,7 @@ func (p *Pool) resetSource(ctx context.Context, msg *RawMessage) {
 
 // processRawMessage decodes the raw message payload using the adapter and processes the resulting event batch.
 func (p *Pool) processRawMessage(ctx context.Context, msg *RawMessage) {
-	logger := log.FromContext(ctx)
+	logger := logging.FromContext(ctx)
 	if msg.reset {
 		p.resetSource(ctx, msg)
 		return
@@ -997,11 +996,11 @@ func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) 
 
 	if p.consumer != nil {
 		if err := p.consumer.Reset(ctx, EventSource{Endpoint: podIdentifier, Retired: retire}); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podIdentifier)
+			logging.FromContext(ctx).Error(err, "Failed to reset KV event consumer", "endpoint", podIdentifier)
 		}
 		return
 	}
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+	debugLogger := logging.FromContext(ctx).V(logging.DEBUG)
 	if err := p.index.Clear(ctx, podIdentifier); err != nil {
 		debugLogger.Error(err, "Failed to clear pod from index",
 			"podIdentifier", podIdentifier)
@@ -1023,7 +1022,7 @@ func (p *Pool) clearPod(ctx context.Context, podIdentifier string, retire bool) 
 // clearTier drops what the pod holds on one device tier. The pod's other tiers
 // stay in the index, so its recorded freshness stays too.
 func (p *Pool) clearTier(ctx context.Context, podIdentifier, deviceTier string, modelSeed uint64) {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+	debugLogger := logging.FromContext(ctx).V(logging.DEBUG)
 	if err := p.index.Clear(ctx, podIdentifier, deviceTier); err != nil {
 		debugLogger.Error(err, "Failed to clear device tier from index",
 			"podIdentifier", podIdentifier, "deviceTier", deviceTier)
@@ -1279,7 +1278,7 @@ func (p *Pool) handleDeviceTierUpdate(
 	ctx context.Context, index kvblock.Index, tokens []uint32, engineKeys []kvblock.BlockHash,
 	podEntries []kvblock.PodEntry, podIdentifier, deviceTier string, specKind KVCacheSpecKind,
 ) bool {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+	debugLogger := logging.FromContext(ctx).V(logging.DEBUG)
 
 	// Only attempt resolution when tokens are truly absent; partial-block
 	// events (tokens < blockSize) should just be skipped.
@@ -1348,7 +1347,7 @@ func (p *Pool) addToMappedRequestKeys(
 		return false
 	}
 	if err := index.Add(ctx, storedKeys, requestKeys, podEntries); err != nil {
-		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
+		logging.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add device-tier store to index",
 			"podIdentifier", scope.podIdentifier, "deviceTier", scope.deviceTier)
 		return true
 	}
@@ -1373,7 +1372,7 @@ func (p *Pool) mappedRequestKeys(
 	}
 	groups, err := index.GetRequestKeys(ctx, engineKeys)
 	if err != nil {
-		log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
+		logging.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to resolve engine keys of device-tier store")
 		return nil, nil
 	}
 	held := make(map[kvblock.BlockHash]int, len(engineKeys))
@@ -1436,7 +1435,7 @@ func (p *Pool) addWindowStores(
 			continue
 		}
 		if err := p.windowIndex.Add(ctx, engineKeys, requestKeys, s.entries); err != nil {
-			log.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add sliding-window store to the window index",
+			logging.FromContext(ctx).V(logging.DEBUG).Error(err, "Failed to add sliding-window store to the window index",
 				"podIdentifier", podIdentifier)
 			continue
 		}
@@ -1517,7 +1516,7 @@ func (p *Pool) anchoredStore(
 	ctx context.Context, index *batchIndex, ev *BlockStoredEvent, specKind KVCacheSpecKind, groupMeta kvblock.GroupMetadata,
 	engineKeys []kvblock.BlockHash, podEntries []kvblock.PodEntry, scope blockScope, modelSeed uint64, modelName string,
 ) {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
+	debugLogger := logging.FromContext(ctx).V(logging.DEBUG)
 	podIdentifier := scope.podIdentifier
 	canonical := p.tokenProcessor.BlockSize()
 	size := engineBlockSize(ev)
@@ -1559,7 +1558,7 @@ func (p *Pool) anchoredStore(
 		if err != nil {
 			reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
 			metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
-			log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
+			logging.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 				"podIdentifier", podIdentifier,
 				"groupIdx", ev.GroupIdx,
 				"cacheKind", specKind,
@@ -1668,11 +1667,13 @@ func (p *Pool) resumeParent(
 
 // processEventBatch processes a batch of events using type switches.
 func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIdentifier, modelName string) {
-	debugLogger := log.FromContext(ctx).V(logging.DEBUG)
-	log.FromContext(ctx).V(logging.TRACE).Info("Processing event batch",
-		"podID", podIdentifier,
-		"modelName", modelName,
-		"eventCount", len(batch.Events))
+	debugLogger := logging.FromContext(ctx).V(logging.DEBUG)
+	if traceLogger := logging.FromContext(ctx).V(logging.TRACE); traceLogger.Enabled() {
+		traceLogger.Info("Processing event batch",
+			"podID", podIdentifier,
+			"modelName", modelName,
+			"eventCount", len(batch.Events))
+	}
 	modelSeed := xxhash.Sum64String(modelName)
 
 	prefixIndex := &batchIndex{}
@@ -1776,7 +1777,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 			if !digestible {
 				metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
-				log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
+				logging.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 					"podIdentifier", podIdentifier,
 					"groupIdx", ev.GroupIdx,
 					"cacheKind", specKind,
@@ -1790,7 +1791,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			if ev.LoraID != nil && (ev.LoraName == nil || *ev.LoraName == "") {
 				const reason = "unresolved_lora_adapter"
 				metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
-				log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
+				logging.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 					"podIdentifier", podIdentifier,
 					"groupIdx", ev.GroupIdx,
 					"cacheKind", specKind,
@@ -1836,7 +1837,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					if subCanonicalStore(ev, p.tokenProcessor.BlockSize()) {
 						reason := skipReason(err, reasonUnresolvedSubCanonicalParent)
 						metrics.KVEventStoresSkipped.WithLabelValues(cacheKindLabel(specKind), reason).Inc()
-						log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
+						logging.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache store event",
 							"podIdentifier", podIdentifier,
 							"groupIdx", ev.GroupIdx,
 							"cacheKind", specKind,
@@ -1898,7 +1899,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 				}
 			}
 
-			traceLogger := log.FromContext(ctx).V(logging.TRACE)
+			traceLogger := logging.FromContext(ctx).V(logging.TRACE)
 			if traceLogger.Enabled() {
 				nonNil := 0
 				for _, ef := range extraFeatures {
@@ -1992,7 +1993,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 					}
 					metrics.KVEventRemovalsSkipped.WithLabelValues(
 						cacheKindLabel(KVCacheSpecKind(meta.Kind)), reason).Inc()
-					log.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache remove event",
+					logging.FromContext(ctx).V(logging.TRACE).Info("Skipping KV cache remove event",
 						"podIdentifier", podIdentifier,
 						"groupIdx", groupIdx,
 						"cacheKind", meta.Kind,
@@ -2033,7 +2034,7 @@ func (p *Pool) processEventBatch(ctx context.Context, batch *EventBatch, podIden
 			}
 			if suppressed := len(ev.BlockHashes) - len(hashesToEvict); suppressed > 0 {
 				metrics.DedupRemovedHashesSuppressed.Add(float64(suppressed))
-				log.FromContext(ctx).V(logging.TRACE).Info("Suppressed duplicate block removals",
+				logging.FromContext(ctx).V(logging.TRACE).Info("Suppressed duplicate block removals",
 					"podIdentifier", podIdentifier, "deviceTier", deviceTier,
 					"received", len(ev.BlockHashes), "forwarded", len(hashesToEvict), "suppressed", suppressed)
 			}

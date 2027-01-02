@@ -29,7 +29,6 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/common/collections"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
@@ -393,6 +392,16 @@ func (m *InMemoryIndex) internRecords(entries []PodEntry) ([]EntryRef, error) {
 	return records, nil
 }
 
+// namedTraceLogger returns the TRACE logger of ctx under name, or one that discards
+// everything when TRACE is off, since adding a name allocates.
+func namedTraceLogger(ctx context.Context, name string) logr.Logger {
+	logger := logging.FromContext(ctx).V(logging.TRACE)
+	if !logger.Enabled() {
+		return logr.Discard()
+	}
+	return logger.WithName(name)
+}
+
 // Lookup receives a list of requestKeys and a set of pod identifiers,
 // and retrieves the filtered pods associated with those keys.
 // The filtering is done based on the pod identifiers provided.
@@ -412,7 +421,7 @@ func (m *InMemoryIndex) Lookup(ctx context.Context, requestKeys []BlockHash,
 		return nil, fmt.Errorf("no requestKeys provided for lookup")
 	}
 
-	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Lookup")
+	traceLogger := namedTraceLogger(ctx, "kvblock.InMemoryIndex.Lookup")
 
 	podsPerKey := make(map[BlockHash][]PodEntry)
 	highestHitIdx := 0
@@ -464,7 +473,7 @@ func (m *InMemoryIndex) Add(ctx context.Context, engineKeys, requestKeys []Block
 		return fmt.Errorf("no keys or entries provided for adding to index")
 	}
 
-	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Add")
+	traceLogger := namedTraceLogger(ctx, "kvblock.InMemoryIndex.Add")
 
 	// Intern once per call, before anything is written: a rejected batch
 	// leaves no mapping and no ordinal behind. The same records apply to
@@ -633,7 +642,7 @@ func (m *InMemoryIndex) Evict(ctx context.Context, keyType KeyType, keys []Block
 		return fmt.Errorf("no keys or entries provided for eviction from index")
 	}
 
-	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Evict")
+	traceLogger := namedTraceLogger(ctx, "kvblock.InMemoryIndex.Evict")
 
 	switch keyType {
 	case EngineKey:
@@ -771,8 +780,6 @@ func (m *InMemoryIndex) removeIfEmptyLocked(requestKey BlockHash, cause promethe
 // can store the same blocks again, and until then the mapping resolves to an emptied
 // request key, which breaks the prefix chain in Lookup.
 func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceTiers ...string) error {
-	traceLogger := log.FromContext(ctx).V(logging.TRACE).WithName("kvblock.InMemoryIndex.Clear")
-
 	start := time.Now()
 
 	// A pod is interned by its first Add and never released.
@@ -823,7 +830,8 @@ func (m *InMemoryIndex) Clear(ctx context.Context, podIdentifier string, deviceT
 
 	metrics.IndexClearDuration.Observe(time.Since(start).Seconds())
 	m.reportResidency()
-	traceLogger.Info("cleared pod from index", "pod", podIdentifier, "deviceTiers", deviceTiers)
+	namedTraceLogger(ctx, "kvblock.InMemoryIndex.Clear").Info("cleared pod from index",
+		"pod", podIdentifier, "deviceTiers", deviceTiers)
 	return nil
 }
 
