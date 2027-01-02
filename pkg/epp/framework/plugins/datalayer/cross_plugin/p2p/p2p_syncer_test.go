@@ -1706,7 +1706,7 @@ func TestSyncLinkReleasesEachMessageOnceSent(t *testing.T) {
 				// Two values exceed either protocol's limit, so each message holds one.
 				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
 			}
-			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+			a.syncer.recordSent(testStateKey, values, nil, map[string]error{}, time.Now())
 
 			stream := &releasingStream{}
 			require.NoError(t, syncTestLink(t, a.syncer, stream, link))
@@ -1727,7 +1727,7 @@ func TestSyncLinkStopsEncodingOnSendError(t *testing.T) {
 			for i := range 8 {
 				values[fmt.Sprintf("x/%d", i)] = make([]byte, maxMessageBytes*3/5)
 			}
-			a.syncer.recordSent(testStateKey, values, map[string]error{}, time.Now())
+			a.syncer.recordSent(testStateKey, values, nil, map[string]error{}, time.Now())
 
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
@@ -1783,11 +1783,11 @@ func TestSyncLinkSkipsValuesAsOldAsTheirTTL(t *testing.T) {
 	require.NoError(t, a.syncer.registerSpec(fwkdl.CrossReplicaSpec{StateKey: longKey, StateTTL: 2 * stateTTL}, &attrconcurrency.InFlightLoad{}))
 	now := time.Now()
 	none := map[string]error{}
-	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, none, now.Add(-stateTTL))
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/expired": {1}}, nil, none, now.Add(-stateTTL))
 	// x/recorded is recorded but not queued yet, as between recordSent and
 	// enqueue in SetBatch.
-	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, none, now)
-	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, none, now.Add(-stateTTL))
+	a.syncer.recordSent(testStateKey, map[string][]byte{"x/recorded": {2}}, nil, none, now)
+	a.syncer.recordSent(longKey, map[string][]byte{"x/long-ttl": {3}}, nil, none, now.Add(-stateTTL))
 	link := &peerLink{}
 	link.setProtocol(linkProtocolV1)
 
