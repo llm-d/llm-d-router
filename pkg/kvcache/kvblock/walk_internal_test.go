@@ -30,17 +30,17 @@ func TestWalkKeysUnlocksAfterPanic(t *testing.T) {
 	keys := []BlockHash{1}
 	first := PodEntry{PodIdentifier: "pod-a", DeviceTier: "gpu"}
 	require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{first}))
-	pc, found := index.data.Peek(keys[0])
-	require.True(t, found)
 
 	require.PanicsWithValue(t, "visit failed", func() {
 		_ = index.WalkKeys(ctx, keys, func(int, bool, []EntryRef) bool {
 			panic("visit failed")
 		})
 	})
-	// Check the lock directly so a leaked lock fails without blocking the test.
-	require.True(t, pc.mu.TryLock(), "callback panic left the key locked")
-	pc.mu.Unlock()
+	// Check the locks directly so a leaked lock fails without blocking the test.
+	require.True(t, index.mu.TryLock(), "callback panic left the index locked")
+	index.mu.Unlock()
+	require.True(t, index.data.mu.TryLock(), "callback panic left the store locked")
+	index.data.mu.Unlock()
 
 	second := PodEntry{PodIdentifier: "pod-b", DeviceTier: "cpu"}
 	require.NoError(t, index.Add(ctx, nil, keys, []PodEntry{second}))

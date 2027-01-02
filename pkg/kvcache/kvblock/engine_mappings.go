@@ -21,25 +21,37 @@ import (
 	"sync"
 )
 
-// engineMapping ties the engine keys of some tokens to their request keys. It has
-// several engine keys when the engine's blocks are smaller than a canonical block,
-// and several request keys when they are larger.
+// engineMapping ties the engine keys of some tokens to their request keys. The holders
+// of a mapping name it by its slot number in engineMappings, and zero stands for none.
 type engineMapping struct {
-	engineKeys  []BlockHash
-	requestKeys []BlockHash
-	// entries counts the pod entries stored under the mapping.
+	// engineKey and requestKey are the keys of a mapping that has one of each.
+	engineKey  BlockHash
+	requestKey [1]BlockHash
+	// entries counts the pod entries stored under the mapping, or is one of the two
+	// states of a mapping without entries.
 	entries int32
-	// idle reports whether the mapping is on the idle list, which prev and next link.
-	idle       bool
-	prev, next *engineMapping
+	// prev and next link the idle list.
+	prev, next uint32
+	// keys is the slot of the mapping's keys in engineMappings.keys when it has or had
+	// several of one kind, zero when engineKey and requestKey are its keys, or
+	// engineKeyGone when only requestKey is.
+	keys uint32
 }
 
-// engineKeyRef is the table entry of an engine key.
-type engineKeyRef struct {
-	mapping *engineMapping
-	// interior is set when the engine block ends inside a canonical block, so that no
-	// child can be chained on it.
-	interior bool
+const (
+	// mappingIdle marks a mapping on the idle list.
+	mappingIdle = -1
+	// mappingFree marks a slot without a mapping.
+	mappingFree = -2
+
+	engineKeyGone = ^uint32(0)
+)
+
+// mappingKeys holds the keys of a mapping with several engine keys, as when the
+// engine's blocks are smaller than a canonical block, or several request keys, as when
+// they are larger. The request keys never change, so readers keep them.
+type mappingKeys struct {
+	engine, request []BlockHash
 }
 
 // engineMappings resolves the engine keys that KV events name.
@@ -50,23 +62,32 @@ type engineKeyRef struct {
 // after the pod's other entries are gone. Idle mappings stay while the table holds at
 // most size engine keys, and the one that has been idle longest goes first.
 //
-// The caller holds InMemoryIndex.mu for every method but resolve and len.
+// The caller holds InMemoryIndex.mu for every method but len, requestKeys, and
+// lastRequestKey.
 type engineMappings struct {
 	size int
-	// mu guards byEngineKey for resolve and len. A writer holds it together with
-	// InMemoryIndex.mu.
-	mu          sync.RWMutex
-	byEngineKey map[BlockHash]engineKeyRef
+	// mu guards byEngineKey and the keys of the mappings for readers. A writer holds
+	// it together with InMemoryIndex.mu.
+	mu sync.RWMutex
+	// byEngineKey holds the slot of an engine key's mapping, shifted left by one bit.
+	// Bit 0 is set when the engine block ends inside a canonical block, so that no
+	// child can be chained on it.
+	byEngineKey map[BlockHash]uint32
+	mappings    slab[engineMapping]
+	keys        slab[mappingKeys]
 	// oldest and newest are the ends of the idle list.
-	oldest, newest *engineMapping
-	// unsettled collects the mappings that may have no entries, for settle.
-	unsettled []*engineMapping
+	oldest, newest uint32
+	// unsettled collects the mappings that may have no entries, for settle. A slot is
+	// freed only by settle, so the slots a write has at hand stay its own until then.
+	unsettled []uint32
 }
+
+const interiorBit = 1
 
 func newEngineMappings(size int) *engineMappings {
 	return &engineMappings{
 		size:        size,
-		byEngineKey: make(map[BlockHash]engineKeyRef),
+		byEngineKey: make(map[BlockHash]uint32),
 	}
 }
 
@@ -77,76 +98,197 @@ func (t *engineMappings) len() int {
 	return len(t.byEngineKey)
 }
 
-// resolve returns the table entry of an engine key. Its mapping is nil when the key
-// is unknown.
-func (t *engineMappings) resolve(engineKey BlockHash) engineKeyRef {
+// lastRequestKey returns the last request key of an engine key's mapping. interior is
+// set when the engine block ends inside a canonical block, and found is not when the
+// engine key is unknown.
+func (t *engineMappings) lastRequestKey(engineKey BlockHash) (key BlockHash, interior, found bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.byEngineKey[engineKey]
+	ref, found := t.byEngineKey[engineKey]
+	if !found {
+		return EmptyBlockHash, false, false
+	}
+	requestKeys := t.requestKeysLocked(ref >> 1)
+	return requestKeys[len(requestKeys)-1], ref&interiorBit != 0, true
 }
 
-// storeLocked maps engineKey, a slice of one key, to request keys. The table keeps
-// both slices. shared is the mapping that another engine key of the same canonical
-// block got in this write, or nil. The caller also holds mu, and calls settle after
+// requestKeys returns the request keys of each engine key's mapping, nil for an engine
+// key that is unknown.
+func (t *engineMappings) requestKeys(engineKeys []BlockHash) [][]BlockHash {
+	groups := make([][]BlockHash, len(engineKeys))
+	// A mapping's slot can go to other keys, so its request key is copied.
+	single := make([]BlockHash, len(engineKeys))
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for i, engineKey := range engineKeys {
+		slot := t.byEngineKey[engineKey] >> 1
+		if slot == 0 {
+			continue
+		}
+		if m := t.mappings.at(slot); m.hasKeys() {
+			groups[i] = t.keys.at(m.keys).request
+		} else {
+			single[i] = m.requestKey[0]
+			groups[i] = single[i : i+1 : i+1]
+		}
+	}
+	return groups
+}
+
+// hasKeys reports whether the mapping's keys are in engineMappings.keys.
+func (m *engineMapping) hasKeys() bool {
+	return m.keys != 0 && m.keys != engineKeyGone
+}
+
+// resolveLocked returns the mapping of an engine key, or zero.
+func (t *engineMappings) resolveLocked(engineKey BlockHash) uint32 {
+	return t.byEngineKey[engineKey] >> 1
+}
+
+// requestKeysLocked returns the request keys of a mapping, which are valid until the
+// caller settles.
+func (t *engineMappings) requestKeysLocked(slot uint32) []BlockHash {
+	m := t.mappings.at(slot)
+	if m.hasKeys() {
+		return t.keys.at(m.keys).request
+	}
+	return m.requestKey[:]
+}
+
+// storeLocked maps engineKey to request keys. The table keeps a slice of several
+// request keys. shared is the mapping that another engine key of the same canonical
+// block got in this write, or zero. The caller also holds mu, and calls settle after
 // it has stored the pod entries.
-func (t *engineMappings) storeLocked(engineKey, requestKeys []BlockHash, interior bool, shared *engineMapping) *engineMapping {
-	old, m := t.byEngineKey[engineKey[0]].mapping, shared
-	if m == nil && old != nil && slices.Equal(old.requestKeys, requestKeys) {
-		m = old
+func (t *engineMappings) storeLocked(engineKey BlockHash, requestKeys []BlockHash, interior bool, shared uint32) uint32 {
+	old, slot := t.resolveLocked(engineKey), shared
+	if slot == 0 && old != 0 && slices.Equal(t.requestKeysLocked(old), requestKeys) {
+		slot = old
 	}
-	if old != nil && old != m {
-		t.deleteLocked(engineKey[0])
+	if old != 0 && old != slot {
+		t.deleteLocked(engineKey)
 	}
-	if m == nil {
-		m = &engineMapping{engineKeys: engineKey, requestKeys: requestKeys}
-		t.unsettled = append(t.unsettled, m)
-	} else if m != old {
-		m.engineKeys = append(m.engineKeys, engineKey[0])
+	if slot == 0 {
+		slot = t.mappings.take()
+		m := t.mappings.at(slot)
+		*m = engineMapping{engineKey: engineKey}
+		if len(requestKeys) == 1 {
+			m.requestKey[0] = requestKeys[0]
+		} else {
+			m.keys = t.keys.take()
+			*t.keys.at(m.keys) = mappingKeys{engine: []BlockHash{engineKey}, request: requestKeys}
+		}
+		t.unsettled = append(t.unsettled, slot)
+	} else if slot != old {
+		t.addEngineKey(slot, engineKey)
 	}
-	t.byEngineKey[engineKey[0]] = engineKeyRef{mapping: m, interior: interior}
-	return m
+	ref := slot << 1
+	if interior {
+		ref |= interiorBit
+	}
+	t.byEngineKey[engineKey] = ref
+	return slot
 }
 
-// hold counts a pod entry that is stored under m, which can be nil.
-func (t *engineMappings) hold(m *engineMapping) {
-	if m == nil {
+// addEngineKey adds an engine key to a mapping.
+func (t *engineMappings) addEngineKey(slot uint32, engineKey BlockHash) {
+	m := t.mappings.at(slot)
+	switch m.keys {
+	case engineKeyGone:
+		m.engineKey, m.keys = engineKey, 0
+	case 0:
+		m.keys = t.keys.take()
+		*t.keys.at(m.keys) = mappingKeys{engine: []BlockHash{m.engineKey, engineKey}, request: []BlockHash{m.requestKey[0]}}
+	default:
+		keys := t.keys.at(m.keys)
+		keys.engine = append(keys.engine, engineKey)
+	}
+}
+
+// held reports whether a pod entry is stored under a mapping.
+func (t *engineMappings) held(slot uint32) bool {
+	return t.mappings.at(slot).entries > 0
+}
+
+// hold counts n pod entries that are stored under a mapping, which can be zero.
+func (t *engineMappings) hold(slot uint32, n int) {
+	if slot == 0 || n == 0 {
 		return
 	}
-	if m.idle {
+	m := t.mappings.at(slot)
+	if m.entries == mappingIdle {
 		t.unlink(m)
 	}
-	m.entries++
+	m.entries += int32(n) //#nosec G115 -- a request key has at most podCacheSize entries
 }
 
-// release takes back the hold of a pod entry that is gone. The caller calls settle
+// release takes back the hold of n pod entries that are gone. The caller calls settle
 // when it has released all of them.
-func (t *engineMappings) release(m *engineMapping) {
-	if m == nil {
+func (t *engineMappings) release(slot uint32, n int) {
+	if slot == 0 || n == 0 {
 		return
 	}
-	if m.entries--; m.entries == 0 {
-		t.unsettled = append(t.unsettled, m)
+	m := t.mappings.at(slot)
+	if m.entries -= int32(n); m.entries == 0 { //#nosec G115 -- as in hold
+		t.unsettled = append(t.unsettled, slot)
 	}
 }
 
 // settle makes the unsettled mappings idle that have no entries, and deletes idle
 // ones until the table is down to size.
 func (t *engineMappings) settle() {
+	if len(t.unsettled) == 0 && len(t.byEngineKey) <= t.size {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, m := range t.unsettled {
-		if m.entries == 0 && !m.idle && len(m.engineKeys) > 0 {
-			t.link(m)
-		}
+	t.sortOutUnsettled()
+	for len(t.byEngineKey) > t.size && t.oldest != 0 {
+		t.deleteLocked(t.firstEngineKey(t.oldest))
 	}
-	clear(t.unsettled)
-	t.unsettled = t.unsettled[:0]
-	for len(t.byEngineKey) > t.size && t.oldest != nil {
-		t.deleteLocked(t.oldest.engineKeys[0])
-	}
+	// The mappings that lost their last engine key above.
+	t.sortOutUnsettled()
 }
 
-// delete removes an engine key from the table and from its mapping.
+// sortOutUnsettled links the unsettled mappings without entries to the idle list, and
+// frees those without engine keys. The caller holds mu.
+func (t *engineMappings) sortOutUnsettled() {
+	for _, slot := range t.unsettled {
+		m := t.mappings.at(slot)
+		switch {
+		case m.entries != 0:
+		case t.named(m):
+			t.link(slot)
+		default:
+			if m.hasKeys() {
+				*t.keys.at(m.keys) = mappingKeys{}
+				t.keys.release(m.keys)
+			}
+			m.entries = mappingFree
+			t.mappings.release(slot)
+		}
+	}
+	t.unsettled = t.unsettled[:0]
+}
+
+// named reports whether the mapping has an engine key.
+func (t *engineMappings) named(m *engineMapping) bool {
+	if m.hasKeys() {
+		return len(t.keys.at(m.keys).engine) > 0
+	}
+	return m.keys != engineKeyGone
+}
+
+// firstEngineKey returns the first engine key of a mapping that has one.
+func (t *engineMappings) firstEngineKey(slot uint32) BlockHash {
+	m := t.mappings.at(slot)
+	if m.hasKeys() {
+		return t.keys.at(m.keys).engine[0]
+	}
+	return m.engineKey
+}
+
+// delete removes an engine key from the table and from its mapping. The caller calls
+// settle afterwards.
 func (t *engineMappings) delete(engineKey BlockHash) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -154,39 +296,47 @@ func (t *engineMappings) delete(engineKey BlockHash) {
 }
 
 func (t *engineMappings) deleteLocked(engineKey BlockHash) {
-	m := t.byEngineKey[engineKey].mapping
-	if m == nil {
+	slot := t.resolveLocked(engineKey)
+	if slot == 0 {
 		return
 	}
 	delete(t.byEngineKey, engineKey)
-	m.engineKeys = slices.DeleteFunc(m.engineKeys, func(k BlockHash) bool { return k == engineKey })
-	if m.idle && len(m.engineKeys) == 0 {
-		t.unlink(m)
-	}
-}
-
-// link appends m to the idle list.
-func (t *engineMappings) link(m *engineMapping) {
-	m.idle, m.prev = true, t.newest
-	if m.prev != nil {
-		m.prev.next = m
+	m := t.mappings.at(slot)
+	if m.hasKeys() {
+		keys := t.keys.at(m.keys)
+		keys.engine = slices.DeleteFunc(keys.engine, func(k BlockHash) bool { return k == engineKey })
 	} else {
-		t.oldest = m
+		m.keys = engineKeyGone
 	}
-	t.newest = m
+	if m.entries == mappingIdle && !t.named(m) {
+		t.unlink(m)
+		t.unsettled = append(t.unsettled, slot)
+	}
 }
 
-// unlink removes m from the idle list.
+// link appends a mapping without entries to the idle list.
+func (t *engineMappings) link(slot uint32) {
+	m := t.mappings.at(slot)
+	m.entries, m.prev, m.next = mappingIdle, t.newest, 0
+	if m.prev != 0 {
+		t.mappings.at(m.prev).next = slot
+	} else {
+		t.oldest = slot
+	}
+	t.newest = slot
+}
+
+// unlink removes an idle mapping from the idle list.
 func (t *engineMappings) unlink(m *engineMapping) {
-	if m.prev != nil {
-		m.prev.next = m.next
+	if m.prev != 0 {
+		t.mappings.at(m.prev).next = m.next
 	} else {
 		t.oldest = m.next
 	}
-	if m.next != nil {
-		m.next.prev = m.prev
+	if m.next != 0 {
+		t.mappings.at(m.next).prev = m.prev
 	} else {
 		t.newest = m.prev
 	}
-	m.idle, m.prev, m.next = false, nil, nil
+	m.entries, m.prev, m.next = 0, 0, 0
 }

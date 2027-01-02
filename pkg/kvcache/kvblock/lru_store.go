@@ -17,12 +17,14 @@ limitations under the License.
 package kvblock
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
 
-// lruStore is the request-key index behind one lock, evicted by SIEVE.
+// lruStore is the request-key index, evicted by SIEVE.
 // Keys sit in a list in insertion order and are never moved by a read.
 // A read only sets the visited bit on each node it already holds, so
 // concurrent readers do not serialize on moving list elements.
@@ -32,95 +34,126 @@ import (
 // read only once stays near the tail, where the next eviction reaches it.
 // Recency inside a prefix chain becomes approximate: the bits do not record
 // the order in which a read visited the chain's keys.
+//
+// Writers hold InMemoryIndex.mu for every call, and take mu as well to change the
+// list. A method that says so is for them alone and reads without mu.
 type lruStore struct {
-	mu      sync.RWMutex
-	nodes   map[BlockHash]*sieveNode
-	head    *sieveNode // newest
-	tail    *sieveNode // oldest
-	hand    *sieveNode // next eviction candidate; nil starts at tail
-	seq     uint64     // sequence number of the next inserted node
-	size    int
-	onEvict func(*PodCache)
+	mu    sync.RWMutex
+	slots map[BlockHash]uint32
+	nodes slab[sieveNode]
+	head  uint32 // newest
+	tail  uint32 // oldest
+	hand  uint32 // next eviction candidate; zero starts at tail
+	seq   uint64 // sequence number of the next inserted node
+	size  int
+	// onEvict runs for each node an insertion evicts, before it leaves the list.
+	onEvict func(slot uint32, n *sieveNode)
 }
 
-// sieveNode is one key's list element.
-// prev points toward head and next toward tail.
-// key, value, seq, and the links change only under the store's write lock.
-// visited is set by readers under the shared lock and cleared by the hand.
-// seq orders nodes by insertion, so it rises from tail to head.
+// sieveNode is one key's list element with its pod entries. The list links it by
+// slot number. prev points toward head and next toward tail.
+// key and the links change only under the store's write lock.
 type sieveNode struct {
-	key        BlockHash
-	value      *PodCache
-	prev, next *sieveNode
-	seq        uint64
-	visited    atomic.Bool
+	key BlockHash
+	// set is the key's pod entries. A writer that holds InMemoryIndex.mu sets it,
+	// and readers load it without a lock.
+	set atomic.Pointer[entrySet]
+	// state is the node's sequence number shifted left by one bit, and the visited bit.
+	// Sequence numbers order nodes by insertion, so they rise from tail to head,
+	// and each is given out once, so one that changed tells a reader that the slot
+	// went to another key.
+	state      atomic.Uint64
+	prev, next uint32
+	// mapping is the engine mapping the entries are stored under, zero for none, or
+	// mixedMappings when they are not all under the same one. The caller of a
+	// writer method holds InMemoryIndex.mu for it.
+	mapping uint32
 }
 
-// markVisited sets n's visited bit.
+const visitedBit = 1
+
+func (n *sieveNode) seq() uint64 {
+	return n.state.Load() >> 1
+}
+
+// nodeRef is a node as a reader found it. The zero value stands for an absent key.
+type nodeRef struct {
+	node *sieveNode
+	seq  uint64
+}
+
+// entries returns the pod entries of the key, which the caller must not modify.
+// There are none once the key has left the store.
+func (r nodeRef) entries() []EntryRef {
+	set := r.node.set.Load()
+	// The slot's next key takes its sequence number before its entries, so a set
+	// loaded before the number was still r.seq belongs to r's key.
+	if r.node.seq() != r.seq {
+		return nil
+	}
+	return set.list()
+}
+
+// markVisited sets the visited bit, unless the slot has gone to another key.
 // The load first keeps a hot key's cache line shared among readers once the
 // bit is already set.
-func (n *sieveNode) markVisited() {
-	if n != nil && !n.visited.Load() {
-		n.visited.Store(true)
+func (r nodeRef) markVisited() {
+	if unvisited := r.seq << 1; r.node.state.Load() == unvisited {
+		r.node.state.CompareAndSwap(unvisited, unvisited|visitedBit)
 	}
-}
-
-// peeked is a key's cache as PeekInto found it, with the node a caller marks
-// once it reads the cache.
-// pc is copied under the shared lock, so the caller never reads node fields
-// that a writer may change.
-type peeked struct {
-	pc   *PodCache
-	node *sieveNode
 }
 
 // newLRUStore builds a store of size keys.
-// onEvict, when set, runs for every entry the store drops, capacity eviction
-// and Remove alike, with the write lock held.
-func newLRUStore(size int, onEvict func(*PodCache)) (*lruStore, error) {
+func newLRUStore(size int, onEvict func(slot uint32, n *sieveNode)) (*lruStore, error) {
 	if size <= 0 {
 		return nil, errors.New("must provide a positive size")
 	}
-	return &lruStore{nodes: make(map[BlockHash]*sieveNode), size: size, onEvict: onEvict}, nil
+	return &lruStore{slots: make(map[BlockHash]uint32), size: min(size, maxSlabSlots), onEvict: onEvict}, nil
 }
 
-// Get returns the key's cache and marks it visited.
-func (s *lruStore) Get(key BlockHash) (*PodCache, bool) {
+// refLocked returns the node of key. The caller holds mu or InMemoryIndex.mu.
+func (s *lruStore) refLocked(key BlockHash) (nodeRef, bool) {
+	slot, ok := s.slots[key]
+	if !ok {
+		return nodeRef{}, false
+	}
+	n := s.nodes.at(slot)
+	return nodeRef{node: n, seq: n.seq()}, true
+}
+
+// Get returns the key's node and marks it visited.
+func (s *lruStore) Get(key BlockHash) (nodeRef, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	n, ok := s.nodes[key]
-	if !ok {
-		return nil, false
+	ref, ok := s.refLocked(key)
+	if ok {
+		ref.markVisited()
 	}
-	n.markVisited()
-	return n.value, true
+	return ref, ok
 }
 
-// Peek returns the key's cache without marking it.
-func (s *lruStore) Peek(key BlockHash) (*PodCache, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n, ok := s.nodes[key]
-	if !ok {
-		return nil, false
-	}
-	return n.value, true
-}
-
-// PeekInto appends each key's cache and node, or a zero peeked when absent, to
-// out[:0] under one shared acquisition, without marking any key.
-func (s *lruStore) PeekInto(keys []BlockHash, out []peeked) []peeked {
+// PeekInto appends each key's node, or a zero nodeRef when absent, to out[:0]
+// under one shared acquisition, without marking any key.
+func (s *lruStore) PeekInto(keys []BlockHash, out []nodeRef) []nodeRef {
 	out = out[:0]
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, key := range keys {
-		var p peeked
-		if n, ok := s.nodes[key]; ok {
-			p = peeked{pc: n.value, node: n}
-		}
-		out = append(out, p)
+		ref, _ := s.refLocked(key)
+		out = append(out, ref)
 	}
 	return out
+}
+
+// find returns the slot of key, or zero. It is for writers.
+func (s *lruStore) find(key BlockHash) uint32 {
+	return s.slots[key]
+}
+
+// mark sets the visited bit of the node in slot. It is for writers.
+func (s *lruStore) mark(slot uint32) {
+	n := s.nodes.at(slot)
+	nodeRef{node: n, seq: n.seq()}.markVisited()
 }
 
 // Batch returns the sequence number the next inserted node takes.
@@ -129,86 +162,96 @@ func (s *lruStore) PeekInto(keys []BlockHash, out []peeked) []peeked {
 // Otherwise a hand just behind the head could evict the first key of a
 // prefix chain while the batch inserts the next one, and a lookup stops at
 // the first missing key.
+// It is for writers.
 func (s *lruStore) Batch() uint64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	return s.seq
-}
-
-// Add inserts key at the head, evicting first when the store is full.
-// Eviction does not pick a node whose seq is at least keep while an older
-// node remains.
-// An existing key keeps its place, takes value, and is marked visited, as a
-// read would mark it.
-func (s *lruStore) Add(key BlockHash, value *PodCache, keep uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if n, ok := s.nodes[key]; ok {
-		n.value = value
-		n.markVisited()
-		return
-	}
-	s.insert(key, value, keep)
-}
-
-// ContainsOrAdd reports whether key is present and, when it is not, adds
-// value as Add does.
-// A present key is not marked.
-func (s *lruStore) ContainsOrAdd(key BlockHash, value *PodCache, keep uint64) (contains, evicted bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.nodes[key]; ok {
-		return true, false
-	}
-	return false, s.insert(key, value, keep)
-}
-
-func (s *lruStore) Remove(key BlockHash) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n, ok := s.nodes[key]
-	if !ok {
-		return false
-	}
-	s.drop(n)
-	return true
-}
-
-// Keys returns the keys from oldest to newest.
-func (s *lruStore) Keys() []BlockHash {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	keys := make([]BlockHash, 0, len(s.nodes))
-	for n := s.tail; n != nil; n = n.prev {
-		keys = append(keys, n.key)
-	}
-	return keys
 }
 
 func (s *lruStore) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.nodes)
+	return len(s.slots)
 }
 
-// insert links a new node at the head and reports whether it evicted.
-// The caller holds the write lock and has checked that key is absent.
-func (s *lruStore) insert(key BlockHash, value *PodCache, keep uint64) bool {
-	evicted := false
-	if len(s.nodes) >= s.size {
+// Insert links key, which must be absent, at the head with no entries, evicting
+// first when the store is full, and returns its slot and whether it evicted.
+// Eviction does not pick a node whose sequence number is at least keep while an
+// older node remains.
+func (s *lruStore) Insert(key BlockHash, keep uint64) (slot uint32, evicted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.slots) >= s.size {
 		s.evict(keep)
 		evicted = true
 	}
-	n := &sieveNode{key: key, value: value, next: s.head, seq: s.seq}
+	slot = s.nodes.take()
+	n := s.nodes.at(slot)
+	n.key, n.prev, n.next = key, 0, s.head
+	n.state.Store(s.seq << 1)
 	s.seq++
-	if s.head != nil {
-		s.head.prev = n
+	if s.head != 0 {
+		s.nodes.at(s.head).prev = slot
 	} else {
-		s.tail = n
+		s.tail = slot
 	}
-	s.head = n
-	s.nodes[key] = n
-	return evicted
+	s.head = slot
+	s.slots[key] = slot
+	return slot, evicted
+}
+
+// Remove drops the node in slot, whose entries must be gone.
+func (s *lruStore) Remove(slot uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drop(slot)
+}
+
+// slotRef is a node by slot, with the sequence number that tells whether the slot is
+// still that node's.
+type slotRef struct {
+	seq  uint64
+	slot uint32
+}
+
+// holding returns the keys that have an entry match selects, from oldest to newest.
+// It does not mark them.
+func (s *lruStore) holding(match func(*EntryRef) bool) []slotRef {
+	var refs []slotRef
+	// Keys in adjacent slots mostly have the same entries.
+	var last *entrySet
+	matched := false
+	for from, more := uint32(1), true; more; from += holdingBatch {
+		more = s.eachSlot(from, from+holdingBatch, func(slot uint32, n *sieveNode) {
+			set := n.set.Load()
+			if set == nil {
+				return
+			}
+			if set != last {
+				last = set
+				matched = slices.ContainsFunc(set.entries, func(e EntryRef) bool { return match(&e) })
+			}
+			if matched {
+				refs = append(refs, slotRef{seq: n.seq(), slot: slot})
+			}
+		})
+	}
+	slices.SortFunc(refs, func(a, b slotRef) int { return cmp.Compare(a.seq, b.seq) })
+	return refs
+}
+
+// holdingBatch is how many slots holding reads under one acquisition of mu, during
+// which no key can be inserted.
+const holdingBatch = 1024
+
+// eachSlot calls visit for the slots in [from, to) under the shared lock, and reports
+// whether the store has slots past them.
+func (s *lruStore) eachSlot(from, to uint32, visit func(slot uint32, n *sieveNode)) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for slot := from; slot < to && slot <= s.nodes.used; slot++ {
+		visit(slot, s.nodes.at(slot))
+	}
+	return to <= s.nodes.used
 }
 
 // maxSecondChances bounds how many visited bits one eviction may clear before
@@ -224,48 +267,48 @@ const maxSecondChances = 1024
 // evict moves the hand toward the head, clearing visited bits, and drops the
 // first unvisited node, or the node at the hand once maxSecondChances bits
 // were cleared.
-// Nodes with seq at least keep form a run at the head; the hand skips it by
+// Nodes numbered at least keep form a run at the head; the hand skips it by
 // wrapping to the tail, and drops the tail when the whole store is that run.
 func (s *lruStore) evict(keep uint64) {
-	n := s.hand
-	if n == nil || n.seq >= keep {
-		n = s.tail
+	slot := s.hand
+	if slot == 0 || s.nodes.at(slot).seq() >= keep {
+		slot = s.tail
 	}
-	if n.seq < keep {
+	if s.nodes.at(slot).seq() < keep {
 		for range maxSecondChances {
-			if !n.visited.Swap(false) {
+			n := s.nodes.at(slot)
+			if n.state.And(^uint64(visitedBit))&visitedBit == 0 {
 				break
 			}
-			n = n.prev
-			if n == nil || n.seq >= keep {
-				n = s.tail
+			slot = n.prev
+			if slot == 0 || s.nodes.at(slot).seq() >= keep {
+				slot = s.tail
 			}
 		}
 	}
-	// drop moves the hand off n to the next newer node, where the next
+	// drop moves the hand off the node to the next newer one, where the next
 	// eviction resumes.
-	s.hand = n
-	s.drop(n)
+	s.hand = slot
+	s.onEvict(slot, s.nodes.at(slot))
+	s.drop(slot)
 }
 
-// drop unlinks n, moves the hand off it, and runs onEvict.
-func (s *lruStore) drop(n *sieveNode) {
-	if s.hand == n {
+// drop unlinks the node in slot, moves the hand off it, and frees the slot.
+func (s *lruStore) drop(slot uint32) {
+	n := s.nodes.at(slot)
+	if s.hand == slot {
 		s.hand = n.prev
 	}
-	if n.prev != nil {
-		n.prev.next = n.next
+	if n.prev != 0 {
+		s.nodes.at(n.prev).next = n.next
 	} else {
 		s.head = n.next
 	}
-	if n.next != nil {
-		n.next.prev = n.prev
+	if n.next != 0 {
+		s.nodes.at(n.next).prev = n.prev
 	} else {
 		s.tail = n.prev
 	}
-	n.prev, n.next = nil, nil
-	delete(s.nodes, n.key)
-	if s.onEvict != nil {
-		s.onEvict(n.value)
-	}
+	delete(s.slots, n.key)
+	s.nodes.release(slot)
 }

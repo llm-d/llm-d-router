@@ -34,8 +34,6 @@ type EntryRef struct {
 	PodEntry
 	PodOrdinal  uint32
 	TierOrdinal uint32
-	// mapping is the engine mapping the entry is stored under, or nil.
-	mapping *engineMapping
 }
 
 // KeyWalker is an optional Index capability: visit requestKeys in input
@@ -51,7 +49,8 @@ type EntryRef struct {
 //     entries; the walk continues.
 //   - entries is every unfiltered record in that generation, in an order the
 //     consumer must not rely on. It is read-only: other readers share it, and
-//     a write publishes a new slice and leaves this one unchanged.
+//     a write publishes a new slice and leaves this one unchanged. Two visits
+//     with the same slice have the same entries.
 //   - visit runs without an index lock, so it does not hold up writers or
 //     other readers.
 //   - A visit sees an internally consistent generation. Capacity eviction may
@@ -93,23 +92,23 @@ const (
 func (m *InMemoryIndex) WalkKeys(ctx context.Context, requestKeys []BlockHash,
 	visit func(pos int, found bool, entries []EntryRef) bool,
 ) error {
-	var buf [walkBatchMax]peeked
+	var buf [walkBatchMax]nodeRef
 	batch := walkBatchMin
 	for start := 0; start < len(requestKeys); {
 		end := min(start+batch, len(requestKeys))
-		for i, p := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
+		for i, ref := range m.data.PeekInto(requestKeys[start:end], buf[:]) {
 			pos := start + i
 			if pos&cancellationCheckMask == 0 && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if p.pc == nil {
+			if ref.node == nil {
 				if !visit(pos, false, nil) {
 					return ctx.Err()
 				}
 				continue
 			}
-			p.node.markVisited()
-			if !visit(pos, true, p.pc.load()) {
+			ref.markVisited()
+			if !visit(pos, true, ref.entries()) {
 				return ctx.Err()
 			}
 		}
