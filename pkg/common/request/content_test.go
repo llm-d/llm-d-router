@@ -142,6 +142,21 @@ func TestAnthropicImageURL(t *testing.T) {
 	}
 }
 
+func TestStripAnthropicBillingLine(t *testing.T) {
+	for name, tc := range map[string]struct{ text, want string }{
+		"line_then_text": {"x-anthropic-billing-header: cch=1;\nYou are\nhelpful.", "You are\nhelpful."},
+		"line_only":      {"x-anthropic-billing-header: cch=1;", ""},
+		"not_leading":    {"You are\nx-anthropic-billing-header: cch=1;", "You are\nx-anthropic-billing-header: cch=1;"},
+		"empty":          {"", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := StripAnthropicBillingLine(tc.text); got != tc.want {
+				t.Errorf("StripAnthropicBillingLine(%q) = %q, want %q", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
 // Base64DecodedLen must be exact, not an estimate: the coordinator bounds an
 // inline media payload with it, so a size read one byte high would reject a
 // payload of exactly the configured cap. Padding is what makes it exact, so
