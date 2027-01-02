@@ -7,6 +7,7 @@ status: draft
 sources:
   - { id: "pr-2376-r3832021146", resource: "https://github.com/llm-d/llm-d-router/pull/2376#discussion_r3832021146", author: "human:ahg-g", last_modified: "2026-08-21T16:42:09Z" }
   - { id: "pr-2376-r3837894575", resource: "https://github.com/llm-d/llm-d-router/pull/2376#discussion_r3837894575", author: "human:elevran", last_modified: "2026-08-23T06:44:56Z" }
+  - { id: "pr-5098-r4854082330", resource: "https://github.com/llm-d/llm-d-router/pull/5098#discussion_r4854082330", author: "human:roytman", last_modified: "2026-12-12T19:14:11Z" }
 ---
 
 # Question
@@ -15,7 +16,7 @@ Whether accepted design proposals live in an in-repo proposals directory[^pr-237
 
 # Context
 
-Architectural changes require public discussion before pull request iteration, but maintainers have not settled where accepted long-form RFCs are archived after discussion. (Conflict audit ID: `UNR-07`.)
+Architectural changes require public discussion before pull request iteration, but maintainers have not settled where accepted long-form RFCs are archived after discussion. The open EPP-linked Coordinator proposal pull request moved its design file from the top level of `docs/` into a `docs/proposals/` directory after review flagged that a proposal next to current specs reads as one.[^pr-5098-r4854082330] (Conflict audit ID: `UNR-07`.)
 
 # Positions
 
@@ -28,3 +29,4 @@ Record a maintainer decision on the linked tracking issue, move this file from `
 
 [^pr-2376-r3832021146]: [#2376](https://github.com/llm-d/llm-d-router/pull/2376#discussion_r3832021146) (human:ahg-g)
 [^pr-2376-r3837894575]: [#2376](https://github.com/llm-d/llm-d-router/pull/2376#discussion_r3837894575) (human:elevran)
+[^pr-5098-r4854082330]: [#5098](https://github.com/llm-d/llm-d-router/pull/5098#discussion_r4854082330) (human:roytman)

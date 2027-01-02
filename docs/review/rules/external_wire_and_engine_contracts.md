@@ -1,20 +1,20 @@
 # External wire and engine contracts
 
 ## Anthropic split prompt tokens and vLLM streaming usage flags
-When parsing or rewriting usage and `stream_options`: sum Anthropic `/v1/messages` prompt tokens as `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` (no `total_tokens`/`input_tokens_details`), and keep vLLM `continuous_usage_stats` separate from `include_usage`.
+When mapping usage or `stream_options`: sum Anthropic `/v1/messages` prompt as `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` (no `total_tokens`/`input_tokens_details`); keep vLLM `continuous_usage_stats` apart from `include_usage`.
 
 ## Client JSON passthrough, Content-Length, and Connection upgrade
-When decoding JSON or forwarding headers: unmarshal only inspected keys (keep `kv_transfer_params` raw), reject undecodable bodies mentioning stripped keys and non-bool `stream` (Python accepts BOM/UTF-16 and coerces `stream`), update `Content-Length`/`GetBody` on rewrite, scan `Connection` for `upgrade`, and drop `Accept-Encoding` when decoding.
+When decoding JSON/headers or in engine HTTP pools: decode inspected keys only (`kv_transfer_params` raw), reject unparsed bodies naming stripped keys or non-bool `stream` (Python takes BOM/UTF-16, coerces `stream`), update `Content-Length`/`GetBody` on rewrite, drop `Accept-Encoding` on decode, keep idle timeout `<5s` (vLLM keep-alive), and scan `Connection`/`te`/`content-type` lines (`upgrade`; `grpcio` `te: trailers`+pkg path).
 
 ## Native engine render passthrough and stateful Responses rejection
-When integrating APIs or `/v1/responses`: forward raw payloads to engine `/render` and keep response envelopes in the engine. Reject `/v1/responses` `previous_response_id`, `conversation`, `background`, and `file_id` (no external hydration); allow `store: true`.
-- Accept: Interim translation while an engine lacks `/render`.
+When integrating APIs, `/v1/responses`, or reusing `prompt_token_ids`: forward raw bodies to engine `/render` (envelopes stay in engine). Reuse IDs only per vLLM (chat re-renders on `echo`, non-text parts, truthy coerced `return_prompt_text`). Reject Responses `previous_response_id`, `conversation`, `background`, `file_id` (no external hydrate); allow `store: true`.
+- Accept: Interim translation while engine lacks `/render`.
 
 ## Router-built P/D transfer params
-When building P/D transfer params: set required keys (vLLM NIXL: `remote_request_id`, gate `do_remote_prefill` on non-empty `remote_block_ids`; SGLang 1.0 prefill: `bootstrap_host`), offset P2P `remote_port` by DP rank, use a fresh UUID for MoRI-IO `transfer_id`, never mix engine keys, and drop `ec_transfer_params` on decode.
+When building P/D transfer params: set required keys (vLLM NIXL: `remote_request_id`, gate `do_remote_prefill` on `remote_block_ids`; SGLang 1.0 prefill: `bootstrap_host`), offset P2P `remote_port` by DP rank, fresh MoRI-IO `transfer_id` UUID, never mix engine keys, drop `ec_transfer_params` on decode.
 
 ## ZMQ KV-events sequence gaps and worker epoch resets
-When consuming ZMQ KV-events: purge the pod at once on epoch resets (`seq < lastSeq`); on forward gaps (`seq > lastSeq && seq-lastSeq > 1`) keep pod state until a snapshot loads, then purge right before its batches. Skip unknown msgpack tags per event with a signal.
+When consuming ZMQ KV-events: purge pod on epoch resets (`seq < lastSeq`); on forward gaps (`seq > lastSeq && seq-lastSeq > 1`) keep pod state until snapshot loads, purging before its batches. Skip unknown msgpack tags per event with signal.
 
 ## vLLM and SGLang prefix-cache hit caps and hybrid residency
-When computing prefix matches or P/D residency: apply `prompt_len - 1` (before EAGLE bigrams) on match without truncating seeding; for hybrid SWA/Mamba use `CacheBlockSize`, and keep decode pods indexed by default.
+When computing prefix matches or P/D residency: apply `prompt_len - 1` (before EAGLE bigrams) on match without truncating seeding; use `CacheBlockSize` for hybrid SWA/Mamba; index decode pods by default.
