@@ -780,11 +780,12 @@ func hasFinishReason(data []byte) bool {
 		if idx < 0 {
 			return false
 		}
-		rest = trimLeadingJSONSpace(rest[idx+len(finishReasonKey):])
+		rest = rest[idx+len(finishReasonKey):]
+		rest = rest[reqcommon.SkipJSONSpace(rest, 0):]
 		if len(rest) == 0 || rest[0] != ':' {
 			continue
 		}
-		rest = trimLeadingJSONSpace(rest[1:])
+		rest = rest[reqcommon.SkipJSONSpace(rest, 1):]
 		if len(rest) == 0 {
 			return false
 		}
@@ -793,19 +794,6 @@ func hasFinishReason(data []byte) bool {
 		}
 		rest = rest[len(jsonNull):]
 	}
-}
-
-func trimLeadingJSONSpace(b []byte) []byte {
-	i := 0
-	for i < len(b) {
-		switch b[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
-			return b[i:]
-		}
-	}
-	return nil
 }
 
 // parseStreamingResponse counts SSE data events and reads usage from terminal
