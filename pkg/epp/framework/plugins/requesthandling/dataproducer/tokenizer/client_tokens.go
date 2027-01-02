@@ -17,12 +17,61 @@ limitations under the License.
 package tokenizer
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	parserutil "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/util"
 )
+
+// expandedGeneratePrompt returns the prompt of a generate request whose
+// token_ids hold one token per media item: the Coordinator sends the media as
+// content_parts and describes the collapsed spans in
+// x-llm-d-mm-placeholder-spans, which the Director drops unless the caller is
+// trusted. Returns nil when there is nothing to expand. A header that does not
+// describe token_ids is ignored, and the request is routed on the prompt as sent.
+func expandedGeneratePrompt(ctx context.Context, request *scheduling.InferenceRequest) *fwkrequest.TokenizedRequest {
+	generate := request.Body.Generate
+	if generate == nil || len(generate.TokenIDs) == 0 || generate.Features != nil || !hasContentParts(request.Body) {
+		return nil
+	}
+	value := request.Headers[reqcommon.MMPlaceholderSpansHeaderKey]
+	if value == "" {
+		return nil
+	}
+	spans, err := reqcommon.ParseMMPlaceholderSpans(value, len(generate.TokenIDs), maxEstimatedPromptTokens)
+	if err != nil {
+		log.FromContext(ctx).V(logging.DEFAULT).Info("ignoring "+reqcommon.MMPlaceholderSpansHeaderKey, "reason", err.Error())
+		return nil
+	}
+	return &fwkrequest.TokenizedRequest{
+		Prompts:   []fwkrequest.PromptTokens{reqcommon.ExpandMMPlaceholderSpans(generate.TokenIDs, spans)},
+		CacheSalt: CacheSaltFromBody(request.Body),
+	}
+}
+
+// hasContentParts reports whether body carries media as content_parts, which
+// only vLLM's HTTP generate API has. A parser can keep the array as raw JSON.
+func hasContentParts(body *fwkrequest.InferenceRequestBody) bool {
+	payload, _ := body.Payload.(fwkrequest.PayloadMap)
+	switch parts := payload["content_parts"].(type) {
+	case []any:
+		return len(parts) > 0
+	case json.RawMessage:
+		// The syntax is checked by then, so whatever follows the opening bracket
+		// is an element or the closing one.
+		elements, isArray := bytes.CutPrefix(bytes.TrimSpace(parts), []byte("["))
+		return isArray && !bytes.HasPrefix(bytes.TrimSpace(elements), []byte("]"))
+	default:
+		return false
+	}
+}
 
 // clientPromptTokenIDs returns the prompt token IDs a request already carries:
 // a token-array completions prompt, a token-array embeddings input, or
@@ -113,7 +162,7 @@ func kvPromptTokenIDs(payload fwkrequest.PayloadMap) (any, bool) {
 func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 	switch {
 	case body.ChatCompletions != nil:
-		for _, msg := range body.ChatCompletions.Messages {
+		for _, msg := range body.ChatCompletions.Messages() {
 			for _, block := range msg.Content.Structured {
 				if !isTextPartType(block.Type) {
 					return false
@@ -122,7 +171,7 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 		}
 		return true
 	case body.Messages != nil:
-		for _, msg := range body.Messages.Messages {
+		for _, msg := range body.Messages.Messages() {
 			for _, block := range msg.Content.Structured {
 				if _, ok := reqcommon.MessagesBlockModality(block.Type); ok {
 					return false
@@ -138,11 +187,16 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 		}
 		return true
 	case body.Responses != nil:
-		items, _ := body.Responses.Input.([]any)
+		items, _ := body.Responses.Input().([]any)
+		hasReasoningText, hasEncryptedContent := false, false
 		for _, item := range items {
 			itemMap, ok := item.(map[string]any)
 			if !ok {
 				continue
+			}
+			// vLLM rejects a reasoning item that carries encrypted_content.
+			if hasNonEmptyResponsesField(itemMap["encrypted_content"]) {
+				hasEncryptedContent = true
 			}
 			for _, array := range reqcommon.ItemPartArrays(itemMap, reqcommon.APITypeResponses) {
 				for _, part := range array.Parts {
@@ -150,15 +204,33 @@ func chatPathTextOnly(body *fwkrequest.InferenceRequestBody) bool {
 					if !ok {
 						continue
 					}
-					if partType, _ := partMap[reqcommon.FieldType].(string); !isTextPartType(partType) {
+					partType, _ := partMap[reqcommon.FieldType].(string)
+					// vLLM reads a reasoning item's text without checking the part type,
+					// but rejects reasoning_text in a user message.
+					if partType == "reasoning_text" && itemMap[reqcommon.FieldType] == responsesItemTypeReasoning {
+						hasReasoningText = true
+						continue
+					}
+					if !isTextPartType(partType) {
 						return false
 					}
 				}
 			}
 		}
-		return true
+		return !hasReasoningText || (!hasEncryptedContent && !responsesNeedsRender(body))
 	}
 	return false
+}
+
+// responsesNeedsRender reports whether vLLM may render a Responses request
+// instead of using the client's IDs: it does so to return the prompt text or
+// echo, and when the stored turn behind previous_response_id carries media,
+// which the request does not show.
+func responsesNeedsRender(body *fwkrequest.InferenceRequestBody) bool {
+	payload, _ := body.Payload.(fwkrequest.PayloadMap)
+	return body.Responses.PreviousResponseID != "" ||
+		reqcommon.BoolFieldEnabled(payload, reqcommon.FieldReturnPromptText) ||
+		reqcommon.BoolFieldEnabled(payload, reqcommon.FieldEcho)
 }
 
 // isTextPartType reports whether a chat or Responses content part of this type
@@ -188,7 +260,7 @@ func parseTokenIDList(value any) []uint32 {
 		// Reads every number form the decoded paths below read: the
 		// canonical integers, whole decimals, and exponents. Returns nil for
 		// an empty, trailing, or malformed value, which they refuse too.
-		ids, _ := fwkrequest.ParseTokenIDList(v)
+		ids, _, _ := reqcommon.ParseTokenIDList(v)
 		return ids
 	case []any:
 		ids, err := reqcommon.ParseTokenIDs(v)

@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -57,7 +58,7 @@ func TestRenderStep_ParsesFullResponse(t *testing.T) {
 			"token_ids": []int{1, 32000, 32000, 32000, 32000, 32000, 32000, 2345, 6789},
 			"features": map[string]any{
 				"mm_hashes":       map[reqcommon.Modality][]string{reqcommon.ModalityImage: {"vllm-hash-a", "vllm-hash-b"}},
-				"mm_placeholders": map[reqcommon.Modality][]any{reqcommon.ModalityImage: {map[string]any{"offset": 1, "length": 3}, map[string]any{"offset": 4, "length": 3}}},
+				"mm_placeholders": map[reqcommon.Modality][]any{reqcommon.ModalityImage: {map[string]any{"offset": 1, "length": 3, "is_embed": []bool{true, false, true}}, map[string]any{"offset": 4, "length": 3, "is_embed": []bool{false, true, true}}}},
 				"kwargs_data":     map[reqcommon.Modality][]string{reqcommon.ModalityImage: {testKwargsA, testKwargsB}},
 				"mm_metadata":     map[reqcommon.Modality][]string{reqcommon.ModalityImage: {testMetadataA, testMetadataB}},
 			},
@@ -114,11 +115,13 @@ func TestRenderStep_ParsesFullResponse(t *testing.T) {
 	}
 
 	// Verify placeholders
-	if reqCtx.MultimodalEntries[0].Placeholder.Offset != 1 || reqCtx.MultimodalEntries[0].Placeholder.Length != 3 {
-		t.Fatalf("unexpected placeholder for entry 0: %+v", reqCtx.MultimodalEntries[0].Placeholder)
-	}
-	if reqCtx.MultimodalEntries[1].Placeholder.Offset != 4 || reqCtx.MultimodalEntries[1].Placeholder.Length != 3 {
-		t.Fatalf("unexpected placeholder for entry 1: %+v", reqCtx.MultimodalEntries[1].Placeholder)
+	for i, want := range []pipeline.PlaceholderRange{
+		{Offset: 1, Length: 3, IsEmbed: []bool{true, false, true}},
+		{Offset: 4, Length: 3, IsEmbed: []bool{false, true, true}},
+	} {
+		if got := reqCtx.MultimodalEntries[i].Placeholder; !reflect.DeepEqual(got, want) {
+			t.Errorf("placeholder for entry %d = %+v, want %+v", i, got, want)
+		}
 	}
 }
 
@@ -916,23 +919,34 @@ func TestRenderStep_CompletionsTokenArray_SkipsRender(t *testing.T) {
 	step, _ := NewRenderStep(nil, map[string]any{})
 	step.(*RenderStep).SetServiceAddress(server.URL)
 
-	reqCtx := &pipeline.RequestContext{
-		OriginalPath: reqcommon.PathCompletions,
-		Body: map[string]any{
-			"model":  "test",
-			"prompt": []any{float64(1), float64(2345), float64(6789)},
-		},
-	}
+	// The request decoder returns []uint32 for a valid array.
+	for _, tc := range []struct {
+		name   string
+		prompt any
+	}{
+		{name: "any_float64", prompt: []any{float64(1), float64(2345), float64(6789)}},
+		{name: "uint32", prompt: []uint32{1, 2345, 6789}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body: map[string]any{
+					"model":  "test",
+					"prompt": tc.prompt,
+				},
+			}
 
-	err := step.Execute(context.Background(), reqCtx)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(reqCtx.TokenIDs) != 3 {
-		t.Fatalf("expected 3 token_ids, got %d", len(reqCtx.TokenIDs))
-	}
-	if reqCtx.TokenIDs[0] != 1 || reqCtx.TokenIDs[1] != 2345 || reqCtx.TokenIDs[2] != 6789 {
-		t.Fatalf("unexpected token_ids: %v", reqCtx.TokenIDs)
+			err := step.Execute(context.Background(), reqCtx)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(reqCtx.TokenIDs) != 3 {
+				t.Fatalf("expected 3 token_ids, got %d", len(reqCtx.TokenIDs))
+			}
+			if reqCtx.TokenIDs[0] != 1 || reqCtx.TokenIDs[1] != 2345 || reqCtx.TokenIDs[2] != 6789 {
+				t.Fatalf("unexpected token_ids: %v", reqCtx.TokenIDs)
+			}
+		})
 	}
 }
 
@@ -1214,20 +1228,30 @@ func TestRenderStep_RejectsTooManyTotalTokens_CompletionsTokenArray(t *testing.T
 	step, _ := NewRenderStep(nil, map[string]any{"max_total_tokens": 2})
 	step.(*RenderStep).SetServiceAddress("http://unused")
 
-	reqCtx := &pipeline.RequestContext{
-		OriginalPath: reqcommon.PathCompletions,
-		Body:         map[string]any{"model": "test", "prompt": []any{float64(1), float64(2), float64(3)}},
-	}
+	for _, tc := range []struct {
+		name   string
+		prompt any
+	}{
+		{name: "any_float64", prompt: []any{float64(1), float64(2), float64(3)}},
+		{name: "uint32", prompt: []uint32{1, 2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathCompletions,
+				Body:         map[string]any{"model": "test", "prompt": tc.prompt},
+			}
 
-	err := step.Execute(context.Background(), reqCtx)
-	if err == nil {
-		t.Fatal("expected error for exceeding max_total_tokens on token-array prompt")
-	}
-	if !strings.Contains(err.Error(), "too many total tokens") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !errors.Is(err, pipeline.ErrBadRequest) {
-		t.Fatalf("token-limit rejection should be a client error: %v", err)
+			err := step.Execute(context.Background(), reqCtx)
+			if err == nil {
+				t.Fatal("expected error for exceeding max_total_tokens on token-array prompt")
+			}
+			if !strings.Contains(err.Error(), "too many total tokens") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !errors.Is(err, pipeline.ErrBadRequest) {
+				t.Fatalf("token-limit rejection should be a client error: %v", err)
+			}
+		})
 	}
 }
 
@@ -1606,8 +1630,8 @@ func TestRenderStep_GenerateFormat_MultipleImages(t *testing.T) {
 			"features": map[string]any{
 				"mm_hashes": map[string]any{"image": []any{"abc123", "def456"}},
 				"mm_placeholders": map[string]any{"image": []any{
-					map[string]any{"offset": float64(1), "length": float64(2)},
-					map[string]any{"offset": float64(4), "length": float64(2)},
+					map[string]any{"offset": float64(1), "length": float64(2), "is_embed": []any{true, false}},
+					map[string]any{"offset": float64(4), "length": float64(2), "is_embed": []any{false, true}},
 				}},
 				"kwargs_data": map[string]any{"image": []any{"dGVuc29yMA==", "dGVuc29yMQ=="}},
 			},
@@ -1621,11 +1645,11 @@ func TestRenderStep_GenerateFormat_MultipleImages(t *testing.T) {
 		t.Fatalf("expected 2 multimodal entries, got %d", len(reqCtx.MultimodalEntries))
 	}
 	want := []pipeline.MultimodalEntry{
-		{Modality: reqcommon.ModalityImage, Hash: "abc123", KwargsData: "dGVuc29yMA==", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2}},
-		{Modality: reqcommon.ModalityImage, Hash: "def456", KwargsData: "dGVuc29yMQ==", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 2}},
+		{Modality: reqcommon.ModalityImage, Hash: "abc123", KwargsData: "dGVuc29yMA==", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2, IsEmbed: []bool{true, false}}},
+		{Modality: reqcommon.ModalityImage, Hash: "def456", KwargsData: "dGVuc29yMQ==", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 2, IsEmbed: []bool{false, true}}},
 	}
 	for i, w := range want {
-		if reqCtx.MultimodalEntries[i] != w {
+		if !reflect.DeepEqual(reqCtx.MultimodalEntries[i], w) {
 			t.Errorf("entry %d: expected %+v, got %+v", i, w, reqCtx.MultimodalEntries[i])
 		}
 	}
@@ -1656,9 +1680,9 @@ func TestRenderStep_GenerateFormat_MultipleModalities(t *testing.T) {
 					"video": []any{"vid-hash"},
 				},
 				"mm_placeholders": map[string]any{
-					"audio": []any{map[string]any{"offset": float64(1), "length": float64(2)}},
-					"image": []any{map[string]any{"offset": float64(4), "length": float64(3)}},
-					"video": []any{map[string]any{"offset": float64(8), "length": float64(2)}},
+					"audio": []any{map[string]any{"offset": float64(1), "length": float64(2), "is_embed": []any{true, false}}},
+					"image": []any{map[string]any{"offset": float64(4), "length": float64(3), "is_embed": []any{true, false, true}}},
+					"video": []any{map[string]any{"offset": float64(8), "length": float64(2), "is_embed": []any{false, true}}},
 				},
 				"kwargs_data": map[string]any{
 					"audio": []any{"YXVkaW8="},
@@ -1676,12 +1700,12 @@ func TestRenderStep_GenerateFormat_MultipleModalities(t *testing.T) {
 		t.Fatalf("expected 3 multimodal entries, got %d", len(reqCtx.MultimodalEntries))
 	}
 	want := []pipeline.MultimodalEntry{
-		{Modality: reqcommon.ModalityAudio, Hash: "aud-hash", KwargsData: "YXVkaW8=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2}},
-		{Modality: reqcommon.ModalityImage, Hash: "img-hash", KwargsData: "aW1hZ2U=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3}},
-		{Modality: reqcommon.ModalityVideo, Hash: "vid-hash", KwargsData: "dmlkZW8=", Placeholder: pipeline.PlaceholderRange{Offset: 8, Length: 2}},
+		{Modality: reqcommon.ModalityAudio, Hash: "aud-hash", KwargsData: "YXVkaW8=", Placeholder: pipeline.PlaceholderRange{Offset: 1, Length: 2, IsEmbed: []bool{true, false}}},
+		{Modality: reqcommon.ModalityImage, Hash: "img-hash", KwargsData: "aW1hZ2U=", Placeholder: pipeline.PlaceholderRange{Offset: 4, Length: 3, IsEmbed: []bool{true, false, true}}},
+		{Modality: reqcommon.ModalityVideo, Hash: "vid-hash", KwargsData: "dmlkZW8=", Placeholder: pipeline.PlaceholderRange{Offset: 8, Length: 2, IsEmbed: []bool{false, true}}},
 	}
 	for i, w := range want {
-		if reqCtx.MultimodalEntries[i] != w {
+		if !reflect.DeepEqual(reqCtx.MultimodalEntries[i], w) {
 			t.Errorf("entry %d: expected %+v, got %+v", i, w, reqCtx.MultimodalEntries[i])
 		}
 	}
@@ -1802,16 +1826,26 @@ func TestRenderStep_GenerateFormat_NullFeatures(t *testing.T) {
 
 func TestRenderStep_GenerateFormat_MissingTokenIDs(t *testing.T) {
 	step, _ := NewRenderStep(nil, map[string]any{})
-	reqCtx := &pipeline.RequestContext{
-		OriginalPath: reqcommon.PathVLLMGenerate,
-		Body:         map[string]any{"model": "test-model"},
-	}
-	err := step.Execute(context.Background(), reqCtx)
-	if err == nil {
-		t.Fatal("expected error for missing token_ids")
-	}
-	if !errors.Is(err, pipeline.ErrBadRequest) {
-		t.Errorf("expected ErrBadRequest, got %v", err)
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "absent", body: map[string]any{"model": "test-model"}},
+		{name: "empty", body: map[string]any{"model": "test-model", "token_ids": []any{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &pipeline.RequestContext{
+				OriginalPath: reqcommon.PathVLLMGenerate,
+				Body:         tc.body,
+			}
+			err := step.Execute(context.Background(), reqCtx)
+			if err == nil {
+				t.Fatal("expected error for missing token_ids")
+			}
+			if !errors.Is(err, pipeline.ErrBadRequest) {
+				t.Errorf("expected ErrBadRequest, got %v", err)
+			}
+		})
 	}
 }
 

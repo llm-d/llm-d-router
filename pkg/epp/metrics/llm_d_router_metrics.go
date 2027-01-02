@@ -319,7 +319,7 @@ var (
 			Subsystem: LLMDRouterEndpointPickerSubsystem,
 			Name:      "plugin_panics_total",
 			Help: metricsutil.HelpMsgWithStability("Total number of plugin panics recovered, by extension point, "+
-				"plugin type and plugin name. Each one failed the scheduling cycle it happened in.", compbasemetrics.ALPHA),
+				"plugin type and plugin name.", compbasemetrics.ALPHA),
 		},
 		[]string{"extension_point", "plugin_type", "plugin_name"},
 	)
@@ -651,9 +651,10 @@ var (
 			Name:      "flow_control_capacity_utilization_bytes",
 			Help: metricsutil.HelpMsgWithStability(
 				"Fraction of a priority band's effective byte-size capacity currently occupied, aggregated over every "+
-					"flow in the band (0.0-1.0). The denominator falls back to a default when the band does not "+
-					"configure one, so every configured band reports a series. The all-bands rollup is a separate "+
-					"metric, flow_control_global_capacity_utilization_bytes.",
+					"flow in the band. The denominator falls back to the band's share of the global byte limit "+
+					"when the band does not configure one, so every configured band reports a series. The value can "+
+					"exceed 1.0 when the share shrinks or an empty band accepts a request larger than its share. The "+
+					"all-bands rollup is a separate metric, flow_control_global_capacity_utilization_bytes.",
 				compbasemetrics.ALPHA),
 		},
 		[]string{"priority", "inference_pool"},

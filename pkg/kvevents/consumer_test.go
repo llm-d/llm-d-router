@@ -74,13 +74,15 @@ func (a *undecodableAdapter) ParseMessage(*RawMessage) (string, string, EventBat
 	return "", "", EventBatch{}, errors.New("malformed payload")
 }
 
-func TestConsumerPoolKeepsStateOnDecodeFailure(t *testing.T) {
+func TestConsumerPoolDecodeFailure(t *testing.T) {
 	c := &recordingConsumer{}
 	p, err := NewConsumerPool(DefaultConfig(), &undecodableAdapter{}, c)
 	require.NoError(t, err)
 	t.Cleanup(func() { p.Shutdown(t.Context()) })
 	p.processRawMessage(t.Context(), &RawMessage{Payload: []byte{1}, SourceEndpoint: "serving:8000"})
 	assert.Empty(t, c.operations)
+	p.processRawMessage(t.Context(), &RawMessage{Payload: []byte{1}, SourceEndpoint: "pool", resetOnDecodeError: true})
+	assert.Equal(t, []string{"reset:pool"}, c.operations)
 }
 
 func TestConsumerSubscriberReconnectKeepsReplayState(t *testing.T) {

@@ -673,7 +673,7 @@ func TestSessionStampSGLang(t *testing.T) {
 	})
 
 	t.Run("stamps native generate body preserving raw input_ids", func(t *testing.T) {
-		payload, err := parserutil.UnmarshalMapWithRawField([]byte(`{"input_ids":[1,2,3]}`), "input_ids")
+		payload, err := parserutil.UnmarshalEnvelope([]byte(`{"input_ids":[1,2,3]}`))
 		require.NoError(t, err)
 		req := newStampedRequest("req-gen", seq(0, 64))
 		req.Body.Payload = fwkrequest.PayloadMap(payload)
@@ -731,12 +731,10 @@ func TestSessionStampSGLang(t *testing.T) {
 		require.NoError(t, err)
 		emptyEnvelope, err := parserutil.UnmarshalEnvelope([]byte(`{"model":"m","session_params":{}}`))
 		require.NoError(t, err)
-		genMap, err := parserutil.UnmarshalMapWithRawField([]byte(`{"input_ids":[1,2],"session_params":{"id":"sess-1"}}`), "input_ids")
-		require.NoError(t, err)
 		for name, payload := range map[string]fwkrequest.PayloadMap{
 			"envelope object":       fwkrequest.PayloadMap(envelope),
 			"envelope empty object": fwkrequest.PayloadMap(emptyEnvelope),
-			"decoded map":           fwkrequest.PayloadMap(genMap),
+			"decoded map":           {sessionParamsField: map[string]any{"id": "sess-1"}},
 			"malformed raw":         {sessionParamsField: json.RawMessage(`{`)},
 			"with session_id too":   {sessionIDField: "client-sess", sessionParamsField: map[string]any{"id": "sess-1"}},
 		} {

@@ -63,6 +63,8 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   cp "${output}" "${TEMP_DIR}/baseline.yaml"
   render "${leader[@]}" --set router.epp.crossReplica.enabled=false
   diff -u "${TEMP_DIR}/baseline.yaml" "${output}"
+  render "${leader[@]}" --set router.epp.crossReplica.type=p2p --set router.epp.crossReplica.p2p.protocolVersion=v3
+  diff -u "${TEMP_DIR}/baseline.yaml" "${output}"
 
   active=(--set router.epp.haMode=all-active --set router.epp.replicas=3)
   render "${active[@]}"
@@ -105,6 +107,9 @@ for chart in llm-d-router-gateway llm-d-router-standalone; do
   assert_yaml "${output}" 'select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "redis-syncer") | (.parameters | sort_keys(..) | to_json) == ({"address": "redis.example:6379", "coordinationTTL": "180s", "db": 0, "stateTTL": "2s"} | sort_keys(..) | to_json)'
   "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-leader-election-binding" or .kind == "StatefulSet" or .kind == "Secret")' "${output}" > "${TEMP_DIR}/unexpected.yaml"
   test ! -s "${TEMP_DIR}/unexpected.yaml"
+  cp "${output}" "${TEMP_DIR}/redis.yaml"
+  render "${sync[@]}" --set router.epp.crossReplica.p2p.protocolVersion=v3
+  diff -u "${TEMP_DIR}/redis.yaml" "${output}"
 
   # Helm template omits NOTES.txt; render it through a temporary ConfigMap.
   notes_chart="${TEMP_DIR}/${chart}-notes"
@@ -126,7 +131,11 @@ EOF
   # Helm cannot resolve the dependencies of custom EPP plugins.
   for values_file in "" "${SCRIPT_ROOT}/test/perf/config/router-configs/optimized-baseline.yaml"; do
     values=(--set router.epp.pluginsConfigFile=default-plugins.yaml)
-    if [[ -n ${values_file} ]]; then values=(-f "${values_file}"); fi
+    if [[ -n ${values_file} ]]; then
+      values=(-f "${values_file}")
+      # The profile configures a standalone release, and only that chart takes router.proxy.
+      if [[ ${chart} == llm-d-router-gateway ]]; then values+=(--set router.proxy=null); fi
+    fi
     render_notes "${values[@]}" "${sync[@]}"
     grep -Fq 'WARNING: Redis configuration alone does not enable shared in-flight load.' "${TEMP_DIR}/notes.txt"
     grep -Fq 'default and optimized-baseline profiles do not consume in-flight load' "${TEMP_DIR}/notes.txt"
@@ -370,8 +379,14 @@ EOF
   for sizing_field in router.proxy.priorityRouting.primaryReplicas router.proxy.priorityRouting.standbyReplicas \
     provider.gke.preferredBackends.preferredReplicas provider.gke.preferredBackends.defaultReplicas; do
     for sizing_count in 0 1.5; do
-      assert_rejected "${sizing_field} must be a whole number of at least 1" \
-        --set-string "${sizing_field}=${sizing_count}"
+      if [[ ${chart} == llm-d-router-gateway && ${sizing_field} == router.proxy.* ]]; then
+        # This chart renders no proxy, so it takes no count for these and names the key instead.
+        assert_rejected "${sizing_field}=\"${sizing_count}\" is not supported in the llm-d-router-gateway chart" \
+          --set-string "${sizing_field}=${sizing_count}"
+      else
+        assert_rejected "${sizing_field} must be a whole number of at least 1" \
+          --set-string "${sizing_field}=${sizing_count}"
+      fi
     done
   done
   # default reads false and 0 as absent, so the kind of haMode is checked before its value.
@@ -385,7 +400,6 @@ EOF
     per_role=(--set router.inferencePool.create=false --set router.proxy.mode=service
               --set router.proxy.failOpen=false --set router.coordinator.enabled=true
               --set router.callerAuth.secretName=caller-auth
-              --set router.epp.flags.allow-experimental-plugins=true
               --set router.coordinator.eppTopology=perRole)
     assert_rejected 'router.epp.haMode=gke-preferred-backends is not supported for the decode EPP of router.coordinator.eppTopology=perRole' \
       "${per_role[@]}" --set router.coordinator.roles.decode.epp.haMode=gke-preferred-backends
@@ -420,6 +434,27 @@ EOF
   assert_yaml "${config}" '.plugins[] | select(.type == "k8s-peer-discovery") | (.parameters | sort_keys(..) | to_json) == ({"namespace": "default", "port": "9005", "selector": "llm-d-router-gateway=sync-test-epp"} | sort_keys(..) | to_json)'
   "${YQ}" -N 'select(.metadata.name == "sync-test-epp-leader-election" or .metadata.name == "sync-test-epp-leader-election-binding" or .kind == "StatefulSet")' "${output}" > "${TEMP_DIR}/unexpected-p2p.yaml"
   test ! -s "${TEMP_DIR}/unexpected-p2p.yaml"
+
+  # Protocol changes require a restart even when the EPP watches its config.
+  version_key=router.epp.crossReplica.p2p.protocolVersion
+  version_args=("${p2p[@]}" --set router.epp.watchConfigFile=true)
+  version_expr='select(.kind == "ConfigMap" and .metadata.name == "sync-test-epp") | .data."default-plugins.yaml" | from_yaml | .plugins[] | select(.type == "p2p-syncer") | .parameters.protocolVersion'
+  render "${version_args[@]}" --set "${version_key}=v1"
+  assert_yaml "${output}" "${version_expr} == \"v1\""
+  checksum_v1=$("${YQ}" -e '.spec.template.metadata.annotations."checksum/config"' "${deployment}")
+  "${YQ}" -n ".${version_key} = \"v2\"" > "${TEMP_DIR}/v2.yaml"
+  render "${version_args[@]}" -f "${TEMP_DIR}/v2.yaml"
+  assert_yaml "${output}" "${version_expr} == \"v2\""
+  checksum_v2=$("${YQ}" -e '.spec.template.metadata.annotations."checksum/config"' "${deployment}")
+  test "${checksum_v1}" != "${checksum_v2}"
+
+  # Clearing an inherited version restores the plugin default.
+  render "${version_args[@]}"
+  cp "${output}" "${TEMP_DIR}/unversioned.yaml"
+  for value in "" null; do
+    render "${version_args[@]}" -f "${TEMP_DIR}/v2.yaml" --set "${version_key}=${value}"
+    diff -u "${TEMP_DIR}/unversioned.yaml" "${output}"
+  done
 
   # Verify P2P NOTES.txt.
   render_notes "${p2p[@]}"
@@ -523,6 +558,9 @@ EOF
   assert_rejected 'already configures k8s-peer-discovery' "${p2p[@]}" --set router.epp.sharedPlugins.k8s-peer-discovery.type=k8s-peer-discovery
 
   # Verify P2P negative validations.
+  for version in v3 V2 " v2 " false 0; do
+    assert_rejected "${version_key} must be" "${p2p[@]}" --set "${version_key}=${version}"
+  done
   assert_rejected 'router.epp.crossReplica.type must be' --set router.epp.haMode=all-active --set router.epp.crossReplica.enabled=true --set router.epp.crossReplica.type=invalid
   for bad_port in 0 65536 abc -1; do
     assert_rejected 'router.epp.crossReplica.p2p.port must be' "${p2p[@]}" --set "router.epp.crossReplica.p2p.port=${bad_port}"

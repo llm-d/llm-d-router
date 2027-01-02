@@ -244,7 +244,7 @@ func TestParsePodEngineCapacity_ContainerOrder(t *testing.T) {
 		container(nil, []string{"--max-num-seqs", "256"}),
 	)
 	got, ok := parsePodEngineCapacity(pod)
-	if want := (podCapacity{engine: 256, port: 256}); !ok || got != want {
+	if want := (podCapacity{hasSeqs: true, engine: 256, port: 256}); !ok || got != want {
 		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
 	}
 }
@@ -254,7 +254,7 @@ func TestParsePodEngineCapacity_CommandAndArgsCombined(t *testing.T) {
 		container([]string{"vllm", "serve", "model", "-dp", "2"}, []string{"--max-num-seqs=64"}),
 	)
 	got, ok := parsePodEngineCapacity(pod)
-	if want := (podCapacity{engine: 64, port: 128}); !ok || got != want {
+	if want := (podCapacity{hasSeqs: true, engine: 64, port: 128}); !ok || got != want {
 		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
 	}
 }
@@ -265,7 +265,7 @@ func TestParsePodEngineCapacity_ScriptStringForm(t *testing.T) {
 		container([]string{"bash", "-c"}, []string{"vllm serve model --data-parallel-size 4 --max-num-seqs 256"}),
 	)
 	got, ok := parsePodEngineCapacity(pod)
-	if want := (podCapacity{engine: 256, port: 1024}); !ok || got != want {
+	if want := (podCapacity{hasSeqs: true, engine: 256, port: 1024}); !ok || got != want {
 		t.Errorf("capacity = %+v, %v, want %+v", got, ok, want)
 	}
 }
@@ -353,6 +353,13 @@ func TestDataParallelCapacity(t *testing.T) {
 		{name: "pod_endpoint_internal_lb_underscored", args: []string{"--data_parallel_size", "4", "--max_num_seqs=64"}, want: 256},
 		{name: "rank_endpoint", args: []string{"--data-parallel-size", "4", "--max-num-seqs", "64"}, rankByHeader: true, want: 64},
 		{name: "pod_endpoint_overflow_saturates", args: []string{"-dp", "2", "--max-num-seqs", strconv.FormatInt(math.MaxInt64, 10)}, want: math.MaxInt64},
+		{name: "vllm_cap_below_running", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "32"}, want: 32},
+		{name: "vllm_cap_above_running", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "80"}, want: 64},
+		{name: "vllm_cap_shared_by_ranks", args: []string{"-dp", "4", "--max-num-seqs", "64", "--max-num-queued-reqs", "100"}, want: 100},
+		{name: "vllm_cap_of_rank_endpoint", args: []string{"-dp", "4", "--max-num-seqs", "64", "--max-num-queued-reqs", "100"}, rankByHeader: true, want: 64},
+		{name: "vllm_cap_zero", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "0"}, want: 0},
+		{name: "vllm_cap_zero_of_rank_endpoint", args: []string{"-dp", "4", "--max-num-seqs", "64", "--max-num-queued-reqs", "0"}, rankByHeader: true, want: 0},
+		{name: "vllm_cap_overridden_to_zero", args: []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "32", "--max-num-queued-reqs", "0"}, want: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -645,6 +652,49 @@ func TestPodUpdate_RestampsEndpoints(t *testing.T) {
 	got, ok = readCapacity(ep)
 	if !ok || got.MaxNumSeqs == nil || *got.MaxNumSeqs != 48 {
 		t.Errorf("MaxNumSeqs = %v, want 48 after update", ptrStr(got.MaxNumSeqs))
+	}
+}
+
+// TestEndpointDelete_RestampsTheLastEndpoint checks the queue cap of the endpoint that an SGLang pod with
+// two ranks keeps. Behind one port it gets the queues of both ranks, and with a port for each rank it
+// keeps the queue of its own.
+func TestEndpointDelete_RestampsTheLastEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rankByHeader bool
+		want         int64
+	}{
+		{name: "ranks_behind_one_port", rankByHeader: true, want: 10},
+		{name: "a_port_for_each_rank", want: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, epH, podH := getHandlers(t)
+			ep0, ep1 := newRankEndpoint("worker-sglang", 0), newRankEndpoint("worker-sglang", 1)
+			ep1.GetMetadata().RankByHeader = tc.rankByHeader
+			pod := makePod("worker-sglang", true, container(nil, []string{"--max-queued-requests", "5", "--dp-size", "2"}))
+			if err := podH.Extract(t.Context(), podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+				t.Fatalf("podH.Extract: %v", err)
+			}
+			for _, step := range []struct {
+				event fwkdl.EndpointEvent
+				want  int64
+			}{
+				{event: epEvent(fwkdl.EventAddOrUpdate, ep0), want: 10},
+				{event: epEvent(fwkdl.EventAddOrUpdate, ep1), want: 5},
+				{event: epEvent(fwkdl.EventDelete, ep1), want: tc.want},
+			} {
+				if err := epH.Extract(t.Context(), step.event); err != nil {
+					t.Fatalf("epH.Extract: %v", err)
+				}
+				got, ok := readCapacity(ep0)
+				if !ok {
+					t.Fatal("expected EngineCapacity attribute")
+				}
+				if got.MaxQueuedRequests == nil || *got.MaxQueuedRequests != step.want {
+					t.Errorf("after %v: MaxQueuedRequests = %v, want %d", step.event.Type, ptrStr(got.MaxQueuedRequests), step.want)
+				}
+			}
+		})
 	}
 }
 

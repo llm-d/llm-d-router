@@ -19,7 +19,7 @@ The `pipeline` block of the config selects the mode.
 | Tokenize once | `render`, `decode` with `forward_prompt_token_ids: true` | `kv-none` | The `render` step tokenizes the prompt, and one pod serves the request from the token IDs (vLLM v0.27.0 or later). Without the parameter, or with an earlier vLLM version, the pod tokenizes the prompt again. |
 | Disaggregated | `prefill`, `decode`, optionally after `render` and `encode` | `kv-nixl`, `kv-sglang`, `kv-offloading` or `kv-shared-storage` | Separate pods run the steps. |
 
-In the disaggregated mode, the `EndpointPickerConfig` needs the `header-profile-handler` plugin and one scheduling profile with the name of each `encode`, `prefill` and `decode` step. The plugin has Alpha stability, so the config needs `epp.allow_experimental_plugins: true`. A `render` step calls its `params.address` and needs no profile. See [Per-phase scheduling profiles](coordinator_architecture.md#per-phase-scheduling-profiles).
+In the disaggregated mode, the `EndpointPickerConfig` needs the `header-profile-handler` plugin and one scheduling profile with the name of each `encode`, `prefill` and `decode` step. A `render` step calls its `params.address` and needs no profile. See [Per-phase scheduling profiles](coordinator_architecture.md#per-phase-scheduling-profiles).
 
 ## Configuration
 

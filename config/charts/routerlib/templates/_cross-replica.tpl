@@ -134,6 +134,13 @@ entry wins, and --feature-gates entries apply after the config's featureGates.
     {{- $_ := set $peerParams "includeNotReady" true -}}
   {{- end -}}
   {{- $p2pParams := dict "port" (toString $port) "stateTTL" ($p2p.stateTTL | default "2s") "refreshInterval" ($p2p.refreshInterval | default "100ms") -}}
+  {{- $version := $p2p.protocolVersion -}}
+  {{- if and (not (kindIs "invalid" $version)) (not (has $version (list "" "v1" "v2"))) -}}
+    {{- fail (printf "router.epp.crossReplica.p2p.protocolVersion must be \"v1\" or \"v2\", got %q" (toString $version)) -}}
+  {{- end -}}
+  {{- if $version -}}
+    {{- $_ := set $p2pParams "protocolVersion" $version -}}
+  {{- end -}}
   {{- with $p2p.maxEntriesPerKey -}}
     {{- $_ := set $p2pParams "maxEntriesPerKey" (int64 .) -}}
   {{- end -}}

@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/trafficsplit"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
@@ -94,24 +95,10 @@ type TrafficSplit struct {
 	// revision is covered. Off by default: such requests get no endpoint.
 	TakeOver bool `json:"takeOver,omitempty"`
 	// Routes send matching requests to a class, ahead of Percent. The first
-	// match applies.
-	Routes []TrafficRoute `json:"routes,omitempty"`
-}
-
-// percentRoundoff bounds the float error in a sum of Percent values: Percent
-// is a map, so the addition order, and with it the sum's last bits, varies.
-const percentRoundoff = 1e-9
-
-// TrafficRoute sends requests whose Header value is in Values to To.
-type TrafficRoute struct {
-	// To is the class, such as a DisaggregatedSet name. Empty targets every
-	// Pod carrying LabelKey, which needs a custom LabelKey.
-	To string `json:"to,omitempty"`
+	// match applies. To is a class, such as a DisaggregatedSet name; empty To
+	// targets every Pod carrying LabelKey, which needs a custom LabelKey.
 	// Header defaults to the fairness ID, x-llm-d-inference-fairness-id.
-	Header string   `json:"header,omitempty"`
-	Values []string `json:"values"`
-	// valueSet holds Values for the per-request lookup; Validate fills it.
-	valueSet map[string]struct{}
+	Routes []trafficsplit.Route `json:"routes,omitempty"`
 }
 
 // RevisionOverflow sends a request to another revision when the guard admits
@@ -330,33 +317,12 @@ func (c *Config) Validate() error {
 			if split.LabelKey == DefaultSetNameLabel && route.To == "" {
 				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].to is required with labelKey %s: every DisaggregatedSet Pod carries it, so name the DisaggregatedSet", i, DefaultSetNameLabel)
 			}
-			if len(route.Values) == 0 {
-				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].values must list at least one value", i)
-			}
-			if slices.Contains(route.Values, "") {
-				return fmt.Errorf("revisionGating.trafficSplit.routes[%d].values must not have an empty value", i)
-			}
-			route.Header = strings.ToLower(route.Header)
-			if route.Header == "" {
-				route.Header = metadata.FlowFairnessIDKey
-			}
-			route.valueSet = make(map[string]struct{}, len(route.Values))
-			for _, value := range route.Values {
-				route.valueSet[value] = struct{}{}
+			if err := route.Validate(fmt.Sprintf("revisionGating.trafficSplit.routes[%d]", i), metadata.FlowFairnessIDKey); err != nil {
+				return err
 			}
 		}
-		sum := 0.0
-		for class, percent := range split.Percent {
-			if class == "" {
-				return errors.New("revisionGating.trafficSplit.percent must not have an empty class")
-			}
-			if percent < 0 || percent > 100 {
-				return fmt.Errorf("revisionGating.trafficSplit.percent[%q]=%v must be within [0, 100]", class, percent)
-			}
-			sum += percent
-		}
-		if sum > 100+percentRoundoff {
-			return fmt.Errorf("revisionGating.trafficSplit.percent sums to %v, more than 100", sum)
+		if err := trafficsplit.ValidatePercent("revisionGating.trafficSplit.percent", split.Percent); err != nil {
+			return err
 		}
 	}
 
@@ -435,10 +401,10 @@ func (s *TrafficSplit) percents(classes map[string]string) map[string]float64 {
 	return out
 }
 
-// targets reports whether route sends requests to class.
-func (r TrafficRoute) targets(class string) bool {
-	if r.To == "" {
+// routeTargets reports whether route sends requests to class.
+func routeTargets(route trafficsplit.Route, class string) bool {
+	if route.To == "" {
 		return class != ""
 	}
-	return class == r.To
+	return class == route.To
 }

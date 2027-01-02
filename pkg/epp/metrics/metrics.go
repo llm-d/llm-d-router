@@ -668,6 +668,7 @@ const (
 	SchedulerFailureReasonNoProfileSelected   = "no_profile_selected"
 	SchedulerFailureReasonProfileHandlerError = "profile_handler_error"
 	SchedulerFailureReasonPluginPanic         = "plugin_panic"
+	SchedulerFailureReasonInternalPanic       = "internal_panic"
 )
 
 // RecordSchedulerFailure records a failed scheduling attempt with its reason.
@@ -1006,8 +1007,8 @@ func RecordFlowControlCapacityUtilizationRequests(priority, inferencePool string
 }
 
 // RecordFlowControlCapacityUtilizationBytes sets the byte-size capacity utilization ratio (occupancy/effective
-// capacity, 0.0-1.0) for a single priority band. The band denominator falls back to a default when unconfigured, so
-// every configured band reports a series.
+// capacity) for a single priority band. The band denominator falls back to the band's share of the global byte
+// limit when unconfigured, so every configured band reports a series.
 func RecordFlowControlCapacityUtilizationBytes(priority, inferencePool string, ratio float64) {
 	llmdFlowControlCapacityUtilizationBytes.WithLabelValues(priority, inferencePool).Set(ratio)
 }

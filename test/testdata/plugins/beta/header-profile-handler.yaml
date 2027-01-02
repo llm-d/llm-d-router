@@ -1,0 +1,30 @@
+# Runnable example for the header-profile-handler Beta graduation, listed in
+# ../beta_maturity.yaml: one EPP behind the coordinator, with a profile for each
+# role. headerName, defaultProfile and prefillProfileName are the defaults,
+# written out. See the plugin's README.
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: header-profile-handler
+  parameters:
+    headerName: x-llm-d-epp-profile
+    defaultProfile: decode
+    prefillProfileName: prefill
+    reportPrefillEndpoint: true
+- type: encode-filter
+- type: prefill-filter
+- type: decode-filter
+- type: max-score-picker
+schedulingProfiles:
+- name: encode
+  plugins:
+  - pluginRef: encode-filter
+  - pluginRef: max-score-picker
+- name: prefill
+  plugins:
+  - pluginRef: prefill-filter
+  - pluginRef: max-score-picker
+- name: decode
+  plugins:
+  - pluginRef: decode-filter
+  - pluginRef: max-score-picker

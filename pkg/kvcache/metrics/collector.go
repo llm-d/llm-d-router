@@ -185,12 +185,12 @@ var (
 			"Total number of ZMQ subscriber errors", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel, "operation"})
 	// LiveOnlySubscribers counts subscribers indexing live events without a
-	// snapshot base after a load failed, from the first such event
-	// until the subscriber follows a complete event sequence again or is removed.
+	// snapshot base after a load failed or while one has to wait, from the first
+	// such event until the subscriber follows a complete event sequence again or is removed.
 	LiveOnlySubscribers = prometheus.NewGauge(prometheus.GaugeOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_live_only_subscribers",
 		Help: metricsutil.HelpMsgWithStability(
-			"Number of ZMQ subscribers indexing from live events only after a failed snapshot load",
+			"Number of ZMQ subscribers indexing from live events only, after a failed snapshot load or while one has to wait",
 			compbasemetrics.ALPHA),
 	})
 	// SnapshotLoadDuration observes successful snapshot loads, from the request
@@ -222,6 +222,12 @@ var (
 		Help: metricsutil.HelpMsgWithStability(
 			"Total number of KV-event sequence gaps detected by ZMQ subscribers", compbasemetrics.ALPHA),
 	}, []string{podIdentifierLabel})
+	// EventsSequenceRepeats counts repeated sequences that reset live streams.
+	EventsSequenceRepeats = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: routerSubsystem, Name: "kv_cache_events_sequence_repeats_total",
+		Help: metricsutil.HelpMsgWithStability(
+			"Total number of repeated KV-event sequence numbers on live streams with reset on loss", compbasemetrics.ALPHA),
+	}, []string{podIdentifierLabel})
 	// EventsMissed counts missed KV-event sequence numbers inferred from gaps.
 	EventsMissed = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_missed_total",
@@ -230,7 +236,7 @@ var (
 	}, []string{podIdentifierLabel})
 	// EventsDropped counts KV-event messages dropped before indexing, labeled by
 	// pod identifier and drop reason (e.g. "malformed_frame", "replay_cooldown", "decode_error",
-	// "topic_pod_mismatch").
+	// "topic_pod_mismatch", "queue_full").
 	EventsDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: routerSubsystem, Name: "kv_cache_events_dropped_total",
 		Help: metricsutil.HelpMsgWithStability(
@@ -307,7 +313,7 @@ func Collectors() []prometheus.Collector {
 		SubscriberActive, SubscriberReconnections, MessagesReceived, ZMQErrors,
 		LiveOnlySubscribers, SnapshotLoadDuration,
 		PoolQueueDepth, PoolCapacity,
-		EventsSequenceGaps, EventsMissed, EventsDropped, EventsProcessingLag,
+		EventsSequenceGaps, EventsSequenceRepeats, EventsMissed, EventsDropped, EventsProcessingLag,
 		IndexEvictions, IndexTruncatedEntries, IndexClearDuration,
 		IndexResidentKeys, IndexResidentBytes,
 	}
@@ -395,6 +401,7 @@ func CleanupSubscriber(podIdentifier string) {
 	MessagesReceived.DeleteLabelValues(podIdentifier)
 	ZMQErrors.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
 	EventsSequenceGaps.DeleteLabelValues(podIdentifier)
+	EventsSequenceRepeats.DeleteLabelValues(podIdentifier)
 	EventsMissed.DeleteLabelValues(podIdentifier)
 	EventsDropped.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})
 	EventsProcessingLag.DeletePartialMatch(prometheus.Labels{podIdentifierLabel: podIdentifier})

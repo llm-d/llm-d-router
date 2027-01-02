@@ -58,8 +58,8 @@ type ReplayTimersForTest = replayTimers
 
 // NewSubscriberManagerWithReplayTimersForTest creates a SubscriberManager with
 // overridden replay timers for external package tests.
-func NewSubscriberManagerWithReplayTimersForTest(pool *Pool, timers ReplayTimersForTest) *SubscriberManager {
-	sm := NewSubscriberManager(pool)
+func NewSubscriberManagerWithReplayTimersForTest(pool *Pool, timers ReplayTimersForTest, options ...SubscriberOption) *SubscriberManager {
+	sm := NewSubscriberManager(pool, options...)
 	sm.replayTimers = timers.withDefaults()
 	return sm
 }

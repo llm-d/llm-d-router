@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	logutil "github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
@@ -129,11 +130,18 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		}
 	}()
 
-	requestID := r.Header.Get(reqcommon.RequestIDHeaderKey)
-	clientRequestID := requestID
-	requestIDReplaced := !reqcommon.ValidRequestID(requestID)
-	if requestIDReplaced {
-		requestID = uuid.New().String()
+	client := joinedRequest(r.Context())
+	var requestID, clientRequestID string
+	var requestIDReplaced bool
+	if client != nil {
+		requestID = client.requestID
+	} else {
+		requestID = r.Header.Get(reqcommon.RequestIDHeaderKey)
+		clientRequestID = requestID
+		requestIDReplaced = !reqcommon.ValidRequestID(requestID)
+		if requestIDReplaced {
+			requestID = uuid.New().String()
+		}
 	}
 
 	reqLog := serverLog.WithValues(reqcommon.RequestIDHeaderKey, requestID)
@@ -235,7 +243,12 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		}
 	}
 
-	headers := r.Header.Clone()
+	var headers http.Header
+	if client != nil {
+		headers = s.callbackHeaders(client, r.Header)
+	} else {
+		headers = r.Header.Clone()
+	}
 	pipeline.StripInternalHeaders(headers)
 	pipeline.StripHopByHopHeaders(headers)
 	// SGLang prefers this header over routed_dp_rank, so both use the same trust policy.
@@ -294,11 +307,33 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		logger.V(logutil.DEFAULT).Info("dropped client-supplied fields", "route", route, "fields", droppedFields)
 	}
 
-	logger.V(logutil.DEFAULT).Info("received request", "path", r.URL.Path, "model", model, "stream", stream)
-
 	viaLoopback = s.frontendProxy != nil && textRoute && !steps.HasMediaParts(reqCtx)
+	received := []any{"path", r.URL.Path, "model", model, "stream", stream}
+	frontendRequestID := requestID
+	var slot *renderSlot
 	if viaLoopback {
-		s.forwardToFrontend(ctx, r, reqCtx)
+		slot = s.renderSlots.acquire()
+		if slot == nil {
+			logger.V(logutil.DEFAULT).Info("rejected request at the frontend in-flight limit", received...)
+			recordRequestError(coordmetrics.ErrorCodeOverloaded)
+			cw.Header().Set(reqcommon.RequestIDHeaderKey, requestID)
+			cw.Header().Set(errcommon.RetryAfterHeaderKey, renderRetryAfterSeconds)
+			rejectInference(logger, cw, apiType, http.StatusServiceUnavailable, reqcommon.WithRequestID("too many requests in flight", requestID))
+			return
+		}
+		defer slot.release()
+	}
+	// The vLLM frontend sends no x-request-id on its callbacks, so they cannot be joined.
+	if viaLoopback && s.loopback.Engine == config.LoopbackEngineSGLang {
+		correlationID, release := s.forwarded.add(ctx, reqCtx, slot)
+		defer release()
+		frontendRequestID = correlationID
+		received = append(received, "correlationID", correlationID)
+	}
+	logger.V(logutil.DEFAULT).Info("received request", received...)
+
+	if viaLoopback {
+		s.forwardToFrontend(ctx, r, reqCtx, frontendRequestID)
 		if cw.transportErr != nil {
 			if ctx.Err() != nil {
 				return
@@ -426,17 +461,20 @@ func decodeRequestBody(raw []byte) (map[string]any, error) {
 // classifyPipelineError maps a pipeline error to a client-facing status and
 // message. Invalid client input is 400. An upstream 4xx is forwarded with its
 // status and message (the request was the root cause). An upstream service that
-// cannot serve the request now (pipeline.ErrServiceUnavailable) is 503. Any other
-// upstream status, and every other error, is a 502 gateway fault.
+// answered 503, or that no connection could reach (pipeline.ErrServiceUnavailable),
+// is 503. Any other upstream status, and every other error, is a 502 gateway fault.
 func classifyPipelineError(err error, requestID string) (int, string) {
 	if errors.Is(err, pipeline.ErrBadRequest) {
 		return http.StatusBadRequest, reqcommon.WithRequestID("bad request", requestID)
 	}
 	var upstream *pipeline.UpstreamError
-	if errors.Is(err, pipeline.ErrServiceUnavailable) && errors.As(err, &upstream) {
+	if !errors.As(err, &upstream) {
+		return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)
+	}
+	if upstream.StatusCode == http.StatusServiceUnavailable || errors.Is(err, pipeline.ErrServiceUnavailable) {
 		return http.StatusServiceUnavailable, reqcommon.WithRequestID(upstream.Step+" service unavailable", requestID)
 	}
-	if errors.As(err, &upstream) && upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
+	if upstream.StatusCode >= http.StatusBadRequest && upstream.StatusCode < http.StatusInternalServerError {
 		return upstream.StatusCode, upstreamRejectionMessage(upstream, requestID)
 	}
 	return http.StatusBadGateway, reqcommon.InternalErrorMessage(requestID)

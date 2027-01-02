@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -1050,6 +1052,88 @@ func TestPayloadMap_MarshalEdgeCases(t *testing.T) {
 
 	_, err = PayloadMap{"a": json.RawMessage("")}.Marshal()
 	require.Error(t, err)
+}
+
+func TestResponsesRequestRawInputConcurrentRead(t *testing.T) {
+	r := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`[{"role":"user","n":1}]`))
+	want := []any{map[string]any{"role": "user", "n": 1.0}}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff(want, r.Input()); diff != "" {
+				t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestChatCompletionsRequestLazyMessagesConcurrentRead(t *testing.T) {
+	loads := 0
+	r := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message {
+		loads++
+		return []Message{{Role: "user"}}
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff([]Message{{Role: "user"}}, r.Messages()); diff != "" {
+				t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+	if loads != 1 {
+		t.Errorf("load ran %d times, want 1", loads)
+	}
+}
+
+func TestMessagesRequestRawFieldsConcurrentRead(t *testing.T) {
+	r := (&MessagesRequest{}).
+		WithRawMessages(json.RawMessage(`[{"role":"user","content":"hi"}]`)).
+		WithRawSystem(json.RawMessage(`[{"type":"text","text":"s"}]`)).
+		WithRawTools(json.RawMessage(`[{"name":"n"}]`))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if diff := cmp.Diff([]AnthropicMessage{{Role: "user", Content: AnthropicContent{Raw: "hi"}}}, r.Messages()); diff != "" {
+				t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(AnthropicContent{Structured: []AnthropicContentBlock{{Type: "text", Text: "s"}}}, r.System()); diff != "" {
+				t.Errorf("System() mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff([]AnthropicTool{{Name: "n"}}, r.Tools()); diff != "" {
+				t.Errorf("Tools() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestLazyValuesReplacedBySetters(t *testing.T) {
+	chat := (&ChatCompletionsRequest{}).WithLazyMessages(func() []Message { return []Message{{Role: "lazy"}} })
+	if diff := cmp.Diff([]Message{{Role: "set"}}, chat.WithMessages([]Message{{Role: "set"}}).Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	responses := (&ResponsesRequest{}).WithRawInput(json.RawMessage(`"lazy"`))
+	if diff := cmp.Diff("set", responses.WithInput("set").Input()); diff != "" {
+		t.Errorf("Input() mismatch (-want +got):\n%s", diff)
+	}
+	messages := (&MessagesRequest{}).WithRawMessages(json.RawMessage(`[{"role":"lazy"}]`)).
+		WithRawSystem(json.RawMessage(`"lazy"`)).WithRawTools(json.RawMessage(`[{"name":"lazy"}]`)).
+		WithMessages([]AnthropicMessage{{Role: "set"}}).WithSystem(AnthropicContent{Raw: "set"}).WithTools([]AnthropicTool{{Name: "set"}})
+	if diff := cmp.Diff([]AnthropicMessage{{Role: "set"}}, messages.Messages()); diff != "" {
+		t.Errorf("Messages() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(AnthropicContent{Raw: "set"}, messages.System()); diff != "" {
+		t.Errorf("System() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]AnthropicTool{{Name: "set"}}, messages.Tools()); diff != "" {
+		t.Errorf("Tools() mismatch (-want +got):\n%s", diff)
+	}
+	if raw := messages.RawTools(); raw != nil {
+		t.Errorf("RawTools() = %s after WithTools, want nil", raw)
+	}
 }
 
 func TestResponsesRequestHasTools(t *testing.T) {

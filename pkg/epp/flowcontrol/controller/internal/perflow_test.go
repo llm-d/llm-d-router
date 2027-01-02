@@ -150,7 +150,7 @@ func TestPerFlowCapacityDisabledAndAggregateLimits(t *testing.T) {
 		{name: "band count", band: registry.PriorityBandConfig{MaxRequests: 3, MaxRequestsPerFlow: 10}},
 		{name: "band bytes", band: registry.PriorityBandConfig{MaxBytes: 30, MaxBytesPerFlow: 100}},
 		{name: "global count", opts: []registry.ConfigOption{registry.WithMaxRequests(3)}, band: registry.PriorityBandConfig{MaxRequestsPerFlow: 10}},
-		{name: "global bytes", opts: []registry.ConfigOption{registry.WithMaxBytes(30)}, band: registry.PriorityBandConfig{MaxBytesPerFlow: 100}},
+		{name: "global bytes", opts: []registry.ConfigOption{registry.WithMaxBytes(30)}, band: registry.PriorityBandConfig{MaxBytes: 100, MaxBytesPerFlow: 100}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.band.Priority = testFlow.Priority
@@ -279,4 +279,73 @@ func TestPerFlowCapacityReasonMatchesDecision(t *testing.T) {
 	h.processor.enqueue(item)
 	// The per-flow limit refused the request, so the reason must say so even though the flow shrank afterwards.
 	requireCapacityRejection(t, item, true)
+}
+
+func TestBandByteShareAdmission(t *testing.T) {
+	const (
+		mib            = 1 << 20
+		globalMaxBytes = 128 * mib
+	)
+	high := flowcontrol.FlowKey{ID: "high", Priority: 100}
+	middle := flowcontrol.FlowKey{ID: "middle", Priority: 0}
+	low := flowcontrol.FlowKey{ID: "low", Priority: -10}
+
+	// fill queues 1 MiB requests until the band refuses one, and returns how many it accepted.
+	fill := func(t *testing.T, h *testHarness, reg *registry.FlowRegistry, key flowcontrol.FlowKey) int {
+		t.Helper()
+		for i := range globalMaxBytes / mib {
+			if enqueuePerFlow(t, h, reg, fmt.Sprintf("%s-%d", key.ID, i), key, mib).FinalState() != nil {
+				return i
+			}
+		}
+		return globalMaxBytes / mib
+	}
+
+	t.Run("full_lower_bands_leave_room_for_higher_bands", func(t *testing.T) {
+		h, reg := perFlowProcessor(t, registry.WithMaxBytes(globalMaxBytes))
+		reg.ApplyDesiredPriorities(map[int]struct{}{100: {}, -10: {}})
+		require.Equal(t, 42, fill(t, h, reg, low))
+		require.Equal(t, 42, fill(t, h, reg, middle))
+		require.Nil(t, enqueuePerFlow(t, h, reg, "high", high, mib).FinalState())
+	})
+
+	t.Run("band_added_at_runtime_gets_a_share", func(t *testing.T) {
+		h, reg := perFlowProcessor(t, registry.WithMaxBytes(globalMaxBytes))
+		reg.ApplyDesiredPriorities(map[int]struct{}{-10: {}})
+		require.Equal(t, 64, fill(t, h, reg, low))
+		reg.ApplyDesiredPriorities(map[int]struct{}{100: {}, -10: {}})
+		require.Nil(t, enqueuePerFlow(t, h, reg, "high", high, mib).FinalState())
+		requireCapacityRejection(t, enqueuePerFlow(t, h, reg, "low-over-share", low, 1), false)
+	})
+
+	// Five bands share 128 MiB, so each share is 25.6 MiB.
+	fiveBands := map[int]struct{}{100: {}, 50: {}, -10: {}, -20: {}}
+
+	t.Run("empty_band_accepts_a_request_larger_than_its_share", func(t *testing.T) {
+		h, reg := perFlowProcessor(t, registry.WithMaxBytes(globalMaxBytes))
+		reg.ApplyDesiredPriorities(fiveBands)
+		require.Nil(t, enqueuePerFlow(t, h, reg, "large", high, 30*mib).FinalState())
+		requireCapacityRejection(t, enqueuePerFlow(t, h, reg, "second", high, 1), false)
+	})
+
+	t.Run("occupied_band_refuses_a_request_larger_than_its_share", func(t *testing.T) {
+		h, reg := perFlowProcessor(t, registry.WithMaxBytes(globalMaxBytes))
+		reg.ApplyDesiredPriorities(fiveBands)
+		require.Nil(t, enqueuePerFlow(t, h, reg, "small", high, 1).FinalState())
+		requireCapacityRejection(t, enqueuePerFlow(t, h, reg, "large", high, 30*mib), false)
+	})
+
+	t.Run("global_limit_applies_to_an_empty_band", func(t *testing.T) {
+		h, reg := perFlowProcessor(t, registry.WithMaxBytes(globalMaxBytes),
+			registry.WithPriorityBand(&registry.PriorityBandConfig{Priority: -10, MaxBytes: globalMaxBytes}))
+		reg.ApplyDesiredPriorities(fiveBands)
+		require.Nil(t, enqueuePerFlow(t, h, reg, "backlog", low, 100*mib).FinalState())
+		requireCapacityRejection(t, enqueuePerFlow(t, h, reg, "large", high, 30*mib), false)
+	})
+
+	t.Run("configured_band_limit_applies_to_an_empty_band", func(t *testing.T) {
+		h, reg := perFlowProcessor(t, registry.WithMaxBytes(globalMaxBytes),
+			registry.WithPriorityBand(&registry.PriorityBandConfig{Priority: 100, MaxBytes: 20 * mib}))
+		requireCapacityRejection(t, enqueuePerFlow(t, h, reg, "large", high, 30*mib), false)
+	})
 }

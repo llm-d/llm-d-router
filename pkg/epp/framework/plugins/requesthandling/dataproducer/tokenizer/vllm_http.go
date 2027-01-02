@@ -61,11 +61,6 @@ const (
 
 	// Bound draining while allowing connection reuse for small error responses.
 	maxErrorResponseDrainBytes = 1024
-
-	// vllmAPIKeyEnvVar names the environment variable holding the render
-	// endpoint's API key, sent by the warmup probe as a Bearer token. Request
-	// paths forward the inbound client's Authorization header instead.
-	vllmAPIKeyEnvVar = "VLLM_API_KEY" //#nosec G101 -- environment variable name, not a credential value
 )
 
 // authHeaderCtxKey carries the inbound request's Authorization header from
@@ -103,15 +98,6 @@ func withAuthHeader(ctx context.Context, value string) context.Context {
 func authHeaderFromContext(ctx context.Context) string {
 	value, _ := ctx.Value(authHeaderCtxKey{}).(string)
 	return value
-}
-
-// vllmWarmupAuthHeader returns the Authorization header value for the warmup
-// probe, from VLLM_API_KEY; empty when the variable is unset.
-func vllmWarmupAuthHeader() string {
-	if key := os.Getenv(vllmAPIKeyEnvVar); key != "" {
-		return "Bearer " + key
-	}
-	return ""
 }
 
 // renderStatusError is a non-2xx response from the render endpoint.
@@ -392,8 +378,18 @@ func (r *vllmHTTPRenderer) produceTimeout() time.Duration {
 
 // renderResponse is the subset of vLLM's GenerateRequest we consume.
 type renderResponse struct {
-	TokenIDs []uint32          `json:"token_ids"`
+	TokenIDs renderTokenIDs    `json:"token_ids"`
 	Features *renderMMFeatures `json:"features,omitempty"`
+}
+
+type renderTokenIDs []uint32
+
+func (t *renderTokenIDs) UnmarshalJSON(data []byte) error {
+	if ids, ok := reqcommon.ParseCanonicalTokenIDs(data); ok {
+		*t = ids
+		return nil
+	}
+	return json.Unmarshal(data, (*[]uint32)(t))
 }
 
 type renderMMFeatures struct {
@@ -681,29 +677,7 @@ func decodeRenderResponse(httpResp *http.Response, out any) error {
 	if buf.Len() == 0 {
 		return io.EOF
 	}
-	// Unmarshal appends to the existing slice, so one allocation holds every token ID.
-	if resp, ok := out.(*renderResponse); ok && resp.TokenIDs == nil {
-		if n := tokenIDsLen(buf.Bytes()); n > 0 {
-			resp.TokenIDs = make([]uint32, 0, n)
-		}
-	}
 	return json.Unmarshal(buf.Bytes(), out)
-}
-
-var tokenIDsKey = []byte(`"token_ids":[`)
-
-// tokenIDsLen counts the elements of the first token_ids array in a compact JSON body.
-func tokenIDsLen(body []byte) int {
-	start := bytes.Index(body, tokenIDsKey)
-	if start < 0 {
-		return 0
-	}
-	ids := body[start+len(tokenIDsKey):]
-	end := bytes.IndexByte(ids, ']')
-	if end <= 0 {
-		return 0
-	}
-	return bytes.Count(ids[:end], []byte{','}) + 1
 }
 
 // isRetryableRenderStatus reports whether a different endpoint may succeed.
