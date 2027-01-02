@@ -183,6 +183,7 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 			`,"render_fingerprint":"fp-2"` +
 			`,"kv_transfer_params":{"prompt_token_ids":[4,5],"do_remote_prefill":true}` +
 			`,"ec_transfer_params":{"image":[]}` +
+			`,"kv_hints":{"protocol_version":"0.1","message_id":"m","actions":[]}` +
 			`,"input_ids":[6,7]` +
 			`,"bootstrap_host":"10.0.0.66","bootstrap_port":8998,"bootstrap_room":7` +
 			`,"routed_dp_rank":9,"data_parallel_rank":9,"disagg_prefill_dp_rank":3}`)
@@ -242,7 +243,7 @@ func TestDirector_SanitizesExternalTextRoutes(t *testing.T) {
 				"PreRequest plugin KV transfer metadata must survive client stripping")
 
 			wantMetric := `
-# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, EC transfer, or KV hint fields were stripped or rejected.
 # TYPE llm_d_epp_body_fields_sanitized_total counter
 llm_d_epp_body_fields_sanitized_total{action="stripped",component="epp",route="` + tc.wantRoute + `"} 1
 `
@@ -275,7 +276,7 @@ llm_d_epp_body_fields_sanitized_total{action="stripped",component="epp",route="`
 			require.False(t, producer.called, "rejected request must not reach data producers")
 
 			wantMetric := `
-# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, EC transfer, or KV hint fields were stripped or rejected.
 # TYPE llm_d_epp_body_fields_sanitized_total counter
 llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="` + tc.wantRoute + `"} 1
 `
@@ -351,7 +352,7 @@ func TestDirector_RejectPolicyRejectsBootstrapPort(t *testing.T) {
 	require.Equal(t, errcommon.BadRequest, reqErr.Code)
 	require.Contains(t, reqErr.Msg, reqcommon.FieldBootstrapPort)
 	wantMetric := `
-# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, EC transfer, or KV hint fields were stripped or rejected.
 # TYPE llm_d_epp_body_fields_sanitized_total counter
 llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="` + reqcommon.APITypeChatCompletions.String() + `"} 1
 `
@@ -593,7 +594,7 @@ func TestDirector_VertexAITextRequestWithForbiddenFieldIsRejected(t *testing.T) 
 					require.ErrorAs(t, err, &reqErr)
 					require.Equal(t, errcommon.BadRequest, reqErr.Code)
 					wantMetric := `
-# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, EC transfer, or KV hint fields were stripped or rejected.
 # TYPE llm_d_epp_body_fields_sanitized_total counter
 llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="` + tc.wantRoute + `"} 1
 `
@@ -816,15 +817,15 @@ func TestDirector_SanitizesKVCacheReportMode(t *testing.T) {
 	}
 }
 
-func TestDirector_TokenRoutesDropECTransferParams(t *testing.T) {
+func TestDirector_TokenRoutesDropECTransferParamsAndKVHints(t *testing.T) {
 	metrics.Register()
 
-	const clientEC = `,"ec_transfer_params":{"image":[]}`
+	const clientFields = `,"ec_transfer_params":{"image":[]},"kv_hints":{"actions":[]}`
 	tests := []struct {
 		name      string
 		path      string
 		parser    fwkrh.Parser
-		body      string // without the closing brace, so the test can append clientEC
+		body      string // without the closing brace, so the test can append clientFields
 		keptField string
 	}{
 		{
@@ -844,18 +845,19 @@ func TestDirector_TokenRoutesDropECTransferParams(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			reqCtx, body, err := handleSanitizeRequest(t, NewConfig(), tc.parser, tc.path, []byte(tc.body+clientEC+"}"))
+			reqCtx, body, err := handleSanitizeRequest(t, NewConfig(), tc.parser, tc.path, []byte(tc.body+clientFields+"}"))
 
 			require.NoError(t, err)
 			require.True(t, body.Mutated)
 			out := forwardedBody(t, reqCtx)
 			require.NotContains(t, out, reqcommon.FieldECTransferParams)
+			require.NotContains(t, out, reqcommon.FieldKVHints)
 			require.Contains(t, out, tc.keptField)
 			requireNoSanitizeMetric(t)
 		})
 
 		t.Run(tc.name+"/trust_caller_fields", func(t *testing.T) {
-			raw := []byte(tc.body + clientEC + "}")
+			raw := []byte(tc.body + clientFields + "}")
 			reqCtx, body, err := handleSanitizeRequest(t, NewConfig().WithBodyFieldsSanitizationPolicy(reqcommon.BodyFieldsSanitizationPolicyTrustCaller), tc.parser, tc.path, raw)
 
 			require.NoError(t, err)
@@ -2560,7 +2562,7 @@ func TestDirector_RequestContextTrustedCallerUnsanitizedStrips(t *testing.T) {
 			require.Contains(t, out, tc.wantKept)
 			if tc.wantMetricRoute != "" {
 				wantMetric := `
-# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, EC transfer, or KV hint fields were stripped or rejected.
 # TYPE llm_d_epp_body_fields_sanitized_total counter
 llm_d_epp_body_fields_sanitized_total{action="stripped",component="epp",route="` + tc.wantMetricRoute + `"} 1
 `
@@ -2646,7 +2648,7 @@ func TestDirector_RequestContextTrustedCallerUnsanitizedRejects(t *testing.T) {
 			require.Equal(t, errcommon.BadRequest, reqErr.Code)
 			require.Contains(t, reqErr.Msg, tc.wantField)
 			wantMetric := `
-# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, or EC transfer fields were stripped or rejected.
+# HELP llm_d_epp_body_fields_sanitized_total [ALPHA] Total number of external text-route requests where client-supplied prompt token, fingerprint, KV transfer, EC transfer, or KV hint fields were stripped or rejected.
 # TYPE llm_d_epp_body_fields_sanitized_total counter
 llm_d_epp_body_fields_sanitized_total{action="rejected",component="epp",route="` + reqcommon.APITypeChatCompletions.String() + `"} 1
 `

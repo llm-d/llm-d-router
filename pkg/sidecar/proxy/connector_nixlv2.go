@@ -116,6 +116,7 @@ type prefillResponse struct {
 type httpNIXLSerialLeg struct {
 	s            *Server
 	body         map[string]any
+	source       *kvSource
 	apiType      reqcommon.APIType
 	toolFields   *toolCallingRequest
 	prefillUsage *prefillUsageHeaders
@@ -132,6 +133,7 @@ func (l *httpNIXLSerialLeg) preparePrefill(w http.ResponseWriter, r *http.Reques
 	// The EPP may forward the rendered prompt as kv_transfer_params.prompt_token_ids;
 	// both hops replace kv_transfer_params, so carry the IDs or both pods re-tokenize.
 	setPromptTokenIDs(prefillKV, l.s.clientPromptTokenIDs(l.body))
+	addDropPulledCopyHint(prefillRequest, l.source)
 	reqcommon.CapSingleToken(prefillRequest, l.apiType)
 
 	pbody, err := json.Marshal(prefillRequest)
@@ -324,6 +326,7 @@ func (s *Server) handleNIXLV2(w http.ResponseWriter, r *http.Request, prefillPod
 	s.runNIXLV2Serial(w, r, uuidStr, transferKey, prefillPodHostPort, source, &httpNIXLSerialLeg{
 		s:          s,
 		body:       body,
+		source:     source,
 		apiType:    apiType,
 		toolFields: toolFields,
 	})
@@ -724,6 +727,7 @@ func (s *Server) runNIXLProtocolV2WriteParallel(
 	promptTokenIDs := s.clientPromptTokenIDs(body)
 	prefillRequest[reqcommon.FieldKVTransferParams] = prefillKV
 	setPromptTokenIDs(prefillKV, promptTokenIDs)
+	addDropPulledCopyHint(prefillRequest, source)
 	reqcommon.CapSingleToken(prefillRequest, apiType)
 
 	pbody, err := json.Marshal(prefillRequest)

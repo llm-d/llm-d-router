@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -79,6 +80,9 @@ type p2pRouting struct {
 type kvSource struct {
 	kvRequestID string
 	p2pPeer
+	// dropPulledCopy records that the body carried the kv_hints action that
+	// drops the copies pulled from this source.
+	dropPulledCopy bool
 }
 
 // params returns the block in its kv_transfer_params wire shape.
@@ -132,6 +136,9 @@ func (s *Server) handleP2P(w http.ResponseWriter, r *http.Request, prefillPodHos
 	}
 	toolFields, _ := captureInferenceToolCallingRequest(r, apiType, original)
 
+	// source.dropPulledCopy is not applied here. The decoder reads the prompt
+	// from the prefiller's CPU tier, so dropping the pulled part would take it
+	// from the decoder of any other request that shares the prefix.
 	source := p2p.pullSource(logger)
 
 	kvRequestID := newUUID()
@@ -420,6 +427,41 @@ func addP2PPullToPrefill(prefillKVParams map[string]any, source *kvSource) {
 	}
 }
 
+// addDropPulledCopyHint adds the kv_hints action that drops the pulled CPU
+// copies to the request that pulls from source, when the EPP asked for it. Only
+// that request may carry the action.
+func addDropPulledCopyHint(body map[string]any, source *kvSource) {
+	if source != nil && source.dropPulledCopy {
+		reqcommon.AddDropPulledCopyHint(body)
+	}
+}
+
+// withoutDropPulledCopyHint removes the kv_hints action that drops pulled CPU
+// copies from a request whose source the sidecar ignores. Any other body is
+// forwarded byte for byte, so only a request with the action is parsed. ok is
+// false when it answered the client itself.
+func withoutDropPulledCopyHint(w http.ResponseWriter, r *http.Request) (_ *http.Request, ok bool) {
+	if r.Body == nil || isGRPCRequest(r) {
+		return r, true
+	}
+	raw, err := readBody(r)
+	_ = r.Body.Close()
+	if err != nil {
+		if writeErr := errorJSONInvalid(w, r, fmt.Errorf("failed to read request body: %w", err)); writeErr != nil {
+			log.FromContext(r.Context()).Error(writeErr, "failed to send error response to client")
+		}
+		return r, false
+	}
+	if bytes.Contains(raw, []byte(reqcommon.FieldKVHints)) {
+		if body, err := reqcommon.DecodeRequestBody(raw, nil); err == nil && reqcommon.TakeDropPulledCopyHint(body) {
+			if cleaned, err := json.Marshal(body); err == nil {
+				raw = cleaned
+			}
+		}
+	}
+	return cloneRequestWithBody(r.Context(), r, raw), true
+}
+
 // kvSourceFromBody removes kv_transfer_params.remote_kv_source from the parsed
 // body, and kv_transfer_params itself when that was its only key, and reports
 // whether the source was present. It returns the source when the block is
@@ -427,7 +469,8 @@ func addP2PPullToPrefill(prefillKVParams map[string]any, source *kvSource) {
 // remote_host and an integer remote_port in the TCP range, with the host on
 // the SSRF allowlist. Only those three fields are kept; any other key in the
 // block is dropped. A rejected block is logged and dropped, so the request
-// proceeds without a pull.
+// proceeds without a pull. The kv_hints action that drops the pulled copies is
+// removed with the source and recorded on it.
 func (s *Server) kvSourceFromBody(logger logr.Logger, clientIP string, requestData map[string]any) (source *kvSource, present bool) {
 	// kv_transfer_params stays as json.RawMessage in the decoded body (it is
 	// deliberately not in inspectedRequestFields), so parse the raw form.
@@ -473,6 +516,7 @@ func (s *Server) kvSourceFromBody(logger logr.Logger, clientIP string, requestDa
 	// Remove the source key, leaving other keys (including prompt_token_ids)
 	// as untouched raw bytes.
 	delete(rawParams, reqcommon.FieldRemoteKVSource)
+	dropPulledCopy := reqcommon.TakeDropPulledCopyHint(requestData)
 	if len(rawParams) == 0 {
 		delete(requestData, reqcommon.FieldKVTransferParams)
 	} else if cleaned, err := json.Marshal(rawParams); err == nil {
@@ -483,7 +527,11 @@ func (s *Server) kvSourceFromBody(logger logr.Logger, clientIP string, requestDa
 		logger.Info("ignoring malformed remote_kv_source in request body", "value", string(sourceRaw))
 		return nil, true
 	}
-	return s.validateKVSourceBlock(logger, clientIP, block), true
+	source = s.validateKVSourceBlock(logger, clientIP, block)
+	if source != nil {
+		source.dropPulledCopy = dropPulledCopy
+	}
+	return source, true
 }
 
 // validateKVSourceBlock returns the source when block is a well formed
@@ -546,6 +594,7 @@ func (s *Server) decodeWithP2PSource(w http.ResponseWriter, r *http.Request, p2p
 	sourceKVParams := map[string]any{reqcommon.FieldRemoteKVSource: source.params()}
 	setPromptTokenIDs(sourceKVParams, s.clientPromptTokenIDs(requestData))
 	requestData[reqcommon.FieldKVTransferParams] = sourceKVParams
+	addDropPulledCopyHint(requestData, source)
 
 	logger.Info("running P2P source protocol",
 		"kv_request_id", source.kvRequestID,

@@ -26,7 +26,7 @@ import (
 
 func scanSGLangGenerate(_ *http.Request, frame []byte) (grpcScanResult, error) {
 	// A top-level wire scan replaces a full proto.Unmarshal. It drops client
-	// bootstrap fields, and both legs then send genReq.Payload without a copy.
+	// bootstrap, DP-rank, and kv_hints fields, and both legs then send genReq.Payload without a copy.
 	// The SGLang worker validates nested fields.
 	genReq, err := sglangwire.ScanGenerateRequest(frame[grpcframe.HeaderLen:])
 	if err != nil {

@@ -478,18 +478,19 @@ func TestSGLangGRPCParser_DropTransferFields(t *testing.T) {
 		require.Nil(t, dropped)
 	})
 
-	t.Run("drops bootstrap and dp rank fields and reports names", func(t *testing.T) {
+	t.Run("drops bootstrap, dp rank, and kv_hints fields and reports names", func(t *testing.T) {
 		framed, err := grpcframe.MarshalProto(&sglangapiv1.GenerateRequest{
 			Text:                &sglangapiv1.StringOrList{Value: &sglangapiv1.StringOrList_One{One: "hello"}},
 			BootstrapHost:       &sglangapiv1.OptionalStringOrList{Value: &sglangapiv1.OptionalStringOrList_One{One: &sglangapiv1.OptionalString{Value: proto.String("10.0.0.1")}}},
 			RoutedDpRank:        proto.Int64(2),
 			DisaggPrefillDpRank: proto.Int64(4),
+			KvHints:             &sglangapiv1.KvHintsEnvelopeOrList{Value: &sglangapiv1.KvHintsEnvelopeOrList_One{One: &sglangapiv1.KvHintsEnvelope{}}},
 		})
 		require.NoError(t, err)
 
 		rewritten, dropped, err := parser.DropTransferFields(fwkrequest.PayloadBytes(framed))
 		require.NoError(t, err)
-		require.Equal(t, []string{"bootstrap_host", "routed_dp_rank", "disagg_prefill_dp_rank"}, dropped)
+		require.Equal(t, []string{"bootstrap_host", "routed_dp_rank", "disagg_prefill_dp_rank", "kv_hints"}, dropped)
 
 		wireBytes, err := rewritten.Marshal()
 		require.NoError(t, err)
@@ -500,6 +501,7 @@ func TestSGLangGRPCParser_DropTransferFields(t *testing.T) {
 		require.Nil(t, out.BootstrapHost)
 		require.Nil(t, out.RoutedDpRank)
 		require.Nil(t, out.DisaggPrefillDpRank)
+		require.Nil(t, out.KvHints)
 		require.Equal(t, "hello", out.GetText().GetOne())
 	})
 }

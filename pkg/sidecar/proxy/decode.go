@@ -263,6 +263,7 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 		// to continue the last assistant message rather than start a new one.
 		if chunkIndex > 0 {
 			delete(chunkReq, reqcommon.FieldKVTransferParams)
+			reqcommon.TakeDropPulledCopyHint(chunkReq)
 			chunkReq[reqcommon.FieldContinueFinalMessage] = true
 			chunkReq[reqcommon.FieldAddGenerationPrompt] = false
 			content, _ := json.Marshal(prefix + textAccum.String())

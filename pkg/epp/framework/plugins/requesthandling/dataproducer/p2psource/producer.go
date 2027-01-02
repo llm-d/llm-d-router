@@ -37,6 +37,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/observability/logging"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -68,6 +69,10 @@ type Config struct {
 	// best peer must hold beyond the pod computing the prefix for the header
 	// to be set. Must be >= 1; defaults to 1.
 	MinCachedTokenDelta int `json:"minCachedTokenDelta,omitempty"`
+	// DropPulledCopies, when true, adds the kv_hints action that makes the
+	// engine drop the CPU copies the request pulled from a peer when the
+	// request finishes. Off by default.
+	DropPulledCopies bool `json:"dropPulledCopies,omitempty"`
 	// PrefillProfileName is the disaggregation prefill profile name, matching
 	// the disagg-profile-handler's profiles.prefill. Empty follows the prefill
 	// profile name in the scheduling result, then "prefill".
@@ -280,6 +285,7 @@ type Producer struct {
 	reusablePrefixTokensDataKey plugin.DataKey
 	decisionDataKey             plugin.DataKey
 	minCachedTokenDelta         int
+	dropPulledCopies            bool
 	prefillProfile              string
 	p2pConnectorPort            int
 	attrKeyValue                plugin.DataKey
@@ -383,6 +389,7 @@ func New(name string, cfg Config) *Producer {
 		reusablePrefixTokensDataKey: attrprefix.ReusablePrefixTokensDataKey.WithNonEmptyProducerName(name),
 		decisionDataKey:             attrprefix.P2PSourceDecisionDataKey.WithNonEmptyProducerName(name),
 		minCachedTokenDelta:         minCachedTokenDelta,
+		dropPulledCopies:            cfg.DropPulledCopies,
 		prefillProfile:              cfg.PrefillProfileName,
 		p2pConnectorPort:            p2pConnectorPort,
 		attrKeyValue:                plugin.NewDataKey("best-match", PluginType).WithNonEmptyProducerName(name),
@@ -795,9 +802,20 @@ func (p *Producer) PreRequest(ctx context.Context, request *scheduling.Inference
 	outcome = p2psourceconstants.OutcomePulled
 	pulledTokens = delta
 	recordPredictedPulledTokens(p.typedName.Name, role, delta)
+	dropPulledCopy := false
+	if p.dropPulledCopies && best.hasTierData {
+		if _, hasRemoteDecoder := params[reqcommon.FieldRemoteDecoder]; !hasRemoteDecoder {
+			request.Body.MutatePayloadMap(func(payload fwkrequest.PayloadMap) {
+				dropPulledCopy = reqcommon.AddDropPulledCopyHint(payload)
+			})
+		}
+	}
 	routing.SetRoutingHeader(request.Headers, routing.KVCacheSourceHeader, net.JoinHostPort(best.address, strconv.Itoa(best.p2pPort)))
 	if logDecision {
 		kv = append(kv, "p2pPort", best.p2pPort)
+		if p.dropPulledCopies {
+			kv = append(kv, "dropPulledCopy", dropPulledCopy)
+		}
 	}
 	if p.pulls != nil {
 		p.pulls.acquire(ctx, request.RequestID, best.id, best.endpoint, best.rankIndex, delta, waitingQueueSize(endpoint) == 0)

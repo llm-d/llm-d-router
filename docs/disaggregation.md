@@ -746,7 +746,13 @@ carries `{"remote_kv_source": {...}}` alone. A malformed or disallowed source is
 removed from the body and the request proceeds without a pull, as is a source whose
 host and port are the prefill pod's own P2P tier address. A connector that
 cannot pull over the P2P tier does not read the field: only `offloading`, or
-NIXLv2 with `--enable-p2p-pull`, honors it. For the pulled blocks to be servable, the source
+NIXLv2 with `--enable-p2p-pull`, honors it. With `dropPulledCopies: true` on
+`p2p-source-producer`, the EPP adds a `kv_hints` action next to the source that
+[drops the pulled CPU copies](../pkg/epp/framework/plugins/requesthandling/dataproducer/p2psource/README.md#dropping-pulled-cpu-copies)
+when the request finishes. The sidecar puts that action only on the request that pulls,
+and removes it when it ignores or rejects the source. Under `offloading` disaggregation
+it always removes the action, because the decoder reads the prompt from the prefiller's
+CPU tier. For the pulled blocks to be servable, the source
 pod must offload its generated (decode-phase) KV: set `offload_prompt_only:
 false` in its `kv_connector_extra_config` (the default `true` offloads only
 prefill blocks).
