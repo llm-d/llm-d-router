@@ -350,6 +350,7 @@ func (s *Server) runPDPipeline(
 
 	modifiedBody, err := json.Marshal(body)
 	if err != nil {
+		cancelECMooncakePushes(r.Context())
 		logger.Error(err, "failed to marshal request after encoder", "requestID", requestID)
 		if writeErr := errorJSONInvalid(w, r, err); writeErr != nil {
 			logger.Error(writeErr, "failed to send error response to client", "requestID", requestID)
@@ -380,6 +381,10 @@ func (s *Server) runPDPipeline(
 		v.Info("forwarding request after encoder", kv...)
 	}
 
+	if cancelDisconnectedECMooncake(ctx) {
+		return
+	}
+
 	if len(prefillEndPoint) > 0 {
 		logger.V(logging.DEBUG).Info("using P/D protocol after encoder", "prefiller", prefillEndPoint)
 		s.handlePDConnector(w, pdRequest, prefillEndPoint, p2pRouting{prefill: p2p.prefill, source: p2p.source}, apiType)
@@ -407,5 +412,6 @@ func (s *Server) runPDPipeline(
 	observeStageDuration(r.Context(), routing.StageDecode, time.Since(decodeStart))
 	if decodeStatus.failed() {
 		observeStageError(r.Context(), routing.StageDecode)
+		cancelRejectedECMooncake(r.Context(), decodeStatus.statusCode)
 	}
 }

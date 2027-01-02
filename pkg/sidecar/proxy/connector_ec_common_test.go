@@ -452,7 +452,7 @@ func TestHandleEC_EncoderErrorStatus(t *testing.T) {
 
 				encoderURL, err := url.Parse(encoder.URL)
 				require.NoError(t, err)
-				srv := NewProxy(Config{Port: "0", DecoderURL: encoderURL})
+				srv := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePort: invalidECMooncakePort})
 				srv.logger = log.Log
 
 				var dispatched bool

@@ -61,6 +61,7 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 
 	dpRank, prefillKV, decodeKV, err := s.prepareMooncakeKVParams(r.Context(), prefillPodHostPort)
 	if err != nil {
+		cancelECMooncakePushes(r.Context())
 		failMooncakeBootstrap(w, r, prefillPodHostPort, err)
 		return
 	}
@@ -108,6 +109,10 @@ func (s *Server) handleMooncake(w http.ResponseWriter, r *http.Request, prefillP
 		trace.Info("Decode request", logBodyBytesKey, len(decodeBody))
 	}
 
+	// A cache hit or a shared query can succeed after this caller disconnected.
+	if cancelDisconnectedECMooncake(r.Context()) {
+		return
+	}
 	writer, evictIfFailed := s.trackMooncakeEngineMap(r.Context(), w, prefillPodHostPort)
 	defer evictIfFailed()
 	streaming, _ := requestData[reqcommon.FieldStream].(bool)

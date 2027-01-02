@@ -221,6 +221,9 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 
 	for {
 		if ctx.Err() != nil {
+			if chunkIndex == 0 {
+				cancelDisconnectedECMooncakeDecoder(ctx)
+			}
 			if streamingEnabled && chunkIndex > 0 {
 				fmt.Fprintf(w, "%s\n\n", reqcommon.SSEDone)
 				if flusher, ok := w.(http.Flusher); ok {
@@ -285,6 +288,10 @@ func (s *Server) runChunkedDecodeFromMap(w http.ResponseWriter, r *http.Request,
 			return
 		}
 
+		// Serializing the first chunk can outlive the client connection.
+		if chunkIndex == 0 && cancelDisconnectedECMooncakeDecoder(ctx) {
+			return
+		}
 		logger.V(logging.DEBUG).Info("chunked decode: dispatching chunk",
 			"chunk", chunkIndex, "chunkBudget", chunkBudget, "totalTokensSoFar", totalTokens)
 

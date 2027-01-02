@@ -82,13 +82,17 @@ func (it *ecMooncakeItem) transferItem() map[string]any {
 	return map[string]any{ecMooncakeFieldMMHash: it.ecMMHash, ecMooncakeFieldTransferID: it.transferID}
 }
 
+func (s *Server) ecMooncakeConsumerHost(prefillEndPoint string) string {
+	if prefillEndPoint != "" {
+		return routing.ExtractHost(prefillEndPoint)
+	}
+	return s.config.ECMooncakePodIP
+}
+
 // ecMooncakeConsumerZMQ returns the TP-rank-0 control address of the EC
 // consumer for a request routed to prefillEndPoint.
 func (s *Server) ecMooncakeConsumerZMQ(prefillEndPoint string) (string, error) {
-	host := s.config.ECMooncakePodIP
-	if prefillEndPoint != "" {
-		host = routing.ExtractHost(prefillEndPoint)
-	}
+	host := s.ecMooncakeConsumerHost(prefillEndPoint)
 	if host == "" {
 		return "", errors.New("no ec-mooncake consumer address: request has no prefiller and --ec-mooncake-pod-ip is unset")
 	}
@@ -190,10 +194,10 @@ func (s *Server) fanoutEncoderMooncake(
 		return nil
 	}
 
-	if err := s.fanoutEncoder(ctx, baseReq, originalRequest, parts, encoderHostPorts, requestID, apiType, prepare, perItem); err != nil {
-		return nil, err
-	}
-	return items, nil
+	// A failed encoder response can race with a push, even for the item
+	// that failed. Keep every locally assigned ID once fanout has started.
+	err = s.fanoutEncoder(ctx, baseReq, originalRequest, parts, encoderHostPorts, requestID, apiType, prepare, perItem)
+	return items, err
 }
 
 // applyECMooncakeItems writes the encoder results into the consumer request:
@@ -394,7 +398,20 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 
 		encodeStart := time.Now()
 		items, err := s.fanoutEncoderMooncake(r.Context(), r, body, encodeEndPoints, requestID, apiType, prefillEndPoint)
+		if len(items) > 0 {
+			pushes := &ecMooncakePushes{
+				host:              s.ecMooncakeConsumerHost(prefillEndPoint),
+				port:              s.config.ECMooncakePort,
+				transferIDs:       make([]string, len(items)),
+				decoderIsConsumer: prefillEndPoint == "",
+			}
+			for i := range items {
+				pushes.transferIDs[i] = items[i].transferID
+			}
+			r = r.WithContext(context.WithValue(r.Context(), ecMooncakePushesKey, pushes))
+		}
 		if err != nil {
+			cancelECMooncakePushes(r.Context())
 			// A client that disconnects during encode fails it without an
 			// encoder failure: the encoder proxy answers 502 itself before the
 			// response headers and aborts the body copy after them.
@@ -411,6 +428,7 @@ func (s *Server) handleECMooncake(w http.ResponseWriter, r *http.Request, prefil
 			observeStageDuration(r.Context(), routing.StageEncode, time.Since(encodeStart))
 			rewritten, transfers, err := applyECMooncakeItems(body, items, apiType)
 			if err != nil {
+				cancelECMooncakePushes(r.Context())
 				fail(fmt.Errorf("failed to rewrite request after encoder: %w", err))
 				return
 			}

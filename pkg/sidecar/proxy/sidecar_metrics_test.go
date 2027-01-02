@@ -344,7 +344,7 @@ func TestHandleECEncodeMetrics(t *testing.T) {
 				require.NoError(t, err)
 
 				// ECMooncakePodIP names the local decoder as the ec-mooncake consumer.
-				s := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePodIP: "10.0.0.9"})
+				s := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePodIP: "127.0.0.1", ECMooncakePort: invalidECMooncakePort})
 				s.logger = log.Log
 				decoderCalled := false
 				s.decoderProxy = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -395,7 +395,7 @@ func TestHandleECEncodeClientCancel(t *testing.T) {
 			encoderURL, err := url.Parse(encoder.URL)
 			require.NoError(t, err)
 
-			s := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePodIP: "10.0.0.9"})
+			s := NewProxy(Config{Port: "0", DecoderURL: encoderURL, ECMooncakePodIP: "127.0.0.1", ECMooncakePort: invalidECMooncakePort})
 			var mu sync.Mutex
 			var logged []string
 			s.logger = funcr.New(func(prefix, args string) {
