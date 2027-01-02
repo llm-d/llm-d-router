@@ -1345,9 +1345,9 @@ lose precision.
 Forwarding custom entries requires a gRPC worker newer than v0.35.0.
 Workers running v0.35.0 ignore field 21 without error.
 
-The coordinator uses the first nonempty `cache_salt` from `sampling_params.vllm_xargs`,
-the top level, then `sampling_params.extra_args`. Workers bypass the prefix cache if
-`sampling_params.skip_reading_prefix_cache` or any `bypass_prefix_cache` flag is true.
+The coordinator uses the first nonempty `cache_salt` from the top level,
+`sampling_params.vllm_xargs`, then `sampling_params.extra_args`. Workers bypass the
+prefix cache if `sampling_params.skip_reading_prefix_cache` or any `bypass_prefix_cache` flag is true.
 Native gRPC routes always call upstream gRPC methods regardless of `worker_protocol`.
 
 With [loopback](#pod-local-vllm-frontend) enabled, eligible text requests use
