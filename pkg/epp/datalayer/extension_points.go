@@ -25,8 +25,8 @@ package datalayer
 import (
 	"fmt"
 	"slices"
+	"strings"
 
-	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
@@ -55,11 +55,17 @@ const (
 	unknownStage = -1
 )
 
+// extractorExtensionPoint names the background extraction an Extractor
+// performs, outside the request path and ahead of every request-path extension
+// point. No plugin declares it: it is the answer for a plugin that implements
+// no extension point this package knows.
+const extractorExtensionPoint = "Extractor"
+
 // extensionPointStages maps each declarable extension point to its stage.
 // DataProducer is absent: its stage depends on the phase the producer resolved
 // to, which stageOf reads from the resolved phases.
 var extensionPointStages = map[string]int{
-	fwkdl.ExtractorExtensionPoint:                   extractorStage,
+	extractorExtensionPoint:                         extractorStage,
 	fwkrh.RequestHeaderExtensionPoint:               requestHeaderStage,
 	fwkfc.FlowControlExtensionPoint:                 flowControlStage,
 	fwkrh.RequestHandlingDataProducerExtensionPoint: requestHandlingProducerStage,
@@ -192,7 +198,7 @@ func implementedExtensionPoints(p plugin.Plugin) []string {
 		}
 	}
 	if len(points) == 0 {
-		return []string{fwkdl.ExtractorExtensionPoint}
+		return []string{extractorExtensionPoint}
 	}
 	return points
 }
@@ -237,8 +243,22 @@ type keyExtensionPoints struct {
 	implemented []string
 }
 
+// sortedDataKeys returns the keys of declarations in name order. Map iteration
+// order is random, so a plugin carrying two invalid declarations would
+// otherwise report either of them.
+func sortedDataKeys(declarations map[plugin.DataKey]any) []plugin.DataKey {
+	keys := make([]plugin.DataKey, 0, len(declarations))
+	for key := range declarations {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b plugin.DataKey) int { return strings.Compare(a.String(), b.String()) })
+	return keys
+}
+
 // resolveKeyExtensionPoints resolves the extension points of every key a
-// plugin declares, and validates the explicit declarations.
+// plugin declares, and validates the explicit declarations. Required is
+// resolved before Optional, and each in key order, so the same declaration is
+// reported every run.
 func resolveKeyExtensionPoints(p plugin.Plugin) (keyExtensionPoints, error) {
 	implemented := implementedExtensionPoints(p)
 	resolved := keyExtensionPoints{
@@ -249,8 +269,9 @@ func resolveKeyExtensionPoints(p plugin.Plugin) (keyExtensionPoints, error) {
 	typedName := p.TypedName()
 
 	if producer, ok := p.(plugin.ProducerPlugin); ok {
-		for key, declaration := range producer.Produces() {
-			declared := plugin.DataExtensionPoints(declaration)
+		produces := producer.Produces()
+		for _, key := range sortedDataKeys(produces) {
+			declared := plugin.DataExtensionPoints(produces[key])
 			if err := validateDeclaredExtensionPoints(typedName, key, "produced", declared, implemented); err != nil {
 				return keyExtensionPoints{}, err
 			}
@@ -260,10 +281,16 @@ func resolveKeyExtensionPoints(p plugin.Plugin) (keyExtensionPoints, error) {
 	if consumer, ok := p.(plugin.ConsumerPlugin); ok {
 		deps := consumer.Consumes()
 		for _, keys := range []map[plugin.DataKey]any{deps.Required, deps.Optional} {
-			for key, declaration := range keys {
-				declared := plugin.DataExtensionPoints(declaration)
+			for _, key := range sortedDataKeys(keys) {
+				declared := plugin.DataExtensionPoints(keys[key])
 				if err := validateDeclaredExtensionPoints(typedName, key, "consumed", declared, implemented); err != nil {
 					return keyExtensionPoints{}, err
+				}
+				// A key declared both Required and Optional is read where
+				// Required says: the Optional declaration is still validated,
+				// and adds nothing over the read that already has to happen.
+				if _, resolvedAlready := resolved.consumes[key]; resolvedAlready {
+					continue
 				}
 				resolved.consumes[key] = declaredExtensionPoints(declared, implemented)
 			}

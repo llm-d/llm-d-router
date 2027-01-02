@@ -237,6 +237,9 @@ func (e *ScopedEndpoint) Clone() fwkdl.AttributeMap {
 // extension point the plugin does not implement, which is how a caller naming
 // a point outside the plugin's hooks -- a test harness, or a hook this package
 // does not model -- keeps the plugin's whole declaration.
+//
+// byExtensionPoint is nil when every hook reaches the union, which is every
+// plugin with one hook and every plugin whose keys name no hook.
 type scopeSpec struct {
 	byExtensionPoint map[string]*hookScope
 	union            hookScope
@@ -250,6 +253,9 @@ type hookScope struct {
 
 // scopeFor returns the key sets that apply at extensionPoint.
 func (s *scopeSpec) scopeFor(extensionPoint string) *hookScope {
+	if s.byExtensionPoint == nil {
+		return &s.union
+	}
 	if hook, ok := s.byExtensionPoint[extensionPoint]; ok {
 		return hook
 	}
@@ -320,39 +326,57 @@ func buildScopeSpec(p fwkplugin.Plugin) *scopeSpec {
 		}
 	}
 
-	spec := &scopeSpec{
-		byExtensionPoint: make(map[string]*hookScope, len(resolved.implemented)),
-		union:            newHookScope(),
+	spec := &scopeSpec{union: newHookScope()}
+	for key := range resolved.produces {
+		spec.union.allowedPut[key] = struct{}{}
+		// A producer may read back its own output.
+		spec.union.allowedGet[key] = struct{}{}
 	}
+	for key := range resolved.consumes {
+		spec.union.allowedGet[key] = struct{}{}
+	}
+	// One hook reaches every key the plugin declares, since a declaration may
+	// only name a hook the plugin implements.
+	if len(resolved.implemented) <= 1 {
+		return spec
+	}
+
+	spec.byExtensionPoint = make(map[string]*hookScope, len(resolved.implemented))
 	for _, extensionPoint := range resolved.implemented {
 		hook := newHookScope()
 		for _, name := range runtimeExtensionPointNames(extensionPoint) {
 			spec.byExtensionPoint[name] = &hook
 		}
 	}
-
 	for key, points := range resolved.produces {
-		spec.union.allowedPut[key] = struct{}{}
-		spec.union.allowedGet[key] = struct{}{}
 		for _, extensionPoint := range points {
 			if hook, ok := spec.byExtensionPoint[extensionPoint]; ok {
 				hook.allowedPut[key] = struct{}{}
 			}
 		}
-		// A producer may read back its own output, from any of its own hooks:
-		// one hook stashes a value for another to pair with its own result.
+		// The read-back crosses the plugin's own hooks: one hook stashes a
+		// value for another to pair with its own result.
 		for _, hook := range spec.byExtensionPoint {
 			hook.allowedGet[key] = struct{}{}
 		}
 	}
 	for key, points := range resolved.consumes {
-		spec.union.allowedGet[key] = struct{}{}
 		for _, extensionPoint := range points {
 			if hook, ok := spec.byExtensionPoint[extensionPoint]; ok {
 				hook.allowedGet[key] = struct{}{}
 			}
 		}
 	}
+	// Each hook's sets are filled from the same keys as the union and only ever
+	// a subset of it, so equal sizes mean equal sets: no key named a hook, and
+	// the per-hook lookup would answer the union at every invocation.
+	for _, hook := range spec.byExtensionPoint {
+		if len(hook.allowedPut) != len(spec.union.allowedPut) ||
+			len(hook.allowedGet) != len(spec.union.allowedGet) {
+			return spec
+		}
+	}
+	spec.byExtensionPoint = nil
 	return spec
 }
 

@@ -419,6 +419,37 @@ func producedKeySet(handle plugin.Handle) map[string]bool {
 	return producedKeys
 }
 
+// Layers of plugin execution order, lower value meaning earlier execution.
+//
+// Deprecated: ordering is resolved per extension point from each plugin's own
+// declarations, so nothing reads these. They may be removed after two minor
+// releases.
+const (
+	// RequestHeaderLayer holds RequestHeaderProcessors, which run after request
+	// assembly and before flow control admission.
+	//
+	// Deprecated: ordering no longer reads this.
+	RequestHeaderLayer = 0
+	// Deprecated: ordering no longer reads this.
+	FlowControlLayer = 1
+	// RequestHandlingProducerLayer holds DataProducers in DataProducerPhaseRequestHandling.
+	//
+	// Deprecated: ordering no longer reads this.
+	RequestHandlingProducerLayer = 2
+	// ScreenerLayer holds screeners, which run between the two DataProducer phases.
+	//
+	// Deprecated: ordering no longer reads this.
+	ScreenerLayer = 3
+	// Deprecated: ordering no longer reads this.
+	RequestControlLayer = 4
+	// Deprecated: ordering no longer reads this.
+	SchedulingLayer = 5
+	// DefaultLayer is for plugins that don't fit into a known layer.
+	//
+	// Deprecated: ordering no longer reads this.
+	DefaultLayer = -1
+)
+
 // dependencyEdge is one resolved dependency between a producer and a consumer
 // of the same data key. extensionPoint names the point both sides use, and is
 // empty for a dependency whose two sides use different ones: that edge belongs
@@ -431,14 +462,16 @@ type dependencyEdge struct {
 }
 
 // buildDependencyEdges validates every dependency among the plugins and returns
-// the edges of each extension point.
+// its edges: one untagged edge per dependency, and one tagged with each
+// extension point both sides use.
 //
 // A dependency is valid when the earliest stage that writes the key is not
-// after the earliest stage that reads it. Ordering edges are kept only where a
-// producing and a consuming extension point coincide: a key written in Produce
-// and read in PreRequest constrains the stages, not the order of either hook's
-// own plugin list, and an edge across hooks would make two plugins that read
-// each other's keys from different hooks look like a cycle.
+// after the earliest stage that reads it. The untagged edge carries the
+// dependency into the flat order, which describes the whole request sequence,
+// so a key exchanged across two hooks still orders the pair there and a cycle
+// across hooks is still reported. A tagged edge is added only where a producing
+// and a consuming extension point coincide, so that same key does not order
+// either hook's own plugin list.
 func buildDependencyEdges(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin,
 	resolved map[string]keyExtensionPoints, producerPhases map[string]fwkrh.DataProducerPhase) ([]dependencyEdge, error) {
 	producerNames := make([]string, 0, len(producers))
@@ -459,11 +492,7 @@ func buildDependencyEdges(producers map[string]plugin.ProducerPlugin, consumers 
 		if produces == nil {
 			continue
 		}
-		producedKeys := make([]plugin.DataKey, 0, len(produces))
-		for key := range produces {
-			producedKeys = append(producedKeys, key)
-		}
-		slices.SortFunc(producedKeys, func(a, b plugin.DataKey) int { return strings.Compare(a.String(), b.String()) })
+		producedKeys := sortedDataKeys(produces)
 
 		for _, cName := range consumerNames {
 			if pName == cName {
@@ -497,7 +526,7 @@ func buildDependencyEdges(producers map[string]plugin.ProducerPlugin, consumers 
 				if prodStage > consStage {
 					msg := fmt.Sprintf("invalid plugin layer execution order: producer %s needs to be executed before consumer %s; it writes data key %s at %v and the consumer reads it at %v",
 						pName, cName, producedKey.String(), prodPoints, consPoints)
-					if _, isProducer := producer.(fwkrh.DataProducer); isProducer &&
+					if prodStage == schedulingProducerStage &&
 						(consStage == requestHandlingProducerStage || consStage == screenerStage) {
 						msg += "; run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
 					}
@@ -521,9 +550,10 @@ func buildDependencyEdges(producers map[string]plugin.ProducerPlugin, consumers 
 }
 
 // buildDAG returns the dependency graph over every extension point, with an
-// edge from each consumer to the producers whose keys it reads at the same
-// extension point. It resolves each plugin's extension points from its own
-// declarations; a declaration it cannot resolve is reported as an error.
+// edge from each consumer to every producer whose keys it reads, whether or
+// not the two sides share an extension point. It resolves each plugin's
+// extension points from its own declarations; a declaration it cannot resolve
+// is reported as an error.
 func buildDAG(producers map[string]plugin.ProducerPlugin, consumers map[string]plugin.ConsumerPlugin,
 	producerPhases map[string]fwkrh.DataProducerPhase) (map[string][]string, error) {
 	pluginMap := make(map[string]plugin.Plugin, len(producers)+len(consumers))

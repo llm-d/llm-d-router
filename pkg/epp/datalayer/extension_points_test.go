@@ -42,6 +42,16 @@ func (m *mockProducerPreRequest) PreRequest(context.Context, *fwksched.Inference
 	return nil
 }
 
+// mockScreenerPreRequest implements both Screener and PreRequest, so one
+// declaration can name which of the two reads a key.
+type mockScreenerPreRequest struct {
+	mockScreener
+}
+
+func (m *mockScreenerPreRequest) PreRequest(context.Context, *fwksched.InferenceRequest, *fwksched.SchedulingResult) error {
+	return nil
+}
+
 // mockExtractor implements no request-path extension point, as a datalayer
 // extractor does.
 type mockExtractor struct {
@@ -133,17 +143,17 @@ func TestImplementedExtensionPointsResolution(t *testing.T) {
 		want   []string
 	}{
 		{
-			name:   "single hook resolves to its sole extension point",
+			name:   "single_hook_resolves_to_its_sole_extension_point",
 			plugin: &mockScreener{name: "screener", consumes: map[fwkplugin.DataKey]any{key: nil}},
 			want:   []string{fwkrh.ScreenerExtensionPoint},
 		},
 		{
-			name:   "extractor resolves to the pre-request stage every hook can read",
+			name:   "extractor_resolves_to_the_pre_request_stage_every_hook_can_read",
 			plugin: &mockExtractor{name: "extractor", produces: map[fwkplugin.DataKey]any{key: nil}},
-			want:   []string{fwkdl.ExtractorExtensionPoint},
+			want:   []string{extractorExtensionPoint},
 		},
 		{
-			name: "multi-hook plugin resolves to every hook it implements",
+			name: "multi_hook_plugin_resolves_to_every_hook_it_implements",
 			plugin: &mockProducerPreRequest{mockDataProducerP{
 				name: "producer-prerequest", produces: map[fwkplugin.DataKey]any{key: nil},
 			}},
@@ -173,7 +183,7 @@ func TestImplementedExtensionPointsResolution(t *testing.T) {
 func TestResolveKeyExtensionPointsRejectsBadDeclarations(t *testing.T) {
 	key := fwkplugin.NewDataKey("declared", "mock")
 
-	t.Run("unknown extension point", func(t *testing.T) {
+	t.Run("unknown_extension_point", func(t *testing.T) {
 		p := &mockDataProducerP{name: "producer", produces: map[fwkplugin.DataKey]any{
 			key: fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{"NotAHook"}},
 		}}
@@ -185,7 +195,7 @@ func TestResolveKeyExtensionPointsRejectsBadDeclarations(t *testing.T) {
 		assert.Contains(t, err.Error(), "producer", "the error names the plugin")
 	})
 
-	t.Run("extension point the plugin does not implement", func(t *testing.T) {
+	t.Run("extension_point_the_plugin_does_not_implement", func(t *testing.T) {
 		p := &mockDataProducerP{name: "producer", produces: map[fwkplugin.DataKey]any{
 			key: fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint}},
 		}}
@@ -195,7 +205,7 @@ func TestResolveKeyExtensionPointsRejectsBadDeclarations(t *testing.T) {
 		assert.Contains(t, err.Error(), fwkrh.PreRequestExtensionPoint)
 	})
 
-	t.Run("consumed declaration is checked too", func(t *testing.T) {
+	t.Run("consumed_declaration_is_checked_too", func(t *testing.T) {
 		p := &mockScreener{name: "screener", optional: map[fwkplugin.DataKey]any{
 			key: fwkplugin.ConsumedData{Type: nil, ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint}},
 		}}
@@ -204,7 +214,7 @@ func TestResolveKeyExtensionPointsRejectsBadDeclarations(t *testing.T) {
 		assert.Contains(t, err.Error(), "consumed data key")
 	})
 
-	t.Run("declared hook the plugin implements is accepted", func(t *testing.T) {
+	t.Run("declared_hook_the_plugin_implements_is_accepted", func(t *testing.T) {
 		p := &mockProducerPreRequest{mockDataProducerP{
 			name: "producer-prerequest", produces: map[fwkplugin.DataKey]any{
 				key: fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint}},
@@ -221,7 +231,7 @@ func TestResolveKeyExtensionPointsRejectsBadDeclarations(t *testing.T) {
 // read by a screener or a filter.
 func TestStageOrderFollowsTheLifecycle(t *testing.T) {
 	ordered := []string{
-		fwkdl.ExtractorExtensionPoint,
+		extractorExtensionPoint,
 		fwkrh.RequestHeaderExtensionPoint,
 		fwkfc.FlowControlExtensionPoint,
 		fwkrh.RequestHandlingDataProducerExtensionPoint,
@@ -270,13 +280,19 @@ func TestResolveDataProducerPhasesIgnoresPreRequestOnlyDependencies(t *testing.T
 	}}
 	screener := &mockScreener{name: "rollout-screener", consumes: map[fwkplugin.DataKey]any{prefix: nil}}
 
-	phases := ResolveDataProducerPhases([]fwkplugin.Plugin{p2p, inflight, screener}, nil)
+	// Seeding inflight-load-producer in the RequestHandling phase puts it on the
+	// promotion queue, which is the only way its read of the decision key is
+	// looked at: an unseeded producer never asks what it consumes.
+	explicit := map[string]fwkrh.DataProducerPhase{
+		"inflight-load-producer": fwkrh.DataProducerPhaseRequestHandling,
+	}
+	phases := ResolveDataProducerPhases([]fwkplugin.Plugin{p2p, inflight, screener}, explicit)
 
 	assert.Equal(t, fwkrh.DataProducerPhaseScheduling, phases["p2p-source-producer"],
 		"a key written only in PreRequest must not pull its producer before the screeners")
-	assert.Equal(t, fwkrh.DataProducerPhaseScheduling, phases["inflight-load-producer"])
+	assert.Equal(t, fwkrh.DataProducerPhaseRequestHandling, phases["inflight-load-producer"])
 
-	t.Run("a key a screener reads still promotes its producer", func(t *testing.T) {
+	t.Run("a_key_a_screener_reads_still_promotes_its_producer", func(t *testing.T) {
 		assert.Equal(t, fwkrh.DataProducerPhaseScheduling, phases["p2p-source-producer"])
 		prefixProducer := &mockDataProducerP{name: "prefix-producer",
 			produces: map[fwkplugin.DataKey]any{prefix: nil}}
@@ -284,12 +300,36 @@ func TestResolveDataProducerPhasesIgnoresPreRequestOnlyDependencies(t *testing.T
 		assert.Equal(t, fwkrh.DataProducerPhaseRequestHandling, promoted["prefix-producer"])
 	})
 
-	t.Run("an explicit phase is never overridden", func(t *testing.T) {
+	t.Run("an_explicit_phase_is_never_overridden", func(t *testing.T) {
 		prefixProducer := &mockDataProducerP{name: "prefix-producer",
 			produces: map[fwkplugin.DataKey]any{prefix: nil}}
 		explicit := map[string]fwkrh.DataProducerPhase{"prefix-producer": fwkrh.DataProducerPhaseScheduling}
 		assert.Equal(t, fwkrh.DataProducerPhaseScheduling,
 			ResolveDataProducerPhases([]fwkplugin.Plugin{prefixProducer, screener}, explicit)["prefix-producer"])
+	})
+
+	// The producer below writes its key at Produce, so only the hook the reader
+	// declares decides. Both readers name PreRequest, which runs after
+	// scheduling, so neither can pull the producer before the screeners.
+	gate := fwkplugin.NewDataKey("gate", "mock")
+	gateProducer := func() *mockDataProducerP {
+		return &mockDataProducerP{name: "gate-producer", produces: map[fwkplugin.DataKey]any{gate: nil}}
+	}
+	readAtPreRequest := map[fwkplugin.DataKey]any{
+		gate: fwkplugin.ConsumedData{Type: nil, ExtensionPoints: []string{fwkrh.PreRequestExtensionPoint}},
+	}
+
+	t.Run("a_requesthandling_producer_reading_only_at_prerequest_promotes_nothing", func(t *testing.T) {
+		reader := &mockProducerPreRequest{mockDataProducerP{name: "late-reader", optional: readAtPreRequest}}
+		seeded := map[string]fwkrh.DataProducerPhase{"late-reader": fwkrh.DataProducerPhaseRequestHandling}
+		assert.Equal(t, fwkrh.DataProducerPhaseScheduling,
+			ResolveDataProducerPhases([]fwkplugin.Plugin{gateProducer(), reader}, seeded)["gate-producer"])
+	})
+
+	t.Run("a_multi_hook_screener_reading_only_at_prerequest_promotes_nothing", func(t *testing.T) {
+		reader := &mockScreenerPreRequest{mockScreener{name: "gate-screener", optional: readAtPreRequest}}
+		assert.Equal(t, fwkrh.DataProducerPhaseScheduling,
+			ResolveDataProducerPhases([]fwkplugin.Plugin{gateProducer(), reader}, nil)["gate-producer"])
 	})
 }
 
@@ -352,7 +392,7 @@ func TestValidateAndOrderByExtensionPointLeavesResponseHooksStable(t *testing.T)
 			"%s is left stably sorted until its ordering direction is decided", extensionPoint)
 	}
 
-	t.Run("a response dependency that runs backwards is still rejected", func(t *testing.T) {
+	t.Run("a_response_dependency_that_runs_backwards_is_still_rejected", func(t *testing.T) {
 		late := fwkplugin.NewDataKey("late", "mock")
 		writer := &mockResponseBodyEndOfStream{name: "writer", produces: map[fwkplugin.DataKey]any{
 			late: fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{fwkrh.ResponseCompleteExtensionPoint}},
@@ -419,6 +459,74 @@ func TestValidateAndOrderByExtensionPointChecksStages(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid plugin layer execution order")
 	assert.Contains(t, err.Error(), late.String())
 	assert.Contains(t, err.Error(), fwkrh.PreRequestExtensionPoint, "the error names where the key is written")
+
+	hint := "run the producer in the " + string(fwkrh.DataProducerPhaseRequestHandling) + " phase"
+
+	t.Run("a_key_written_at_prerequest_gets_no_phase_hint", func(t *testing.T) {
+		assert.NotContains(t, err.Error(), hint,
+			"moving the phase cannot help: the write happens at PreRequest, not at Produce")
+	})
+
+	t.Run("a_scheduling_phase_producer_still_gets_the_phase_hint", func(t *testing.T) {
+		produced := &mockDataProducerP{name: "producer", produces: map[fwkplugin.DataKey]any{late: nil}}
+		reader := &mockScreener{name: "screener", consumes: map[fwkplugin.DataKey]any{late: nil}}
+		_, err := ValidateAndOrderByExtensionPoint([]fwkplugin.Plugin{produced, reader})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), hint)
+	})
+}
+
+// A key declared Required and Optional at once is read where Required says:
+// the read has to happen for the plugin to run at all, so the Optional
+// declaration cannot move it later.
+func TestResolveKeyExtensionPointsPrefersRequiredOverOptional(t *testing.T) {
+	key := fwkplugin.NewDataKey("declared-twice", "mock")
+	readAt := func(extensionPoint string) map[fwkplugin.DataKey]any {
+		return map[fwkplugin.DataKey]any{
+			key: fwkplugin.ConsumedData{Type: nil, ExtensionPoints: []string{extensionPoint}},
+		}
+	}
+
+	p := &mockProducerPreRequest{mockDataProducerP{
+		name:     "producer-prerequest",
+		consumes: readAt(fwkrh.DataProducerExtensionPoint),
+		optional: readAt(fwkrh.PreRequestExtensionPoint),
+	}}
+	resolved, err := resolveKeyExtensionPoints(p)
+	require.NoError(t, err)
+	assert.Equal(t, []string{fwkrh.DataProducerExtensionPoint}, resolved.consumes[key])
+
+	t.Run("the_optional_declaration_is_still_validated", func(t *testing.T) {
+		bad := &mockProducerPreRequest{mockDataProducerP{
+			name:     "producer-prerequest",
+			consumes: readAt(fwkrh.DataProducerExtensionPoint),
+			optional: readAt(fwksched.FilterExtensionPoint),
+		}}
+		_, err := resolveKeyExtensionPoints(bad)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fwksched.FilterExtensionPoint)
+	})
+}
+
+// Two invalid declarations on one plugin always report the same one: keys are
+// validated in name order, not in map order.
+func TestResolveKeyExtensionPointsReportsADeterministicKey(t *testing.T) {
+	first := fwkplugin.NewDataKey("aaa-bad", "mock")
+	second := fwkplugin.NewDataKey("zzz-bad", "mock")
+	p := &mockDataProducerP{
+		name: "producer",
+		produces: map[fwkplugin.DataKey]any{
+			first:  fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{"NoSuchExtensionPoint"}},
+			second: fwkplugin.ProducedData{Type: nil, ExtensionPoints: []string{"NorThisOne"}},
+		},
+	}
+
+	for range 20 {
+		_, err := resolveKeyExtensionPoints(p)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), first.String())
+		assert.NotContains(t, err.Error(), second.String())
+	}
 }
 
 // Runtime confinement follows the declaration: a key declared at one hook is
@@ -457,23 +565,40 @@ func TestScopeSpecConfinesKeysToTheirHook(t *testing.T) {
 	assert.Contains(t, preRequest.allowedGet, produceKey)
 	assert.Contains(t, produce.allowedGet, preRequestKey)
 
-	t.Run("both DataProducer phases reach the same sets", func(t *testing.T) {
+	t.Run("both_dataproducer_phases_reach_the_same_sets", func(t *testing.T) {
 		assert.Same(t, produce, spec.scopeFor(fwkrh.RequestHandlingDataProducerExtensionPoint))
 	})
 
-	t.Run("a hook the plugin does not implement keeps the whole declaration", func(t *testing.T) {
+	t.Run("an_annotated_multi_hook_plugin_keeps_its_per_hook_sets", func(t *testing.T) {
+		assert.NotNil(t, spec.byExtensionPoint)
+	})
+
+	t.Run("a_single_hook_plugin_keeps_no_per_hook_sets", func(t *testing.T) {
+		single := buildScopeSpec(&mockDataProducerP{
+			name:     "produce-only",
+			produces: map[fwkplugin.DataKey]any{produceKey: nil},
+			optional: map[fwkplugin.DataKey]any{consumedAtPreRequest: nil},
+		})
+		assert.Nil(t, single.byExtensionPoint, "its sole hook reaches the union")
+		hook := single.scopeFor(fwkrh.DataProducerExtensionPoint)
+		assert.Contains(t, hook.allowedPut, produceKey)
+		assert.Contains(t, hook.allowedGet, consumedAtPreRequest)
+	})
+
+	t.Run("a_hook_the_plugin_does_not_implement_keeps_the_whole_declaration", func(t *testing.T) {
 		foreign := spec.scopeFor(fwksched.FilterExtensionPoint)
 		assert.Contains(t, foreign.allowedPut, produceKey)
 		assert.Contains(t, foreign.allowedPut, preRequestKey)
 		assert.Contains(t, foreign.allowedGet, consumedAtPreRequest)
 	})
 
-	t.Run("an undeclared plugin reaches every hook of its own keys", func(t *testing.T) {
+	t.Run("an_undeclared_plugin_reaches_every_hook_of_its_own_keys", func(t *testing.T) {
 		plain := buildScopeSpec(&mockProducerPreRequest{mockDataProducerP{
 			name:     "plain",
 			produces: map[fwkplugin.DataKey]any{produceKey: nil},
 			optional: map[fwkplugin.DataKey]any{consumedAtPreRequest: nil},
 		}})
+		assert.Nil(t, plain.byExtensionPoint, "every hook reaches the union, so there is nothing to key")
 		for _, extensionPoint := range []string{fwkrh.DataProducerExtensionPoint, fwkrh.PreRequestExtensionPoint} {
 			hook := plain.scopeFor(extensionPoint)
 			assert.Contains(t, hook.allowedPut, produceKey, extensionPoint)
