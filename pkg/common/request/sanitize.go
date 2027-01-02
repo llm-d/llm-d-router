@@ -87,6 +87,7 @@ var ExternalTextRouteSanitizedFields = []string{
 	FieldRenderFingerprint,
 	FieldKVTransferParams,
 	FieldECTransferParams,
+	FieldKVHints,
 	FieldInputIDs,
 	FieldBootstrapHost,
 	FieldBootstrapPort,
@@ -98,12 +99,14 @@ var ExternalTextRouteSanitizedFields = []string{
 
 // transferParams lists the fields that name the peer from which a model
 // server pulls KV blocks (kv_transfer_params and the SGLang bootstrap fields),
-// the encoder outputs (ec_transfer_params), or the data-parallel rank of a
-// request leg (routed_dp_rank, disagg_prefill_dp_rank). Only the Coordinator,
+// the encoder outputs (ec_transfer_params), the KV cache actions an engine runs
+// (kv_hints), or the data-parallel rank of a request leg (routed_dp_rank,
+// disagg_prefill_dp_rank). Only the Coordinator,
 // the EPP plugins, and the sidecar may write them.
 var transferParams = []string{
 	FieldKVTransferParams,
 	FieldECTransferParams,
+	FieldKVHints,
 	FieldBootstrapHost,
 	FieldBootstrapPort,
 	FieldBootstrapRoom,

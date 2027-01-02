@@ -270,7 +270,8 @@ func (p *SGLangGRPCParser) RewriteDataParallelRank(payload fwkrequest.Marshalabl
 
 // DropTransferFields removes the client's bootstrap_host, bootstrap_port,
 // bootstrap_room, routed_dp_rank, and disagg_prefill_dp_rank fields, which
-// name the prefill worker or pin a data-parallel rank.
+// name the prefill worker or pin a data-parallel rank, and kv_hints, which
+// carries KV cache actions for the worker.
 func (p *SGLangGRPCParser) DropTransferFields(payload fwkrequest.MarshalablePayload) (fwkrequest.MarshalablePayload, []string, error) {
 	raw, ok := payload.(fwkrequest.PayloadBytes)
 	if !ok {

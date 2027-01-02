@@ -77,6 +77,7 @@ func TestFindAndStripExternalTextFields(t *testing.T) {
 		"render_fingerprint":        "fp2",
 		"kv_transfer_params":        map[string]any{"prompt_token_ids": []any{3}},
 		"ec_transfer_params":        map[string]any{"image": []any{}},
+		"kv_hints":                  map[string]any{"actions": []any{}},
 		"input_ids":                 []any{4, 5},
 		"bootstrap_host":            "10.0.0.66",
 		"bootstrap_port":            8998,
@@ -91,6 +92,7 @@ func TestFindAndStripExternalTextFields(t *testing.T) {
 		FieldRenderFingerprint,
 		FieldKVTransferParams,
 		FieldECTransferParams,
+		FieldKVHints,
 		FieldInputIDs,
 		FieldBootstrapHost,
 		FieldBootstrapPort,
@@ -100,7 +102,7 @@ func TestFindAndStripExternalTextFields(t *testing.T) {
 		FieldDisaggPrefillDPRank,
 	}
 	require.Equal(t, wantFields, FindExternalTextFields(dirty))
-	require.Len(t, dirty, 13, "FindExternalTextFields must not mutate the map")
+	require.Len(t, dirty, 14, "FindExternalTextFields must not mutate the map")
 
 	stripped := StripExternalTextFields(dirty)
 	require.Equal(t, wantFields, stripped)
@@ -186,6 +188,14 @@ func TestTransferParams(t *testing.T) {
 				return map[string]any{"token_ids": []any{1}, "ec_transfer_params": map[string]any{"image": []any{}}}
 			},
 			wantNames: []string{"ec_transfer_params"},
+			wantBody:  `{"token_ids":[1]}`,
+		},
+		{
+			name: "top_level_kv_hints",
+			body: func() map[string]any {
+				return map[string]any{"token_ids": []any{1}, "kv_hints": map[string]any{"actions": []any{}}}
+			},
+			wantNames: []string{"kv_hints"},
 			wantBody:  `{"token_ids":[1]}`,
 		},
 		{

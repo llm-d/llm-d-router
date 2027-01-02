@@ -197,9 +197,10 @@ func (s *Server) serveInference(w http.ResponseWriter, r *http.Request, callback
 		} else {
 			// A token route keeps the client token IDs. kv_transfer_params,
 			// ec_transfer_params, and the SGLang bootstrap fields tell a model
-			// server which pod to pull KV blocks or encoder outputs from, so only
-			// the connectors and the EPP may write them. A vLLM worker also reads
-			// the transfer params from vllm_xargs and from sampling_params.
+			// server which pod to pull KV blocks or encoder outputs from, and
+			// kv_hints which KV cache actions to run, so only the connectors and
+			// the EPP may write them. A vLLM worker also reads the transfer params
+			// from vllm_xargs and from sampling_params.
 			droppedFields = reqcommon.StripTransferParams(parsed)
 		}
 	}
