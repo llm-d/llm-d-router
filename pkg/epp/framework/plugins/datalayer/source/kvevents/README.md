@@ -190,8 +190,7 @@ The matcher compares the confirmed private prefix with the confirmed GPU
 prefix followed by a legal pool load. It keeps private scoring on a tie.
 A pool load cannot bridge a gap to a later private CPU or GPU suffix.
 Use [threshold loading](../../../requesthandling/selectivekv/README.md#request-handling-limitations)
-only for single-prompt requests. Combining a GPU-only prompt with a pool
-hit can hide the reusable pool suffix from the load policy.
+only for single-prompt requests.
 When configuring `indexerConfig.kvCacheBackendConfigs`, include a positive
 `node_cpu` weight. The configured list replaces the defaults.
 
