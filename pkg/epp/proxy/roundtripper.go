@@ -121,6 +121,7 @@ type call struct {
 	grpc    bool
 
 	body        []byte
+	parsed      *engine.ParsedSegments // set instead of body when the session read the caller's segments
 	bodyRead    bool
 	reserved    int64
 	reservation *engine.RequestBodyReservation
@@ -200,7 +201,12 @@ func (c *call) run() (*http.Response, error) {
 		c.reserved = 0
 		bodyCtx = fwkrequest.WithRequestBodyRetention(bodyCtx, c.reservation.Retain)
 	}
-	decision, err := c.sess.OnRequestBody(bodyCtx, c.body, nil)
+	var decision engine.RoutingDecision
+	if c.parsed != nil {
+		decision, err = c.sess.OnParsedSegments(bodyCtx, c.parsed, nil)
+	} else {
+		decision, err = c.sess.OnRequestBody(bodyCtx, c.body, nil)
+	}
 	if err != nil {
 		return c.fail(err)
 	}
@@ -213,9 +219,10 @@ func (c *call) run() (*http.Response, error) {
 
 // loadSegmentedBody reserves the declared length of an in-memory body that
 // reqcommon.SegmentedBody returned and uses its segments without reading
-// req.Body: a single non-empty segment in place, several joined into one
-// buffer. Parsers may return strings that point into a segment used in
-// place, so the caller must not modify it while the request is live.
+// req.Body: in place when it is a single non-empty segment or when the session
+// can read several, otherwise joined into one buffer. Parsers may return strings
+// that point into a segment used in place, so the caller must not modify it while
+// the request is live.
 func (c *call) loadSegmentedBody(segs [][]byte) error {
 	total := c.req.ContentLength
 	if total > math.MaxInt {
@@ -226,7 +233,12 @@ func (c *call) loadSegmentedBody(segs [][]byte) error {
 		return err
 	}
 	c.reserved = added
-	c.body = reqcommon.JoinSegments(segs)
+	if c.req.GetBody != nil {
+		c.parsed = c.sess.ParseSegments(segs)
+	}
+	if c.parsed == nil {
+		c.body = reqcommon.JoinSegments(segs)
+	}
 	return nil
 }
 
@@ -384,6 +396,9 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	case c.bodyRead && c.req.GetBody != nil:
 		// The caller's body is in memory, so the copy can go before the send.
 		n := int64(len(c.body))
+		if c.parsed != nil {
+			n = c.req.ContentLength
+		}
 		c.releaseBody()
 		body, err := c.req.GetBody()
 		if err != nil {
@@ -393,7 +408,7 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 	case c.bodyRead:
 		up = c.attach(out, c.body)
 	}
-	c.body = nil
+	c.body, c.parsed = nil, nil
 
 	// A transport panic can leave even a retry reader open. Once the
 	// transport returns, the upload may still be running over HTTP/2.

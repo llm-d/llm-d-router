@@ -214,13 +214,53 @@ func (p *OpenAIParser) ParseRequest(ctx context.Context, body []byte, headers ma
 			bodyMap = request.PayloadMap(payload)
 		}
 		extractedBody.RawBody = body
-		if apiType == completionsAPI {
-			if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
-				return nil, fmt.Errorf("error extracting request body: %w", err)
-			}
+	}
+	return newParseResult(apiType, extractedBody, bodyMap)
+}
+
+// ParseSegments is ParseRequest for a completions, responses, or chat
+// completions body that reqcommon.MarshalRequestBodySegments split. It neither
+// joins the segments nor scans the values that they split off. Messages and
+// Input decode those values when a plugin first reads them, and the model server
+// rejects the malformed ones. It returns false for a body that needs
+// ParseRequest.
+func (p *OpenAIParser) ParseSegments(segments [][]byte, headers map[string]string) (*fwkrh.ParseResult, bool) {
+	path := request.GetRequestPath(headers)
+	if request.MatchPathSuffix(path, "/render") {
+		return nil, false
+	}
+	apiType := determineAPITypeFromPath(path)
+	var fromEnvelope func(map[string]any) (*request.InferenceRequestBody, bool)
+	switch apiType {
+	case chatCompletionsAPI:
+		fromEnvelope = chatCompletionsFromEnvelope
+	case completionsAPI:
+		fromEnvelope = completionsFromEnvelope
+	case responsesAPI:
+		fromEnvelope = responsesFromEnvelope
+	default:
+		return nil, false
+	}
+	payload, ok := parserutil.UnmarshalSegmentedEnvelope(segments, envelopeRawFields[apiType]...)
+	if !ok {
+		return nil, false
+	}
+	body, ok := fromEnvelope(payload)
+	if !ok {
+		return nil, false
+	}
+	result, err := newParseResult(apiType, body, payload)
+	return result, err == nil
+}
+
+// newParseResult completes extractedBody with the fields that come from its
+// envelope.
+func newParseResult(apiType string, extractedBody *request.InferenceRequestBody, bodyMap request.PayloadMap) (*fwkrh.ParseResult, error) {
+	if apiType == completionsAPI {
+		if err := decodeCompletionsPrompt(extractedBody.Completions, bodyMap); err != nil {
+			return nil, fmt.Errorf("error extracting request body: %w", err)
 		}
 	}
-
 	if err := applyExtraKeyCacheSalt(apiType, extractedBody, bodyMap); err != nil {
 		return nil, fmt.Errorf("error composing cache salt: %w", err)
 	}
@@ -695,7 +735,14 @@ func extractRequestBody(apiType string, rawBody []byte) (*request.InferenceReque
 // error for an invalid body.
 func parseResponsesEnvelope(rawBody []byte) (*request.InferenceRequestBody, bool) {
 	payload, ok := parserutil.UnmarshalStrictEnvelope(rawBody, envelopeRawFields[responsesAPI]...)
-	if !ok || payload[reqcommon.FieldInput] == nil {
+	if !ok {
+		return nil, false
+	}
+	return responsesFromEnvelope(payload)
+}
+
+func responsesFromEnvelope(payload map[string]any) (*request.InferenceRequestBody, bool) {
+	if payload[reqcommon.FieldInput] == nil {
 		return nil, false
 	}
 	responses := &request.ResponsesRequest{}
@@ -746,7 +793,12 @@ func parseCompletionsEnvelope(rawBody []byte) (*request.InferenceRequestBody, bo
 	if !ok {
 		return nil, false
 	}
+	return completionsFromEnvelope(payload)
+}
+
+func completionsFromEnvelope(payload map[string]any) (*request.InferenceRequestBody, bool) {
 	completions := &request.CompletionsRequest{}
+	var ok bool
 	if completions.CacheSalt, ok = stringOrNull(payload[reqcommon.FieldCacheSalt]); !ok {
 		return nil, false
 	}

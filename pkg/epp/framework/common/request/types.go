@@ -141,7 +141,8 @@ type InferenceRequestBody struct {
 	Payload RequestPayload `json:"-"`
 	// RawBody retains the parser's JSON input for rendering: requestcontrol.Request.RawBody
 	// for HTTP, or embedded HttpBody.Data for Vertex AI. Repackaging updates the
-	// handler body while this snapshot remains unchanged.
+	// handler body while this snapshot remains unchanged. It is nil for a body that
+	// the parser read from segments. WirePayload returns the body in either case.
 	RawBody []byte `json:"-"`
 	// RenderRequest bypasses token production while retaining model routing.
 	RenderRequest bool `json:"-"`
