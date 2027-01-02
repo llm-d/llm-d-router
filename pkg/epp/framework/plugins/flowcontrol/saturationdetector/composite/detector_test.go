@@ -26,14 +26,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/component-base/metrics/testutil"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/utilization"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 // notADetector is a plugin that does not implement flowcontrol.SaturationDetector.
@@ -484,4 +488,66 @@ func TestMetricsStalenessThreshold(t *testing.T) {
 			assert.Equal(t, tc.want, d.MetricsStalenessThreshold())
 		})
 	}
+}
+
+func gatherDetectorGauge(t *testing.T, name string) float64 {
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		for _, m := range f.Metric {
+			if f.GetName() == "llm_d_epp_flow_control_detector_saturation" && testutil.LabelsMatch(m, map[string]string{"detector": name, "stage": flowcontrol.SaturationStageDecode}) {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+func TestStageHolds_ScopingAndLimits(t *testing.T) {
+	metrics.Register()
+	h, stage, pods := newHandle(t), flowcontrol.SaturationStageDecode, []datalayer.Endpoint{datalayer.NewEndpoint(&datalayer.EndpointMetadata{}, nil)}
+	ctx := flowcontrol.WithSaturationStage(t.Context(), stage)
+	add := func(fn fwkplugin.FactoryFunc, name, cfg string) flowcontrol.SaturationDetector {
+		p, err := fn(name, fwkplugin.StrictDecoder([]byte(cfg)), h)
+		require.NoError(t, err)
+		h.AddPlugin(name, p)
+		return p.(flowcontrol.SaturationDetector)
+	}
+	p := add(concurrency.ConcurrencyDetectorFactory, "p", `{"maxConcurrency":4}`)
+	d := add(concurrency.ConcurrencyDetectorFactory, "d", `{"maxConcurrency":4}`)
+	combine := func(name, cfg string) *detector { return add(MaxSaturationDetectorFactory, name, cfg).(*detector) }
+	split := combine("split", `{"detectors":["p","d"],"stages":{"p":["prefill"],"d":["decode"]}}`)
+	require.Equal(t, []flowcontrol.SaturationDetector{p}, split.StageChildDetectors(flowcontrol.SaturationStagePrefill))
+	require.Equal(t, []flowcontrol.SaturationDetector{d}, split.StageChildDetectors(stage))
+	require.Equal(t, []flowcontrol.SaturationDetector{p, d}, split.StageChildDetectors(""))
+	outer := combine("outer", `{"detectors":["split","d"],"stages":{"d":["decode"]}}`)
+	require.NoError(t, outer.SetRunAheadLimit(stage, 4))
+	require.True(t, split.ReserveDispatch("r"))
+	require.Equal(t, .25, outer.Saturation(flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStagePrefill), pods))
+	require.Equal(t, .125, outer.Saturation(ctx, pods))
+	outer.WithLoadTransition(func() {
+		require.False(t, outer.transitionMu.TryRLock())
+		require.True(t, outer.AcquireHold("r", stage) && !outer.AcquireHold("r", stage) && outer.ReleaseDispatch("r"))
+	})
+	require.Zero(t, p.Saturation(ctx, pods))
+	require.Equal(t, .125, outer.Saturation(ctx, pods))
+	require.True(t, outer.AcquireHold("s", stage))
+	require.Equal(t, .25, outer.Saturation(ctx, pods))
+	require.Zero(t, outer.Saturation(flowcontrol.WithoutStageHolds(ctx), pods))
+	require.Equal(t, .5, outer.Saturation(flowcontrol.WithoutRunAhead(ctx), pods))
+	require.Equal(t, .25, gatherDetectorGauge(t, "d"))
+	require.True(t, outer.ReleaseHold("r", stage) && outer.ReleaseHold("s", stage))
+	require.False(t, outer.ReleaseHold("s", stage))
+	pods[0].GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &datalayer.DynamicAttribute{Get: func() datalayer.Cloneable {
+		require.False(t, outer.transitionMu.TryLock())
+		return &attrconcurrency.InFlightLoad{Requests: 2}
+	}})
+	require.Equal(t, .25, outer.Saturation(ctx, pods))
+	require.Equal(t, .5, outer.Saturation(flowcontrol.WithoutStageHolds(ctx), pods))
+	add(concurrency.ConcurrencyDetectorFactory, "tokens", `{"concurrencyMode":"tokens"}`)
+	h.AddPlugin("queue", mockDetector("queue", 0))
+	require.NoError(t, combine("mixed", `{"detectors":["queue","tokens","d"]}`).SetRunAheadLimit(stage, 2))
+	require.Error(t, combine("metrics_only", `{"detectors":["queue"]}`).SetRunAheadLimit(stage, 0))
+	require.Error(t, combine("tokens_mode", `{"detectors":["queue","tokens"]}`).SetRunAheadLimit(stage, 0))
+	require.Error(t, combine("other_stage_counts", `{"detectors":["queue","d"],"stages":{"d":["prefill"]}}`).SetRunAheadLimit(stage, 0))
 }
