@@ -25,6 +25,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -39,6 +40,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/stickytable"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
@@ -73,6 +75,17 @@ type Screener struct {
 	prefixCache        *RevisionPrefixCache
 	prefixMatchDataKey fwkplugin.DataKey
 	selections         *selectionFractions
+
+	// sticky is set only when affinity.sticky is configured.
+	sticky *stickytable.Table
+	// stickyOnce runs startSticky once.
+	stickyOnce sync.Once
+	// stickySyncer is the syncer startSticky read from the handle.
+	stickySyncer fwkdl.CrossReplicaSyncer
+	// stickyStartedAt is when startSticky ran.
+	stickyStartedAt time.Time
+	// stickyAssigned asks publishSticky to send a new assignment.
+	stickyAssigned chan struct{}
 
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
@@ -119,6 +132,9 @@ type revisionDistribution struct {
 	// routeShares[i] the podShares of the revisions split.Routes[i] targets.
 	split       *TrafficSplit
 	routeShares []map[string]float64
+	// reachable holds the covered revisions with a share above 0 or targeted
+	// by a route.
+	reachable map[string]struct{}
 }
 
 var (
@@ -193,6 +209,8 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		handle:                   handle,
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
+		sticky:                   newStickyTable(name, config),
+		stickyAssigned:           make(chan struct{}, 1),
 	}
 	screener.split = config.RevisionGating.trafficSplit()
 	screener.distribution.split = screener.split
@@ -370,6 +388,7 @@ func (c *Screener) rebuildDistributionLocked() {
 	next.capped = listedRevisions(classes, split)
 	next.split = split
 	next.routeShares = routeShares(next.podShares, classes, split)
+	next.reachable = reachableRevisions(next.shares, next.routeShares, split)
 	next.needsCoordination = c.config.RevisionGating.coordinationEnabled() && len(observedRevisions) > 1
 	next.missingRoles = missingRoles(roleCounts, requiredRoles)
 	next.generation = previous.generation + 1
@@ -485,13 +504,46 @@ func routeShares(podShares map[string]float64, classes map[string]string, split 
 	return out
 }
 
-// routedShares returns the pod-count shares of the revisions in allowed that
-// the first matching route targets, or nil when none matches or none is
-// allowed.
-func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) map[string]float64 {
+// reachableRevisions returns the revisions that unheaded traffic can be sent
+// to: those with a share above 0 and those a route targets.
+// The first matching route wins, so a route whose every value an earlier route
+// on the same header takes reaches nothing.
+func reachableRevisions(shares map[string]float64, routeShares []map[string]float64, split *TrafficSplit) map[string]struct{} {
+	out := make(map[string]struct{}, len(shares))
+	for revision, share := range shares {
+		if share > 0 {
+			out[revision] = struct{}{}
+		}
+	}
+	taken := make(map[[2]string]struct{})
+	for i, routed := range routeShares {
+		matches := false
+		for _, value := range split.Routes[i].Values {
+			match := [2]string{split.Routes[i].Header, value}
+			if _, ok := taken[match]; !ok {
+				taken[match] = struct{}{}
+				matches = true
+			}
+		}
+		if !matches {
+			continue
+		}
+		for revision := range routed {
+			out[revision] = struct{}{}
+		}
+	}
+	return out
+}
+
+// routedShares returns the pod-count shares of the revisions that the first
+// matching route targets: eligible holds those in allowed, and pool all of
+// them.
+// Each is nil when it would be empty, and matched tells a route with no
+// covered revision from no matching route.
+func routedShares(request *fwksched.InferenceRequest, distribution revisionDistribution, allowed map[string]struct{}) (eligible, pool map[string]float64, matched bool) {
 	split := distribution.split
 	if split == nil || len(split.Routes) == 0 || request == nil {
-		return nil
+		return nil, nil, false
 	}
 	for i := range split.Routes {
 		route := &split.Routes[i]
@@ -504,12 +556,12 @@ func routedShares(request *fwksched.InferenceRequest, distribution revisionDistr
 			if _, ok := allowed[revision]; !ok {
 				// A revision gone from this request's endpoints, such as
 				// during a rollout, would leave the request no endpoint.
-				return filterShares(shares, allowed)
+				return filterShares(shares, allowed), shares, true
 			}
 		}
-		return shares
+		return shares, shares, true
 	}
-	return nil
+	return nil, nil, false
 }
 
 func filterShares(shares map[string]float64, allowed map[string]struct{}) map[string]float64 {
