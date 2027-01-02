@@ -18,6 +18,7 @@ package preciseprefixcache
 
 import (
 	"context"
+	"math"
 	"slices"
 	"sort"
 
@@ -167,7 +168,7 @@ func hasLabeledMMFeatures(request *scheduling.InferenceRequest) bool {
 	}
 	for _, p := range request.Body.TokenizedRequest.Prompts {
 		for _, f := range p.MultiModalFeatures {
-			if f.Hash != "" && f.Length > 0 {
+			if f.Hash != "" && f.Offset >= 0 && f.Offset < len(p.TokenIDs) && f.Length > 0 {
 				return true
 			}
 		}
@@ -183,21 +184,14 @@ func hasLabeledMMFeatures(request *scheduling.InferenceRequest) bool {
 func maskLabeledMMTokens(tokens []uint32, mmFeatures []fwkrequest.MultiModalFeature) []uint32 {
 	var masked []uint32
 	for _, f := range mmFeatures {
-		if f.Hash == "" || f.Length <= 0 || f.Offset >= len(tokens) {
+		if f.Hash == "" || f.Offset < 0 || f.Offset >= len(tokens) || f.Length <= 0 {
 			continue
 		}
-		start := max(f.Offset, 0)
-		end := len(tokens)
-		if f.Offset <= len(tokens)-f.Length {
-			end = f.Offset + f.Length
-		}
-		if start >= end {
-			continue
-		}
+		end := f.Offset + min(f.Length, len(tokens)-f.Offset)
 		if masked == nil {
 			masked = slices.Clone(tokens)
 		}
-		for i := start; i < end; i++ {
+		for i := f.Offset; i < end; i++ {
 			masked[i] = kvblock.CanonicalMMToken
 		}
 	}
@@ -226,16 +220,23 @@ func countMMMatchedBlocks(mmBlockIndices []int, matchLen int) int {
 // to its span, so a feature that starts or ends mid-block contributes only the
 // tokens it holds.
 func countMMMatchedTokens(mmFeatures []fwkrequest.MultiModalFeature, matchLen, blockSizeTokens int) int {
-	if matchLen <= 0 || len(mmFeatures) == 0 {
+	if matchLen <= 0 || blockSizeTokens <= 0 || len(mmFeatures) == 0 {
 		return 0
 	}
-	matchedPrefixTokens := matchLen * blockSizeTokens
+	matchedPrefixTokens := math.MaxInt
+	if matchLen <= math.MaxInt/blockSizeTokens {
+		matchedPrefixTokens = matchLen * blockSizeTokens
+	}
 	total := 0
 	for _, f := range mmFeatures {
-		if f.Length <= 0 {
+		if f.Offset < 0 || f.Offset >= matchedPrefixTokens || f.Length <= 0 {
 			continue
 		}
-		total += min(f.Length, max(0, matchedPrefixTokens-f.Offset))
+		overlap := min(f.Length, matchedPrefixTokens-f.Offset)
+		if overlap > math.MaxInt-total {
+			return math.MaxInt
+		}
+		total += overlap
 	}
 	return total
 }
@@ -244,16 +245,17 @@ func countMMMatchedTokens(mmFeatures []fwkrequest.MultiModalFeature, matchLen, b
 // any of the given features, with each span clamped to the prompt's numTokens.
 // Offsets and lengths are client-supplied on the gRPC path.
 func multimodalBlockIndices(features []fwkrequest.MultiModalFeature, blockSizeTokens, numTokens int) []int {
-	if blockSizeTokens <= 0 || len(features) == 0 {
+	if blockSizeTokens <= 0 || numTokens <= 0 || len(features) == 0 {
 		return nil
 	}
 	seen := map[int]struct{}{}
 	for _, f := range features {
-		if f.Length <= 0 || f.Offset < 0 || f.Offset >= numTokens {
+		if f.Offset < 0 || f.Offset >= numTokens || f.Length <= 0 {
 			continue
 		}
 		start := f.Offset / blockSizeTokens
-		end := (min(f.Offset+f.Length, numTokens) - 1) / blockSizeTokens
+		endToken := f.Offset + min(f.Length, numTokens-f.Offset)
+		end := (endToken - 1) / blockSizeTokens
 		for i := start; i <= end; i++ {
 			seen[i] = struct{}{}
 		}

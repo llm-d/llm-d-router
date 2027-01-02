@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -99,10 +100,10 @@ func referenceMMExtra(features []fwkrequest.MultiModalFeature, start, end int) [
 	var out []byte
 	var lenBuf [8]byte
 	for _, f := range sorted {
-		if f.Length <= 0 || f.Hash == "" {
+		if f.Offset < 0 || f.Length <= 0 || f.Hash == "" {
 			continue
 		}
-		if f.Offset >= end || f.Offset+f.Length <= start {
+		if f.Offset >= end || f.Offset+min(f.Length, math.MaxInt-f.Offset) <= start {
 			continue
 		}
 		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(f.Hash)))
@@ -251,6 +252,7 @@ func TestGetBlockHashesMultiModalSpansMatchReference(t *testing.T) {
 				{Hash: "single", Offset: 2, Length: 12},
 			},
 		},
+		{name: "overflow_and_extreme_signed_offsets", features: []fwkrequest.MultiModalFeature{{Hash: "max", Offset: math.MaxInt, Length: 1}, {Hash: "overflow", Offset: 5, Length: math.MaxInt}, {Hash: "min", Offset: math.MinInt, Length: math.MaxInt}, {Hash: "neg", Offset: -2, Length: 8}, {Hash: "zero", Offset: 1, Length: 0}, {Hash: "neg-len", Offset: 1, Length: -1}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			original := slices.Clone(tt.features)

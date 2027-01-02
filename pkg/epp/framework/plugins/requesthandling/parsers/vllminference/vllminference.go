@@ -260,8 +260,11 @@ func extractMMFeatures(req *vllmwire.Request) (*tokenization.MultiModalFeatures,
 		if err != nil {
 			return nil, err
 		}
-		if item.Offset > math.MaxInt || item.Length > math.MaxInt {
+		if item.Offset > math.MaxInt || item.Length > math.MaxInt || item.Offset > math.MaxInt-item.Length {
 			return nil, errors.New("invalid generate request: media placeholder range exceeds int limits")
+		}
+		if item.Length == 0 {
+			return nil, errors.New("invalid generate request: media placeholder length must be positive")
 		}
 		hash := string(item.Identifier)
 		if hash == "" && item.HasMMHash {

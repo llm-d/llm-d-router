@@ -18,6 +18,7 @@ package kvblock_test
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sort"
 	"testing"
@@ -43,7 +44,9 @@ func referenceBlockExtraFeatures(hashes map[string][]string, placeholders map[st
 	for modality, ids := range hashes {
 		ranges := placeholders[modality]
 		for i := range min(len(ids), len(ranges)) {
-			items = append(items, item{ids[i], ranges[i].Offset, ranges[i].Offset + ranges[i].Length})
+			if r := ranges[i]; r.Offset >= 0 && r.Length > 0 {
+				items = append(items, item{ids[i], r.Offset, r.Offset + min(r.Length, math.MaxInt-r.Offset)})
+			}
 		}
 	}
 	if len(items) == 0 {
@@ -105,6 +108,7 @@ func TestComputeBlockExtraFeaturesMatchesReference(t *testing.T) {
 			name: "partial final block and ranges past prompt", blockSize: 4, numTokens: 23,
 			ranges: []kvblock.PlaceholderRange{{Offset: 18, Length: 8}, {Offset: 20, Length: 2}, {Offset: 24, Length: 4}},
 		},
+		{name: "overflow_and_extreme_signed_offsets", blockSize: 4, numTokens: 23, ranges: []kvblock.PlaceholderRange{{Offset: math.MinInt, Length: math.MaxInt}, {Offset: -2, Length: 10}, {Offset: 5, Length: math.MaxInt}, {Offset: math.MaxInt, Length: 1}, {Offset: 2, Length: 0}, {Offset: 2, Length: -1}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			hashes := make([]string, len(tt.ranges))

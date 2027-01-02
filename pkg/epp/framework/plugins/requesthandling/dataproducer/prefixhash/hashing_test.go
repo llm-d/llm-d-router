@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -502,4 +503,28 @@ func TestGetBlockHashes_HashlessFeaturesEncodeAsFeatureless(t *testing.T) {
 			hashes([]fwkrequest.MultiModalFeature{first, last}),
 			hashes([]fwkrequest.MultiModalFeature{first, hashless, last}))
 	})
+}
+
+func TestGetBlockHashes_OverflowAndInvalidSpans(t *testing.T) {
+	t.Parallel()
+	tokens := []uint32{1, 2, 3, 4, 5, 5, 5, 5, 6, 7, 7, 7, 8, 9, 10}
+	hashes := func(feats ...fwkrequest.MultiModalFeature) [][]BlockHash {
+		return GetBlockHashes(t.Context(), &fwksched.InferenceRequest{TargetModel: "m", Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: tokens, MultiModalFeatures: feats}}}}}, 4, testMaxPrefixBlocks)
+	}
+	featureless, imgA := hashes(), hashes(fwkrequest.MultiModalFeature{Modality: "image", Hash: "img-a", Offset: 1, Length: math.MaxInt})
+	assert.Equal(t, imgA, hashes(fwkrequest.MultiModalFeature{Modality: "image", Hash: "img-a", Offset: 1, Length: len(tokens) - 1}))
+	assert.NotEqual(t, featureless, imgA)
+	assert.NotEqual(t, imgA, hashes(fwkrequest.MultiModalFeature{Modality: "image", Hash: "img-b", Offset: 1, Length: math.MaxInt}))
+	invalid := []fwkrequest.MultiModalFeature{{Hash: "max", Offset: math.MaxInt, Length: 1}, {Hash: "min", Offset: math.MinInt, Length: math.MaxInt}, {Hash: "neg", Offset: -2, Length: 6}, {Hash: "zero", Offset: 1, Length: 0}, {Hash: "neg-len", Offset: 1, Length: -1}}
+	for _, f := range invalid {
+		assert.Equal(t, featureless, hashes(f))
+	}
+	assert.Equal(t, featureless, hashes(invalid...))
+	assert.Equal(t, imgA, hashes(slices.Concat(invalid, []fwkrequest.MultiModalFeature{{Modality: "image", Hash: "img-a", Offset: 1, Length: math.MaxInt}})...))
+	f1, f2 := fwkrequest.MultiModalFeature{Hash: "a", Offset: 1, Length: 3}, fwkrequest.MultiModalFeature{Hash: "b", Offset: 5, Length: math.MaxInt}
+	assert.Equal(t, hashes(f1, f2), hashes(f2, f1))
+	partial := hashes(fwkrequest.MultiModalFeature{Hash: "tail", Offset: 13, Length: math.MaxInt})
+	require.Len(t, partial[0], 4)
+	assert.Equal(t, featureless[0][:3], partial[0][:3])
+	assert.NotEqual(t, featureless[0][3], partial[0][3])
 }

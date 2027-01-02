@@ -1247,9 +1247,11 @@ func (r *GenerateRequest) UnmarshalJSON(data []byte) error {
 	var raw generateRequestFastWire
 	err := UnmarshalExactCase(data, &raw)
 	if err == nil && raw.TokenIDs.Seen {
+		if err := r.setGenerateRequestFeatures(raw.Features); err != nil {
+			return err
+		}
 		r.CacheSalt = raw.CacheSalt
 		r.TokenIDs = raw.TokenIDs.Values
-		r.setGenerateRequestFeatures(raw.Features)
 		return nil
 	}
 	// A token_ids array that opens with a number and holds an invalid element
@@ -1273,13 +1275,16 @@ func (r *GenerateRequest) unmarshalJSONFallback(data []byte) error {
 	if err := UnmarshalExactCase(data, &raw); err != nil {
 		return err
 	}
-	r.CacheSalt = raw.CacheSalt
 	ids, err := reqcommon.ParseTokenIDField(raw.TokenIDs, "token_ids", true)
 	if err != nil {
+		r.CacheSalt = raw.CacheSalt
 		return err
 	}
+	if err := r.setGenerateRequestFeatures(raw.Features); err != nil {
+		return err
+	}
+	r.CacheSalt = raw.CacheSalt
 	r.TokenIDs = ids
-	r.setGenerateRequestFeatures(raw.Features)
 	return nil
 }
 
@@ -1303,21 +1308,26 @@ func GenerateRequestFromEnvelope(tokenIDs []uint32, envelope map[string]any) (*G
 		if err := UnmarshalExactCase(raw, &features); err != nil {
 			return nil, false
 		}
-		r.setGenerateRequestFeatures(&features)
+		if err := r.setGenerateRequestFeatures(&features); err != nil {
+			return nil, false
+		}
 	default:
 		return nil, false
 	}
 	return r, true
 }
 
-func (r *GenerateRequest) setGenerateRequestFeatures(features *wireFeatures) {
+func (r *GenerateRequest) setGenerateRequestFeatures(features *wireFeatures) error {
 	if features == nil {
-		return
+		return nil
 	}
 	ranges := make(map[string][]kvblock.PlaceholderRange, len(features.MMPlaceholders))
 	for modality, placeholders := range features.MMPlaceholders {
 		out := make([]kvblock.PlaceholderRange, len(placeholders))
 		for i, placeholder := range placeholders {
+			if placeholder.Offset < 0 || placeholder.Length <= 0 || placeholder.Offset > math.MaxInt-placeholder.Length {
+				return errors.New("mm_placeholders entries must have non-negative offset, positive length, and representable end")
+			}
 			out[i] = kvblock.PlaceholderRange{Offset: placeholder.Offset, Length: placeholder.Length}
 		}
 		ranges[modality] = out
@@ -1326,6 +1336,7 @@ func (r *GenerateRequest) setGenerateRequestFeatures(features *wireFeatures) {
 		MMHashes:       features.MMHashes,
 		MMPlaceholders: ranges,
 	}
+	return nil
 }
 
 // ConversationItem represents a single item in a conversation

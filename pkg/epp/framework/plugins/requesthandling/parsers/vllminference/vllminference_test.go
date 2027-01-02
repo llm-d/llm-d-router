@@ -76,6 +76,16 @@ func TestVllmInferenceParser_ParseRequest(t *testing.T) {
 	maxTokens64 := int64(64)
 	maxTokens128 := int64(128)
 	mmHashFallback := "fallback-hash"
+	mmReq := func(items ...*vllmpb.MediaItem) *vllmpb.GenerateRequest {
+		return &vllmpb.GenerateRequest{Prompt: &vllmpb.GenerateRequest_TokenIds{TokenIds: &vllmpb.TokenIds{Ids: []uint32{1, 2, 3}}}, Media: items}
+	}
+	mmFeat := func(off, n uint64) *vllmpb.MediaItem {
+		return &vllmpb.MediaItem{Modality: vllmpb.Modality_MODALITY_IMAGE, Source: &vllmpb.MediaItem_Features{Features: &vllmpb.PreprocessedMediaFeatures{Identifier: "h", Offset: off, Length: n}}}
+	}
+	const limErr, posErr = "media placeholder range exceeds int limits", "media placeholder length must be positive"
+	imgMod, audMod := string(reqcommon.ModalityImage), string(reqcommon.ModalityAudio)
+	rawImg := &vllmpb.MediaItem{Modality: vllmpb.Modality_MODALITY_IMAGE, Uuid: "raw", Source: &vllmpb.MediaItem_Url{Url: "https://example.com/a"}}
+	rawAud := &vllmpb.MediaItem{Modality: vllmpb.Modality_MODALITY_AUDIO, Uuid: "raw", Source: &vllmpb.MediaItem_Url{Url: "https://example.com/a"}}
 
 	tests := []struct {
 		name            string
@@ -453,8 +463,19 @@ func TestVllmInferenceParser_ParseRequest(t *testing.T) {
 					},
 				},
 			},
-			wantErrContains: "media placeholder range exceeds int limits",
+			wantErrContains: limErr,
 		},
+		{name: "reject_offset_one_max_int_length", path: vllmpb.Inference_Generate_FullMethodName, req: mmReq(mmFeat(1, math.MaxInt)), wantErrContains: limErr},
+		{name: "reject_max_int_offset_length_one_stream", path: vllmpb.Inference_GenerateStream_FullMethodName, req: mmReq(mmFeat(math.MaxInt, 1)), wantErrContains: limErr},
+		{name: "reject_offset_above_max_int", path: vllmpb.Inference_Generate_FullMethodName, req: mmReq(mmFeat(uint64(math.MaxInt)+1, 1)), wantErrContains: limErr},
+		{name: "reject_length_above_max_int_stream", path: vllmpb.Inference_GenerateStream_FullMethodName, req: mmReq(mmFeat(0, uint64(math.MaxInt)+1)), wantErrContains: limErr},
+		{name: "reject_zero_length", path: vllmpb.Inference_Generate_FullMethodName, req: mmReq(mmFeat(0, 0)), wantErrContains: posErr},
+		{name: "reject_nonzero_offset_zero_length_stream", path: vllmpb.Inference_GenerateStream_FullMethodName, req: mmReq(mmFeat(5, 0)), wantErrContains: posErr},
+		{name: "reject_mixed_raw_and_invalid_preprocessed", path: vllmpb.Inference_Generate_FullMethodName, req: mmReq(rawImg, mmFeat(1, math.MaxInt)), wantErrContains: limErr},
+		{name: "accept_zero_max_int", path: vllmpb.Inference_Generate_FullMethodName, req: mmReq(mmFeat(0, math.MaxInt)), wantGenerate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}, Features: &tokenization.MultiModalFeatures{MMHashes: map[string][]string{imgMod: {"h"}}, MMPlaceholders: map[string][]kvblock.PlaceholderRange{imgMod: {{Offset: 0, Length: math.MaxInt}}}}}},
+		{name: "accept_one_max_minus_one_and_raw_audio_stream", path: vllmpb.Inference_GenerateStream_FullMethodName, req: mmReq(mmFeat(1, math.MaxInt-1), rawAud), wantStream: true, wantGenerate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}, Features: &tokenization.MultiModalFeatures{MMHashes: map[string][]string{imgMod: {"h"}, audMod: {"raw"}}, MMPlaceholders: map[string][]kvblock.PlaceholderRange{imgMod: {{Offset: 1, Length: math.MaxInt - 1}}}}}},
+		{name: "accept_max_minus_one_one", path: vllmpb.Inference_Generate_FullMethodName, req: mmReq(mmFeat(math.MaxInt-1, 1)), wantGenerate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}, Features: &tokenization.MultiModalFeatures{MMHashes: map[string][]string{imgMod: {"h"}}, MMPlaceholders: map[string][]kvblock.PlaceholderRange{imgMod: {{Offset: math.MaxInt - 1, Length: 1}}}}}},
+		{name: "accept_same_modality_raw_and_boundary_stream", path: vllmpb.Inference_GenerateStream_FullMethodName, req: mmReq(rawImg, mmFeat(1, math.MaxInt-1)), wantStream: true, wantGenerate: &fwkrequest.GenerateRequest{TokenIDs: []uint32{1, 2, 3}, Features: &tokenization.MultiModalFeatures{MMHashes: map[string][]string{imgMod: {"raw", "h"}}}}},
 		{
 			name: "rejects bytes after the gRPC frame",
 			path: vllmpb.Inference_Generate_FullMethodName,

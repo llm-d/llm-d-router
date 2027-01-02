@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -780,5 +782,48 @@ func TestVllmHTTPParser_ParseResponse_GenerateStreamUsage(t *testing.T) {
 	}
 	if got.Usage.PromptTokens != 2 || got.Usage.CompletionTokens != 1 {
 		t.Errorf("ParseResponse() usage = %+v, want 2 prompt and 1 completion tokens", got.Usage)
+	}
+}
+
+func TestVllmHTTPParser_ParseRequest_PlaceholderRangeBounds(t *testing.T) {
+	t.Parallel()
+	p, hdrs, maxS := NewVllmHTTPParser(), map[string]string{":path": "/inference/v1/generate"}, strconv.Itoa(math.MaxInt)
+	const wantErr = "invalid generate request: mm_placeholders entries must have non-negative offset, positive length, and representable end"
+	type route struct{ name, fields string }
+	routes := []route{
+		{"canonical", `"token_ids":[1,2,3]`},
+		{"decimal", `"token_ids":[1.0,2.0,3.0]`},
+		{"repeated_key", `"token_ids":[4],"token_ids":[1,2,3]`},
+	}
+	for _, r := range append(routes, route{"fallback_empty", `"token_ids":[]`}) {
+		for _, tc := range []struct{ name, ph string }{
+			{"negative_offset", `{"offset":-1,"length":2}`}, {"zero_length", `{"offset":0,"length":0}`}, {"negative_length", `{"offset":0,"length":-1}`},
+			{"missing_length", `{"offset":0}`}, {"null_entry", `null`},
+			{"offset_one_max_int_length", `{"offset":1,"length":` + maxS + `}`}, {"max_int_offset_length_one", `{"offset":` + maxS + `,"length":1}`},
+		} {
+			t.Run("reject_"+r.name+"_"+tc.name, func(t *testing.T) {
+				body := `{` + r.fields + `,"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[` + tc.ph + `]}}}`
+				if _, err := p.ParseRequest(t.Context(), []byte(body), hdrs); err == nil || !strings.Contains(err.Error(), wantErr) {
+					t.Fatalf("ParseRequest() err = %v, want %q", err, wantErr)
+				}
+			})
+		}
+	}
+	for _, r := range routes {
+		for _, tc := range []struct {
+			name   string
+			off, n int
+		}{{"zero_max", 0, math.MaxInt}, {"one_max_minus_one", 1, math.MaxInt - 1}, {"max_minus_one_one", math.MaxInt - 1, 1}} {
+			t.Run("accept_"+r.name+"_"+tc.name, func(t *testing.T) {
+				body := `{` + r.fields + `,"features":{"mm_hashes":{"image":["h1"]},"mm_placeholders":{"image":[{"offset":` + strconv.Itoa(tc.off) + `,"length":` + strconv.Itoa(tc.n) + `}]}}}`
+				res, err := p.ParseRequest(t.Context(), []byte(body), hdrs)
+				if err != nil || res.Body.Generate.Features == nil || cmp.Diff(map[string][]kvblock.PlaceholderRange{"image": {{Offset: tc.off, Length: tc.n}}}, res.Body.Generate.Features.MMPlaceholders) != "" {
+					t.Fatalf("ParseRequest() = (%+v, %v), want placeholder (%d,%d)", res, err, tc.off, tc.n)
+				}
+				if diff := cmp.Diff([]uint32{1, 2, 3}, res.Body.Generate.TokenIDs); diff != "" {
+					t.Fatalf("token IDs mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
 	}
 }

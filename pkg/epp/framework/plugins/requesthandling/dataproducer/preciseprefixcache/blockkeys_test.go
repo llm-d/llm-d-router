@@ -157,6 +157,10 @@ func TestMultimodalBlockIndices(t *testing.T) {
 			numTokens:       40,
 			want:            nil,
 		},
+		{name: "overflow_span_large_block_size", features: []fwkrequest.MultiModalFeature{{Offset: 1, Length: math.MaxInt}}, blockSizeTokens: math.MaxInt / 4, numTokens: 32, want: []int{0}},
+		{name: "offset_two_overflow_large_block_size", features: []fwkrequest.MultiModalFeature{{Offset: 2, Length: math.MaxInt}}, blockSizeTokens: math.MaxInt / 4, numTokens: 32, want: []int{0}},
+		{name: "overflow_span_clamps_to_prompt", features: []fwkrequest.MultiModalFeature{{Offset: 2, Length: math.MaxInt}}, blockSizeTokens: 16, numTokens: 32, want: []int{0, 1}},
+		{name: "max_int_offset_and_negative_length_skipped", features: []fwkrequest.MultiModalFeature{{Offset: math.MaxInt, Length: 1}, {Offset: 4, Length: -2}}, blockSizeTokens: 16, numTokens: 32, want: nil},
 	}
 
 	for _, tt := range tests {
@@ -169,6 +173,7 @@ func TestMultimodalBlockIndices(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+	assert.Nil(t, multimodalBlockIndices([]fwkrequest.MultiModalFeature{{Offset: 0, Length: 4}}, 16, 0))
 }
 
 func TestCountMMMatchedTokens(t *testing.T) {
@@ -244,6 +249,13 @@ func TestCountMMMatchedTokens(t *testing.T) {
 			blockSizeTokens: 16,
 			want:            16,
 		},
+		{name: "negative_and_min_int_offset_skipped", features: []fwkrequest.MultiModalFeature{{Offset: -10, Length: 50}, {Offset: math.MinInt, Length: math.MaxInt}}, matchLen: 2, blockSizeTokens: 16, want: 0},
+		{name: "negative_length_skipped", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: -5}}, matchLen: 2, blockSizeTokens: 16, want: 0},
+		{name: "overflow_length_clamps_to_prefix", features: []fwkrequest.MultiModalFeature{{Offset: 1, Length: math.MaxInt}}, matchLen: 2, blockSizeTokens: 16, want: 31},
+		{name: "zero_block_size", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: 16}}, matchLen: 2, blockSizeTokens: 0, want: 0},
+		{name: "negative_block_size", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: 16}}, matchLen: 2, blockSizeTokens: -1, want: 0},
+		{name: "huge_block_size_saturates_prefix", features: []fwkrequest.MultiModalFeature{{Offset: 1, Length: 20}}, matchLen: 5, blockSizeTokens: math.MaxInt / 4, want: 20},
+		{name: "saturates_sum_at_max_int", features: []fwkrequest.MultiModalFeature{{Offset: 0, Length: math.MaxInt}, {Offset: 1, Length: math.MaxInt - 1}}, matchLen: 5, blockSizeTokens: math.MaxInt / 4, want: math.MaxInt},
 	}
 
 	for _, tt := range tests {
@@ -314,6 +326,7 @@ func TestComputeBlockKeysForTokens_MaskMMTokens(t *testing.T) {
 		{Modality: reqcommon.ModalityImage, Hash: "", Offset: 6, Length: 2},
 		{Modality: reqcommon.ModalityImage, Hash: "img-overflow", Offset: 7, Length: math.MaxInt},
 		{Modality: reqcommon.ModalityImage, Hash: "img-neg", Offset: -4, Length: 2},
+		{Modality: reqcommon.ModalityImage, Hash: "img-neg-overlap", Offset: -2, Length: 6},
 		{Modality: reqcommon.ModalityImage, Hash: "img-zero", Offset: 0, Length: 0},
 	}
 
@@ -356,6 +369,14 @@ func TestComputeBlockKeysForTokens_MaskMMTokens(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, baseTokens, seenTokens)
+	})
+
+	t.Run("invalid_spans_unmasked_and_unlabeled", func(t *testing.T) {
+		for _, f := range []fwkrequest.MultiModalFeature{{Modality: reqcommon.ModalityImage, Hash: "neg", Offset: -2, Length: 6}, {Modality: reqcommon.ModalityImage, Hash: "end", Offset: len(baseTokens), Length: 2}} {
+			feats := []fwkrequest.MultiModalFeature{f}
+			assert.Equal(t, baseTokens, maskLabeledMMTokens(baseTokens, feats))
+			assert.False(t, hasLabeledMMFeatures(&scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: []fwkrequest.PromptTokens{{TokenIDs: baseTokens, MultiModalFeatures: feats}}}}}))
+		}
 	})
 }
 
