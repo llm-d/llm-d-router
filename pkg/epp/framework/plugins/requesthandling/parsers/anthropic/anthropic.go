@@ -267,6 +267,17 @@ func (p *AnthropicParser) ParseResponse(_ context.Context, body []byte, headers 
 }
 
 func extractUsage(responseBytes []byte) (*request.Usage, error) {
+	if envelope, ok := parserutil.UnmarshalStrictEnvelope(responseBytes, reqcommon.FieldUsage); ok {
+		raw, present := envelope[reqcommon.FieldUsage].(json.RawMessage)
+		if !present || raw[0] != '{' {
+			return nil, nil //nolint:nilnil
+		}
+		var usage map[string]any
+		if err := json.Unmarshal(raw, &usage); err == nil {
+			return usageFromFields(usage), nil
+		}
+	}
+
 	var responseBody map[string]any
 	if err := json.Unmarshal(responseBytes, &responseBody); err != nil {
 		return nil, err
@@ -277,6 +288,10 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 		return nil, nil //nolint:nilnil
 	}
 
+	return usageFromFields(usg), nil
+}
+
+func usageFromFields(usg map[string]any) *request.Usage {
 	var tokens inputTokens
 	tokens.add(usg)
 	var usage request.Usage
@@ -284,7 +299,7 @@ func extractUsage(responseBytes []byte) (*request.Usage, error) {
 	usage.CompletionTokens, _ = usagecommon.Count(usg[reqcommon.FieldOutputTokens])
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
-	return &usage, nil
+	return &usage
 }
 
 // inputTokens accumulates the three Messages API input counts across the events

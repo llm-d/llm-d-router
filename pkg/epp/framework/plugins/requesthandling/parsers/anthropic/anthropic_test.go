@@ -947,6 +947,11 @@ func TestAnthropicParser_ParseResponse(t *testing.T) {
 			},
 		},
 		{
+			name: "null_usage",
+			body: []byte(`{"id": "msg_123", "usage": null}`),
+			want: &fwkrh.ParsedResponse{},
+		},
+		{
 			name:    "invalid JSON",
 			body:    []byte(`{malformed`),
 			wantErr: true,
@@ -1691,5 +1696,58 @@ func TestParseRequestReadsExactCaseContentBlockKeysAsVLLMDoes(t *testing.T) {
 			assert.Equal(t, tt.wantImageData, imageData)
 			assert.Equal(t, tt.wantToolResultText, toolResultText)
 		})
+	}
+}
+
+// These responses cannot be read field by field, so usage comes from decoding
+// the whole response.
+func TestAnthropicParser_ParseResponse_FullDecode(t *testing.T) {
+	const usage = `"usage":{"input_tokens":25,"output_tokens":15}`
+	parsed := &fwkrh.ParsedResponse{Usage: &request.Usage{PromptTokens: 25, CompletionTokens: 15, TotalTokens: 40}}
+
+	tests := []struct {
+		name    string
+		body    string
+		want    *fwkrh.ParsedResponse
+		wantErr bool
+	}{
+		{name: "repeated_usage", body: `{"usage":{"input_tokens":1},` + usage + `}`, want: parsed},
+		{name: "repeated_other_field", body: `{"id":"a","id":"b",` + usage + `}`, want: parsed},
+		{name: "number_out_of_range_in_content", body: `{"content":[1e400],` + usage + `}`, wantErr: true},
+		{name: "number_out_of_range_in_usage", body: `{"usage":{"input_tokens":1e400}}`, wantErr: true},
+		{name: "truncated", body: `{` + usage, wantErr: true},
+		{name: "trailing_data", body: `{` + usage + `}{}`, wantErr: true},
+		{name: "array_response", body: `[]`, wantErr: true},
+		{name: "null_response", body: `null`, want: &fwkrh.ParsedResponse{}},
+	}
+
+	parser := NewAnthropicParser()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parser.ParseResponse(t.Context(), []byte(tt.body), map[string]string{}, false)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseResponse() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("ParseResponse() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestAnthropicParser_ParseResponse_AllocationCeiling(t *testing.T) {
+	// Decoding the whole response allocates several times per content block.
+	body := []byte(`{"content":[` + strings.Repeat(`{"type":"text","text":"x"},`, 99) +
+		`{"type":"text","text":"x"}],"usage":{"input_tokens":25,"output_tokens":15}}`)
+	parser := NewAnthropicParser()
+	allocations := testing.AllocsPerRun(100, func() {
+		got, err := parser.ParseResponse(t.Context(), body, nil, false)
+		if err != nil || got.Usage == nil || got.Usage.TotalTokens != 40 {
+			t.Fatal("expected usage")
+		}
+	})
+	t.Logf("allocations per response: %.0f", allocations)
+	if allocations > 100 {
+		t.Fatalf("got %.0f allocations per response, want at most 100", allocations)
 	}
 }
