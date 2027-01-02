@@ -356,7 +356,7 @@ test-integration-hermetic: image-build-builder ## Run hermetic integration tests
 # Set on the target so image-pull inherits it.
 test-e2e-run: export VLLM_RENDER_IMAGE = $(VLLM_IMAGE)
 .PHONY: test-e2e-run
-test-e2e-run: image-pull ## Ensure images are present, then run e2e tests
+test-e2e-run: image-build-builder image-pull ## Ensure builder and runtime images are present, then run e2e tests
 	@printf "\033[33;1m==== Running End to End Tests ====\033[0m\n"
 	$(CONTAINER_RUNTIME) run $(BUILDER_RUN_FLAGS) $(BUILDER_E2E_FLAGS) \
 		$(BUILDER_IMAGE) ./test/scripts/test-e2e-router.sh
