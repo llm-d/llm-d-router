@@ -28,7 +28,6 @@ import (
 	"math"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -124,8 +123,6 @@ type hold struct {
 	// day is the UTC day whose budget the reservation was charged to.
 	day           int
 	batchedStream bool
-	// errorStatus is set when the model server answered with a non-2xx status.
-	errorStatus atomic.Bool
 }
 
 // Plugin enforces per-team QoS contracts. See the package README.
@@ -422,10 +419,9 @@ func setClass(request *scheduling.InferenceRequest, teamID string, class ClassCo
 	}
 }
 
-// ResponseHeader records whether the model server answered with an error status, for
-// settlement, and in enforce-limits mode reports the served class and the team's remaining quota.
+// ResponseHeader reports the served class and the team's remaining quota in enforce-limits mode.
 func (p *Plugin) ResponseHeader(_ context.Context, request *scheduling.InferenceRequest, response *requesthandling.Response, _ *datalayer.EndpointMetadata) {
-	if request == nil || response == nil || response.Headers == nil {
+	if p.reportOnly || request == nil || response == nil || response.Headers == nil {
 		return
 	}
 	v, ok := p.holds.Load(request.RequestID)
@@ -433,10 +429,6 @@ func (p *Plugin) ResponseHeader(_ context.Context, request *scheduling.Inference
 		return
 	}
 	rec := v.(*hold)
-	rec.errorStatus.Store(isErrorStatus(response.Headers))
-	if p.reportOnly {
-		return
-	}
 	response.Headers[ClassHeader] = rec.servedClass
 	for k, val := range p.quotaHeaders(rec.team) {
 		response.Headers[k] = val
@@ -477,7 +469,8 @@ type settlement struct {
 }
 
 // settled returns what a dispatched request is charged at end of stream:
-//   - an error status from the model server with no usage is charged nothing;
+//   - an error status from the model server, or an error event in its stream, with no usage is
+//     charged nothing, including the events streamed before the error;
 //   - a batched stream with no completion usage and at least one streamed event keeps the
 //     reservations, rather than charging its streamed events as output tokens;
 //   - a request with usage or streamed events is charged its prompt (the reported input tokens,
@@ -494,7 +487,7 @@ func (p *Plugin) settled(rec *hold, response *requesthandling.Response) settleme
 	usage := response.Usage
 	hasUsage := usage.PromptTokens > 0 || usage.CompletionTokens > 0
 	switch {
-	case !hasUsage && rec.errorStatus.Load():
+	case !hasUsage && isErrorStatus(response.Headers):
 		return settlement{}
 	case rec.batchedStream && usage.CompletionTokens <= 0 && response.StreamedEvents > 0:
 		return settlement{cost: rec.reserved, input: rec.inputReserved, uncached: rec.uncachedReserved}
