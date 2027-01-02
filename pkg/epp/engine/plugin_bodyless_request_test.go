@@ -45,6 +45,7 @@ import (
 // predicted-latency-producer. Parameters reference another plugin by its type.
 var bodylessTestParameters = map[string]string{
 	"attributes-producer":               `{"attributeKeys": ["model"]}`,
+	"cel-filter":                        `{"select": "endpoint.kvCacheUsage <= 0.7"}`,
 	"context-length-aware":              `{"enableFiltering": true, "includeMaxOutputTokens": true}`,
 	"cross-band-fairness-policy":        `{"activationThreshold": 0.5}`,
 	"disagg-profile-handler":            `{"deciders": {"prefill": "prefix-based-pd-decider", "encode": "always-disagg-multimodal-decider"}}`,

@@ -687,6 +687,18 @@ endpoint that returned no response body bytes while requests waited on it.
 | `llm_d_epp_endpoint_health_readmissions_total` | Counter | `plugin_name`, `reason` | Unhealthy marks cleared. An endpoint is readmitted once no reason marks it. |
 | `llm_d_epp_endpoint_health_fail_open_total` | Counter | `plugin_name` | Scheduling cycles in which every candidate was unhealthy and all were kept. Alert on a non-zero rate. |
 
+### CEL filter
+
+These metrics belong to `cel-filter`. They are registered when the filter is configured. The
+`action` label is `pass` or `fail`, the action the filter took on the evaluation error. The
+fail-open counter counts the errors that were passed through, so an endpoint the filter dropped
+never counts as one.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_cel_filter_eval_errors_total` | Counter | `plugin_name`, `action` | CEL evaluation errors, by the action the filter took. |
+| `llm_d_epp_cel_filter_fail_open_total` | Counter | `plugin_name` | CEL evaluation errors passed through, keeping the endpoint. Alert on a non-zero rate. |
+
 ### Retry avoidance
 
 These metrics belong to `retry-avoidance-filter`. They are registered when the filter is configured.
