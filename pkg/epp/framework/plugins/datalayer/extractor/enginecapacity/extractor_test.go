@@ -18,6 +18,7 @@ package enginecapacity
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -29,6 +30,7 @@ import (
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkplugins "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins"
 	attrenginecapacity "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/enginecapacity"
 )
 
@@ -788,5 +790,515 @@ func TestProduces_DeclaresEngineCapacity(t *testing.T) {
 	dk := attrenginecapacity.EngineCapacityAttributeKey.WithNonEmptyProducerName(testPluginName)
 	if _, ok := produces[dk]; !ok {
 		t.Errorf("Produces() does not declare key %v", dk)
+	}
+}
+
+func TestEngineTypeDispatch(t *testing.T) {
+	tests := []struct {
+		name          string
+		engineType    string
+		args          []string
+		wantPodSeq    *int64
+		wantRankSeq   *int64
+		wantPodQueue  *int64
+		wantRankQueue *int64
+		wantAttr      bool
+	}{
+		{
+			name:          "vllm_reads_max_num_seqs",
+			engineType:    "vllm",
+			args:          []string{"--max-num-seqs", "64", "--max-num-queued-reqs", "80"},
+			wantPodSeq:    ptr.To[int64](64),
+			wantRankSeq:   ptr.To[int64](64),
+			wantPodQueue:  ptr.To[int64](16),
+			wantRankQueue: ptr.To[int64](16),
+			wantAttr:      true,
+		},
+		{
+			name:          "vllm_labeled_simulator_reads_waiting_queue_length",
+			engineType:    "vllm",
+			args:          []string{"--max-num-seqs", "64", "--max-waiting-queue-length", "10"},
+			wantPodSeq:    ptr.To[int64](64),
+			wantRankSeq:   ptr.To[int64](64),
+			wantPodQueue:  ptr.To[int64](10),
+			wantRankQueue: ptr.To[int64](10),
+			wantAttr:      true,
+		},
+		{
+			name:        "vllm_omni_reads_max_num_seqs",
+			engineType:  "vllm-omni",
+			args:        []string{"--max-num-seqs", "32"},
+			wantPodSeq:  ptr.To[int64](32),
+			wantRankSeq: ptr.To[int64](32),
+			wantAttr:    true,
+		},
+		{
+			name:        "atom_reads_max_num_seqs",
+			engineType:  "atom",
+			args:        []string{"--max-num-seqs", "256"},
+			wantPodSeq:  ptr.To[int64](256),
+			wantRankSeq: ptr.To[int64](256),
+			wantAttr:    true,
+		},
+		{
+			name:        "tokenspeed_splits_by_dp_size",
+			engineType:  "tokenspeed",
+			args:        []string{"--max-num-seqs", "128", "--data-parallel-size", "4"},
+			wantPodSeq:  ptr.To[int64](128),
+			wantRankSeq: ptr.To[int64](32),
+			wantAttr:    true,
+		},
+		{
+			name:        "tokenspeed_clamps_rank_to_one",
+			engineType:  "tokenspeed",
+			args:        []string{"--max-num-seqs", "2", "--data-parallel-size", "8"},
+			wantPodSeq:  ptr.To[int64](2),
+			wantRankSeq: ptr.To[int64](1),
+			wantAttr:    true,
+		},
+		{
+			name:          "sglang_single_rank",
+			engineType:    "sglang",
+			args:          []string{"--max-running-requests", "128", "--max-queued-requests", "32"},
+			wantPodSeq:    ptr.To[int64](128),
+			wantRankSeq:   ptr.To[int64](128),
+			wantPodQueue:  ptr.To[int64](32),
+			wantRankQueue: ptr.To[int64](32),
+			wantAttr:      true,
+		},
+		{
+			name:        "sglang_dp_without_attention_dp",
+			engineType:  "sglang",
+			args:        []string{"--dp-size", "4", "--max-running-requests", "64"},
+			wantPodSeq:  ptr.To[int64](256),
+			wantRankSeq: ptr.To[int64](64),
+			wantAttr:    true,
+		},
+		{
+			name:        "sglang_enable_dp_attention_splits_max_running",
+			engineType:  "sglang",
+			args:        []string{"--dp-size", "4", "--enable-dp-attention", "--max-running-requests", "128"},
+			wantPodSeq:  ptr.To[int64](128),
+			wantRankSeq: ptr.To[int64](32),
+			wantAttr:    true,
+		},
+		{
+			name:        "sglang_attention_dp_clamps_per_rank_to_one",
+			engineType:  "sglang",
+			args:        []string{"--dp-size", "4", "--enable-dp-attention", "--max-running-requests", "2"},
+			wantPodSeq:  ptr.To[int64](4),
+			wantRankSeq: ptr.To[int64](1),
+			wantAttr:    true,
+		},
+		{
+			name:          "sglang_attn_dp_size_splits_max_running",
+			engineType:    "sglang",
+			args:          []string{"--attn-dp-size=8", "--max_running_requests=256", "--max-queued-requests", "10"},
+			wantPodSeq:    ptr.To[int64](256),
+			wantRankSeq:   ptr.To[int64](32),
+			wantPodQueue:  ptr.To[int64](80),
+			wantRankQueue: ptr.To[int64](10),
+			wantAttr:      true,
+		},
+		{
+			name:       "sglang_ignores_vllm_flags",
+			engineType: "sglang",
+			args:       []string{"--max-num-seqs", "64"},
+			wantAttr:   false,
+		},
+		{
+			name:        "trtllm_serve_max_batch_size",
+			engineType:  "trtllm-serve",
+			args:        []string{"--max-batch-size", "64"},
+			wantPodSeq:  ptr.To[int64](64),
+			wantRankSeq: ptr.To[int64](64),
+			wantAttr:    true,
+		},
+		{
+			name:        "trtllm_serve_underscore_flag",
+			engineType:  "trtllm-serve",
+			args:        []string{"--max_batch_size=96"},
+			wantPodSeq:  ptr.To[int64](96),
+			wantRankSeq: ptr.To[int64](96),
+			wantAttr:    true,
+		},
+		{
+			name:       "triton_tensorrt_llm_no_cli_flags",
+			engineType: "triton-tensorrt-llm",
+			args:       []string{"--max-num-seqs", "64"},
+			wantAttr:   false,
+		},
+		{
+			name:       "triton_no_cli_flags",
+			engineType: "triton",
+			args:       []string{"--max-batch-size", "64"},
+			wantAttr:   false,
+		},
+		{
+			name:       "unknown_non_empty_engine_no_cli_flags",
+			engineType: "custom-engine",
+			args:       []string{"--max-num-seqs", "64"},
+			wantAttr:   false,
+		},
+		{
+			name:        "unlabeled_fallback_trtllm",
+			engineType:  "",
+			args:        []string{"--max-batch-size", "48"},
+			wantPodSeq:  ptr.To[int64](48),
+			wantRankSeq: ptr.To[int64](48),
+			wantAttr:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			_, epH, podH := getHandlers(t)
+			pod := makePod("worker-dispatch", true, container(nil, tt.args))
+			if tt.engineType != "" {
+				pod.SetLabels(map[string]string{fwkplugins.EngineTypeLabelKey: tt.engineType})
+			}
+			if err := podH.Extract(ctx, podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+				t.Fatalf("podH.Extract: %v", err)
+			}
+
+			podEP := newRankEndpoint("worker-dispatch", 0)
+			if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, podEP)); err != nil {
+				t.Fatalf("epH.Extract: %v", err)
+			}
+			got, ok := readCapacity(podEP)
+			if !tt.wantAttr {
+				if ok {
+					t.Fatalf("expected no attribute, got %+v", got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("expected EngineCapacity attribute, got none")
+			}
+			if !equalPtr(got.MaxNumSeqs, tt.wantPodSeq) {
+				t.Errorf("pod MaxNumSeqs = %v, want %v", ptrStr(got.MaxNumSeqs), ptrStr(tt.wantPodSeq))
+			}
+			if !equalPtr(got.MaxQueuedRequests, tt.wantPodQueue) {
+				t.Errorf("pod MaxQueuedRequests = %v, want %v", ptrStr(got.MaxQueuedRequests), ptrStr(tt.wantPodQueue))
+			}
+
+			rankEP := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
+				ID:           types.NamespacedName{Name: "worker-dispatch-hdr-0", Namespace: testNamespace},
+				Name:         "worker-dispatch",
+				RankByHeader: true,
+			}, nil)
+			if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, rankEP)); err != nil {
+				t.Fatalf("epH.Extract rank: %v", err)
+			}
+			gotRank, ok := readCapacity(rankEP)
+			if !ok {
+				t.Fatal("expected EngineCapacity attribute on rank endpoint")
+			}
+			if !equalPtr(gotRank.MaxNumSeqs, tt.wantRankSeq) {
+				t.Errorf("rank MaxNumSeqs = %v, want %v", ptrStr(gotRank.MaxNumSeqs), ptrStr(tt.wantRankSeq))
+			}
+			if !equalPtr(gotRank.MaxQueuedRequests, tt.wantRankQueue) {
+				t.Errorf("rank MaxQueuedRequests = %v, want %v", ptrStr(gotRank.MaxQueuedRequests), ptrStr(tt.wantRankQueue))
+			}
+		})
+	}
+}
+
+func TestSGLangTwoPortPod_RankPerPort(t *testing.T) {
+	ctx := t.Context()
+	_, epH, podH := getHandlers(t)
+
+	pod := makePod("sglang-two-port", true, container(nil, []string{
+		"--dp-size", "2", "--max-running-requests", "4", "--max-queued-requests", "6",
+	}))
+	pod.SetLabels(map[string]string{fwkplugins.EngineTypeLabelKey: "sglang"})
+	if err := podH.Extract(ctx, podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+
+	ep0 := newRankEndpoint("sglang-two-port", 0)
+	ep1 := newRankEndpoint("sglang-two-port", 1)
+	if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, ep0)); err != nil {
+		t.Fatalf("epH.Extract ep0: %v", err)
+	}
+	if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, ep1)); err != nil {
+		t.Fatalf("epH.Extract ep1: %v", err)
+	}
+
+	for i, ep := range []fwkdl.Endpoint{ep0, ep1} {
+		got, ok := readCapacity(ep)
+		if !ok {
+			t.Fatalf("ep%d: expected EngineCapacity attribute", i)
+		}
+		if !equalPtr(got.MaxNumSeqs, ptr.To[int64](4)) {
+			t.Errorf("ep%d MaxNumSeqs = %v, want 4", i, ptrStr(got.MaxNumSeqs))
+		}
+		if !equalPtr(got.MaxQueuedRequests, ptr.To[int64](6)) {
+			t.Errorf("ep%d MaxQueuedRequests = %v, want 6", i, ptrStr(got.MaxQueuedRequests))
+		}
+	}
+}
+
+func TestPodAnnotations_Override(t *testing.T) {
+	tests := []struct {
+		name        string
+		engineType  string
+		args        []string
+		annotations map[string]string
+		wantSeqs    *int64
+		wantQueue   *int64
+		wantAttr    bool
+	}{
+		{
+			name:       "annotations_only_for_config_file_pod",
+			engineType: "vllm",
+			args:       []string{"--config", "/etc/vllm/serve.yaml"},
+			annotations: map[string]string{
+				attrenginecapacity.MaxNumSeqsAnnotation:        "128",
+				attrenginecapacity.MaxQueuedRequestsAnnotation: "32",
+			},
+			wantSeqs:  ptr.To[int64](128),
+			wantQueue: ptr.To[int64](32),
+			wantAttr:  true,
+		},
+		{
+			name:       "annotations_for_non_cli_engine",
+			engineType: "triton",
+			annotations: map[string]string{
+				attrenginecapacity.MaxNumSeqsAnnotation:        "64",
+				attrenginecapacity.MaxQueuedRequestsAnnotation: "16",
+			},
+			wantSeqs:  ptr.To[int64](64),
+			wantQueue: ptr.To[int64](16),
+			wantAttr:  true,
+		},
+		{
+			name:       "annotation_merges_per_field_with_cli",
+			engineType: "trtllm-serve",
+			args:       []string{"--max-batch-size", "64"},
+			annotations: map[string]string{
+				attrenginecapacity.MaxQueuedRequestsAnnotation: "24",
+			},
+			wantSeqs:  ptr.To[int64](64),
+			wantQueue: ptr.To[int64](24),
+			wantAttr:  true,
+		},
+		{
+			name:       "annotation_overrides_cli_seqs",
+			engineType: "vllm",
+			args:       []string{"--max-num-seqs", "32", "--max-num-queued-reqs", "80"},
+			annotations: map[string]string{
+				attrenginecapacity.MaxNumSeqsAnnotation: "128",
+			},
+			wantSeqs:  ptr.To[int64](128),
+			wantQueue: ptr.To[int64](48),
+			wantAttr:  true,
+		},
+		{
+			name: "zero_annotations_accepted",
+			annotations: map[string]string{
+				attrenginecapacity.MaxNumSeqsAnnotation:        "0",
+				attrenginecapacity.MaxQueuedRequestsAnnotation: "0",
+			},
+			wantSeqs:  ptr.To[int64](0),
+			wantQueue: ptr.To[int64](0),
+			wantAttr:  true,
+		},
+		{
+			name: "invalid_annotations_ignored",
+			annotations: map[string]string{
+				attrenginecapacity.MaxNumSeqsAnnotation:        "-5",
+				attrenginecapacity.MaxQueuedRequestsAnnotation: "not-a-number",
+			},
+			wantAttr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			_, epH, podH := getHandlers(t)
+			pod := makePod("worker-ann", true, container(nil, tt.args))
+			if tt.engineType != "" {
+				pod.SetLabels(map[string]string{fwkplugins.EngineTypeLabelKey: tt.engineType})
+			}
+			pod.SetAnnotations(tt.annotations)
+			if err := podH.Extract(ctx, podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+				t.Fatalf("podH.Extract: %v", err)
+			}
+			ep := newRankEndpoint("worker-ann", 0)
+			if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+				t.Fatalf("epH.Extract: %v", err)
+			}
+			got, ok := readCapacity(ep)
+			if !tt.wantAttr {
+				if ok {
+					t.Fatalf("expected no attribute, got %+v", got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("expected EngineCapacity attribute, got none")
+			}
+			if !equalPtr(got.MaxNumSeqs, tt.wantSeqs) {
+				t.Errorf("MaxNumSeqs = %v, want %v", ptrStr(got.MaxNumSeqs), ptrStr(tt.wantSeqs))
+			}
+			if !equalPtr(got.MaxQueuedRequests, tt.wantQueue) {
+				t.Errorf("MaxQueuedRequests = %v, want %v", ptrStr(got.MaxQueuedRequests), ptrStr(tt.wantQueue))
+			}
+		})
+	}
+}
+
+func TestPodUpdate_ClearsStaleCapacity(t *testing.T) {
+	tests := []struct {
+		name    string
+		initial func() *unstructured.Unstructured
+		updated func() *unstructured.Unstructured
+	}{
+		{
+			name: "removing_annotation",
+			initial: func() *unstructured.Unstructured {
+				pod := makePod("worker-clear", true, container(nil, nil))
+				pod.SetAnnotations(map[string]string{attrenginecapacity.MaxNumSeqsAnnotation: "64"})
+				return pod
+			},
+			updated: func() *unstructured.Unstructured {
+				return makePod("worker-clear", true, container(nil, nil))
+			},
+		},
+		{
+			name: "setting_invalid_annotation",
+			initial: func() *unstructured.Unstructured {
+				pod := makePod("worker-clear", true, container(nil, nil))
+				pod.SetAnnotations(map[string]string{attrenginecapacity.MaxNumSeqsAnnotation: "64"})
+				return pod
+			},
+			updated: func() *unstructured.Unstructured {
+				pod := makePod("worker-clear", true, container(nil, nil))
+				pod.SetAnnotations(map[string]string{attrenginecapacity.MaxNumSeqsAnnotation: "bad"})
+				return pod
+			},
+		},
+		{
+			name: "relabeling_to_triton",
+			initial: func() *unstructured.Unstructured {
+				pod := makePod("worker-clear", true, container(nil, []string{"--max-num-seqs", "64"}))
+				pod.SetLabels(map[string]string{fwkplugins.EngineTypeLabelKey: "vllm"})
+				return pod
+			},
+			updated: func() *unstructured.Unstructured {
+				pod := makePod("worker-clear", true, container(nil, []string{"--max-num-seqs", "64"}))
+				pod.SetLabels(map[string]string{fwkplugins.EngineTypeLabelKey: "triton"})
+				return pod
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			ext, epH, podH := getHandlers(t)
+
+			ep := newRankEndpoint("worker-clear", 0)
+			if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+				t.Fatalf("epH.Extract: %v", err)
+			}
+			if err := podH.Extract(ctx, podEvent(fwkdl.EventAddOrUpdate, tt.initial())); err != nil {
+				t.Fatalf("podH.Extract initial: %v", err)
+			}
+			got, ok := readCapacity(ep)
+			if !ok || !equalPtr(got.MaxNumSeqs, ptr.To[int64](64)) {
+				t.Fatalf("initial MaxNumSeqs = %v, want 64", ptrStr(got.MaxNumSeqs))
+			}
+
+			if err := podH.Extract(ctx, podEvent(fwkdl.EventAddOrUpdate, tt.updated())); err != nil {
+				t.Fatalf("podH.Extract updated: %v", err)
+			}
+			got, ok = readCapacity(ep)
+			if !ok || got == nil {
+				t.Fatal("expected non-nil empty EngineCapacity stamped on live endpoint")
+			}
+			if got.MaxNumSeqs != nil || got.MaxQueuedRequests != nil {
+				t.Errorf("expected nil fields after clearing, got %+v", got)
+			}
+
+			key := types.NamespacedName{Name: "worker-clear", Namespace: testNamespace}
+			ext.mu.Lock()
+			_, cached := ext.capacities[key]
+			ext.mu.Unlock()
+			if cached {
+				t.Error("expected cached capacity deleted when pod no longer yields limits")
+			}
+		})
+	}
+}
+
+func TestCustomEngineLabelKey(t *testing.T) {
+	ctx := t.Context()
+	dec := fwkplugin.StrictDecoder(json.RawMessage(`{"engineLabelKey":"custom.example.com/engine"}`))
+	plugin, err := Factory(testPluginName, dec, nil)
+	if err != nil {
+		t.Fatalf("Factory: %v", err)
+	}
+	var reg captureRegistrar
+	if err := plugin.(*EngineCapacityExtractor).RegisterDependencies(&reg); err != nil {
+		t.Fatalf("RegisterDependencies: %v", err)
+	}
+	epH := reg.epHandler()
+	podH := reg.podHandler()
+
+	// Default label is ignored when custom engineLabelKey is configured;
+	// custom label selects trtllm-serve instead of triton.
+	pod := makePod("worker-custom-label", true, container(nil, []string{"--max-batch-size", "64"}))
+	pod.SetLabels(map[string]string{
+		fwkplugins.EngineTypeLabelKey: "triton",
+		"custom.example.com/engine":   "trtllm-serve",
+	})
+	if err := podH.Extract(ctx, podEvent(fwkdl.EventAddOrUpdate, pod)); err != nil {
+		t.Fatalf("podH.Extract: %v", err)
+	}
+	ep := newRankEndpoint("worker-custom-label", 0)
+	if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, ep)); err != nil {
+		t.Fatalf("epH.Extract: %v", err)
+	}
+	got, ok := readCapacity(ep)
+	if !ok || !equalPtr(got.MaxNumSeqs, ptr.To[int64](64)) {
+		t.Fatalf("MaxNumSeqs = %v, want 64", ptrStr(got.MaxNumSeqs))
+	}
+
+	// Pod with only the default label set (to triton) falls back as unlabeled
+	// because the custom label is absent.
+	defaultOnlyPod := makePod("worker-default-only", true, container(nil, []string{"--max-batch-size", "32"}))
+	defaultOnlyPod.SetLabels(map[string]string{fwkplugins.EngineTypeLabelKey: "triton"})
+	if err := podH.Extract(ctx, podEvent(fwkdl.EventAddOrUpdate, defaultOnlyPod)); err != nil {
+		t.Fatalf("podH.Extract defaultOnly: %v", err)
+	}
+	ep2 := newRankEndpoint("worker-default-only", 0)
+	if err := epH.Extract(ctx, epEvent(fwkdl.EventAddOrUpdate, ep2)); err != nil {
+		t.Fatalf("epH.Extract ep2: %v", err)
+	}
+	got2, ok := readCapacity(ep2)
+	if !ok || !equalPtr(got2.MaxNumSeqs, ptr.To[int64](32)) {
+		t.Fatalf("default-only pod MaxNumSeqs = %v, want 32 (default label ignored)", ptrStr(got2.MaxNumSeqs))
+	}
+}
+
+func TestFactory_InvalidConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{name: "malformed_json", raw: json.RawMessage(`{"engineLabelKey":`)},
+		{name: "unknown_field", raw: json.RawMessage(`{"unknownField":"value"}`)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Factory(testPluginName, fwkplugin.StrictDecoder(tt.raw), nil)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tt.name)
+			}
+		})
 	}
 }
