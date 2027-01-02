@@ -596,66 +596,169 @@ func TestMatchInfo_PeeksThroughScoredEndpoint(t *testing.T) {
 
 // Produce captures each candidate's GPU-tier and confirmed chains before the
 // filters run, and PreRequest splits the chosen endpoint's GPU miss across
-// them. The chosen endpoint holds 2 blocks in GPU memory and 6 in any tier, a
-// scored peer holds 3 in GPU memory, a filtered peer holds 4, and another
-// filtered peer holds 7 in its CPU tier only.
+// them. Two of the three peers are filtered, and the second of these holds its
+// blocks in the CPU tier only.
 func TestProduceThenPreRequest_AttributesGPUMiss(t *testing.T) {
+	const promptBlocks = 8
+	podMatch := func(gpu, cpu, chain int) kvcache.PodMatch {
+		return kvcache.PodMatch{
+			WeightedScore: float64(chain), MatchedBlocks: chain, ConfirmedBlocks: chain,
+			BlocksByTier: map[string]int{kvcache.GPUTier: gpu, "cpu": cpu},
+		}
+	}
+	for _, tc := range []struct {
+		name                     string
+		chosen, scored, filtered kvcache.PodMatch
+		// want is in blocks.
+		want map[string]int
+	}{
+		{
+			// The chosen endpoint restores blocks 3-4 from its CPU tier, so the peers'
+			// GPU copies of them count as placement_lower_tier, not as placement.
+			name:   "chosen_endpoint_restores_more_than_the_peers_hold",
+			chosen: podMatch(2, 6, 6), scored: podMatch(3, 3, 3), filtered: podMatch(4, 4, 4),
+			want: map[string]int{
+				prefixmetrics.GPUMissPlacementLowerTier: 2,
+				prefixmetrics.GPUMissFiltered:           0,
+				prefixmetrics.GPUMissNotPicked:          0,
+				prefixmetrics.GPUMissLowerTier:          2,
+				prefixmetrics.GPUMissPeerLowerTier:      1,
+				prefixmetrics.GPUMissUncached:           1,
+			},
+		},
+		{
+			// It restores block 3 only. Block 4 is on the scored peer, block 5 on the
+			// filtered one.
+			name:   "peers_hold_more_than_the_chosen_endpoint_restores",
+			chosen: podMatch(2, 3, 3), scored: podMatch(4, 4, 4), filtered: podMatch(5, 5, 5),
+			want: map[string]int{
+				prefixmetrics.GPUMissPlacementLowerTier: 1,
+				prefixmetrics.GPUMissFiltered:           1,
+				prefixmetrics.GPUMissNotPicked:          1,
+				prefixmetrics.GPUMissLowerTier:          0,
+				prefixmetrics.GPUMissPeerLowerTier:      2,
+				prefixmetrics.GPUMissUncached:           1,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := utils.NewTestContext(t)
+			prefixmetrics.Register()
+			name := uniqueName("precise-gpu-miss")
+			idx := &fakeKVCacheIndexer{
+				computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+					keys := make([]kvblock.BlockHash, promptBlocks)
+					for i := range keys {
+						keys[i] = kvblock.BlockHash(i + 1)
+					}
+					return keys, nil
+				},
+				matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+					return map[string]kvcache.PodMatch{
+						"10.0.0.1:8080": tc.chosen,
+						"10.0.0.2:8080": tc.scored,
+						"10.0.0.3:8080": tc.filtered,
+						"10.0.0.4:8080": podMatch(0, 7, 7),
+					}, nil
+				},
+			}
+			p := newProducerForProduceAndPreRequest(ctx, name, idx)
+			endpoints := append(freshEndpoints(),
+				scheduling.NewEndpoint(&datalayer.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-c"}, Address: "10.0.0.3", Port: "8080"}, nil, nil),
+				scheduling.NewEndpoint(&datalayer.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-d"}, Address: "10.0.0.4", Port: "8080"}, nil, nil),
+			)
+			req := tokenizedRequest("req-gpu-miss", promptBlocks*testBlockSize)
+			req.TargetModel = "test-model"
+
+			require.NoError(t, p.Produce(ctx, req, endpoints))
+			require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1])))
+
+			outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
+			require.True(t, ok)
+			assert.Equal(t, tc.chosen.ConfirmedBlocks*testBlockSize, outcome.Selected)
+			assert.Equal(t, 7*testBlockSize, outcome.BestAvailable)
+			assert.Equal(t, testBlockSize, outcome.BlockSize)
+			assert.True(t, outcome.BestHolders.Has(endpoints[3].GetMetadata().ID))
+			for reason, blocks := range tc.want {
+				assert.Equal(t, float64(blocks*testBlockSize), gpuMissTokens(t, name, reason), reason)
+			}
+		})
+	}
+}
+
+// A batch goes to one endpoint, so what the chosen endpoint restores of one
+// prompt must not hide what it computes again of another. The peers use blocks
+// of twice the size, so the first prompt has keys on the chosen endpoint only.
+func TestProduceThenPreRequest_AttributesGPUMissPerPrompt(t *testing.T) {
+	const chosenPod, scoredPod, filteredPod = "10.0.0.1:8080", "10.0.0.2:8080", "10.0.0.3:8080"
 	ctx := utils.NewTestContext(t)
 	prefixmetrics.Register()
-
-	name := uniqueName("precise-gpu-miss")
-	const promptBlocks = 8
-
+	name := uniqueName("precise-gpu-miss-batch")
+	// The first token of a prompt names it.
+	shortPrompt := append([]uint32{1}, make([]uint32, testBlockSize)...)
+	restored := append([]uint32{2}, make([]uint32, 8*testBlockSize)...)
+	recomputed := append([]uint32{3}, make([]uint32, 8*testBlockSize)...)
+	held := func(tier string, blocks int) kvcache.PodMatch {
+		return kvcache.PodMatch{
+			WeightedScore: float64(blocks), MatchedBlocks: blocks, ConfirmedBlocks: blocks,
+			BlocksByTier: map[string]int{tier: blocks},
+		}
+	}
+	matches := map[uint32]map[string]kvcache.PodMatch{
+		1: {chosenPod: held(kvcache.GPUTier, 1)},
+		2: {chosenPod: held("cpu", 6), filteredPod: held(kvcache.GPUTier, 1)},
+		3: {scoredPod: held(kvcache.GPUTier, 3), filteredPod: held(kvcache.GPUTier, 4)},
+	}
 	idx := &fakeKVCacheIndexer{
-		computeFromTokens: func(_ context.Context, _ []uint32, _ string, _ []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
-			keys := make([]kvblock.BlockHash, promptBlocks)
-			for i := range keys {
-				keys[i] = kvblock.BlockHash(i + 1)
+		cacheFormat: func(pod string) kvblock.CacheFormat {
+			if pod == chosenPod {
+				return kvblock.CacheFormat{BlockSize: testBlockSize}
 			}
-			return keys, nil
+			return kvblock.CacheFormat{BlockSize: 2 * testBlockSize}
 		},
-		matchBlockKeys: func(_ context.Context, _ []kvblock.BlockHash, _ sets.Set[string]) (map[string]kvcache.PodMatch, error) {
-			podMatch := func(gpu, cpu, chain int) kvcache.PodMatch {
-				return kvcache.PodMatch{
-					WeightedScore: float64(chain), MatchedBlocks: chain, ConfirmedBlocks: chain,
-					BlocksByTier: map[string]int{kvcache.GPUTier: gpu, "cpu": cpu},
+		computeForFormat: func(tokens []uint32, format kvblock.CacheFormat) []kvblock.BlockHash {
+			keys := make([]kvblock.BlockHash, len(tokens)/format.BlockSize)
+			for i := range keys {
+				keys[i] = kvblock.BlockHash(tokens[0])
+			}
+			return keys
+		},
+		matchBlockKeys: func(_ context.Context, keys []kvblock.BlockHash, pods sets.Set[string]) (map[string]kvcache.PodMatch, error) {
+			found := map[string]kvcache.PodMatch{}
+			for pod, match := range matches[uint32(keys[0])] {
+				if pods.Has(pod) {
+					found[pod] = match
 				}
 			}
-			return map[string]kvcache.PodMatch{
-				"10.0.0.1:8080": podMatch(2, 6, 6),
-				"10.0.0.2:8080": podMatch(3, 3, 3),
-				"10.0.0.3:8080": podMatch(4, 4, 4),
-				"10.0.0.4:8080": podMatch(0, 7, 7),
-			}, nil
+			return found, nil
 		},
 	}
 	p := newProducerForProduceAndPreRequest(ctx, name, idx)
-
 	endpoints := append(freshEndpoints(),
 		scheduling.NewEndpoint(&datalayer.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-c"}, Address: "10.0.0.3", Port: "8080"}, nil, nil),
-		scheduling.NewEndpoint(&datalayer.EndpointMetadata{ID: k8stypes.NamespacedName{Name: "pod-d"}, Address: "10.0.0.4", Port: "8080"}, nil, nil),
 	)
-	req := tokenizedRequest("req-gpu-miss", promptBlocks*testBlockSize)
+	req := tokenizedRequest("req-gpu-miss-batch", 0)
 	req.TargetModel = "test-model"
+	req.Body.TokenizedRequest.Prompts = []fwkrequest.PromptTokens{
+		{TokenIDs: shortPrompt}, {TokenIDs: restored}, {TokenIDs: recomputed},
+	}
+
 	require.NoError(t, p.Produce(ctx, req, endpoints))
+	require.NoError(t, p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1])))
 
-	_ = p.PreRequest(ctx, req, primaryWithScored("default", endpoints[0], endpoints[0], endpoints[1]))
-
-	outcome, ok := scheduling.ReadRequestAttribute[prefixmetrics.Outcome](req, prefixmetrics.OutcomeKey(name))
-	require.True(t, ok)
-	assert.Equal(t, 6*testBlockSize, outcome.Selected)
-	assert.Equal(t, 7*testBlockSize, outcome.BestAvailable)
-	assert.Equal(t, testBlockSize, outcome.BlockSize)
-	assert.True(t, outcome.BestHolders.Has(endpoints[3].GetMetadata().ID))
-
-	for reason, blocks := range map[string]int{
-		prefixmetrics.GPUMissFiltered:      1,
-		prefixmetrics.GPUMissNotPicked:     1,
-		prefixmetrics.GPUMissLowerTier:     2,
-		prefixmetrics.GPUMissPeerLowerTier: 1,
-		prefixmetrics.GPUMissUncached:      1,
+	for reason, tokens := range map[string]int{
+		// Of the second prompt, two blocks are on the filtered peer's GPU and in
+		// the chosen endpoint's CPU tier, and four in that tier only.
+		prefixmetrics.GPUMissPlacementLowerTier: 2 * testBlockSize,
+		prefixmetrics.GPUMissLowerTier:          4 * testBlockSize,
+		// The chosen endpoint holds nothing of the third.
+		prefixmetrics.GPUMissNotPicked:     6 * testBlockSize,
+		prefixmetrics.GPUMissFiltered:      2 * testBlockSize,
+		prefixmetrics.GPUMissPeerLowerTier: 0,
+		// The last token of each prompt, and the last two blocks of the second.
+		prefixmetrics.GPUMissUncached: 3 + 2*testBlockSize,
 	} {
-		assert.Equal(t, float64(blocks*testBlockSize), gpuMissTokens(t, name, reason), reason)
+		assert.Equal(t, float64(tokens), gpuMissTokens(t, name, reason), reason)
 	}
 }
 

@@ -92,6 +92,15 @@ func (s *blockKeysState) Clone() plugin.StateData {
 type endpointPrediction struct {
 	predicted int
 	gpu       int
+	// prompts splits the counts of a batched request; nil for a single prompt.
+	prompts []promptPrediction
+}
+
+// promptPrediction holds the tokens of one prompt that the index has in an
+// endpoint's GPU memory, and those the engine confirmed in any device tier.
+type promptPrediction struct {
+	gpu       int
+	confirmed int
 }
 
 // bestAvailableState carries candidate predictions and their maxima from
@@ -103,7 +112,8 @@ type bestAvailableState struct {
 	maxConfirmedTokens int
 }
 
-// Clone implements plugin.StateData.
+// Clone implements plugin.StateData. The counts per prompt do not change after
+// Produce, so the copies share them.
 func (s *bestAvailableState) Clone() plugin.StateData {
 	cp := *s
 	cp.predictions = maps.Clone(s.predictions)
@@ -219,6 +229,16 @@ func (p *Producer) recordPrediction(ctx context.Context, request *scheduling.Inf
 func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, profile *scheduling.ProfileRunResult,
 	role string, info *attrprefix.PrefixCacheMatchInfo, state *bestAvailableState,
 ) {
+	if prompts := request.Body.TokenizedRequest.Prompts; len(prompts) > 1 && state != nil && len(profile.ScoredCandidates) > 0 {
+		// The counts of a batch are sums, and a restore of one prompt must not
+		// hide what another prompt computes again.
+		for i := range prompts {
+			miss := state.promptGPUMiss(i, profile)
+			miss.PromptTokens = len(prompts[i].TokenIDs)
+			prefixmetrics.RecordGPUMiss(p.typedName.Name, p.typedName.Type, role, miss)
+		}
+		return
+	}
 	selected, confirmed := gpuCachedTokens(info), confirmedCachedTokens(info)
 	miss := prefixmetrics.GPUMiss{
 		Selected:               selected,
@@ -238,6 +258,36 @@ func (p *Producer) recordGPUMiss(request *scheduling.InferenceRequest, profile *
 		miss.BestAvailableConfirmed = max(confirmed, state.maxConfirmedTokens)
 	}
 	prefixmetrics.RecordGPUMiss(p.typedName.Name, p.typedName.Type, role, miss)
+}
+
+// promptGPUMiss returns where the index holds prompt i of a batched request.
+func (s *bestAvailableState) promptGPUMiss(i int, profile *scheduling.ProfileRunResult) prefixmetrics.GPUMiss {
+	held := func(endpoint scheduling.Endpoint) promptPrediction {
+		if md := endpoint.GetMetadata(); md != nil {
+			if prompts := s.predictions[md.ID].prompts; prompts != nil {
+				return prompts[i]
+			}
+		}
+		return promptPrediction{}
+	}
+	chosen := held(profile.TargetEndpoints[0])
+	miss := prefixmetrics.GPUMiss{
+		Selected:               chosen.gpu,
+		BestPredicted:          chosen.gpu,
+		SelectedConfirmed:      chosen.confirmed,
+		BestAvailableConfirmed: chosen.confirmed,
+	}
+	for _, candidate := range profile.ScoredCandidates {
+		miss.BestPredicted = max(miss.BestPredicted, held(candidate.Endpoint).gpu)
+	}
+	miss.BestAvailable = miss.BestPredicted
+	for _, prediction := range s.predictions {
+		if prediction.prompts != nil {
+			miss.BestAvailable = max(miss.BestAvailable, prediction.prompts[i].gpu)
+			miss.BestAvailableConfirmed = max(miss.BestAvailableConfirmed, prediction.prompts[i].confirmed)
+		}
+	}
+	return miss
 }
 
 // recordMMPrediction reports the multimodal prompt tokens the index expects

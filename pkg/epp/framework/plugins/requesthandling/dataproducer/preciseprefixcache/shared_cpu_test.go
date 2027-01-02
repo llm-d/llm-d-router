@@ -38,6 +38,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	srckvevents "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/kvevents"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/prefixmetrics"
 	"github.com/llm-d/llm-d-router/pkg/kvcache"
 	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
 	"github.com/llm-d/llm-d-router/pkg/kvevents"
@@ -184,6 +185,30 @@ func TestSharedCPUDiscoveryAndProduce(t *testing.T) {
 			require.Equal(t, tt.wantA > tt.gpu, loaded)
 			require.Equal(t, tt.wantA, max(tt.gpu, end))
 		})
+	}
+}
+
+// What the chosen endpoint can load from its node's pool is a restore, like a
+// hit in its own CPU tier.
+func TestSharedCPUGPUMiss(t *testing.T) {
+	prefixmetrics.Register()
+	h := newPoolFixture(t, 0, 16, 513)
+	h.warm(t, true)
+	h.check(t, 32, 32, 16)
+
+	want := map[string]float64{
+		// The other two ranks hold the first 16 blocks in GPU memory.
+		prefixmetrics.GPUMissPlacementLowerTier: 256,
+		prefixmetrics.GPUMissLowerTier:          256,
+		prefixmetrics.GPUMissNotPicked:          0,
+	}
+	// Every fixture's producer has the same name, so its counters go on.
+	for reason := range want {
+		want[reason] += gpuMissTokens(t, "cache", reason)
+	}
+	require.NoError(t, h.producer.PreRequest(t.Context(), h.req, primaryWithScored("default", h.endpoints[1], h.endpoints...)))
+	for reason, tokens := range want {
+		assert.Equal(t, tokens, gpuMissTokens(t, "cache", reason), reason)
 	}
 }
 
