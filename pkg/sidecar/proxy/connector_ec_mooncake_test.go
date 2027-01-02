@@ -79,6 +79,11 @@ type ecMooncakeHarness struct {
 
 func runECMooncake(t *testing.T, path string, apiType reqcommon.APIType, body string, respond func(part map[string]any) string) (*ecMooncakeHarness, *httptest.ResponseRecorder) {
 	t.Helper()
+	return runECMooncakeWithPort(t, path, apiType, body, 19019, respond)
+}
+
+func runECMooncakeWithPort(t *testing.T, path string, apiType reqcommon.APIType, body string, port int, respond func(part map[string]any) string) (*ecMooncakeHarness, *httptest.ResponseRecorder) {
+	t.Helper()
 	h := &ecMooncakeHarness{}
 
 	encoder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,7 +129,7 @@ func runECMooncake(t *testing.T, path string, apiType reqcommon.APIType, body st
 	srv := NewProxy(Config{
 		Port: "0", DecoderURL: decodeURL,
 		KVConnector: constants.KVConnectorNIXLV2, ECConnector: constants.ECConnectorMooncake,
-		ECMooncakePort: 19019,
+		ECMooncakePort: port,
 	})
 	srv.logger = log.Log
 	srv.allowlistValidator = &AllowlistValidator{}
@@ -308,7 +313,7 @@ func TestHandleECMooncakeResponsesNoRewrite(t *testing.T) {
 // entries cannot be tied to the item fails the request.
 func TestHandleECMooncakeUnmatchedMetadata(t *testing.T) {
 	body := `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.jpg"}}]}]}`
-	h, rec := runECMooncake(t, reqcommon.PathChatCompletions, reqcommon.APITypeChatCompletions, body, func(_ map[string]any) string {
+	h, rec := runECMooncakeWithPort(t, reqcommon.PathChatCompletions, reqcommon.APITypeChatCompletions, body, invalidECMooncakePort, func(_ map[string]any) string {
 		return `{"x":{"metadata":{}},"y":{"metadata":{}}}`
 	})
 	assert.Equal(t, http.StatusBadGateway, rec.Code)

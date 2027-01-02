@@ -350,6 +350,7 @@ func (s *Server) runPDPipeline(
 
 	modifiedBody, err := json.Marshal(body)
 	if err != nil {
+		cancelECMooncakePushes(r.Context())
 		logger.Error(err, "failed to marshal request after encoder", "requestID", requestID)
 		if writeErr := errorJSONInvalid(w, r, err); writeErr != nil {
 			logger.Error(writeErr, "failed to send error response to client", "requestID", requestID)
@@ -378,6 +379,10 @@ func (s *Server) runPDPipeline(
 			logBodyBytesKey, len(modifiedBody),
 		}
 		v.Info("forwarding request after encoder", kv...)
+	}
+
+	if cancelDisconnectedECMooncake(ctx) {
+		return
 	}
 
 	if len(prefillEndPoint) > 0 {

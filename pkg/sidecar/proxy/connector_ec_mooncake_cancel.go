@@ -36,9 +36,10 @@ import (
 const ecMooncakePushesKey contextKey = "ec_mooncake_pushes"
 
 type ecMooncakePushes struct {
-	host        string
-	port        int
-	transferIDs []string
+	host              string
+	port              int
+	transferIDs       []string
+	decoderIsConsumer bool
 }
 
 // Only the HTTP leg that consumes the encoder output can reject these pushes.
@@ -47,6 +48,32 @@ func cancelRejectedECMooncake(ctx context.Context, status int) {
 	if status < http.StatusBadRequest || status >= http.StatusInternalServerError {
 		return
 	}
+	cancelECMooncakePushes(ctx)
+}
+
+// A disconnect is conclusive only before the first consumer dispatch.
+func cancelDisconnectedECMooncake(ctx context.Context) bool {
+	if ctx.Err() == nil || ctx.Value(ecMooncakePushesKey) == nil {
+		return false
+	}
+	cancelECMooncakePushes(ctx)
+	return true
+}
+
+// A prefiller can already own the transfers when chunked decode starts.
+func cancelDisconnectedECMooncakeDecoder(ctx context.Context) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	pushes, _ := ctx.Value(ecMooncakePushesKey).(*ecMooncakePushes)
+	if pushes == nil || !pushes.decoderIsConsumer {
+		return false
+	}
+	cancelECMooncakePushes(ctx)
+	return true
+}
+
+func cancelECMooncakePushes(ctx context.Context) {
 	pushes, _ := ctx.Value(ecMooncakePushesKey).(*ecMooncakePushes)
 	if pushes == nil {
 		return
@@ -58,7 +85,7 @@ func cancelRejectedECMooncake(ctx context.Context, status int) {
 	deadline := time.Now().Add(time.Second)
 	go func() {
 		if err := pushes.cancel(context.WithoutCancel(ctx), deadline); err != nil {
-			logger.Error(err, "failed to cancel rejected EC Mooncake transfers", "consumer", pushes.host)
+			logger.Error(err, "failed to cancel unused EC Mooncake transfers", "consumer", pushes.host)
 		}
 	}()
 }
