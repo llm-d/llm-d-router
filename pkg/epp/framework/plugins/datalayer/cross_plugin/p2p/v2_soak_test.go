@@ -231,6 +231,7 @@ func (n *soakNet) keepUp(t *testing.T, except ...[2]string) {
 			}
 		}
 	}, soakWait, tick)
+	since := time.Now()
 	seenLoad := map[[2]string]bool{}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for _, from := range n.nodes {
@@ -244,13 +245,12 @@ func (n *soakNet) keepUp(t *testing.T, except ...[2]string) {
 				for id, window := range got {
 					assert.GreaterOrEqual(c, window.SequenceTip(), after[from][id].SequenceTip(), "window of %s from %s on %s", id, from.name, to.name)
 				}
-				load := to.receivedLoad(from)
 				if to.syncer.maxEntriesPerKey < soakEndpoints {
 					// At the limit, one sender's update can evict another's last positive load.
-					seenLoad[pair] = seenLoad[pair] || load > 0
+					seenLoad[pair] = seenLoad[pair] || to.receivedLoad(from, since) > 0
 					assert.True(c, seenLoad[pair], "no in-flight load from %s on %s during this phase", from.name, to.name)
 				} else {
-					assert.Positive(c, load, "in-flight load from %s on %s", from.name, to.name)
+					assert.Positive(c, to.receivedLoad(from, time.Time{}), "in-flight load from %s on %s", from.name, to.name)
 				}
 			}
 		}
@@ -540,13 +540,13 @@ func (r *soakNode) received(peer *soakNode) map[string]*attrprefix.PrefixHashSet
 	return windows
 }
 
-// receivedLoad returns the total in-flight requests that r holds from peer.
-func (r *soakNode) receivedLoad(peer *soakNode) int64 {
+// receivedLoad sums in-flight requests from peer across snapshots received after the cutoff.
+func (r *soakNode) receivedLoad(peer *soakNode, since time.Time) int64 {
 	r.syncer.recvMu.Lock()
 	defer r.syncer.recvMu.Unlock()
 	var total int64
 	for _, ep := range r.syncer.received[r.loadSpec().StateKey] {
-		if rv := ep.byReplica[peer.syncer.replicaID]; rv != nil && rv.value != nil {
+		if rv := ep.byReplica[peer.syncer.replicaID]; rv != nil && rv.value != nil && rv.receivedAt.After(since) {
 			total += rv.value.(*attrconcurrency.InFlightLoad).Requests
 		}
 	}
