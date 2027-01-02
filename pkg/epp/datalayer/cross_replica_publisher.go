@@ -338,7 +338,7 @@ func (p *crossReplicaPublisher) publishBatch(ctx context.Context, syncer fwkdl.C
 			failures := syncer.SetBatch(ctx, spec, endpointIDs, p.publishTimeout)
 			cycle.addBatch(spec.StateKey, len(endpointIDs), failures)
 			p.enqueueImports(i, gens, failures)
-			if len(failures) == 0 {
+			if len(failures) == 0 || ctx.Err() != nil {
 				return
 			}
 			p.publishFailureLog.Do(func() {
@@ -379,7 +379,7 @@ func (p *crossReplicaPublisher) reconcileRemoved(ctx context.Context, syncer fwk
 	for _, key := range removed {
 		endpointID := key.String()
 		for _, spec := range specs {
-			if err := p.syncer.Delete(deleteCtx, spec.StateKey, endpointID); err != nil {
+			if err := p.syncer.Delete(deleteCtx, spec.StateKey, endpointID); err != nil && ctx.Err() == nil {
 				p.publishFailureLog.Do(func() {
 					logger.Error(err, "cross-replica batch delete failed", "key", spec.StateKey, "endpoint", endpointID)
 				})
@@ -407,6 +407,9 @@ func (p *crossReplicaPublisher) reconcileRemoved(ctx context.Context, syncer fwk
 			failures := syncer.SetBatch(ctx, spec, revived, p.publishTimeout)
 			cycle.addBatch(spec.StateKey, len(revived), failures)
 			p.enqueueImports(i, gens, failures)
+			if ctx.Err() != nil {
+				return
+			}
 			for endpointID, err := range failures {
 				p.publishFailureLog.Do(func() {
 					logger.Error(err, "cross-replica batch republish failed", "key", spec.StateKey, "endpoint", endpointID)

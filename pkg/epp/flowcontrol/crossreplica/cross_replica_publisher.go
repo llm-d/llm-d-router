@@ -173,7 +173,7 @@ func (p *Publisher) publishAll(ctx context.Context) {
 		readCtx, cancel := context.WithTimeout(ctx, p.publishTimeout)
 		err := src.afterPublish(readCtx)
 		cancel()
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			p.failureLog.Do(func() {
 				logger.Error(err, "cross-replica read after publish failed", "key", src.spec.StateKey)
 			})
@@ -198,7 +198,7 @@ func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossR
 		} else {
 			errored++
 		}
-		p.logFailure(logger, err, src.spec.StateKey, id)
+		p.logFailure(ctx, logger, err, src.spec.StateKey, id)
 	}
 	if batch, ok := p.syncer.(fwkdl.CrossReplicaBatchSyncer); ok {
 		for id, err := range batch.SetBatch(ctx, src.spec, ids, p.publishTimeout) {
@@ -224,7 +224,11 @@ func (p *Publisher) publish(ctx context.Context, logger logr.Logger, src *crossR
 	return errored+timedOut == 0
 }
 
-func (p *Publisher) logFailure(logger logr.Logger, err error, key fwkdl.StateKey, id string) {
+// logFailure skips a call cut short by shutdown: it says nothing about the syncer.
+func (p *Publisher) logFailure(ctx context.Context, logger logr.Logger, err error, key fwkdl.StateKey, id string) {
+	if ctx.Err() != nil {
+		return
+	}
 	p.failureLog.Do(func() {
 		logger.Error(err, "cross-replica publish failed", "key", key, "id", id)
 	})
@@ -245,7 +249,7 @@ func (e *replicasExporter) export(ctx context.Context, logger logr.Logger, p *Pu
 	snapshot, err := get[*bandSnapshot](ctx, e.syncer, e.snapshot, snapshotID, p.publishTimeout)
 	if err != nil {
 		// A failed read says nothing about the bands: keep their gauges.
-		p.logFailure(logger, err, e.snapshot.StateKey, snapshotID)
+		p.logFailure(ctx, logger, err, e.snapshot.StateKey, snapshotID)
 		return
 	}
 	current := map[string]bool{}

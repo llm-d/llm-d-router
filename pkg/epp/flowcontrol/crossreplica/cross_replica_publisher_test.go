@@ -18,16 +18,20 @@ package crossreplica
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/clock"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -172,6 +176,50 @@ func TestPublisher_UsesBatchWhenSupported(t *testing.T) {
 	require.Len(t, syncer.batches, 2, "one batch per source")
 	assert.Equal(t, []string{"100", "0"}, syncer.batches[0])
 	assert.Equal(t, []string{"all"}, syncer.batches[1])
+}
+
+// blockedSetSyncer holds every Set until its context ends.
+type blockedSetSyncer struct {
+	*fakeDemandSyncer
+}
+
+func (s *blockedSetSyncer) Set(ctx context.Context, _ fwkdl.CrossReplicaSpec, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestPublisher_LogsFailuresExceptAtShutdown(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		syncer   fwkdl.CrossReplicaSyncer
+		shutdown bool
+		want     []string
+	}{
+		{"write_timeout", &blockedSetSyncer{newFakeDemandSyncer()}, false, []string{"cross-replica publish failed"}},
+		{"write_at_shutdown", &blockedSetSyncer{newFakeDemandSyncer()}, true, nil},
+		{"read_timeout", &blockedGetSyncer{newFakeDemandSyncer()}, false, []string{"cross-replica read after publish failed"}},
+		{"read_at_shutdown", &blockedGetSyncer{newFakeDemandSyncer()}, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var got []string
+				ctx, cancel := context.WithCancel(log.IntoContext(t.Context(), funcr.NewJSON(func(line string) {
+					var entry struct{ Msg string }
+					assert.NoError(t, json.Unmarshal([]byte(line), &entry))
+					got = append(got, entry.Msg)
+				}, funcr.Options{})))
+				defer cancel()
+				if tc.shutdown {
+					time.AfterFunc(time.Millisecond, cancel)
+				}
+
+				NewPublisher(tc.syncer, twoBands(), "ns/pool", "pool", time.Hour, time.Second, clock.RealClock{}).publishAll(ctx)
+
+				assert.Equal(t, tc.want, got)
+			})
+		})
+	}
 }
 
 func TestPublisher_StopsPublishingRemovedBands(t *testing.T) {

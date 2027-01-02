@@ -147,6 +147,72 @@ func TestCrossReplicaPublisher_BatchAggregatesFailureLogs(t *testing.T) {
 	require.True(t, strings.Contains(lines[0], `"failedEndpoints"=2`), lines[0])
 }
 
+// failingCycleSyncer removes its endpoint during the publish and registers it
+// again during the cleanup, so that one cycle publishes, deletes and
+// republishes it. Call number failAt returns the error of fail.
+type failingCycleSyncer struct {
+	fakeSyncer
+	pub      *crossReplicaPublisher
+	endpoint types.NamespacedName
+	calls    int
+	failAt   int
+	fail     func() error
+}
+
+func (s *failingCycleSyncer) SetBatch(_ context.Context, _ fwkdl.CrossReplicaSpec, ids []string, _ time.Duration) map[string]error {
+	if s.calls++; s.calls == s.failAt {
+		return map[string]error{ids[0]: s.fail()}
+	}
+	s.pub.mu.Lock()
+	defer s.pub.mu.Unlock()
+	s.pub.endpoints.Delete(s.endpoint)
+	return nil
+}
+
+func (s *failingCycleSyncer) Delete(context.Context, fwkdl.StateKey, string) error {
+	if s.calls++; s.calls == s.failAt {
+		return s.fail()
+	}
+	s.pub.registerEndpoint(s.endpoint)
+	return nil
+}
+
+func TestCrossReplicaPublisher_BatchLogsFailuresExceptAtShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failAt    int
+		shutdown  bool
+		wantLines int
+	}{
+		{"publish_error", 1, false, 1},
+		{"publish_at_shutdown", 1, true, 0},
+		{"delete_error", 2, false, 1},
+		{"delete_at_shutdown", 2, true, 0},
+		{"republish_error", 3, false, 1},
+		{"republish_at_shutdown", 3, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lines []string
+			ctx, cancel := context.WithCancel(log.IntoContext(t.Context(),
+				funcr.New(func(_, line string) { lines = append(lines, line) }, funcr.Options{})))
+			defer cancel()
+			syncer := &failingCycleSyncer{endpoint: testEndpoint("ep-a").GetMetadata().GetID(), failAt: tc.failAt, fail: func() error {
+				if tc.shutdown {
+					cancel()
+				}
+				return errors.New("syncer call failed")
+			}}
+			syncer.pub = testCrossReplicaPublisher(syncer, fakeContributor{key: "inflight:test"})
+			require.True(t, syncer.pub.registerEndpoint(syncer.endpoint))
+
+			syncer.pub.publishAll(ctx)
+
+			require.Equal(t, tc.failAt, syncer.calls)
+			require.Len(t, lines, tc.wantLines)
+		})
+	}
+}
+
 func TestCrossReplicaPublisher_NonBatchPublishesEachEndpoint(t *testing.T) {
 	syncer := &fakeSyncer{}
 	pub := testCrossReplicaPublisher(syncer, fakeContributor{key: "inflight:test"}, fakeContributor{key: "queue:test"})
