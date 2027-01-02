@@ -1,22 +1,21 @@
 {
   "corpus": {
     "window_start": "2026-04-26",
-    "window_end": "2026-12-23",
-    "historical_counts_through": "2026-12-07",
-    "pull_requests": 2785,
-    "maintainer_pr_items": 9495,
-    "issues": 1357,
-    "maintainer_issue_items": 2207,
+    "window_end": "2026-12-28",
+    "pull_requests": 3441,
+    "maintainer_pr_items": 12487,
+    "issues": 1607,
+    "maintainer_issue_items": 3113,
     "mined_through_pr": 3691,
-    "mined_through_issue": 5926,
-    "mined_through_date": "2026-12-23"
+    "mined_through_issue": 6318,
+    "mined_through_date": "2026-12-28"
   },
   "sections": {
     "external_wire_and_engine_contracts": {
       "title": "External wire and engine contracts",
       "kind": "failure-class",
       "stale_after": "2027-06-23T00:00:00Z",
-      "description": "External API token semantics, engine streaming and render wire contracts, HTTP header invariants, router-built P/D transfer params, ZMQ KV-event sequence recovery, and prefix-cache hit caps and hybrid residency not visible in router Go structs."
+      "description": "External API token semantics, engine streaming and render wire contracts, HTTP header invariants and engine keep-alive, vLLM prompt_token_ids reuse conditions, router-built P/D transfer params, ZMQ KV-event sequence recovery, and prefix-cache hit caps and hybrid residency not visible in router Go structs."
     },
     "unencoded_runtime_hazards": {
       "title": "Unencoded runtime hazards",
@@ -73,10 +72,12 @@
         "pkg/epp/handlers/**",
         "pkg/epp/proxy/**",
         "pkg/coordinator/server/**",
-        "pkg/sidecar/proxy/**"
+        "pkg/coordinator/steps/**",
+        "pkg/sidecar/proxy/**",
+        "config/charts/**"
       ],
-      "consequence": "Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, forwarding Accept-Encoding breaks router decoding, and gating gRPC detection on single-map content-type alone lets grpcio requests (te: trailers without content-type) and duplicate header lines bypass allowlists or response guards.",
-      "observed_prs": 62,
+      "consequence": "Go encoding/json vs Python json.loads/Pydantic differentials let BOM/UTF-16/duplicate keys or non-bool stream bypass sanitization or misroute streaming, map[string]any boxes large prompt_token_ids arrays, stale Content-Length/GetBody corrupts rewrites/retries, forwarding Accept-Encoding breaks router decoding, pooled connections idling past vLLM's 5s keep-alive fail with EOF or 502, and gating gRPC detection on single-map content-type alone lets grpcio (te: trailers without content-type) and duplicate header lines bypass allowlists or response guards.",
+      "observed_prs": 67,
       "examples": [
         {
           "id": "pr-5158-r4977697927",
@@ -91,23 +92,25 @@
           "last_modified": "2026-12-20T17:45:51Z"
         },
         {
-          "id": "pr-4804-r4840767819",
-          "url": "https://github.com/llm-d/llm-d-router/pull/4804#discussion_r4840767819",
-          "author": "human:roytman",
-          "last_modified": "2026-12-08T14:38:43Z"
+          "id": "pr-4813-r4761258377",
+          "url": "https://github.com/llm-d/llm-d-router/pull/4813#discussion_r4761258377",
+          "author": "human:vMaroon",
+          "last_modified": "2026-12-01T21:29:06Z"
         }
       ],
       "decisions": [
-        "decisions/opt_in_backend_priority_rewrite.md"
+        "decisions/opt_in_backend_priority_rewrite.md",
+        "decisions/claimed_parsers_handle_variants_without_passthrough_fallback.md"
       ]
     },
     "external_wire_and_engine_contracts#native-engine-render-passthrough-and-stateful-responses-rejection": {
       "applies_to": [
         "pkg/coordinator/steps/**",
-        "pkg/epp/framework/plugins/requesthandling/**"
+        "pkg/epp/framework/plugins/requesthandling/**",
+        "pkg/kvcache/tokenization/**"
       ],
-      "consequence": "Router-side prompt or response-envelope translation drifts from backend templates, ignoring background/file_id or delegating external hydration violates the stateless router boundary, and rejecting store: true breaks stateless clients.",
-      "observed_prs": 25,
+      "consequence": "Router-side prompt or response-envelope translation drifts from backend templates, ignoring background/file_id or delegating external hydration violates the stateless router boundary, rejecting store: true breaks stateless clients, and reusing prompt_token_ids where vLLM re-renders (or the reverse) diverges routed tokens from the worker's and drops prompt_text.",
+      "observed_prs": 29,
       "examples": [
         {
           "id": "issue-2596-ic-6806972531",
@@ -122,11 +125,14 @@
           "last_modified": "2026-11-10T12:43:40Z"
         },
         {
-          "id": "issue-1364-ic-4587275492",
-          "url": "https://github.com/llm-d/llm-d-router/issues/1364#issuecomment-4587275492",
-          "author": "human:elevran",
-          "last_modified": "2026-05-31T16:17:22Z"
+          "id": "pr-5739-r5059133562",
+          "url": "https://github.com/llm-d/llm-d-router/pull/5739#discussion_r5059133562",
+          "author": "human:vMaroon",
+          "last_modified": "2026-12-26T06:06:44Z"
         }
+      ],
+      "decisions": [
+        "decisions/in_process_router_remote_gateway_parity.md"
       ],
       "accept_examples": [
         {
@@ -149,7 +155,7 @@
         "pkg/kvcache/**"
       ],
       "consequence": "Purging on a forward PUB/SUB gap before a snapshot loads wipes warm prefix indexes and shared consumers if the load fails, keeping pod state after an epoch reset scores blocks of the old process, lastSeq+1 overflows uint64, and dropping whole batches on unknown msgpack tags breaks forward compatibility.",
-      "observed_prs": 33,
+      "observed_prs": 36,
       "examples": [
         {
           "id": "pr-6188-ic-8149194798",
@@ -211,7 +217,7 @@
         "pkg/epp/requestcontrol/**"
       ],
       "consequence": "SkipResponseProcessing releases InFlightLoadProducer at dispatch, skipping unmodified body echoes under FULL_DUPLEX_STREAMED sends empty bodies upstream, and unmapped Go errors abort ext_proc and fail open under failure_mode_allow.",
-      "observed_prs": 41,
+      "observed_prs": 43,
       "examples": [
         {
           "id": "pr-4463-r4694293201",
@@ -263,7 +269,8 @@
         }
       ],
       "decisions": [
-        "decisions/parser_owned_wire_schemas_and_salvage_boundary.md"
+        "decisions/parser_owned_wire_schemas_and_salvage_boundary.md",
+        "decisions/endpoint_health_transport_liveness_without_sse_parsing.md"
       ]
     },
     "unencoded_runtime_hazards#multi-worker-dp-endpoint-keys-by-host-port-and-rank": {
@@ -275,7 +282,7 @@
         "pkg/sidecar/proxy/**"
       ],
       "consequence": "Keying per-endpoint maps or KV-event watches by Address:Port collides across DP ranks sharing a pod IP, and Envoy applies a single x-data-parallel-rank header to every fallback destination.",
-      "observed_prs": 15,
+      "observed_prs": 16,
       "examples": [
         {
           "id": "pr-3820-r4691044085",
@@ -308,7 +315,7 @@
         "config/charts/**"
       ],
       "consequence": "Removing struct fields under non-strict Viper silently drops operator configs without N+2 warnings, and uncoordinated default changes break llm-d/llm-d main guides.",
-      "observed_prs": 75,
+      "observed_prs": 78,
       "examples": [
         {
           "id": "pr-5887-r5029584551",
@@ -331,7 +338,9 @@
       ],
       "decisions": [
         "decisions/two_release_deprecation_shims_for_pre_v1_config.md",
-        "decisions/delete_stranded_deprecation_helpers_immediately.md"
+        "decisions/delete_stranded_deprecation_helpers_immediately.md",
+        "decisions/sidecar_chunked_decode_removal.md",
+        "decisions/explicit_epp_ha_mode_render_failure.md"
       ],
       "accept_examples": [
         {
@@ -356,7 +365,7 @@
         "test/testdata/plugins/**"
       ],
       "consequence": "Putting Alpha fields in apix/config/v1/, shipping no-op params or missing beta_maturity.yaml artifacts for Beta plugins, or adding required methods to Beta/Stable interfaces causes premature N+2 lock-in or breaks out-of-tree implementations, while demanding Alpha for sibling parsers causes false-positive review friction.",
-      "observed_prs": 20,
+      "observed_prs": 21,
       "examples": [
         {
           "id": "pr-5155-r4890241412",
@@ -378,7 +387,8 @@
         }
       ],
       "decisions": [
-        "decisions/plugin_graduation_tiers.md"
+        "decisions/plugin_graduation_tiers.md",
+        "decisions/shadow_scheduling_profiles_vs_offline_replay.md"
       ],
       "accept_examples": [
         {
@@ -445,7 +455,8 @@
       },
       "decisions": [
         "decisions/remote_buf_proto_generation_without_vendoring.md",
-        "decisions/vllm_coord_text_tok_loopback_over_stage_rpc.md"
+        "decisions/vllm_coord_text_tok_loopback_over_stage_rpc.md",
+        "decisions/revision_label_skew_protection_over_render_fingerprint.md"
       ]
     },
     "governance_and_compatibility_policy#helm-charts-in-configcharts-and-local-kustomize-in-teste2eartifacts": {
@@ -475,6 +486,9 @@
           "author": "human:elevran",
           "last_modified": "2026-02-19T17:30:46Z"
         }
+      ],
+      "decisions": [
+        "decisions/linked_router_dedicated_helm_chart.md"
       ],
       "accept_decisions": [
         "decisions/helm_release_charts_with_dev_kustomize_manifests.md"
@@ -526,7 +540,8 @@
       "decisions": [
         "decisions/scorer_internal_fallback_over_fallback_profiles.md",
         "decisions/request_header_extractor_before_admission.md",
-        "decisions/drop_endpoint_subsetting_over_flow_control_gating.md"
+        "decisions/drop_endpoint_subsetting_over_flow_control_gating.md",
+        "decisions/utilization_consolidation_filter_vs_saturation.md"
       ]
     },
     "settled_architectural_boundaries#homogeneous-base-model-and-role-per-inferencepool": {
@@ -536,7 +551,7 @@
         "pkg/epp/framework/plugins/requesthandling/responder/**"
       ],
       "consequence": "Mixing heterogeneous base models or roles in one InferencePool breaks capacity accounting, KV-cache compatibility, and scheduling assumptions.",
-      "observed_prs": 7,
+      "observed_prs": 8,
       "examples": [
         {
           "id": "issue-1878-ic-4864624197",
@@ -614,7 +629,9 @@
       ],
       "decisions": [
         "decisions/session_affinity_shared_helper.md",
-        "decisions/session_state_registry_facts_vs_plugin_policy.md"
+        "decisions/session_state_registry_facts_vs_plugin_policy.md",
+        "decisions/cluster_free_file_discovery_mode.md",
+        "decisions/p2p_syncer_v2_incremental_and_ttl_expiry.md"
       ]
     },
     "settled_architectural_boundaries#cluster-orchestration-in-pkgcoordinator-and-pod-proxy-in-pkgsidecar": {
@@ -646,6 +663,11 @@
           "last_modified": "2026-05-14T10:29:32Z"
         }
       ],
+      "decisions": [
+        "decisions/coordinator_loopback_shared_config_and_stateless_sgl_router.md",
+        "decisions/coordinator_step_reruns_handoff_only_no_gateway_5xx_retry.md",
+        "decisions/single_attempt_epp_proxy_with_coordinator_reruns.md"
+      ],
       "open_question": {
         "file": "open_questions/sidecar_ssrf_allowlist_watches.md",
         "citations": [
@@ -673,7 +695,7 @@
         "pkg/sidecar/proxy/**"
       ],
       "consequence": "Leaving x-override-* headers, SGLang bootstrap_* or rank fields, or prompt_token_ids unsanitized at external text or non-text Coordinator/EPP HTTP/gRPC entries or decoder-only sidecars under trustCaller enables SSRF, rank spoofing, or guardrail bypass, omitting x-llm-d-unsanitized-body leaves trustCaller passthrough unsanitized, and broad sidecar stripping clobbers EPP-populated kv_transfer_params.",
-      "observed_prs": 50,
+      "observed_prs": 53,
       "examples": [
         {
           "id": "pr-5463-r4961638589",
@@ -733,7 +755,7 @@
         "pkg/coordinator/steps/**"
       ],
       "consequence": "Setting do_remote_prefill without remote_block_ids crashes vLLM NIXL, omitting SGLang 1.0 bootstrap_host or P2P DP-rank port offsets breaks KV transfer, and reusing x-request-id for MoRI-IO transfer_id overwrites in-flight mappings.",
-      "observed_prs": 6,
+      "observed_prs": 7,
       "examples": [
         {
           "id": "pr-4734-r4780018274",
@@ -753,6 +775,9 @@
           "author": "human:roytman",
           "last_modified": "2026-11-11T13:52:30Z"
         }
+      ],
+      "decisions": [
+        "decisions/coordinator_sglang_pd_streaming_abort.md"
       ]
     },
     "unencoded_runtime_hazards#bounded-metric-labels-and-series-cleanup": {

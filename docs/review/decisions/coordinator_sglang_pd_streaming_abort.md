@@ -4,11 +4,11 @@ title: "SGLang HTTP /generate routing, bootstrap port, and decode aborts"
 description: "Coordinator cancels decode on SGLang prefill failure. The direct HTTP handler counts an abort after response commitment as an internal error."
 tags: ["project-direction", "coordinator", "sglang", "disaggregation"]
 status: stable
-verified: { by: "human:ahg-g", at: "2026-12-22T09:30:37Z" }
+verified: { by: "human:ahg-g", at: "2026-12-22T13:15:16Z" }
 sources:
   - { id: "pr-3511", resource: "https://github.com/llm-d/llm-d-router/pull/3511", author: "human:sagearc", last_modified: "2026-10-19T14:33:13Z" }
   - { id: "pr-3511-r4377231436", resource: "https://github.com/llm-d/llm-d-router/pull/3511#discussion_r4377231436", author: "human:roytman", last_modified: "2026-10-26T12:32:59Z" }
-  - { id: "pr-5470-rev-6456970661", resource: "https://github.com/llm-d/llm-d-router/pull/5470#pullrequestreview-6456970661", author: "human:ahg-g", last_modified: "2026-12-22T09:30:37Z" }
+  - { id: "pr-5470-rev-6460562500", resource: "https://github.com/llm-d/llm-d-router/pull/5470#pullrequestreview-6460562500", author: "human:ahg-g", last_modified: "2026-12-22T13:15:16Z" }
   - { id: "pr-5470-r5017186880", resource: "https://github.com/llm-d/llm-d-router/pull/5470#discussion_r5017186880", author: "human:notpad", last_modified: "2026-12-22T12:36:02Z" }
 ---
 
@@ -19,7 +19,7 @@ SGLang workers expose `/generate` directly, so intercepting every request would 
 # Positions considered
 
 - **Position A**: Unconditionally intercept `/generate` in Coordinator and abort decode with bare `panic(http.ErrAbortHandler)` on prefill stream errors.[^pr-3511]
-- **Position B**: Check the resolved pipeline before registering `POST /generate`. Log prefill stream failures and cancel decode with a `*pipeline.UpstreamError` as the cause.[^pr-5470-r5017186880][^pr-5470-rev-6456970661]
+- **Position B**: Check the resolved pipeline before registering `POST /generate`. Log prefill stream failures and cancel decode with a `*pipeline.UpstreamError` as the cause.[^pr-5470-r5017186880][^pr-5470-rev-6460562500]
 
 # Outcome
 
@@ -32,5 +32,5 @@ Position B. [Coordinator registers the route](../../../pkg/coordinator/server/se
 
 [^pr-3511]: [#3511](https://github.com/llm-d/llm-d-router/pull/3511) (human:sagearc)
 [^pr-3511-r4377231436]: [#3511](https://github.com/llm-d/llm-d-router/pull/3511#discussion_r4377231436) (human:roytman)
-[^pr-5470-rev-6456970661]: [#5470](https://github.com/llm-d/llm-d-router/pull/5470#pullrequestreview-6456970661) (human:ahg-g)
+[^pr-5470-rev-6460562500]: [#5470](https://github.com/llm-d/llm-d-router/pull/5470#pullrequestreview-6460562500) (human:ahg-g)
 [^pr-5470-r5017186880]: [#5470](https://github.com/llm-d/llm-d-router/pull/5470#discussion_r5017186880) (human:notpad)

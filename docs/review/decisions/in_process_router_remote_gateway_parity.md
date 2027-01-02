@@ -9,6 +9,8 @@ sources:
   - { id: "pr-5622-r4992118339", resource: "https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4992118339", author: "human:nilig", last_modified: "2026-12-20T08:39:02Z" }
   - { id: "pr-5622-r4992733299", resource: "https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4992733299", author: "human:ahg-g", last_modified: "2026-12-20T11:33:56Z" }
   - { id: "pr-5622-r4993046241", resource: "https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4993046241", author: "human:ahg-g", last_modified: "2026-12-20T12:55:00Z" }
+  - { id: "pr-5859", resource: "https://github.com/llm-d/llm-d-router/pull/5859", author: "human:sohom-cs", last_modified: "2026-12-23T21:40:21Z" }
+  - { id: "pr-5972", resource: "https://github.com/llm-d/llm-d-router/pull/5972", author: "human:sohom-cs", last_modified: "2026-12-27T20:27:03Z" }
 ---
 
 # Context
@@ -30,8 +32,10 @@ Position B. The [token producer](../../../pkg/epp/framework/plugins/requesthandl
 - Prefill shares the full rendered prompt unless the wire body uses `content_parts`.[^pr-5622-r4992733299]
 - Decode can [reuse the cached prefill prompt](../../../pkg/coordinator/steps/pretokenized_test.go#L211-L249) even when Coordinator does not forward token IDs.
 
-[TestPreTokenizedRoutingParity](../../../pkg/epp/framework/plugins/scheduling/scorer/contextlengthaware/pretokenized_parity_test.go) compares routing in both modes. [#5972](https://github.com/llm-d/llm-d-router/pull/5972) added `x-llm-d-mm-placeholder-spans` so `token-producer` reconstructs expanded tokens for `mm_payload: none` in both modes (#5642).[^pr-5622-r4992733299]
+[TestPreTokenizedRoutingParity](../../../pkg/epp/framework/plugins/scheduling/scorer/contextlengthaware/pretokenized_parity_test.go) compares routing in both modes. [#5859](https://github.com/llm-d/llm-d-router/pull/5859) added the `x-llm-d-mm-placeholder-spans` header format and parser, and [#5972](https://github.com/llm-d/llm-d-router/pull/5972) wired Coordinator emission and `token-producer` expansion so `token-producer` reconstructs expanded tokens for `mm_payload: none` in both modes (#5642).[^pr-5622-r4992733299][^pr-5859][^pr-5972]
 
 [^pr-5622-r4992118339]: [#5622](https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4992118339) (human:nilig)
 [^pr-5622-r4992733299]: [#5622](https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4992733299) (human:ahg-g)
 [^pr-5622-r4993046241]: [#5622](https://github.com/llm-d/llm-d-router/pull/5622#discussion_r4993046241) (human:ahg-g)
+[^pr-5859]: [#5859](https://github.com/llm-d/llm-d-router/pull/5859) (human:sohom-cs)
+[^pr-5972]: [#5972](https://github.com/llm-d/llm-d-router/pull/5972) (human:sohom-cs)
