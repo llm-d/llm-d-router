@@ -91,35 +91,38 @@ func MergeTokens(dst *Tokens, src Tokens) {
 // + cache_creation_input_tokens.
 //
 // Each count is updated only by a positive value, so a later event that omits
-// or zeroes a count keeps the count an earlier event reported.
+// or zeroes a count keeps the count an earlier event reported. The exception is
+// an input_tokens of 0 beside a positive cache count: the whole prompt was read
+// from or written to the cache, so the 0 replaces the earlier count.
 type MessagesInput struct {
 	Uncached      int
 	CacheRead     int
 	CacheCreation int
+	// UncachedZero is set when Uncached is a reported 0 that replaces an
+	// earlier count.
+	UncachedZero bool
 }
 
 // Add records the input counts of a Messages API usage block. It reports
 // whether the block carries cache_read_input_tokens, including 0.
 func (in *MessagesInput) Add(block map[string]any) (hasCacheRead bool) {
-	if n, _ := Count(block[reqcommon.FieldInputTokens]); n > 0 {
-		in.Uncached = n
-	}
-	if n, ok := Count(block[reqcommon.FieldCacheReadInputTokens]); ok {
-		hasCacheRead = true
-		if n > 0 {
-			in.CacheRead = n
-		}
-	}
-	if n, _ := Count(block[reqcommon.FieldCacheCreationInputTokens]); n > 0 {
-		in.CacheCreation = n
-	}
+	uncached, hasUncached := Count(block[reqcommon.FieldInputTokens])
+	cacheRead, hasCacheRead := Count(block[reqcommon.FieldCacheReadInputTokens])
+	cacheCreation, _ := Count(block[reqcommon.FieldCacheCreationInputTokens])
+	in.Merge(MessagesInput{
+		Uncached:      uncached,
+		CacheRead:     cacheRead,
+		CacheCreation: cacheCreation,
+		UncachedZero:  hasUncached && uncached == 0 && (cacheRead > 0 || cacheCreation > 0),
+	})
 	return hasCacheRead
 }
 
 // Merge folds the counts of src into in.
 func (in *MessagesInput) Merge(src MessagesInput) {
-	if src.Uncached > 0 {
+	if src.Uncached > 0 || src.UncachedZero {
 		in.Uncached = src.Uncached
+		in.UncachedZero = src.UncachedZero
 	}
 	if src.CacheRead > 0 {
 		in.CacheRead = src.CacheRead

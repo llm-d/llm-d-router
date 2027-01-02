@@ -200,12 +200,15 @@ type ParsedResponse struct {
 }
 
 // DisjointInputTokens holds the input token counts one parse observed, split by
-// prompt cache outcome. A zero is a count the parse did not report. The prompt is
-// the sum of the three.
+// prompt cache outcome. A zero is a count the parse did not report, except an
+// Uncached of 0 with UncachedZero set. The prompt is the sum of the three.
 type DisjointInputTokens struct {
 	Uncached      int
 	CacheRead     int
 	CacheCreation int
+	// UncachedZero is set when the parse reported an uncached count of 0 beside a
+	// positive cache count. That 0 replaces a count from an earlier parse.
+	UncachedZero bool
 }
 
 // Completion is the text generated for a single-choice completions response.

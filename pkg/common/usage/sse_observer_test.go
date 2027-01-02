@@ -131,6 +131,24 @@ func TestSSEResponseObserver_MessagesDisjointInputFolding(t *testing.T) {
 	}
 }
 
+func TestSSEResponseObserver_MessagesZeroInputBesideCacheCounts(t *testing.T) {
+	obs := NewSSEResponseObserver()
+	obs.RecordUsageBlock(map[string]any{
+		"input_tokens": float64(320),
+	}, reqcommon.FieldMessage, reqcommon.MessageEventStart)
+	obs.RecordUsageBlock(map[string]any{
+		"input_tokens":                float64(0),
+		"output_tokens":               float64(15),
+		"cache_read_input_tokens":     float64(256),
+		"cache_creation_input_tokens": float64(64),
+	}, "", reqcommon.MessageEventDelta)
+
+	want := Tokens{PromptTokens: 320, CompletionTokens: 15, TotalTokens: 335, CachedTokens: 256, HasCachedTokens: true}
+	if got := obs.Snapshot().Usage; got != want {
+		t.Fatalf("usage = %+v, want %+v", got, want)
+	}
+}
+
 func TestSSEResponseObserver_MessagesIgnoresOtherUsage(t *testing.T) {
 	obs := NewSSEResponseObserver()
 	obs.RecordUsageBlock(map[string]any{"input_tokens": float64(25)}, "", reqcommon.MessageEventStart)

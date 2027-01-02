@@ -941,6 +941,28 @@ func TestSessionHandleResponseBody_AnthropicCacheReadAcrossChunks(t *testing.T) 
 			},
 		},
 		{
+			name:         "delta_zero_input_tokens_beside_cache_counts_supersedes",
+			messageStart: `{"type":"message_start","message":{"usage":{"input_tokens":320,"output_tokens":0}}}`,
+			messageDelta: `{"type":"message_delta","usage":{"input_tokens":0,"output_tokens":15,"cache_read_input_tokens":256,"cache_creation_input_tokens":64}}`,
+			want: fwkrequest.Usage{
+				PromptTokens:       320,
+				CompletionTokens:   15,
+				TotalTokens:        335,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 256},
+			},
+		},
+		{
+			name:         "delta_omitting_input_tokens_beside_cache_read_keeps_input_tokens",
+			messageStart: `{"type":"message_start","message":{"usage":{"input_tokens":30,"cache_read_input_tokens":2000}}}`,
+			messageDelta: `{"type":"message_delta","usage":{"output_tokens":15,"cache_read_input_tokens":2000}}`,
+			want: fwkrequest.Usage{
+				PromptTokens:       2030,
+				CompletionTokens:   15,
+				TotalTokens:        2045,
+				PromptTokenDetails: &fwkrequest.PromptTokenDetails{CachedTokens: 2000},
+			},
+		},
+		{
 			name:         "explicit_cache_miss_with_output_tokens_only_on_delta",
 			messageStart: `{"type":"message_start","message":{"usage":{"input_tokens":25,"cache_read_input_tokens":0}}}`,
 			messageDelta: `{"type":"message_delta","usage":{"output_tokens":15}}`,
