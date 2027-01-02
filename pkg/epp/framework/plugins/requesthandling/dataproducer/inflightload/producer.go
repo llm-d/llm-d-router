@@ -106,6 +106,10 @@ type Config struct {
 	// output length per sequence assumed for a request that sets no smaller
 	// limit of its own. Must be non-negative. Unset or zero disables it.
 	KVGrowthMaxOutputTokens int64 `json:"kvGrowthMaxOutputTokens,omitempty"`
+	// KVBlocks enables the llm_d_epp_inflight_kv_blocks metric: the KV cache
+	// blocks the requests in flight on each endpoint hold, next to the blocks
+	// the engine reports in use.
+	KVBlocks bool `json:"kvBlocks,omitempty"`
 	// TTFTPredictionMetrics, when set, records how the observed time to first
 	// token of each streamed request compares with the TTFT predicted at
 	// dispatch, and compares predicted vs engine-reported cached prefix tokens.
@@ -240,6 +244,12 @@ func InFlightLoadProducerFactory(name string, decoder *json.Decoder, handle fwkp
 		engineLedger:              engineLedger,
 		kvGrowth:                  kvGrowth,
 	}
+	if cfg.KVBlocks {
+		p.kvBlocks = newKVBlocksTracker()
+		if err := handle.Metrics().Register(newKVBlocksCollector(p)); err != nil {
+			return nil, fmt.Errorf("register inflight load metric: %w", err)
+		}
+	}
 	if source != nil {
 		if err := source.AddConsumer(p.TypedName(), p); err != nil {
 			return nil, err
@@ -300,6 +310,7 @@ type InFlightLoadProducer struct {
 	engineLoadMaxAge        time.Duration
 	engineLedger            *engineLoadTracker
 	kvGrowth                *kvGrowthTracker // nil unless kvGrowthMaxOutputTokens is set
+	kvBlocks                *kvBlocksTracker // nil unless kvBlocks is set
 }
 
 // addedTokensEntry tracks a request's contribution to the global token and
@@ -394,6 +405,7 @@ type endpointInFlightLoadState struct {
 	Requests       int64  `json:"requests"`
 	Tokens         int64  `json:"tokens"`
 	KVGrowthTokens int64  `json:"kvGrowthTokens,omitempty"`
+	KVBlocks       int64  `json:"kvBlocks,omitempty"`
 }
 
 func (p *InFlightLoadProducer) TypedName() fwkplugin.TypedName {
@@ -454,6 +466,7 @@ func (p *InFlightLoadProducer) snapshotState() inFlightLoadState {
 			Requests:       requestCounts[endpointID],
 			Tokens:         tokenCounts[endpointID],
 			KVGrowthTokens: p.kvGrowthTokens(endpointID, now),
+			KVBlocks:       p.kvBlocksHeld(endpointID),
 		})
 	}
 
@@ -820,6 +833,15 @@ func (p *InFlightLoadProducer) PreRequest(ctx context.Context, request *fwksched
 			p.PluginState.Write(request.RequestID, growthKey, p.kvGrowth.add(eid,
 				p.scaledUncachedInputTokens(endpoint, request, inputTokens), outputCap, requestedSequences(request)))
 		}
+		if p.kvBlocks != nil && profileName == result.PrimaryProfileName && !endpointHasPrefillOnlyRole(endpoint) {
+			if m := endpoint.GetMetrics(); m != nil && m.CacheBlockSize > 0 {
+				blocksKey := kvBlocksKey(eid)
+				// As for the growth entry: Write does not evict the entry it replaces.
+				p.PluginState.DeleteKey(request.RequestID, blocksKey)
+				p.PluginState.Write(request.RequestID, blocksKey, p.kvBlocks.add(eid,
+					newKVBlocksRequest(ctx, request, m.CacheBlockSize, recomputesPrompt(endpoint, skipsCache))))
+			}
+		}
 	}
 	if stamp != "" && tracked {
 		p.watchPrefill(ctx, request, result, stamp, ownStamp, targets)
@@ -847,9 +869,9 @@ func (p *InFlightLoadProducer) scaledUncachedInputTokens(endpoint fwksched.Endpo
 // worker computes the prompt.
 func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint, request *fwksched.InferenceRequest, inputTokens int64, skipsCache, prefillDeclined bool) int64 {
 	prefillOnly := endpointHasPrefillOnlyRole(endpoint)
-	recomputesPrompt := skipsCache && !prefillOnly && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
+	recomputes := recomputesPrompt(endpoint, skipsCache)
 	var adjustedInput int64
-	if recomputesPrompt {
+	if recomputes {
 		adjustedInput = scalePromptTokens(nonNeg(inputTokens), requestPromptTokenScale(request))
 	} else {
 		adjustedInput = p.scaledUncachedInputTokens(endpoint, request, inputTokens)
@@ -877,12 +899,18 @@ func (p *InFlightLoadProducer) estimateRequestTokens(endpoint fwksched.Endpoint,
 		// plugin published; an absent bucket is estimated as UNKNOWN (see PreRequest,
 		// which warns once when that happens with this option enabled).
 		output := p.tokenEstimator.EstimateOutputFromRequest(request)
-		if endpointHasDecodeOnlyRole(endpoint) && !recomputesPrompt && !prefillDeclined {
+		if endpointHasDecodeOnlyRole(endpoint) && !recomputes && !prefillDeclined {
 			return output
 		}
 		return adjustedInput + output
 	}
 	return adjustedInput
+}
+
+// recomputesPrompt reports whether endpoint computes the whole prompt of a request, which skips
+// cache reads when skipsCache is set.
+func recomputesPrompt(endpoint fwksched.Endpoint, skipsCache bool) bool {
+	return skipsCache && !endpointHasPrefillOnlyRole(endpoint) && !endpointHasEncodeOnlyRole(endpoint) && endpointRunsVLLM(endpoint)
 }
 
 func requestSkipsPrefixCache(request *fwksched.InferenceRequest) bool {
@@ -1030,15 +1058,22 @@ func (p *InFlightLoadProducer) ResponseBody(
 		p.onPrefillComplete(ctx, request.RequestID, result, signalFirstByte)
 	}
 
-	if p.kvGrowth != nil && !resp.EndOfStream {
+	if (p.kvGrowth != nil || p.kvBlocks != nil) && !resp.EndOfStream {
 		if eid, ok := primaryEndpointID(result.ProfileResults[result.PrimaryProfileName]); ok {
-			if entry, err := fwkplugin.ReadPluginStateKey[*kvGrowthEntry](p.PluginState, request.RequestID, kvGrowthKey(eid)); err == nil {
-				// Usage is exact when the chunk carries it; the stream event count approximates it otherwise.
-				output := resp.Usage.CompletionTokens
-				if output <= 0 {
-					output = resp.StreamedEvents
+			// Usage is exact when the chunk carries it; the stream event count approximates it otherwise.
+			output := resp.Usage.CompletionTokens
+			if output <= 0 {
+				output = resp.StreamedEvents
+			}
+			if p.kvGrowth != nil {
+				if entry, err := fwkplugin.ReadPluginStateKey[*kvGrowthEntry](p.PluginState, request.RequestID, kvGrowthKey(eid)); err == nil {
+					entry.request.output.Store(int64(output))
 				}
-				entry.request.output.Store(int64(output))
+			}
+			if p.kvBlocks != nil {
+				if entry, err := fwkplugin.ReadPluginStateKey[*kvBlocksEntry](p.PluginState, request.RequestID, kvBlocksKey(eid)); err == nil {
+					entry.request.output.Store(int64(output))
+				}
 			}
 		}
 	}
@@ -1344,6 +1379,25 @@ func (p *InFlightLoadProducer) DeleteEndpoint(endpointID string) {
 	if p.kvGrowth != nil {
 		p.kvGrowth.delete(endpointID)
 	}
+	if p.kvBlocks != nil {
+		p.kvBlocks.delete(endpointID)
+	}
+}
+
+// kvBlocksHeld returns the count in blocks of the size the endpoint's engine reports.
+func (p *InFlightLoadProducer) kvBlocksHeld(endpointID string) int64 {
+	if p.kvBlocks == nil {
+		return 0
+	}
+	registered, ok := p.registeredEndpoints.Load(endpointID)
+	if !ok {
+		return 0
+	}
+	m := registered.(datalayer.Endpoint).GetMetrics()
+	if m == nil {
+		return 0
+	}
+	return p.kvBlocks.blocks(endpointID, m.CacheBlockSize)
 }
 
 func (p *InFlightLoadProducer) kvGrowthTokens(endpointID string, now time.Time) int64 {

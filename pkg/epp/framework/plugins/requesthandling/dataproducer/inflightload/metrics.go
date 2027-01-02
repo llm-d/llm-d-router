@@ -19,12 +19,14 @@ package inflightload
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
 	compbasemetrics "k8s.io/component-base/metrics"
 
 	metricsutil "github.com/llm-d/llm-d-router/pkg/common/observability/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
@@ -213,4 +215,46 @@ func splitNamespacedName(id string) (name, namespace string) {
 		return id[i+1:], id[:i]
 	}
 	return id, ""
+}
+
+// kvBlocksCollector reports llm_d_epp_inflight_kv_blocks for one producer. It reads both values
+// when Prometheus scrapes, so a response chunk updates no gauge.
+type kvBlocksCollector struct {
+	producer *InFlightLoadProducer
+	desc     *prometheus.Desc
+}
+
+func newKVBlocksCollector(producer *InFlightLoadProducer) *kvBlocksCollector {
+	return &kvBlocksCollector{
+		producer: producer,
+		desc: prometheus.NewDesc(
+			prometheus.BuildFQName("", eppmetrics.LLMDRouterEndpointPickerSubsystem, "inflight_kv_blocks"),
+			metricsutil.HelpMsgWithStability("KV cache blocks in use per endpoint: source=router is the blocks the requests in flight hold as the in-flight load producer counts them (whole prompts and the tokens generated so far, a block several requests share counted once), source=engine is the engine's reported KV cache usage times its number of blocks.", compbasemetrics.ALPHA),
+			[]string{"endpoint_name", "namespace", "source"},
+			prometheus.Labels{"producer_name": producer.typedName.Name},
+		),
+	}
+}
+
+func (c *kvBlocksCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+// Collect reports the endpoints whose engine reports a block size, since the producer counts no
+// blocks on the others.
+func (c *kvBlocksCollector) Collect(ch chan<- prometheus.Metric) {
+	c.producer.registeredEndpoints.Range(func(key, value any) bool {
+		m := value.(datalayer.Endpoint).GetMetrics()
+		if m == nil || m.CacheBlockSize <= 0 {
+			return true
+		}
+		id := key.(string)
+		name, namespace := splitNamespacedName(id)
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(c.producer.kvBlocks.blocks(id, m.CacheBlockSize)), name, namespace, "router")
+		// As in kvcache-utilization-scorer: a scrape without the usage leaves the field at zero or
+		// its last value.
+		usage, ok := m.ScalarSample(datalayer.ScalarFieldKVCacheUsagePercent)
+		if ok && usage.ScrapeTime.Equal(m.UpdateTime) && m.CacheNumBlocks > 0 {
+			ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, math.Round(usage.Value*float64(m.CacheNumBlocks)), name, namespace, "engine")
+		}
+		return true
+	})
 }
