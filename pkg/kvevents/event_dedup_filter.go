@@ -103,8 +103,8 @@ func (s blockScope) podScope() podScope {
 // The llm_d_epp_kv_cache_events_dedup_filter_entries gauge sums the counts
 // held by every filter, one filter per KV-event pool.
 //
-// The counts live in one map[uint64]int per (pod, scope), so an entry holds no
-// pointers and the garbage collector does not scan the maps that hold them.
+// The counts live in one hashCounts per (pod, scope), so an entry holds no
+// pointers and the garbage collector does not scan the tables that hold them.
 //
 // It is safe for concurrent use: the single mutex guards the whole cross-pod
 // map. The Pool additionally shards work by pod identifier (see Pool.AddTask),
@@ -112,11 +112,11 @@ func (s blockScope) podScope() podScope {
 // is low in practice.
 type eventDedupFilter struct {
 	mu   sync.Mutex
-	refs map[string]map[podScope]map[uint64]int // podIdentifier -> scope -> block hash -> reference count
+	refs map[string]map[podScope]*hashCounts // podIdentifier -> scope -> reference count per block hash
 }
 
 func newEventDedupFilter() *eventDedupFilter {
-	return &eventDedupFilter{refs: make(map[string]map[podScope]map[uint64]int)}
+	return &eventDedupFilter{refs: make(map[string]map[podScope]*hashCounts)}
 }
 
 // trackStore records one reference for each stored block hash within scope.
@@ -131,20 +131,20 @@ func (f *eventDedupFilter) trackStore(scope blockScope, blockHashes []uint64) {
 
 	pod := f.refs[scope.podIdentifier]
 	if pod == nil {
-		pod = make(map[podScope]map[uint64]int)
+		pod = make(map[podScope]*hashCounts)
 		f.refs[scope.podIdentifier] = pod
 	}
 	ps := scope.podScope()
 	counts := pod[ps]
 	if counts == nil {
-		counts = make(map[uint64]int, len(blockHashes))
+		counts = &hashCounts{}
 		pod[ps] = counts
 	}
-	held := len(counts)
+	held := counts.len()
 	for _, h := range blockHashes {
-		counts[h]++
+		counts.add(h)
 	}
-	addHeldEntries(len(counts) - held)
+	addHeldEntries(counts.len() - held)
 }
 
 // holds reports whether every page still has a store in this scope.
@@ -153,7 +153,7 @@ func (f *eventDedupFilter) holds(scope blockScope, hashes []uint64) bool {
 	defer f.mu.Unlock()
 	counts := f.refs[scope.podIdentifier][scope.podScope()]
 	for _, hash := range hashes {
-		if counts[hash] == 0 {
+		if !counts.holds(hash) {
 			return false
 		}
 	}
@@ -182,27 +182,23 @@ func (f *eventDedupFilter) filterRemove(
 	if counts == nil {
 		return blockHashes, nil // unknown pod or scope -> defensive pass-through
 	}
-	held := len(counts)
+	held := counts.len()
 	kept = make([]uint64, 0, len(blockHashes))
 	for _, h := range blockHashes {
-		count, ok := counts[h]
-		if !ok || count <= 0 {
+		tracked, last := counts.remove(h)
+		switch {
+		case !tracked:
 			kept = append(kept, h) // never tracked -> defensive pass-through
-			continue
-		}
-		count--
-		if count == 0 {
-			delete(counts, h)
+		case last:
 			kept = append(kept, h) // last reference released -> evict for real
 			if podWide && !referenced(pod, h) {
 				released = append(released, h)
 			}
-			continue
+		default: // still referenced -> suppress this remove
 		}
-		counts[h] = count // still referenced -> suppress this remove
 	}
-	addHeldEntries(len(counts) - held)
-	if len(counts) == 0 {
+	addHeldEntries(counts.len() - held)
+	if counts.len() == 0 {
 		delete(pod, ps)
 		if len(pod) == 0 {
 			delete(f.refs, scope.podIdentifier)
@@ -212,9 +208,9 @@ func (f *eventDedupFilter) filterRemove(
 }
 
 // referenced reports whether any scope of the pod holds a reference to the hash.
-func referenced(pod map[podScope]map[uint64]int, hash uint64) bool {
+func referenced(pod map[podScope]*hashCounts, hash uint64) bool {
 	for _, counts := range pod {
-		if counts[hash] > 0 {
+		if counts.holds(hash) {
 			return true
 		}
 	}
@@ -234,7 +230,7 @@ func (f *eventDedupFilter) clear(podIdentifier string) {
 	defer f.mu.Unlock()
 	held := 0
 	for _, counts := range f.refs[podIdentifier] {
-		held += len(counts)
+		held += counts.len()
 	}
 	delete(f.refs, podIdentifier)
 	addHeldEntries(-held)
@@ -251,7 +247,7 @@ func (f *eventDedupFilter) clearTier(podIdentifier, deviceTier string, podWide b
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	pod := f.refs[podIdentifier]
-	var cleared []map[uint64]int
+	var cleared []*hashCounts
 	for ps, counts := range pod {
 		if ps.deviceTier == deviceTier {
 			cleared = append(cleared, counts)
@@ -262,11 +258,11 @@ func (f *eventDedupFilter) clearTier(podIdentifier, deviceTier string, podWide b
 		delete(f.refs, podIdentifier)
 	}
 	for _, counts := range cleared {
-		addHeldEntries(-len(counts))
+		addHeldEntries(-counts.len())
 		if !podWide {
 			continue
 		}
-		for h := range counts {
+		for h := range counts.all {
 			if !referenced(pod, h) {
 				released = append(released, h)
 			}
