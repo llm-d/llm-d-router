@@ -615,7 +615,7 @@ The `always-disagg-multimodal-decider` triggers encode disaggregation whenever t
 > [!NOTE]
 > This plugin accepts no parameters.
 
-It checks `request.Body.TokenizedRequest.Prompts` for populated `MultiModalFeatures` produced by the `token-producer` plugin across supported protocols. If any prompt carries multimodal features, the encode stage is activated.
+It checks `request.Body.TokenizedRequest.Prompts` for populated `MultiModalFeatures` produced by the `token-producer` plugin across supported protocols. If any prompt carries multimodal features, the encode stage is activated. Text protocols require the `estimate` or `vllm` backend (`passthrough` skips them), and native `Generate` inputs require `MMPlaceholders` ranges alongside `MMHashes`.
 
 ---
 

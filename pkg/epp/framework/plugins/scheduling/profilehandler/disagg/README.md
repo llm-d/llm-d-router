@@ -89,7 +89,7 @@ plugins:
 
 - Without a configured decider, the corresponding stage is disabled for all requests — this is a static decision at startup, not per-request.
 - The names in `deciders.prefill` and `deciders.encode` must match plugin names declared earlier in the same configuration.
-- P/D disaggregation consumes `PrefixCacheMatchInfo` from a prefix-cache data producer rather than a scheduling-profile plugin. When `prefixMatchInfoProducerName` is unset, a lone configured `precise-prefix-cache-producer` also serves the default key; otherwise, if no default producer is configured, the framework auto-creates `approx-prefix-cache-producer`. A custom `prefixMatchInfoProducerName` must be configured in `plugins`.
+- `disagg-profile-handler` requires `PrefixCacheMatchInfo` from a prefix-cache data producer (using the prefill decider's `prefixMatchInfoProducerName` when set, or the default key `approx-prefix-cache-producer` otherwise). When no plugin is named `approx-prefix-cache-producer`, a `precise-prefix-cache-producer` that is the only configured producer of `PrefixCacheMatchInfo` [also serves the default key](../../../requesthandling/dataproducer/preciseprefixcache/README.md); if the default key is still unprovided, the framework auto-creates `approx-prefix-cache-producer`. Any other `prefixMatchInfoProducerName` must match a producer configured in `plugins`.
 
 ---
 
@@ -130,7 +130,7 @@ vLLM does not load KV through its KV connector for a request that asks for promp
 
 #### Inputs consumed
 
-- `PrefixCacheMatchInfo` — endpoint attribute from the prefix producer named by `prefixMatchInfoProducerName` (approximate by default), read from the decode endpoint.
+- `PrefixCacheMatchInfo`: endpoint attribute from the prefix producer named by `prefixMatchInfoProducerName` (the default prefix producer when unset), read from the decode endpoint.
 - `request.Body.TokenizedRequest`: token data from a `token-producer` plugin; `TokenCount()` is the prompt token count.
 - `InFlightLoad` — endpoint attribute from the producer named by `inFlightLoadProducerName`, read from the prefill endpoint when `prefillBusyTokens` is set. The default producer is created when the configuration has none.
 - KV cache utilization of the decode endpoint, from the `core-metrics-extractor`, when `decodeKVCacheUtilThreshold` is set.
@@ -280,7 +280,7 @@ Approves encode disaggregation for requests that contain multimodal content (ima
 
 #### What it does
 
-Checks `request.Body.TokenizedRequest.Prompts` for populated `MultiModalFeatures` produced by `token-producer` across supported protocols, returning true when any prompt carries multimodal features.
+Checks `request.Body.TokenizedRequest.Prompts` for populated `MultiModalFeatures` produced by `token-producer` across supported protocols, returning true when any prompt carries multimodal features. Text protocols require the `estimate` or `vllm` backend (`passthrough` skips them), and native `Generate` inputs require `MMPlaceholders` ranges alongside `MMHashes`.
 
 #### Inputs consumed
 
