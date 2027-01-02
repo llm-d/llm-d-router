@@ -30,12 +30,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/types"
 
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	extdcgm "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/dcgm"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http"
+	httpcontract "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/http/httptest"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 )
 
@@ -175,30 +175,7 @@ func TestDCGMDataSourceFactory_SharedScrapeTTL(t *testing.T) {
 		_, _ = io.WriteString(w, "# TYPE DCGM_FI_DEV_GPU_UTIL gauge\nDCGM_FI_DEV_GPU_UTIL 1\n")
 	}))
 	defer srv.Close()
-	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
-	require.NoError(t, err)
-
-	p, err := DCGMDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(`{"port":`+port+`,"interval":"1s","sharedScrapeTTL":"500ms"}`)), nil)
-	require.NoError(t, err)
-	src := p.(fwkdl.PollingDispatcher)
-	for i := range 2 {
-		ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{
-			ID:      types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("server-rank-%d", i)},
-			Address: host,
-		}, fwkdl.NewMetrics())
-		require.NoError(t, src.Dispatch(t.Context(), ep))
-	}
-	assert.Equal(t, int32(1), hits.Load(), "two endpoints behind one URL share one scrape")
-
-	for _, params := range []string{
-		`{"interval":"1s","sharedScrapeTTL":"bogus"}`,
-		`{"interval":"1s","sharedScrapeTTL":"1s"}`,
-		`{"sharedScrapeTTL":"500ms"}`,
-		`{"interval":"1s","sharedScrapeTTL":"auto"}`,
-	} {
-		_, err := DCGMDataSourceFactory("shared", fwkplugin.StrictDecoder(json.RawMessage(params)), nil)
-		assert.Error(t, err, params)
-	}
+	httpcontract.SharedScrapeTTLContract(t, DCGMDataSourceFactory, srv, &hits, true)
 }
 
 func newDCGMTestSource(t *testing.T, body string) (*http.HTTPDataSource[metrics.PrometheusMetricMap], fwkdl.Endpoint) {

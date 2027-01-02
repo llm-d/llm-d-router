@@ -8,7 +8,7 @@ The Health Data Source probes a health URL on every endpoint and records whether
 
 ## What it does
 
-1. On every poll, issues a `GET <scheme>://<endpoint-address>:<port><path>` request to each endpoint.
+1. Probes `GET <scheme>://<endpoint-address>:<port><path>`. Endpoints with the same URL share a request per scrape slot by default in steady state.
 2. Counts the poll as successful when the endpoint answers `200 OK`. The response body is read and discarded, never parsed, so any body is accepted.
 3. Counts the poll as failed on any other status (for example `503` while a model server loads, or `412` from a proxy that is not ready), on a connection error, or when no response arrives within the poll's one-second limit.
 
@@ -54,7 +54,12 @@ An engine stuck in a collective or a GPU call leaves its API server running: `/m
 - `clientCertPath` / `clientKeyPath` (string, optional): Client certificate for mTLS. Set both together.
 - `proxyURL` (string, optional): HTTP proxy (`http://` or `https://`) that every probe is sent to instead of dialing the endpoint, for endpoints reachable only through a proxy, such as a sidecar that adds mTLS.
 - `interval` (string, optional): Probe period (for example `"2s"`). Rounded to the nearest multiple of `--refresh-metrics-interval` (default 50ms). Omit to probe every base tick.
-- `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same probe URL share one probe per TTL (for example `"1s"`). Use it on a data-parallel pool with several ranks behind one port, so the model server is probed once per TTL instead of once per rank. Each rank still records its own `PollStatus` from the shared result. Requires `interval` and must be shorter than it; `interval` is rounded to the base tick, so leave headroom. Omit to probe every endpoint separately.
+- `sharedScrapeTTL` (string, optional, default `"auto"`): Endpoints with the same probe
+  URL share one probe per scrape slot, including when `interval` is omitted.
+  Each endpoint records its own `PollStatus`. A shared probe failure counts
+  as a failed poll for each endpoint that receives it. A duration such as `"1s"`
+  requires an `interval` and must be shorter than it. Allow for the interval
+  to round down. Use `""` or `"0s"` to probe each endpoint separately.
 
 The source needs no extractor. List it under `dataLayer.sources` without extractors, and set the filter's `pollSource` to its name:
 

@@ -53,24 +53,28 @@ type modelsDatasourceParams struct {
 	// Interval is the scrape period (e.g. "5s"). Rounded to the nearest multiple
 	// of --refresh-metrics-interval. Empty or omitted means every base tick.
 	Interval string `json:"interval"`
-	// SharedScrapeTTL (e.g. "2s") lets endpoints that resolve to the same
-	// models URL, such as the data-parallel ranks of one model server, share one
-	// scrape per TTL. Must be shorter than Interval. Empty disables sharing.
+	// SharedScrapeTTL defaults to "auto", which shares polls by URL and scrape
+	// slot. A duration requires Interval and must be shorter than it. Empty
+	// or "0s" disables sharing.
 	SharedScrapeTTL string `json:"sharedScrapeTTL,omitempty"`
 }
 
 // NewHTTPModelsDataSource constructs a ModelsDataSource with the given scheme and path.
 // InsecureSkipVerify defaults to true, matching the factory default.
 func NewHTTPModelsDataSource(scheme, path, name string) (*http.HTTPDataSource[*extmodels.ModelResponse], error) {
-	return http.NewHTTPDataSource(scheme, path,
-		http.TLSOptions{SkipVerify: defaultModelsInsecureSkipVerify},
-		ModelsDataSourceType, name, parseModels, http.WithUseInferenceEndpoint(),
-		http.WithAuthorization(reqcommon.VLLMAPIKeyAuthorization()))
+	return newHTTPModelsDataSource(scheme, path, name)
 }
 
 // NewDefaultHTTPModelsDataSource constructs the default source used by models-responder.
 func NewDefaultHTTPModelsDataSource(name string) (*http.HTTPDataSource[*extmodels.ModelResponse], error) {
-	return NewHTTPModelsDataSource(defaultModelsScheme, reqcommon.PathModels, name)
+	return newHTTPModelsDataSource(defaultModelsScheme, reqcommon.PathModels, name, http.WithAutoSharedScrape())
+}
+
+func newHTTPModelsDataSource(scheme, path, name string, opts ...http.Option) (*http.HTTPDataSource[*extmodels.ModelResponse], error) {
+	opts = append(opts, http.WithUseInferenceEndpoint(), http.WithAuthorization(reqcommon.VLLMAPIKeyAuthorization()))
+	return http.NewHTTPDataSource(scheme, path,
+		http.TLSOptions{SkipVerify: defaultModelsInsecureSkipVerify},
+		ModelsDataSourceType, name, parseModels, opts...)
 }
 
 // ModelDataSourceFactory is a factory function used to instantiate data layer's
@@ -91,7 +95,7 @@ func ModelDataSourceFactory(name string, parameters *json.Decoder, _ plugin.Hand
 		return nil, err
 	}
 
-	sharedOpt, err := http.ParseSharedScrapeOption(cfg.SharedScrapeTTL)
+	sharedOpt, err := http.ParseSharedScrapeMode(cfg.SharedScrapeTTL)
 	if err != nil {
 		return nil, err
 	}
@@ -118,6 +122,7 @@ func defaultDataSourceConfigParams() *modelsDatasourceParams {
 		Scheme:             defaultModelsScheme,
 		Path:               reqcommon.PathModels,
 		InsecureSkipVerify: defaultModelsInsecureSkipVerify,
+		SharedScrapeTTL:    http.SharedScrapeAuto,
 	}
 }
 

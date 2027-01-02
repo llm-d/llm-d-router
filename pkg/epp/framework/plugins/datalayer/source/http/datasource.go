@@ -328,6 +328,17 @@ func WithAutoSharedScrape() Option {
 	return func(o *options) { o.autoSharedScrape = true }
 }
 
+// SharedScrapeAuto selects sharing by scrape slot.
+const SharedScrapeAuto = "auto"
+
+// ParseSharedScrapeMode accepts slot-based sharing or a duration.
+func ParseSharedScrapeMode(raw string) (Option, error) {
+	if raw == SharedScrapeAuto {
+		return WithAutoSharedScrape(), nil
+	}
+	return ParseSharedScrapeOption(raw)
+}
+
 // ParseSharedScrapeOption parses a duration string from plugin parameters and
 // returns a WithSharedScrape Option. An empty string returns a no-op Option so
 // callers can always append the result.

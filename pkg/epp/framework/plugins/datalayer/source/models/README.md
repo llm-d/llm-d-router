@@ -7,7 +7,7 @@ The Models Data Source polls inference server pods for model information and pas
 ## What it does
 
 1. Iterates over every ready endpoint associated with the `InferencePool`.
-2. Issues a `GET <scheme>://<endpoint-ip>:<port>/<path>` request to each endpoint.
+2. Fetches `GET <scheme>://<endpoint-ip>:<port>/<path>`. Endpoints with the same URL share a request per scrape slot by default in steady state.
 3. Parses the `/v1/models` response.
 4. Dispatches the parsed response directly to any extractors wired to this source via `dataLayer: sources:`.
 
@@ -27,10 +27,11 @@ The Models Data Source polls inference server pods for model information and pas
   multiple of `--refresh-metrics-interval` (default 50ms). Omit to scrape every
   base tick.
 - `sharedScrapeTTL` (string, optional): Lets endpoints that resolve to the same models URL
-  share one scrape per TTL (e.g. `"2s"`). Use it on a data-parallel pool with several ranks
-  behind one port, so the model server is scraped once per TTL instead of once per rank.
-  Requires `interval` and must be shorter than it; `interval` is rounded to the base tick,
-  so leave headroom. Omit to scrape every endpoint separately.
+  share one scrape per slot by default (`"auto"`), including when `interval` is omitted.
+  A duration such as `"2s"` requires an `interval` and must be shorter than it.
+  Allow for the interval to round down. A shared scrape failure counts as a failed
+  poll for each endpoint that receives it. Use `""` or `"0s"`
+  to scrape each endpoint separately.
 
 ```yaml
 - type: models-data-source
