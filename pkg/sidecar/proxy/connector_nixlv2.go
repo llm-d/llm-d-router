@@ -555,6 +555,7 @@ func servePrefill(h http.Handler, pw *bufferedResponseWriter, r *http.Request) (
 		}
 	}()
 	h.ServeHTTP(pw, r)
+	cancelRejectedECMooncake(r.Context(), pw.statusCode)
 	return nil
 }
 
