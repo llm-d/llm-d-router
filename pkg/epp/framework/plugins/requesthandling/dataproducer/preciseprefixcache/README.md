@@ -93,6 +93,11 @@ the exported volume. With `kvEventsSourceRef`, the `tracing` field of that
 `kv-events-source` decides instead. The EPP `--tracing` flag gates tracing as a
 whole, so this field has no effect while that is off.
 
+If Redis refuses writes for longer than the client retries, the router loses the
+events of a whole message. To ride out a short failure, raise the retries in
+`redisConfig.address`, for example `redis://host:6379?max_retries=10`. The client
+does not retry the `OOM` error that Redis returns at its `maxmemory` limit.
+
 Set `kvEventsConfig.indexSlidingWindowGroups` to `true` to index the
 sliding-window KV cache groups of hybrid models (for example gpt-oss) once a
 group's events report its window size, and the Mamba groups of models with
