@@ -84,6 +84,11 @@ func TestResponseDetectorJSON(t *testing.T) {
 			want:    true,
 		},
 		{
+			name:    "messages_object_type_then_nested_tool_use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[{"type":{},"input":{"type":"tool_use"}}]}`,
+		},
+		{
 			name:    "messages tool use",
 			surface: reqcommon.APITypeMessages,
 			body:    `{"content":[{"type":"tool_use","name":"sentinel_name","input":{"secret":"sentinel_arguments"}}]}`,
@@ -138,6 +143,73 @@ func TestResponseDetectorJSON(t *testing.T) {
 			name:    "chat content mentioning tool calls is not a tool call",
 			surface: reqcommon.APITypeChatCompletions,
 			body:    `{"choices":[{"message":{"content":"tool_calls"}}]}`,
+		},
+		{
+			name:    "duplicate_empty_then_nonempty_tool_calls",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[],"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate_content_type_text_then_tool_use",
+			surface: reqcommon.APITypeMessages,
+			body:    `{"content":[{"type":"text","type":"tool_use"}]}`,
+			want:    true,
+		},
+		{
+			name:    "escaped_context_keys",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"cho\u0069ces":[{"del\u0074a":{"tool_calls":[{"index":0}]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "unicode_escape_in_text_is_not_a_tool_call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"delta":{"content":"text\u00e9"}}]}`,
+		},
+		{
+			name:    "invalid_utf8_in_skipped_content_is_complete",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    "{\"choices\":[{\"message\":{\"content\":\"\xff tool_calls\"}}]}",
+		},
+		{
+			name:    "invalid_utf8_in_object_key_before_tool_use",
+			surface: reqcommon.APITypeMessages,
+			body:    "{\"content\":[{\"\xff\":\"x\",\"type\":\"tool_use\"}]}",
+			want:    true,
+		},
+		{
+			name:    "invalid_utf8_in_content_type_is_not_tool_use",
+			surface: reqcommon.APITypeMessages,
+			body:    "{\"content\":[{\"type\":\"tool_use\xff\"}]}",
+		},
+		{
+			name:    "tool_calls_with_null_element",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"tool_calls":[null]}}]}`,
+			want:    true,
+		},
+		{
+			name:    "empty_legacy_function_call",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"choices":[{"message":{"function_call":{}}}]}`,
+		},
+		{
+			name:    "maximum_depth_in_skipped_value",
+			surface: reqcommon.APITypeChatCompletions,
+			body:    `{"ignored":` + strings.Repeat("[", 9999) + `"tool_calls"` + strings.Repeat("]", 9999) + "}",
+		},
+		{
+			name:       "excessive_depth_in_skipped_value",
+			surface:    reqcommon.APITypeChatCompletions,
+			body:       `{"ignored":` + strings.Repeat("[", 10000) + `"tool_calls"` + strings.Repeat("]", 10000) + "}",
+			incomplete: true,
+		},
+		{
+			name:       "trailing_value_after_tool_call",
+			surface:    reqcommon.APITypeChatCompletions,
+			body:       `{"choices":[{"message":{"tool_calls":[null]}}]} null`,
+			incomplete: true,
 		},
 		{
 			name:       "malformed response",
@@ -198,6 +270,8 @@ func BenchmarkResponseDetectorObserveJSON(b *testing.B) {
 		{"messages tool event", reqcommon.APITypeMessages, `{"type":"content_block_start","content_block":{"type":"tool_use"}}`, true},
 		{"messages tool event with large input", reqcommon.APITypeMessages, `{"type":"content_block_start","content_block":{"type":"tool_use","input":{"value":"` + largeArgument + `"}}}`, true},
 		{"escaped chat tool event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"\u0074ool_calls":[{"index":0}]}}]}`, true},
+		{"chat unicode escape text event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"content":"` + padding + `\u00e9"}}]}`, false},
+		{"chat marker in content event", reqcommon.APITypeChatCompletions, `{"choices":[{"delta":{"content":"` + padding + ` tool_calls"}}]}`, false},
 	} {
 		b.Run(tt.name, func(b *testing.B) {
 			detector := &ResponseDetector{surface: tt.surface}
