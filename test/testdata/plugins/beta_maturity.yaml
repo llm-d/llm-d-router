@@ -6,6 +6,16 @@
 #   user_guide:      non-empty user-facing documentation file
 #   config_example:  non-empty runnable EndpointPickerConfig YAML or recipe file
 plugins:
+  - type: approx-prefix-cache-producer
+    benchmark: pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/plugin_bench_test.go
+    behavioral_test: pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/plugin_test.go
+    user_guide: pkg/epp/framework/plugins/requesthandling/dataproducer/approximateprefix/README.md
+    config_example: test/e2e/testdata/configs/simple.yaml
+  - type: core-metrics-extractor
+    benchmark: pkg/epp/framework/plugins/datalayer/extractor/metrics/poll_filter_bench_test.go
+    behavioral_test: pkg/epp/framework/plugins/datalayer/extractor/metrics/extractor_test.go
+    user_guide: pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md
+    config_example: test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml
   - type: endpoint-health-filter
     benchmark: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/stall_test.go
     behavioral_test: pkg/epp/framework/plugins/scheduling/filter/endpointhealth/filter_test.go
@@ -16,6 +26,26 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/header_profile_handler_test.go
     user_guide: pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile/README.md
     config_example: test/testdata/plugins/beta/header-profile-handler.yaml
+  - type: inflight-load-producer
+    benchmark: pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/engine_load_test.go
+    behavioral_test: pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/producer_test.go
+    user_guide: pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload/README.md
+    config_example: test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml
+  - type: metrics-data-source
+    benchmark: pkg/epp/framework/plugins/datalayer/extractor/metrics/poll_filter_bench_test.go
+    behavioral_test: pkg/epp/framework/plugins/datalayer/source/metrics/query_filter_test.go
+    user_guide: pkg/epp/framework/plugins/datalayer/source/metrics/README.md
+    config_example: test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml
+  - type: openai-parser
+    benchmark: pkg/epp/framework/plugins/requesthandling/parsers/openai/openai_test.go
+    behavioral_test: pkg/epp/framework/plugins/requesthandling/parsers/openai/openai_test.go
+    user_guide: pkg/epp/framework/plugins/requesthandling/parsers/openai/README.md
+    config_example: test/integration/epp/testdata/default-config.yaml
+  - type: precise-prefix-cache-producer
+    benchmark: pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/prerequest_bench_test.go
+    behavioral_test: pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer_test.go
+    user_guide: pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/README.md
+    config_example: test/e2e/artifacts/config/epp-precise-prefix-cache-config.yaml
   - type: priority-then-time-eviction-order-policy
     benchmark: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/ordering/priority_time_test.go
@@ -31,3 +61,13 @@ plugins:
     behavioral_test: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/sheddable_test.go
     user_guide: pkg/epp/framework/plugins/flowcontrol/eviction/filtering/README.md
     config_example: test/e2e/artifacts/config/flow-control-eviction-epp-config.yaml
+  - type: token-load-scorer
+    benchmark: pkg/epp/framework/plugins/scheduling/scorer/tokenload/token_load_test.go
+    behavioral_test: pkg/epp/framework/plugins/scheduling/scorer/tokenload/token_load_test.go
+    user_guide: pkg/epp/framework/plugins/scheduling/scorer/tokenload/README.md
+    config_example: test/e2e/artifacts/config/pd-hybrid-saturation-epp-config.yaml
+  - type: vllmhttp-parser
+    benchmark: pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp/vllmhttp_test.go
+    behavioral_test: pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp/vllmhttp_test.go
+    user_guide: pkg/epp/framework/plugins/requesthandling/parsers/README.md
+    config_example: test/e2e/testdata/configs/generate-prefill.yaml
