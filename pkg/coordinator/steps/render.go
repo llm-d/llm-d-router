@@ -673,7 +673,7 @@ func (s *RenderStep) sendRender(ctx context.Context, reqCtx *pipeline.RequestCon
 				return nil, fmt.Errorf("render request failed: %w: %w: %w",
 					pipeline.ErrServiceUnavailable, &pipeline.UpstreamError{Step: RenderStepName}, err)
 			}
-			return nil, fmt.Errorf("render request failed: %w", err)
+			return nil, fmt.Errorf("render request failed: %w: %w", &pipeline.UpstreamError{Step: RenderStepName}, err)
 		}
 		logger := log.FromContext(ctx).WithName(RenderStepName).V(logutil.DEFAULT)
 		if err != nil {

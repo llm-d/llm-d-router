@@ -1410,6 +1410,9 @@ func TestReplaceMediaURLsStep_DownloadUnreachable(t *testing.T) {
 	if !strings.Contains(err.Error(), "downloading") {
 		t.Fatalf("unexpected error message: %v", err)
 	}
+	if got := coordmetrics.ClassifyErrorCode(err, pipeline.ClassifyOpts); got != coordmetrics.ErrorCodeUpstreamTransport {
+		t.Fatalf("error_code = %q, want %q", got, coordmetrics.ErrorCodeUpstreamTransport)
+	}
 }
 
 // Structural guard, not a behavioral proxy test. The SSRF dial guard requires a

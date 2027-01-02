@@ -326,7 +326,7 @@ func (s *PrefillStep) executeSGLangHTTP(ctx context.Context, logger logr.Logger,
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
-		return fmt.Errorf("prefill: request: %w", err)
+		return fmt.Errorf("prefill: request: %w: %w", &pipeline.UpstreamError{Step: PrefillStepName}, err)
 	}
 	if err := checkStatus(PrefillStepName, resp); err != nil {
 		_ = resp.Body.Close()
