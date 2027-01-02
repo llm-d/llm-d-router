@@ -82,6 +82,7 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 	}
 	reloadable := cfg.Scheduler
 	profiles := append([]configapiv1.SchedulingProfile(nil), cfg.Profiles...)
+	handle := cfg.PluginHandle
 	logger := log.FromContext(ctx).WithName("config-reloader").WithValues("path", cfg.ConfigFile)
 	handleAttempt := func(attempt config.FileAttempt) {
 		started := time.Now()
@@ -96,7 +97,7 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 		}
 
 		hash := hex.EncodeToString(attempt.Hash[:6])
-		reload, buildErr := loader.BuildReload(attempt.Content, cfg.StartupSourceConfig, profiles, cfg.PluginHandle, cfg.FeatureGates...)
+		reload, buildErr := loader.BuildReload(attempt.Content, cfg.StartupSourceConfig, profiles, handle, cfg.FeatureGates...)
 		if buildErr != nil {
 			result := "invalid"
 			if errors.Is(buildErr, loader.ErrUnsupportedReload) {
@@ -111,6 +112,7 @@ func RunConfigWatcher(ctx context.Context, cfg ConfigReloaderConfig) error {
 		}
 
 		reload.Apply()
+		handle = reload.Handle
 		generation := reloadable.Replace(reload.Scheduler.WithDecisionRecorder(cfg.DecisionRecorder))
 		if cfg.OnReload != nil {
 			cfg.OnReload(reload.SchedulingProfiles)

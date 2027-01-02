@@ -103,9 +103,10 @@ func (h inTreeHandle) Plugin(name string) fwkplugin.Plugin {
 	return plugin
 }
 
-// TestInTreePluginsHandleBodylessRequest runs every in-tree plugin on the
-// request of a WebSocket upgrade, whose body has only Model set.
-func TestInTreePluginsHandleBodylessRequest(t *testing.T) {
+// setInTreePluginEnv sets the environment that some in-tree plugins read when
+// they are built.
+func setInTreePluginEnv(t *testing.T) {
+	t.Helper()
 	// k8s-peer-discovery rejects a namespace parameter that differs from NAMESPACE.
 	t.Setenv("NAMESPACE", "default")
 	// predicted-latency-producer sends requests to its servers when it is built,
@@ -114,6 +115,12 @@ func TestInTreePluginsHandleBodylessRequest(t *testing.T) {
 	t.Cleanup(predictor.Close)
 	t.Setenv("TRAINING_SERVER_URL", predictor.URL)
 	t.Setenv("PREDICTION_SERVER_URL", predictor.URL)
+}
+
+// TestInTreePluginsHandleBodylessRequest runs every in-tree plugin on the
+// request of a WebSocket upgrade, whose body has only Model set.
+func TestInTreePluginsHandleBodylessRequest(t *testing.T) {
+	setInTreePluginEnv(t)
 	pluginTypes := slices.Sorted(maps.Keys(snapshotInTreeRegistryMetadata(t)))
 	require.Subset(t, pluginTypes, slices.Collect(maps.Keys(bodylessTestParameters)))
 

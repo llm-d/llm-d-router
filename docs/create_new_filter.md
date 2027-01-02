@@ -156,7 +156,7 @@ Once a filter is defined, two steps are needed to make it available:
 
 ### 1. Register the factory
 
-Add an import and a `fwkplugin.Register` call in `registerInTreePlugins` (called by `engine.RegisterInTreePlugins`) in [`pkg/epp/engine/plugins.go`](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/engine/plugins.go). Register new plugins with `fwkplugin.StabilityAlpha` unless you intend to enable them by default:
+Add an import and a registration call in `registerInTreePlugins` (called by `engine.RegisterInTreePlugins`) in [`pkg/epp/engine/plugins.go`](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/engine/plugins.go). Call `fwkplugin.RegisterRebuildable` for a filter that keeps no state between requests, so that config hot reload can change its parameters, and `fwkplugin.Register` for any other. Register new plugins with `fwkplugin.StabilityAlpha` unless you intend to enable them by default:
 
 ```go
 import (
@@ -168,7 +168,7 @@ import (
 
 func registerInTreePlugins() {
     // ...existing registrations...
-    fwkplugin.Register(bylabel.LabelSelectorFilterType, fwkplugin.StabilityStable, bylabel.SelectorFactory)
+    fwkplugin.RegisterRebuildable(bylabel.LabelSelectorFilterType, fwkplugin.StabilityStable, bylabel.SelectorFactory)
 }
 ```
 

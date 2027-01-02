@@ -323,7 +323,7 @@ func (opts *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&opts.ConfigText, "config-text", opts.ConfigText, "The configuration specified as text, in lieu of a file.")
 	fs.StringVar(&opts.ObjectivesFile, "objectives-file", opts.ObjectivesFile,
 		"YAML file of objectives (name, priority) loaded at startup with file discovery or --endpoint-selector.")
-	fs.BoolVar(&opts.WatchConfigFile, "watch-config-file", opts.WatchConfigFile, "Watches --config-file and reloads supported scheduling profile changes.")
+	fs.BoolVar(&opts.WatchConfigFile, "watch-config-file", opts.WatchConfigFile, "Watches --config-file and reloads supported scheduling profile and plugin parameter changes.")
 	fs.StringSliceVar(&opts.FeatureGates, "feature-gates", opts.FeatureGates,
 		"Comma-separated list of feature gates to enable or disable, in kubelet style "+
 			"(e.g., 'flowControl=true'). A bare name enables the gate. Applied after the "+

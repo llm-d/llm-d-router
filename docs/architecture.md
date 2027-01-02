@@ -389,16 +389,26 @@ Without `--pool-name` or `--endpoint-selector` this exits with code 1 and
 Hot reload is disabled by default. Set `--watch-config-file` with `--config-file` to apply
 supported changes to existing `schedulingProfiles` without restarting the EPP. Profile names
 and all fields outside `schedulingProfiles` are set at startup; changes to them are rejected
-and the last valid configuration remains active. The one exception is the `parameters` of a
-plugin that implements `Reconfigurable`: the plugin validates the new parameters, refuses any it
-can only take at startup, and applies them only once the whole reload is accepted. For example,
-the `disaggregatedset-rollout-screener` takes a new `revisionGating.trafficSplit` this way.
+and the last valid configuration remains active. The exception is the `parameters` of two kinds
+of plugins:
+
+- **Rebuildable plugins** are the filters, scorers, and pickers that
+  [`plugins.go`](../pkg/epp/engine/plugins.go) registers with `RegisterRebuildable`, such as
+  `prefix-cache-affinity-filter` and `utilization-filter`. The EPP builds a new instance for the
+  next scheduler, and requests in progress finish on the old one. The EPP rejects a change that
+  makes the plugin consume or produce other data, such as a new `prefixMatchInfoProducerName`, and
+  a change to an instance that another plugin references.
+- **Plugins that implement `Reconfigurable`** validate the new parameters, refuse any that they can
+  only take at startup, and apply them only once the whole reload is accepted. For example, the
+  `disaggregatedset-rollout-screener` takes a new `revisionGating.trafficSplit` this way.
+
 `--config-text` cannot be watched.
 If EPP cannot start the file watcher, it logs the setup error and polls the file every 30 seconds.
 
 Watched configuration files have a 1 MiB limit. Mount the ConfigMap as a directory and point
 `--config-file` at the file inside it. A ConfigMap file mounted with `subPath` stays at its
 initial version. For Helm upgrades, see [Hot reload scheduling profiles](../config/charts/README.md#hot-reload-scheduling-profiles).
+A Helm upgrade that changes the parameters of a rebuildable plugin restarts the EPP pods.
 
 Feature gates can also be set with the `--feature-gates` command line argument, which takes a 
  comma-separated list of kubelet-style `name=bool` entries; a bare name enables the gate. These

@@ -21,10 +21,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
@@ -35,6 +38,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
+	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -302,4 +306,148 @@ func TestBuildReloadReconfigurablePlugin(t *testing.T) {
 		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
 		require.ErrorIs(t, err, ErrUnsupportedReload)
 	})
+}
+
+const testRebuildableType = "test-rebuildable"
+
+// mockRebuildable keeps the endpoint that its parameters name, and declares the
+// data dependencies that they list.
+type mockRebuildable struct {
+	mockPlugin
+	mockRebuildableParams
+}
+
+type mockRebuildableParams struct {
+	Endpoint string `json:"endpoint"`
+	Requires string `json:"requires"`
+	Reads    string `json:"reads"`
+	Writes   string `json:"writes"`
+}
+
+func (m *mockRebuildable) Filter(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	return slices.DeleteFunc(slices.Clone(endpoints), func(endpoint fwksched.Endpoint) bool {
+		return endpoint.GetMetadata().ID.Name != m.Endpoint
+	})
+}
+
+func (m *mockRebuildable) Consumes() fwkplugin.DataDependencies {
+	return fwkplugin.DataDependencies{
+		Required: map[fwkplugin.DataKey]any{fwkplugin.NewDataKey("required", m.Requires): nil},
+		Optional: map[fwkplugin.DataKey]any{fwkplugin.NewDataKey("optional", m.Reads): nil},
+	}
+}
+
+func (m *mockRebuildable) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{fwkplugin.NewDataKey("produced", m.Writes): nil}
+}
+
+const rebuildableConfigText = `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: in-profile
+  type: test-rebuildable
+  parameters:
+    endpoint: endpoint-a
+- name: referenced
+  type: test-rebuildable
+  parameters:
+    endpoint: endpoint-c
+- type: test-referencing
+  parameters:
+    dependency: referenced
+- type: max-score-picker
+- type: single-profile-handler
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: in-profile
+  - pluginRef: max-score-picker
+`
+
+func TestBuildReloadRebuildablePlugin(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(testFeatureGate, true)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	built := 0
+	fwkplugin.RegisterRebuildable(testRebuildableType, fwkplugin.StabilityStable, func(name string, params *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		plugin := &mockRebuildable{mockPlugin: mockPlugin{t: fwkplugin.TypedName{Name: name, Type: testRebuildableType}}}
+		if err := params.Decode(&plugin.mockRebuildableParams); err != nil {
+			return nil, err
+		}
+		built++
+		return plugin, nil
+	})
+	fwkplugin.RegisterWithPluginDependencies("test-referencing", fwkplugin.StabilityStable, func(name string, _ *json.Decoder, _ fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		return &mockPlugin{t: fwkplugin.TypedName{Name: name, Type: "test-referencing"}}, nil
+	}, mockWithDependenciesConfigParser)
+	startupSource, startupProfiles, handle := reloadStartup(t, rebuildableConfigText)
+	startupInstance := handle.Plugin("in-profile").(*mockRebuildable)
+
+	t.Run("changed_parameters_route_through_a_new_instance", func(t *testing.T) {
+		candidate := strings.Replace(rebuildableConfigText, "endpoint: endpoint-a", "endpoint: endpoint-b", 1)
+		reload, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		require.NoError(t, err)
+		require.Equal(t, "endpoint-b", scheduledEndpoint(t, reload.Scheduler))
+		require.Equal(t, "endpoint-a", startupInstance.Endpoint, "the running scheduler keeps its instance")
+	})
+
+	t.Run("unchanged_parameters_keep_the_startup_instance", func(t *testing.T) {
+		before := built
+		reload, err := BuildReload([]byte(rebuildableConfigText), startupSource, startupProfiles, handle)
+		require.NoError(t, err)
+		require.Equal(t, "endpoint-a", scheduledEndpoint(t, reload.Scheduler))
+		require.Equal(t, before, built)
+	})
+
+	t.Run("instance_stays_until_its_parameters_change_again", func(t *testing.T) {
+		candidate := strings.Replace(rebuildableConfigText, "endpoint: endpoint-a", "endpoint: endpoint-b", 1)
+		first, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		require.NoError(t, err)
+
+		unrelated, err := BuildReload([]byte(candidate), startupSource, startupProfiles, first.Handle)
+		require.NoError(t, err)
+		require.Same(t, first.Handle.Plugin("in-profile"), unrelated.Handle.Plugin("in-profile"))
+		require.Equal(t, "endpoint-b", scheduledEndpoint(t, unrelated.Scheduler))
+
+		reverted, err := BuildReload([]byte(rebuildableConfigText), startupSource, startupProfiles, unrelated.Handle)
+		require.NoError(t, err)
+		require.Equal(t, "endpoint-a", scheduledEndpoint(t, reverted.Scheduler))
+	})
+
+	for _, tt := range []struct {
+		name     string
+		old, new string
+	}{
+		{name: "other_required_data", old: "endpoint: endpoint-a", new: "endpoint: endpoint-a\n    requires: other"},
+		{name: "other_optional_data", old: "endpoint: endpoint-a", new: "endpoint: endpoint-a\n    reads: other"},
+		{name: "other_produced_data", old: "endpoint: endpoint-a", new: "endpoint: endpoint-a\n    writes: other"},
+		{name: "instance_held_by_another_plugin", old: "endpoint: endpoint-c", new: "endpoint: endpoint-b"},
+	} {
+		t.Run(tt.name+"_is_unsupported", func(t *testing.T) {
+			candidate := strings.Replace(rebuildableConfigText, tt.old, tt.new, 1)
+			_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+			require.ErrorIs(t, err, ErrUnsupportedReload)
+		})
+	}
+
+	t.Run("invalid_parameters_are_rejected_not_unsupported", func(t *testing.T) {
+		candidate := strings.Replace(rebuildableConfigText, "endpoint: endpoint-a", "typo: endpoint-b", 1)
+		_, err := BuildReload([]byte(candidate), startupSource, startupProfiles, handle)
+		require.ErrorContains(t, err, "unknown field")
+		require.NotErrorIs(t, err, ErrUnsupportedReload)
+	})
+}
+
+// scheduledEndpoint returns the name of the endpoint that scheduler picks out of
+// endpoint-a, endpoint-b, and endpoint-c.
+func scheduledEndpoint(t *testing.T, scheduler *scheduling.Scheduler) string {
+	t.Helper()
+	endpoints := make([]fwksched.Endpoint, 3)
+	for i, name := range []string{"endpoint-a", "endpoint-b", "endpoint-c"} {
+		endpoints[i] = fwksched.NewEndpoint(&fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: name}},
+			&fwkdl.Metrics{UpdateTime: time.Now()}, nil)
+	}
+	result, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{}, endpoints)
+	require.NoError(t, err)
+	return result.ProfileResults[result.PrimaryProfileName].FirstEndpoint().GetMetadata().ID.Name
 }
