@@ -144,7 +144,7 @@ A selection that drops every endpoint needs `fallbackOnEmpty: true`, or the requ
 
 `maxEvalCost` bounds the work an expression may do. The cost of a compiled expression is estimated when the configuration loads, and the estimate's lower bound is compared against the ceiling: an expression above the ceiling fails the load. The lower bound is the work the expression always does, so the ceiling rejects a long expression rather than a long string operation. The upper bound of the estimate is not used: for a string operation on a value whose size is unknown at compile time, such as `endpoint.labels['track'].contains('canary')`, the upper bound is the maximum representable size, which would reject ordinary label and header expressions.
 
-The ceiling bounds the runtime cost of one evaluation as well. An expression whose cost depends on the request, such as a scan of the headers, is cancelled when it exceeds the ceiling, and the cancellation is an evaluation error: `onError` decides whether the endpoint is kept or dropped.
+The ceiling bounds the runtime cost of one evaluation as well. An expression whose cost depends on the request, such as a scan of the headers, is cancelled when it exceeds the ceiling, and the cancellation is an evaluation error: `onError` decides whether the endpoint is kept or dropped. The runtime limit is set only for an expression whose estimated cost can exceed the ceiling, so an expression whose cost is bounded pays nothing for the tracking.
 
 The standard library is available, and the `timestamp`, `duration` and `now` functions are not: the endpoint metrics carry an age in seconds, so a timestamp or a duration has nothing to compare, and the clock would make a predicate change its verdict over time.
 

@@ -176,8 +176,14 @@ func (e *environment) compile(src, label string, maxCost uint64) (cel.Program, e
 	}
 	// The ceiling bounds the runtime cost of one evaluation as well: an expression whose cost
 	// depends on the request, such as a scan of the headers, is cancelled when it exceeds it,
-	// and the cancellation is an evaluation error.
-	program, err := e.env.Program(checked, cel.CostLimit(maxCost))
+	// and the cancellation is an evaluation error. The limit is set only for an expression
+	// whose cost can exceed the ceiling, so an expression whose cost is bounded pays
+	// nothing for the tracking.
+	var opts []cel.ProgramOption
+	if estimate.Max > maxCost {
+		opts = append(opts, cel.CostLimit(maxCost))
+	}
+	program, err := e.env.Program(checked, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}

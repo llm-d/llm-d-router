@@ -74,6 +74,15 @@ func BenchmarkFilter(b *testing.B) {
 			name:   "guard_true",
 			params: parameters{When: "request.priority > 0", Select: "endpoint.kvCacheUsage <= 0.7"},
 		},
+		{
+			// The expression scans the headers, so its cost can exceed the ceiling and
+			// the program carries the runtime cost limit.
+			name: "tracked_expression",
+			params: parameters{
+				When:   "request.priority > 0",
+				Select: "request.headers.all(a, request.headers.all(b, a == b || request.headers[a] != request.headers[b]))",
+			},
+		},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			p, err := NewPlugin("cel", tc.params)
