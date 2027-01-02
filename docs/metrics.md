@@ -1300,8 +1300,8 @@ The `prefix-cache-aware-admitter` plugin registers these metrics when it is conf
 
 ### Flow control
 
-Flow Control is disabled by default. These metrics are exposed only when the `flowControl` feature
-gate is enabled with `featureGates: ["flowControl"]`.
+Flow Control is enabled by default. These metrics are not exposed when the `flowControl` feature gate
+is disabled with `featureGates: ["flowControl=false"]`.
 
 These metrics are owned by the EPP Flow Control layer.
 
@@ -1401,12 +1401,13 @@ These metrics are owned by the EPP Flow Control layer.
     `max(prefill, decode)` and is the value used for gating. In monolithic deployments (no role
     labels) all endpoints land in the decode stage. 1.0 is the gating set point; values above 1.0
     indicate the magnitude of oversubscription past it (deliberately not clamped). An empty pool
-    reads as 1.0, and with the default utilization detector, endpoints with missing or stale
-    metrics score as fully saturated (fail-closed).
+    reads as 1.0. The utilization detector scores endpoints with missing or stale metrics
+    according to `stalenessPolicy`: the default `hold` leaves them out. While no endpoint has fresh
+    metrics, it uses the last ones of each for `stalenessHoldDuration`.
 *   **Usage:** When the effective saturation reaches the usage limit threshold, the dispatch cycle
-    skips dispatching and requests remain queued. A reading pinned at exactly 1.0 can be
-    fail-closed stale-metrics or an empty pool rather than genuine overload (which typically reads
-    above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to disambiguate.
+    skips dispatching and requests remain queued. A reading pinned at exactly 1.0 can be an empty
+    pool, or stale metrics under `stalenessPolicy: saturated`, rather than genuine overload (which
+    typically reads above 1.0); check `llm_d_epp_flow_control_stale_endpoints` to disambiguate.
 
 #### `llm_d_epp_utilization_detector_filter_fail_open_total`
 

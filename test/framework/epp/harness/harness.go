@@ -256,6 +256,9 @@ type HarnessConfig struct {
 
 	// emitEndpointScores enables emitting per-endpoint scores in the request-path dynamic metadata.
 	emitEndpointScores bool
+
+	// featureGates are the values of --feature-gates.
+	featureGates []string
 }
 
 // HarnessOption is a functional option for configuring the TestHarness.
@@ -294,6 +297,13 @@ func WithTracing() HarnessOption {
 func WithEmitEndpointScores() HarnessOption {
 	return func(c *HarnessConfig) {
 		c.emitEndpointScores = true
+	}
+}
+
+// WithFeatureGates starts the EPP with --feature-gates.
+func WithFeatureGates(gates ...string) HarnessOption {
+	return func(c *HarnessConfig) {
+		c.featureGates = gates
 	}
 }
 
@@ -392,6 +402,7 @@ func NewTestHarness(ctx context.Context, t *testing.T, opts ...HarnessOption) *T
 
 	eppOptions := DefaultEppServerOptions(t, testNamespaceName, configText)
 	eppOptions.EmitEndpointScores = config.emitEndpointScores
+	eppOptions.FeatureGates = config.featureGates
 	if config.runMode == ModeStandalone && config.standaloneStrategy == StrategyNoCRD {
 		// Only standalone EPP without crd need to set the EndpointSelector.
 		eppOptions.EndpointSelector = labels.SelectorFromSet(labels.Set{"app": TestPoolName})

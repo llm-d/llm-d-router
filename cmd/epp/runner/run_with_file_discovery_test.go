@@ -434,9 +434,12 @@ func TestRunWithFileDiscovery_LogsDataLayerError(t *testing.T) {
 	require.NoError(t, os.WriteFile(endpointsPath, []byte("endpoints: []\n"), 0o644))
 
 	// injectDefaults: false with no sources makes dlRuntime.Configure fail
-	// with "data layer enabled but no data sources configured".
+	// with "data layer enabled but no data sources configured". Flow control
+	// would bring a source of its own.
 	configText := fmt.Sprintf(`apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
+featureGates:
+  - flowControl=false
 plugins:
   - name: file-discovery
     type: file-discovery

@@ -386,13 +386,15 @@ func ExpectGRPCStreamResp(requestID string, chunks ...string) []*extProcPb.Proce
 
 // testCase defines a single integration test scenario that can be shared across test suites.
 type testCase struct {
-	name          string
-	requests      []*extProcPb.ProcessingRequest
-	pods          []eppharness.PodState
-	configText    string
-	wantResponses []*extProcPb.ProcessingResponse
-	wantMetrics   map[string]string
-	waitForModel  string
+	name       string
+	requests   []*extProcPb.ProcessingRequest
+	pods       []eppharness.PodState
+	configText string
+	// withoutFlowControl turns flow control off, which would queue the request.
+	withoutFlowControl bool
+	wantResponses      []*extProcPb.ProcessingResponse
+	wantMetrics        map[string]string
+	waitForModel       string
 	// requiresCRDs indicates that this test case relies on specific Gateway API CRD features (like
 	// InferenceModelRewrite) which are not available in Standalone runMode without CRD.
 	requiresCRDs bool

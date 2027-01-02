@@ -99,7 +99,7 @@ func loadRawConfig(ctx context.Context, cfg *Config, validateOnly bool) (*RawCon
 		}
 	}
 
-	loader.RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	loader.RegisterFeatureGate(flowcontrol.FeatureGate, true)
 	loader.RegisterFeatureGate(controller.HAPopulateNonLeaderDatastoreFeatureGate, true)
 
 	RegisterInTreePlugins()

@@ -57,7 +57,8 @@ type EndpointPickerConfig struct {
 
 	// +optional
 	// FlowControl configures the Flow Control layer.
-	// This configuration is only respected if the "flowControl" FeatureGate is enabled.
+	// Without the "flowControl" FeatureGate, which is enabled by default, only SaturationDetector
+	// is respected.
 	FlowControl *FlowControlConfig `json:"flowControl,omitempty"`
 
 	// +optional

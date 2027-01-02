@@ -919,9 +919,8 @@ func DeleteFlowControlPoolSaturation(inferencePool, stage string) {
 	llmdFlowControlPoolSaturation.DeleteLabelValues(inferencePool, stage)
 }
 
-// RecordFlowControlStaleEndpoints records how many candidate endpoints the given saturation
-// detector scored as fully saturated because their metrics were missing or stale, for the
-// given pipeline stage (empty when unpartitioned).
+// RecordFlowControlStaleEndpoints records how many candidate endpoints of the given saturation
+// detector had missing or stale metrics, for the given pipeline stage (empty when unpartitioned).
 func RecordFlowControlStaleEndpoints(detector, stage string, count int) {
 	llmdFlowControlStaleEndpoints.WithLabelValues(detector, stage).Set(float64(count))
 }

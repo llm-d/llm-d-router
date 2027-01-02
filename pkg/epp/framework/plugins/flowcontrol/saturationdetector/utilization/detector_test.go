@@ -157,8 +157,13 @@ func TestUtilizationDetectorFactory(t *testing.T) {
 		},
 		{
 			name:       "hold_duration_without_the_hold_policy",
-			configJSON: []byte(`{"stalenessHoldDuration": "10s"}`),
+			configJSON: []byte(`{"stalenessPolicy": "saturated", "stalenessHoldDuration": "10s"}`),
 			wantError:  true,
+		},
+		{
+			name:       "hold_duration_with_the_default_policy",
+			configJSON: []byte(`{"stalenessHoldDuration": "10s"}`),
+			wantError:  false,
 		},
 	}
 
@@ -183,12 +188,12 @@ func TestBuildConfigDefaultsStalenessPolicy(t *testing.T) {
 
 	cfg, err := buildConfig(&apiConfig{})
 	require.NoError(t, err)
-	require.Equal(t, StalenessSaturated, cfg.StalenessPolicy)
-	require.Zero(t, cfg.StalenessHoldDuration)
-
-	cfg, err = buildConfig(&apiConfig{StalenessPolicy: ptr.To(StalenessHold)})
-	require.NoError(t, err)
+	require.Equal(t, StalenessHold, cfg.StalenessPolicy)
 	require.Equal(t, 5*time.Second, cfg.StalenessHoldDuration)
+
+	cfg, err = buildConfig(&apiConfig{StalenessPolicy: ptr.To(StalenessSaturated)})
+	require.NoError(t, err)
+	require.Zero(t, cfg.StalenessHoldDuration)
 }
 
 // With kvCacheUtilThreshold unset, an endpoint's KV cache term is its KV cache usage over 0.95 and

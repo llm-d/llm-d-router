@@ -364,7 +364,8 @@ func Load(path string, callerKeys ...string) (*Config, error) {
 	v.SetDefault("server.grpc_allowed_methods", []string{})
 	v.SetDefault("gateway.max_idle_conns_per_host", 100)
 	v.SetDefault("gateway.idle_conn_timeout", 90*time.Second)
-	v.SetDefault("gateway.timeout", 60*time.Second)
+	// EPP can hold a call in its flow-control queue for 60s, its default request TTL.
+	v.SetDefault("gateway.timeout", 120*time.Second)
 	v.SetDefault("gateway.auth_secret_env", "")
 	v.SetDefault("gateway.auth_secret_file", "")
 	v.SetDefault("pipeline.worker_protocol", WorkerProtocolHTTP)
