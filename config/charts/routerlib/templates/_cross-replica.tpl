@@ -79,7 +79,7 @@ entry wins, and --feature-gates entries apply after the config's featureGates.
 {{- with index $eppFlags "feature-gates" -}}
   {{- $gates = concat $gates (splitList "," (toString .)) -}}
 {{- end -}}
-{{- $enabled := false -}}
+{{- $enabled := true -}}
 {{- range $gates -}}
   {{- $parts := splitList "=" . -}}
   {{- if eq (first $parts) "flowControl" -}}

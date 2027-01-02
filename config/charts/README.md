@@ -328,11 +328,11 @@ to remove it:
     chart sized a StatefulSet for the key, and `all-active` renders a Deployment, so the upgrade
     replaces the EPP workload object rather than rolling its Pods.
 
-Naming a mode changes the EPP pod template where the chart previously emitted no flag. `all-active`
-renders `--ha-enable-leader-election=false`, which leader election being off already meant, so a
-release moving to it from `autoscaling.enabled` alone rolls its EPP Pods once on the upgrade. A
-release that set `crossReplica.enabled: true` already carried the flag and renders the same Pods.
-No other part of the pod template changes for the rows above.
+Moving from `autoscaling.enabled` alone to `all-active` adds `--ha-enable-leader-election=false`
+to the EPP pod template. Leader election stays off, but the added flag triggers a rollout.
+A release moving to `all-active` from `crossReplica.enabled: true` already passes this flag,
+so naming the mode alone does not trigger a rollout. If the upgrade adds
+`flowControl.crossReplica` to the selected config, the config checksum changes and the EPP Pods roll.
 
 `helm upgrade --reuse-values` carries the stored values of the release forward, including an explicit
 `enabled: false` on `router.proxy.priorityRouting` and `provider.gke.preferredBackends`, and an
@@ -391,7 +391,16 @@ router:
           key: password
 ```
 
-The chart appends the selected syncer plugin (and `k8s-peer-discovery` for `p2p`) to the selected `llm-d.ai/v1` EPP config, populates `dataLayer.crossReplica`, and sets `--allow-experimental-plugins=true`. When the `flowControl` feature gate is enabled in the config's `featureGates` or `router.epp.flags.feature-gates`, it also sets `flowControl.crossReplica` to the same syncer, `syncInterval`, and `publishTimeout`, so replicas share [queued demand per priority band](../../pkg/epp/flowcontrol/README.md#publishing-priority-band-demand). Under `router.epp.haMode=all-active` it also passes `--ha-enable-leader-election=false` and defaults to a `RollingUpdate` strategy with zero unavailable replicas.
+The chart appends the selected syncer plugin (and `k8s-peer-discovery` for `p2p`) to the selected `llm-d.ai/v1` EPP config, populates `dataLayer.crossReplica`, and sets `--allow-experimental-plugins=true`. Under `router.epp.haMode=all-active` it also passes `--ha-enable-leader-election=false` and defaults to a `RollingUpdate` strategy with zero unavailable replicas.
+
+With cross-replica sync enabled, the chart configures [queued demand sharing per priority band](../../pkg/epp/flowcontrol/README.md#publishing-priority-band-demand) by default. It sets `flowControl.crossReplica` to the same syncer, `syncInterval`, and `publishTimeout` as `dataLayer.crossReplica`.
+
+The chart reads the selected config's `featureGates` first, then `router.epp.flags.feature-gates`. The last `flowControl` entry wins. To disable flow control and omit `flowControl.crossReplica` while keeping endpoint state sync, use `--set-string router.epp.flags.feature-gates=flowControl=false`.
+
+With `--set-string`, Helm treats unescaped commas as separators between values. Pass multiple gates as one JSON string, for example
+`--set-json 'router.epp.flags.feature-gates="haPopulateNonLeaderDatastore=false,flowControl=false"'`.
+
+Validate the rendered config against any pinned EPP image before upgrading. If the selected config contains `flowControl.crossReplica`, images that do not recognize the field fail at startup before evaluating the gate. Images that recognize the field but default flow control to off require `flowControl=true` to share demand. See [Rolling back the EPP image and configuration](#rolling-back-the-epp-image-and-configuration).
 
 In standalone Envoy `mode: service`, active-active configuration creates a `<release>-epp-discovery` headless Service so Envoy resolves Ready EPP pod addresses via `STRICT_DNS` and balances requests across them, including replicas added by scale-up. The chart enables EPP's gRPC health service for Envoy's active health checks; `router.epp.flags.health-checking` cannot be `false` in this mode. Upgrading an existing standalone Envoy service release with multiple active replicas or autoscaling fails if `health-checking: false` is set; remove that flag or set it to `true` before upgrading. The EPP `ClusterIP` Service is retained so enabling discovery upgrades an existing release without changing its immutable Service address. Agentgateway uses the EPP `ClusterIP` Service.
 
@@ -533,7 +542,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.haMode` | The HA posture: `none`, `leader-elected`, `all-active`, `priority-routing` or `gke-preferred-backends`. An empty value resolves to `none`. See [High Availability (HA) Modes](#1-epp-core-configuration) for the workload kind, leader election and the settings each mode rejects. | `none` |
 | `router.epp.crossReplica.enabled` | Enable Alpha cross-replica state synchronization (`p2p` or `redis`) and allow experimental plugins. Requires a `router.epp.haMode` other than `none`, and never selects one. | `false` |
 | `router.epp.crossReplica.type` | Syncer backend: `redis` (default for backwards compatibility) or `p2p` (recommended unless already operating Redis 7.4+). | `redis` |
-| `router.epp.crossReplica.syncInterval` | Publication tick interval for endpoint state and, with the `flowControl` feature gate, priority band demand. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
+| `router.epp.crossReplica.syncInterval` | Publication tick interval for endpoint state and, unless flow control is disabled, priority band demand. Empty defaults to `20ms` for `p2p` and `200ms` for `redis`. A full publication cycle can take longer. | `""` (`20ms` for `p2p`, `200ms` for `redis`) |
 | `router.epp.crossReplica.publishTimeout` | With `redis-syncer`, timeout applied per 100-endpoint batch chunk per contributor during publication, and shared across contributors during endpoint deletion. Ignored by `p2p-syncer` writes and deletes, though endpoint removal still waits this long before logging a slow import cancellation. Must be positive. | `1s` |
 | `router.epp.crossReplica.p2p.port` | Plaintext TCP gRPC port EPP listens on for `p2p-syncer` (1-65535). Must not conflict with `extProcPort`, `grpcHealthPort`, or `metricsPort`. Isolate with a NetworkPolicy. | `9005` |
 | `router.epp.crossReplica.p2p.protocolVersion` | Outbound peer sync protocol (`v1` or `v2`). Leave empty to use the `p2p-syncer` default (`v1`). | `""` |
@@ -700,14 +709,14 @@ router:
             - pluginRef: queue-scorer
 ```
 
-An overlay, `feature-gates.yaml`, sets the feature gates:
+The `feature-gates.yaml` overlay disables flow control for this structured configuration.
 
 ```yaml
 router:
   epp:
     pluginsConfig:
       featureGates:
-        - flowControl
+        - flowControl=false
 ```
 
 ```shell
