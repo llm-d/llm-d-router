@@ -3681,3 +3681,100 @@ func TestProcessor_GlobalCapacityUtilizationGone(t *testing.T) {
 	assert.Equal(t, 0.25, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_requests"))
 	assert.Equal(t, 0.5, globalUtilizationValue(t, "llm_d_epp_flow_control_global_capacity_utilization_bytes"))
 }
+
+// bandUtilizationTestPoolName is the inference pool the per-band utilization test records under.
+// A unique name isolates the test's series from other tests in the package.
+const bandUtilizationTestPoolName = "band-utilization-gone-pool"
+
+// bandUtilizationValue reads the per-band capacity utilization gauge for the given metric and
+// priority band recorded under bandUtilizationTestPoolName. It returns -1 when the series is absent.
+func bandUtilizationValue(t *testing.T, metric, priority string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			var gotPriority, gotPool string
+			for _, l := range m.GetLabel() {
+				switch l.GetName() {
+				case "priority":
+					gotPriority = l.GetValue()
+				case "inference_pool":
+					gotPool = l.GetValue()
+				}
+			}
+			if gotPriority == priority && gotPool == bandUtilizationTestPoolName {
+				return m.GetGauge().GetValue()
+			}
+		}
+	}
+	return -1
+}
+
+// TestProcessor_BandCapacityUtilizationGone covers the per-band utilization gauges when the registry
+// removes a priority band: the removed band's series is deleted instead of keeping its last sample,
+// while the bands that remain keep reporting.
+func TestProcessor_BandCapacityUtilizationGone(t *testing.T) {
+	metrics.Register()
+
+	h := newTestHarness(t, testCleanupTick)
+	h.processor.poolName = bandUtilizationTestPoolName
+	t.Cleanup(func() {
+		for _, priority := range []string{"0", "1"} {
+			metrics.DeleteFlowControlCapacityUtilizationRequests(priority, bandUtilizationTestPoolName)
+			metrics.DeleteFlowControlCapacityUtilizationBytes(priority, bandUtilizationTestPoolName)
+		}
+	})
+
+	const (
+		requestsMetric = "llm_d_epp_flow_control_capacity_utilization_requests"
+		bytesMetric    = "llm_d_epp_flow_control_capacity_utilization_bytes"
+	)
+
+	priorities := []int{0, 1}
+	h.AllOrderedPriorityLevelsFunc = func() []int { return append([]int(nil), priorities...) }
+	capacities := map[int]contracts.CapacitySnapshot{
+		0: {Band: contracts.CapacityDimension{Len: 3, ByteSize: 50, CapacityRequests: 4, CapacityBytes: 100}},
+		1: {Band: contracts.CapacityDimension{Len: 2, ByteSize: 25, CapacityRequests: 8, CapacityBytes: 200}},
+	}
+	h.CapacitySnapshotFunc = func(priority int) (contracts.CapacitySnapshot, error) {
+		snapshot, ok := capacities[priority]
+		if !ok {
+			return contracts.CapacitySnapshot{}, contracts.ErrPriorityBandNotFound
+		}
+		return snapshot, nil
+	}
+
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, 0.75, bandUtilizationValue(t, requestsMetric, "0"))
+	require.Equal(t, 0.5, bandUtilizationValue(t, bytesMetric, "0"))
+	require.Equal(t, 0.25, bandUtilizationValue(t, requestsMetric, "1"))
+	require.Equal(t, 0.125, bandUtilizationValue(t, bytesMetric, "1"))
+
+	// Band 1 leaves the registry, and band 0 occupies a smaller share of its capacity: the removed
+	// band's series must be deleted while the remaining band keeps reporting.
+	priorities = []int{0}
+	delete(capacities, 1)
+	capacities[0] = contracts.CapacitySnapshot{Band: contracts.CapacityDimension{Len: 1, ByteSize: 25, CapacityRequests: 4, CapacityBytes: 100}}
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, -1.0, bandUtilizationValue(t, requestsMetric, "1"),
+		"the request utilization series of a removed band is deleted")
+	require.Equal(t, -1.0, bandUtilizationValue(t, bytesMetric, "1"),
+		"the byte utilization series of a removed band is deleted")
+	require.Equal(t, 0.25, bandUtilizationValue(t, requestsMetric, "0"),
+		"a remaining band keeps reporting request utilization")
+	require.Equal(t, 0.25, bandUtilizationValue(t, bytesMetric, "0"),
+		"a remaining band keeps reporting byte utilization")
+
+	// Every band leaves the registry: all per-band series are deleted.
+	priorities = []int{}
+	delete(capacities, 0)
+	h.processor.recordCapacityUtilization()
+	require.Equal(t, -1.0, bandUtilizationValue(t, requestsMetric, "0"),
+		"the request utilization series is deleted when every band is removed")
+	require.Equal(t, -1.0, bandUtilizationValue(t, bytesMetric, "0"),
+		"the byte utilization series is deleted when every band is removed")
+}
