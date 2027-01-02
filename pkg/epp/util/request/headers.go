@@ -63,6 +63,7 @@ var (
 			metadata.DestinationEndpointKey,
 			metadata.DestinationEndpointServedKey,
 			metadata.FlowQueueDurationHeaderKey,
+			metadata.FlowSaturationStageHeaderKey,
 		),
 		errcommon.RequestDroppedReasonHeaderKey,
 		tracing.FairnessIDHandoffHeader,

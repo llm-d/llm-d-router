@@ -1,0 +1,139 @@
+# Copyright 2027 The llm-d Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Names, units, label sets and wire formats are fixed within this contract version.
+groups:
+  - id: registry.llm_d.flowcontrol_capacity
+    type: attribute_group
+    brief: HTTP fields for flow control and pool capacity.
+    annotations:
+      version: llm-d.ai/v1
+    attributes:
+      - id: llm_d.flow.queue_duration
+        type: string
+        stability: development
+        brief: Time spent in admission.
+        examples: ["12"]
+        annotations: {http.name: x-llm-d-flow-queue-duration-ms, http.carrier: response_header, unit: ms}
+      - id: llm_d.flow.saturation_stage
+        type: string
+        stability: development
+        brief: Saturation at dispatch.
+        examples: ["decode;sat=0.78"]
+        annotations:
+          http.name: x-llm-d-flow-saturation-stage
+          http.carrier: response_header
+          grammar: "<prefill|decode|effective>;sat=<0.00-9.99>"
+      - id: llm_d.request.dropped_reason
+        type: string
+        stability: development
+        brief: Eviction reason in a rejection header or a streaming trailer.
+        examples: [evicted, evicted-queue-pressure, evicted-priority]
+        annotations: {http.name: x-llm-d-request-dropped-reason, http.carrier: response_header_or_trailer}
+      - id: llm_d.flow.retry_after
+        type: string
+        stability: development
+        brief: Advisory delay before retrying a capacity rejection.
+        examples: ["5"]
+        annotations: {http.name: retry-after, http.carrier: response_header, unit: s}
+      - id: llm_d.async.queue_wait
+        type: string
+        stability: development
+        brief: Time spent in the async queue.
+        examples: ["20"]
+        annotations: {http.name: x-llm-d-async-queue-wait-ms, http.carrier: request_header, unit: ms}
+
+  - id: metric.llm_d.epp.flow_control_pool_saturation
+    type: metric
+    metric_name: llm_d_epp_flow_control_pool_saturation
+    brief: Load relative to the dispatch threshold.
+    instrument: gauge
+    unit: "1"
+    stability: development
+    attributes:
+      - &pool {id: inference_pool, type: string, requirement_level: required, brief: Pool name., stability: development, examples: [pool]}
+      - id: stage
+        type: string
+        requirement_level: required
+        brief: Pipeline stage or effective dispatch signal.
+        stability: development
+        examples: [prefill, decode, effective]
+
+  - id: metric.llm_d.epp.flow_control_queue_size
+    type: metric
+    metric_name: llm_d_epp_flow_control_queue_size
+    brief: Requests held in the flow control queue.
+    instrument: gauge
+    unit: "{request}"
+    stability: development
+    attributes:
+      - {id: fairness_id, type: string, requirement_level: required, brief: Flow identity., stability: development, examples: [tenant]}
+      - {id: priority, type: string, requirement_level: required, brief: Priority band., stability: development, examples: ["0"]}
+      - *pool
+      - {id: model_name, type: string, requirement_level: required, brief: Requested model., stability: development, examples: [model]}
+      - {id: target_model_name, type: string, requirement_level: required, brief: Selected model., stability: development, examples: [model]}
+
+  - id: metric.llm_d.epp.per_endpoint_queue_size
+    type: metric
+    metric_name: llm_d_epp_per_endpoint_queue_size
+    brief: Waiting requests at each endpoint.
+    instrument: gauge
+    unit: "{request}"
+    stability: development
+    attributes:
+      - &name {id: name, type: string, requirement_level: required, brief: Pool name., stability: development, examples: [pool]}
+      - {id: model_server_endpoint, type: string, requirement_level: required, brief: Model server endpoint., stability: development, examples: ["10.0.0.1:8000"]}
+
+  - id: metric.llm_d.epp.ready_endpoints
+    type: metric
+    metric_name: llm_d_epp_ready_endpoints
+    brief: Ready endpoints in the pool.
+    instrument: gauge
+    unit: "{endpoint}"
+    stability: development
+    attributes: [*name]
+
+  - id: metric.llm_d.epp.ready_endpoints_by_role
+    type: metric
+    metric_name: llm_d_epp_ready_endpoints_by_role
+    brief: Ready endpoints grouped by serving role.
+    instrument: gauge
+    unit: "{endpoint}"
+    stability: development
+    attributes:
+      - *name
+      - id: role
+        type: string
+        requirement_level: required
+        brief: Serving role, with interleaved endpoints counted once.
+        stability: development
+        examples: [prefill, decode, both, unknown]
+
+  - id: metric.llm_d.epp.average_queue_size
+    type: metric
+    metric_name: llm_d_epp_average_queue_size
+    brief: Mean waiting requests per endpoint.
+    instrument: gauge
+    unit: "{request}"
+    stability: development
+    attributes: [*name]
+
+  - id: metric.llm_d.epp.average_running_requests
+    type: metric
+    metric_name: llm_d_epp_average_running_requests
+    brief: Mean running requests per endpoint.
+    instrument: gauge
+    unit: "{request}"
+    stability: development
+    attributes: [*name]

@@ -142,6 +142,66 @@ func (lookup responseEvictLookup) BindCancel(_ string, cancel func()) {
 func (responseEvictLookup) GetReason(string) errcommon.RequestDroppedReason { return "" }
 func (responseEvictLookup) Deregister(string)                               {}
 
+type evictedStream struct {
+	replayProcessServer
+	responseEvictLookup
+	evict func()
+}
+
+func (s *evictedStream) BindCancel(_ string, cancel func()) { s.evict = cancel }
+
+func (s *evictedStream) Send(resp *extProcPb.ProcessingResponse) error {
+	if resp.GetResponseBody() != nil {
+		s.evict()
+	}
+	return s.replayProcessServer.Send(resp)
+}
+
+func processEvictedStream(t *testing.T, end *extProcPb.ProcessingRequest) []*extProcPb.ProcessingResponse {
+	t.Helper()
+	srv := &evictedStream{}
+	srv.ctx = t.Context()
+	srv.reqs = append(outcomeRequest("/v1/completions", outcomeTestBody),
+		responseHeadersMsg("text/event-stream", false, "trailer", "x-first", "trailer", "x-second"),
+		responseBodyMsg([]byte(usageStreamContent), false), responseBodyMsg([]byte("discard"), false), end)
+	server := newTestStreamingServer(engine.Dependencies{
+		Director: &mockDirector{}, EvictionLookup: srv,
+		ParserRegistry: parsing.NewParserRegistry([]fwkrh.Parser{openai.NewOpenAIParser()}, logr.Discard()),
+	})
+	require.NoError(t, server.Process(srv))
+	return srv.sentResponses
+}
+
+func TestProcessStreamingEvictionTrailer(t *testing.T) {
+	msgs := processEvictedStream(t, responseTrailersMsg("0"))
+	var announcement string
+	var chunks int
+	for _, msg := range msgs {
+		require.Nil(t, msg.GetImmediateResponse())
+		if msg.GetResponseBody() != nil {
+			chunks++
+		}
+		for _, h := range msg.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+			if h.GetHeader().GetKey() == "trailer" {
+				announcement = envoy.GetHeaderValue(h.GetHeader())
+			}
+		}
+	}
+	require.Equal(t, 1, chunks)
+	require.Equal(t, "x-first, x-second, "+errcommon.RequestDroppedReasonHeaderKey, announcement)
+	trailers := msgs[len(msgs)-1].GetResponseTrailers().GetHeaderMutation().GetSetHeaders()
+	require.Len(t, trailers, 1)
+	require.Equal(t, errcommon.RequestDroppedReasonHeaderKey, trailers[0].GetHeader().GetKey())
+	require.Equal(t, "evicted", envoy.GetHeaderValue(trailers[0].GetHeader()))
+}
+
+func TestProcessStreamingEvictionBodyEnd(t *testing.T) {
+	msgs := processEvictedStream(t, responseBodyMsg([]byte("discard"), true))
+	final := msgs[len(msgs)-1].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
+	require.True(t, final.GetEndOfStream())
+	require.Empty(t, final.GetBody())
+}
+
 func TestProcessRetainsToolCallingTelemetryOnResponseTermination(t *testing.T) {
 	for _, api := range []struct{ path, json, sse string }{
 		{reqcommon.PathChatCompletions, `{"choices":[{"message":{"tool_calls":[{"function":{"name":"sentinel_name","arguments":"sentinel_arguments"}}]}}]}`, `{"choices":[{"delta":{"tool_calls":[{"function":{"name":"sentinel_name","arguments":"sentinel_arguments"}}]}}]}`},

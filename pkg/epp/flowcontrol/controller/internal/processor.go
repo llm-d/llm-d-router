@@ -683,6 +683,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 	prefill, decode := p.partitionEndpoints(pool)
 
+	stage := types.SaturationStageEffective
 	saturation := -1.0
 	unavailable := len(pool) == 0
 	for _, part := range []struct {
@@ -702,13 +703,16 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 				// The other stage cannot serve requests alone, so gate dispatch as an empty pool does.
 				unavailable = true
 				saturation = max(saturation, 1.0)
+				stage = types.SaturationStageEffective
 			}
 			continue
 		}
 		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
-			saturation = stageSat
+			saturation, stage = stageSat, part.name
+		} else if stageSat == saturation {
+			stage = types.SaturationStageEffective
 		}
 	}
 	// The buffers outlive the cycle, so they are cleared to avoid keeping an endpoint that has left
@@ -717,6 +721,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	clear(p.decodeEndpoints)
 	clear(p.interleavedEndpoints)
 	if saturation < 0 {
+		stage = types.SaturationStageEffective
 		saturation = p.saturationDetector.Saturation(ctx, pool)
 	} else {
 		// Drop series recorded by an earlier unpartitioned evaluation (e.g. an empty pool at startup).
@@ -731,7 +736,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 		p.regime.Store(&regimeSample{empty: unavailable, since: p.clock.Now()})
 	}
 
-	metrics.RecordFlowControlPoolSaturation(p.poolName, "effective", saturation)
+	metrics.RecordFlowControlPoolSaturation(p.poolName, types.SaturationStageEffective, saturation)
 
 	p.recordCapacityUtilization()
 
@@ -787,6 +792,9 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 
 		// --- Dispatch ---
 		req := item.OriginalRequest()
+		if selected, ok := item.(*FlowItem); ok {
+			selected.DispatchSaturation = types.DispatchSaturation{Stage: stage, Value: saturation}
+		}
 		dispatched, err := p.dispatchItem(item)
 		if err != nil {
 			p.logger.Error(err, "Failed to dispatch item, skipping priority band for this cycle",

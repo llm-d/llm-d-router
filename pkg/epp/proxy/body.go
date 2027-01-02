@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
 )
@@ -193,7 +194,8 @@ type eppResponseBody struct {
 	resp     *http.Response
 	mode     engine.BodyMode
 	// hold buffers a body the engine rewrites until io.EOF.
-	hold bool
+	hold            bool
+	evictionTrailer bool
 	// finishOnClose defers end-of-stream completion until Close so an
 	// in-process caller scanning SSE can finish processing the final chunk
 	// before EPP finalizes usage metrics.
@@ -210,12 +212,13 @@ type eppResponseBody struct {
 
 func newResponseBody(c *call, resp *http.Response, action engine.ResponseHeaderAction) *eppResponseBody {
 	return &eppResponseBody{
-		c:             c,
-		upstream:      resp.Body,
-		resp:          resp,
-		mode:          action.BodyMode,
-		hold:          action.BodyMode == engine.BodyModeBuffer && action.LengthChanges,
-		finishOnClose: action.FinishOnClose,
+		c:               c,
+		upstream:        resp.Body,
+		resp:            resp,
+		mode:            action.BodyMode,
+		hold:            action.BodyMode == engine.BodyModeBuffer && action.LengthChanges,
+		finishOnClose:   action.FinishOnClose,
+		evictionTrailer: action.EvictionTrailer,
 	}
 }
 
@@ -244,6 +247,19 @@ func (b *eppResponseBody) read(p []byte) (int, error) {
 		out := b.chunk(p[:n])
 		m := copy(p, out)
 		b.pending = append(b.pending, out[m:]...)
+		if b.evictionTrailer && b.c.sess.Context().Err() != nil {
+			if reason := b.c.sess.EvictionTrailerReason(); reason != "" {
+				// ReverseProxy aborts the stream on a read error. EOF lets it forward
+				// trailers, while Close records the interrupted session as evicted.
+				b.resp.Trailer.Set(errcommon.RequestDroppedReasonHeaderKey, string(reason))
+				b.err = io.EOF
+				b.c.end()
+				if m == 0 {
+					return 0, io.EOF
+				}
+				return m, nil
+			}
+		}
 		if err == io.EOF {
 			switch {
 			case b.finishOnClose:

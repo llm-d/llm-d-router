@@ -27,6 +27,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 )
 
 type responseHeaderMeta struct {
@@ -54,6 +55,9 @@ func (in *inboundResponse) populate(resp *extProcPb.ProcessingRequest_ResponseHe
 		val := envoy.GetHeaderValue(header)
 		if traceEnabled {
 			traceLogger.Info("header", "key", header.Key, "value", val)
+		}
+		if header.Key == metadata.TrailerHeaderKey && in.headers[header.Key] != "" {
+			val = in.headers[header.Key] + ", " + val
 		}
 		prevLen := len(in.headers)
 		in.headers[header.Key] = val

@@ -58,6 +58,7 @@ func TestIsSystemOwnedHeaderIncludesAliases(t *testing.T) {
 		metadata.DestinationEndpointKey,
 		metadata.DestinationEndpointServedKey,
 		metadata.FlowQueueDurationHeaderKey,
+		"x-llm-d-flow-saturation-stage",
 		errcommon.RequestDroppedReasonHeaderKey,
 		"Content-Length",
 		"traceparent",

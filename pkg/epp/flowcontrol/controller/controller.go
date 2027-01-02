@@ -355,7 +355,16 @@ func (fc *FlowController) EnqueueAndWait(
 		// Distribution was successful; ownership of the item has been transferred to a processor.
 		// Now, we block here in awaitFinalization until the request is finalized by either the processor (e.g., dispatched,
 		// rejected) or the controller itself (e.g., caller's context cancelled/TTL expired).
-		return fc.awaitFinalization(reqCtx, item)
+		if err := fc.awaitFinalization(reqCtx, item); err != nil {
+			return err
+		}
+		// The original request retains the receiver even under priority fallback.
+		if receiver, ok := req.(interface {
+			SetDispatchSaturation(types.DispatchSaturation)
+		}); ok {
+			receiver.SetDispatchSaturation(item.DispatchSaturation)
+		}
+		return nil
 	})
 
 	// Every finalization path wraps a family sentinel. An error without one comes from the lease machinery

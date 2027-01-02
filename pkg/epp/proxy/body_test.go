@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	"github.com/llm-d/llm-d-router/pkg/common/usage"
@@ -275,13 +277,49 @@ func TestResponseBody_EvictionAfterResponseHeaders(t *testing.T) {
 	require.NoError(t, err)
 	d.evict(t)
 	_, err = io.ReadAll(resp.Body)
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.Equal(t, "evicted", resp.Trailer.Get(errcommon.RequestDroppedReasonHeaderKey))
 	<-podCancelled
 	require.NoError(t, resp.Body.Close())
 
 	ends, cause := d.ended()
 	assert.Equal(t, 1, ends)
 	assert.Equal(t, fwkrh.TerminationCauseEvicted, cause)
+}
+
+func newEvictionProxy(t *testing.T) (*director, *httptest.Server) {
+	t.Helper()
+	pod := newH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Add("Trailer", "X-Usage")
+		writeChunks(w, "text/event-stream", "data: {}\n\n")
+		<-r.Context().Done()
+	}))
+	d := &director{pod: podEndpoint(t, pod.Listener.Addr().String()), evictions: eviction.NewEvictionRegistry()}
+	rt := NewRoundTripper(newEngine(t, d, engine.Config{}), Config{PodTransport: h2cTransport(t)})
+	proxy := newH2CServer(t, &httputil.ReverseProxy{Transport: rt, Rewrite: func(r *httputil.ProxyRequest) { r.Out.URL.Scheme = "http" }})
+	return d, proxy
+}
+
+func TestHTTP2StreamingEvictionTrailer(t *testing.T) {
+	d, proxy := newEvictionProxy(t)
+	req := newRequest(t.Context(), t, http.MethodPost, chatPath, chatBody)
+	req.URL.Host = proxy.Listener.Addr().String()
+	resp, err := h2cTransport(t).RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, 2, resp.ProtoMajor)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, resp.Trailer, "X-Usage")
+	require.Contains(t, resp.Trailer, http.CanonicalHeaderKey(errcommon.RequestDroppedReasonHeaderKey))
+	data := make([]byte, len("data: {}\n\n"))
+	_, err = io.ReadFull(resp.Body, data)
+	require.NoError(t, err)
+	require.Equal(t, "data: {}\n\n", string(data))
+	d.evict(t)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "evicted", resp.Trailer.Get(errcommon.RequestDroppedReasonHeaderKey))
 }
 
 // TestResponseBody_JSONCloseBeforeEOFCompletes decodes one JSON value over

@@ -437,10 +437,12 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 		_ = resp.Body.Close()
 		err = ErrResponseHeaderTimeout
 	}
-	if err != nil {
+	if c.sess.Context().Err() != nil {
 		if reply := c.sess.EvictionReply(); reply != nil {
 			return c.reply(reply), nil
 		}
+	}
+	if err != nil {
 		if errors.Is(err, ErrResponseHeaderTimeout) || errors.Is(context.Cause(c.ctx), ErrResponseHeaderTimeout) {
 			return nil, c.timeoutError()
 		}
@@ -492,7 +494,14 @@ func (c *call) send(d *engine.RoutingDecision) (*http.Response, error) {
 			resp.Header.Set(k, v)
 		}
 	}
-	if action.LengthChanges {
+	if action.EvictionTrailer {
+		// ReverseProxy builds its Trailer announcement from the response map.
+		if resp.Trailer == nil {
+			resp.Trailer = make(http.Header)
+		}
+		resp.Trailer[http.CanonicalHeaderKey(errcommon.RequestDroppedReasonHeaderKey)] = nil
+	}
+	if action.LengthChanges || action.EvictionTrailer {
 		resp.ContentLength = -1
 		resp.Header.Del("Content-Length")
 	}
@@ -834,7 +843,11 @@ func lowerHeaders(h http.Header) (map[string]string, sets.Set[string]) {
 			}
 			duplicates.Insert(key)
 		}
-		out[key] = vals[len(vals)-1]
+		if key == metadata.TrailerHeaderKey {
+			out[key] = strings.Join(vals, ", ")
+		} else {
+			out[key] = vals[len(vals)-1]
+		}
 	}
 	return out, duplicates
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/fairness/globalstrict"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/ordering/fcfs"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/usagelimits"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
@@ -184,6 +185,30 @@ func requireDropped(t *testing.T, err error, wantCode string, wantReason errcomm
 
 func nonEmptyEndpoints() []fwkdl.Endpoint {
 	return []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}
+}
+
+func TestDispatchSaturation(t *testing.T) {
+	for _, tc := range []struct {
+		role, stage string
+		priority    int
+	}{
+		{"prefill", "prefill", 0},
+		{"decode", "decode", 7},
+		{"prefill-decode", "effective", 0},
+		{"encode", "effective", 0},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			meta := &fwkdl.EndpointMetadata{Labels: map[string]string{bylabel.RoleLabel: tc.role}}
+			h := newRealFlowControlHarness(t, realFlowControlOpts{
+				saturation: 0.78, candidates: []fwkdl.Endpoint{fwkdl.NewEndpoint(meta, nil)},
+			})
+			req := newSeamRequestContext("stage")
+			require.NoError(t, h.ac.Admit(t.Context(), req, tc.priority))
+			require.NotNil(t, req.FlowControlSaturation)
+			require.Equal(t, tc.stage, req.FlowControlSaturation.Stage)
+			require.Equal(t, 0.78, req.FlowControlSaturation.Value)
+		})
+	}
 }
 
 // TestFlowControlAdmissionController_RealControllerSeam drives every terminal flow control
